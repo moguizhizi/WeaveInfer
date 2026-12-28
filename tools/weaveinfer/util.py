@@ -534,7 +534,9 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('--tp_backend', '--tp-backend', action=ParallelBackendAction, choices = ['thread', 'process'], default = 'thread',
                         help = 'TP后端；默认thread。process支持Linux CUDA上的稠密Qwen3 FP16推理')
     parser.add_argument('--custom-allreduce', action='store_true', help='process TP2 CUDA IPC FP32 AllReduce')
-    parser.add_argument('--cuda-graph', action='store_true', help='进程TP使用Decode CUDA Graph；失败直接报错')
+    parser.add_argument('--cuda-graph', action='store_true', help='进程 TP 启用普通 Decode CUDA Graph')
+    parser.add_argument('--no-cuda-graph-padding', dest='cuda_graph_padding', action='store_false',
+                        help='进程公共执行器仅使用精确匹配的图，无对应规格时在提交前使用 Eager')
     parser.add_argument('--tp-binary', default='', help='进程TP协调器路径；默认从包目录或PATH查找')
     parser.add_argument('--tp-worker', default='', help='进程TP worker路径；默认从包目录或PATH查找')
     parser.add_argument('--tp-output', default='process-tp-results', help='进程TP日志根目录，每次创建独立子目录')
@@ -704,6 +706,8 @@ def make_normal_llm_model(args, startup_progress = None):
         raise ValueError("--max_batched_tokens requires --tp_backend process")
     if getattr(args, "custom_allreduce", False):
         raise ValueError("--custom-allreduce requires --tp_backend process")
+    if getattr(args, "cuda_graph_padding", True) is not True:
+        raise ValueError("--no-cuda-graph-padding requires --tp_backend process")
     if getattr(args, "cuda_graph", False):
         raise ValueError("--cuda-graph requires --tp_backend process; thread mode uses its existing configuration")
 

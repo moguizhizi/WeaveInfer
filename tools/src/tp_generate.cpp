@@ -668,6 +668,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
  *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
  *                 --schedule-mode 区分 online 服务与 offline 离线生成，省略时按离线处理。
  *                 --max-batch 和 --max-batched-tokens 限制并发数和每轮计算量，-1 为自动。
+ *                 --cuda-graph-padding 0 仅允许精确规格，须在公共模型执行路径开启 Decode 图。
  *                 --trace-logits 1 开启有界诊断，默认不保留词表历史。
  *                 --max-tensor-bytes 指定每个 rank 单张量的读取上限，默认 1 GiB。
  * @return 0 表示生成、KV 释放和 worker 回收均成功；否则 JSON 含错误及部分输出。
@@ -687,7 +688,8 @@ int main(int argc, char **argv) {
             if (key == "--max_batched_tokens") key = "--max-batched-tokens";
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--model-type" && key != "--request" &&
                 key != "--devices" && key != "--trace-logits" && key != "--session-fd" &&
-                key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" &&
+                key != "--cancel-fd" && key != "--cuda-graph" && key != "--cuda-graph-padding" &&
+                key != "--custom-allreduce" && key != "--prefix-cache" &&
                 key != "--prefix-cache-snapshot-interval-tokens" && key != "--prefix-cache-snapshot-interval-pages" &&
                 key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
                 key != "--max-batch" && key != "--max-batched-tokens" &&
@@ -799,6 +801,12 @@ int main(int argc, char **argv) {
             if (mode == "online") scheduleMode = ScheduleMode::Online;
         }
         options.cudaGraph = args.count("--cuda-graph") && ParseCudaGraph(args.at("--cuda-graph"));
+        if (args.count("--cuda-graph-padding")) {
+            const auto &value = args.at("--cuda-graph-padding");
+            if (!options.cudaGraph || !args.count("--model-type") || (value != "0" && value != "1"))
+                throw std::invalid_argument("--cuda-graph-padding requires executor graphs and 0 or 1");
+            options.graphPadding = value == "1";
+        }
         options.customAllReduce = args.count("--custom-allreduce") && ParseCustomAllReduce(args.at("--custom-allreduce"));
         options.prefixCache = args.count("--prefix-cache") && ParsePrefixCache(args.at("--prefix-cache"));
         std::optional<PrefixOptions> prefix;
@@ -844,6 +852,7 @@ int main(int argc, char **argv) {
                 throw std::invalid_argument("expected Qwen3.5 FP16 with explicit devices, TP1 for graphs, page size 128 and capacity 2048");
             report["backend"] = "qwen35_process_tp" + std::to_string(options.devices.size()) +
                                 (options.cudaGraph ? "_decode_graph" : "_eager");
+            if (options.cudaGraph) report["cuda_graph_padding"] = options.graphPadding;
             report["chunked_prefill_size"] = int(chunk ? chunk : 2048);
             if (options.prefixCache) {
                 prefix = interval;

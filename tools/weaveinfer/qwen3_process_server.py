@@ -948,6 +948,8 @@ def main():
     parser.add_argument("--model-name", default="qwen3")
     parser.add_argument("--binary", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_generate")
     parser.add_argument("--worker", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_worker")
+    parser.add_argument("--no-cuda-graph-padding", dest="cuda_graph_padding", action="store_false",
+                        help="仅按实际批次精确选图")
     parser.add_argument("--cuda-graph", action="store_true", help="显式启用普通 Decode 图，Qwen3.5 仅支持 TP1")
     parser.add_argument("--devices", help="逻辑设备列表，Qwen3.5 稠密模型需显式指定")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
@@ -980,7 +982,7 @@ def main():
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
         with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
                                 timeout=args.session_timeout, utilization=args.gpu_memory_utilization, cuda_graph=args.cuda_graph,
-                                online=True, max_batch=args.max_batch,
+                                online=True, max_batch=args.max_batch, cuda_graph_padding=args.cuda_graph_padding,
                                 max_batched_tokens=args.max_batched_tokens, **process_admission.options(args)) as session:
             return serve_model(session, tokenizer, args.model.resolve(), args.model_name, output,
                                host=args.host, port=args.port, queue_size=args.queue_size,

@@ -19,6 +19,22 @@ QWEN35_BACKEND = "qwen35_process_tp1_eager"
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
 
 
+def graph_arguments(family, cuda_graph, padding):
+    """/**
+     * 构造原生图参数。默认保留协调器的安全补齐策略，禁用时必须由公共执行器显式确认。
+     * @param family 从模型配置读取的执行器类型。
+     * @param cuda_graph 当前会话是否启用图。
+     * @param padding 是否允许将较小批次补齐到共同安全规格。
+     * @return 原生参数列表，旧协议或未启用图时拒绝无法落实的非默认设置。
+     */"""
+    if type(cuda_graph) is not bool or type(padding) is not bool:
+        raise ValueError("cuda_graph and cuda_graph_padding must be boolean")
+    if not padding and (family != QWEN35_BACKEND or not cuda_graph):
+        raise ValueError("--no-cuda-graph-padding requires executor Decode Graph")
+    flags = ["--cuda-graph", "1"] if cuda_graph else []
+    return flags if padding else flags + ["--cuda-graph-padding", "0"]
+
+
 def qwen35_backend(devices, *, cuda_graph=False):
     """/** 根据调用方指定的逻辑设备顺序确定预期的稠密 TP 后端，禁止重复绑定同一设备。 */"""
     if (not devices or len(devices) > 1024 or any(type(d) is not int or not 0 <= d <= 2147483647 for d in devices)
@@ -148,7 +164,7 @@ def check_startup_attempts(report, chunk, tokens, batch=-1):
 
 def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
                          online=False, max_batch=-1, max_batched_tokens=-1, chunked_prefill_size=-1,
-                         initial_workers=None, cuda_graph=False):
+                         initial_workers=None, cuda_graph=False, cuda_graph_padding=True):
     """/**
      * 核对稠密 TP 进程入口的加载结果，防止旧入口或错误进程冒充独立 Worker。
      * @param report 单次生成的最终报告，或常驻会话的启动、关闭应答。
@@ -160,6 +176,7 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
      * @param max_batch 本次指定的并发上限，-1 为自动。
      * @param max_batched_tokens 本次指定的每轮计算上限，-1 为自动。
      * @param chunked_prefill_size 单请求分块上限，-1 为默认值。
+     * @param cuda_graph_padding 默认允许安全补齐，关闭时不接受缺少配置回执的旧版应答。
      * @param cuda_graph 来自调用方的图开关，启用后必须有与设备布局相符的预热能力。
      * @param initial_workers 已确认的原始成员，仅用于核对不变的预热记录。当前组仍逐卡检查。
      * @return 身份一致时正常返回，否则抛出异常，由调用方回收本次会话。
@@ -169,6 +186,8 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
             or report.get("model_type") != "qwen3_5" or report.get("execution") != expected):
         raise RuntimeError("unexpected Qwen3.5 executor or execution mode")
     if cuda_graph:
+        if report.get("cuda_graph_padding", True) is not cuda_graph_padding:
+            raise RuntimeError("Qwen3.5 graph padding mismatch")
         # 仅当前明确支持的单行规格。加载交集和本卡能力均须确认，不能从后端名推断捕获成功。
         info = report.get("model_features")
         names = info.get("common") if isinstance(info, dict) else None
@@ -326,7 +345,8 @@ def parse_report(text):
 
 
 def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
-               utilization=DEFAULT_GPU_MEMORY_UTILIZATION, max_batch=-1, max_batched_tokens=-1, cuda_graph=False):
+               utilization=DEFAULT_GPU_MEMORY_UTILIZATION, max_batch=-1, max_batched_tokens=-1,
+               cuda_graph=False, cuda_graph_padding=True):
     """运行同一个正式生成程序；文件记录输出，超时/中断终止整个进程组。"""
     (output / "request.json").write_text(json.dumps(request, ensure_ascii=False, allow_nan=False))
     command = [str(binary), "--worker", str(worker), "--model", str(model),
@@ -335,10 +355,7 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
     expected = family
     utilization = gpu_memory_utilization(family, utilization)
     command += schedule_arguments(family, max_batch, max_batched_tokens)
-    if type(cuda_graph) is not bool:
-        raise ValueError("cuda_graph must be boolean")
-    if cuda_graph:
-        command += ["--cuda-graph", "1"]
+    command += graph_arguments(family, cuda_graph, cuda_graph_padding)
     if family == QWEN35_BACKEND:
         selected = list(map(int, devices.split(",")))
         expected = qwen35_backend(selected, cuda_graph=cuda_graph)
@@ -354,6 +371,7 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
         raise RuntimeError(f"generation exit={code}: {report.get('error', 'invalid backend/status')}; logs: {output}")
     if family == QWEN35_BACKEND:
         check_qwen35_process(report, selected, process.pid, live=False, cuda_graph=cuda_graph,
+                            cuda_graph_padding=cuda_graph_padding,
                             utilization=utilization, max_batch=max_batch, max_batched_tokens=max_batched_tokens)
         if cuda_graph or len(selected) > 1:
             empty = dict(active=False, tokens=0, capacity=0, device_bytes=0)
@@ -380,7 +398,8 @@ def run_interactive(args, tokenizer, output):
     count, failures = 0, 0
     with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
                              utilization=args.gpu_memory_utilization, max_batch=args.max_batch,
-                             max_batched_tokens=args.max_batched_tokens, cuda_graph=args.cuda_graph) as session:
+                             max_batched_tokens=args.max_batched_tokens, cuda_graph=args.cuda_graph,
+                             cuda_graph_padding=args.cuda_graph_padding) as session:
         print("模型已加载。每行一个独立请求，Ctrl-D 退出；不自动保留对话历史。", file=sys.stderr)
         for line in sys.stdin:
             prompt = line.rstrip("\r\n")
@@ -424,6 +443,8 @@ def main():
     parser.add_argument("--binary", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_generate")
     parser.add_argument("--worker", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_worker")
     parser.add_argument("--devices", help="逻辑设备列表，Qwen3.5 稠密模型需显式指定")
+    parser.add_argument("--no-cuda-graph-padding", dest="cuda_graph_padding", action="store_false",
+                        help="仅按实际批次精确选图")
     parser.add_argument("--cuda-graph", action="store_true", help="显式启用普通 Decode 图，Qwen3.5 仅支持 TP1")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
@@ -461,7 +482,8 @@ def main():
             top_k=args.top_k, top_p=args.top_p, seed=args.seed, eos_ids=args.eos_token_id, ignore_eos=args.ignore_eos)
         report = run_native(args.binary.resolve(), args.worker.resolve(), args.model.resolve(), request, args.devices, output,
                             utilization=args.gpu_memory_utilization, max_batch=args.max_batch,
-                            max_batched_tokens=args.max_batched_tokens, cuda_graph=args.cuda_graph)
+                            max_batched_tokens=args.max_batched_tokens, cuda_graph=args.cuda_graph,
+                            cuda_graph_padding=args.cuda_graph_padding)
         ids = report["token_ids"]
         if (not isinstance(ids, list) or not 1 <= len(ids) <= request["max_new_tokens"] or
             any(type(token) is not int or token < 0 for token in ids)):

@@ -8,6 +8,19 @@
 
 namespace weaveinfer::distributed::qwen35 {
 
+/**
+ * 在已通过设备预算复核的物理页池末尾规划一个补齐专用页。
+ * @param pages 单个 K 或 V 池的物理页数，所有全注意力层的池规格一致。
+ * @param required 本实例已承诺的请求容量，包含最大上下文的最低保障。
+ * @param slots 已分配的独立请求槽数。
+ * @param enabled 进程组是否允许本卡为解码图预留补齐资源。
+ * @return 可保留的末页号，-1 表示只提供精确匹配。调用方仍须在所有池中取得实际引用。
+ */
+inline int PlanPaddingPage(uint64_t pages, uint64_t required, uint64_t slots, bool enabled) {
+    if (!enabled || slots < 4 || pages <= required || pages > INT32_MAX) return -1;
+    return int(pages - 1);
+}
+
 /** 稠密执行器的整页快照策略，加载时确定，所有请求按已计算的绝对位置计数。 */
 struct SnapshotPolicy {
     uint32_t page{};       ///< 每页的 Token 数。

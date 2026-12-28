@@ -1494,6 +1494,7 @@ struct ProcessGroup::Impl {
             args.insert(args.end(), {"--startup-model-type", options.startupModelType,
                                      "--startup-model-dir", options.startupModelDir});
         }
+        if (options.cudaGraph && !options.graphPadding) args.insert(args.end(), {"--cuda-graph-padding", "0"});
         if (options.batchInvariant) { args.push_back("--batch-invariant"); args.push_back("1"); }
         if (options.reportDeviceMemory) { args.push_back("--report-device-memory"); args.push_back("1"); }
         if (options.pageSize) { args.push_back("--page-size"); args.push_back(std::to_string(options.pageSize)); }

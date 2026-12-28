@@ -8135,8 +8135,9 @@ namespace weaveinfer {
             std::vector<void *> result;
             result.reserve(inputs.size() * 2 + 80);
             Qwen35VisitCudaGraphWorkspaceData(buffers, [&](const Data &data) { result.push_back(data.cudaData); });
-            for (size_t i = 0; i < inputs.size(); ++i) {
-                const auto &layer = linear.at(i % linear.size());
+            // 同层各行使用同一对页池，填充行没有请求描述符，只绑定一份层地址。
+            for (size_t i = 0; i < linear.size(); ++i) {
+                const auto &layer = linear[i];
                 if (layer.first.cudaData) {
                     result.push_back(layer.first.cudaData);
                     result.push_back(layer.second.cudaData);
@@ -8145,6 +8146,11 @@ namespace weaveinfer {
                         if (!cache->pagedKVCacheData || !cache->pagedKVCacheData->cudaData)
                             throw std::runtime_error("missing Qwen3.5 graph page pool");
                         result.push_back(cache->pagedKVCacheData->cudaData);
+                    }
+                    for (size_t j = i + linear.size(); j < inputs.size(); j += linear.size()) {
+                        if (inputs[j].first->pagedKVCacheData != inputs[i].first->pagedKVCacheData ||
+                            inputs[j].second->pagedKVCacheData != inputs[i].second->pagedKVCacheData)
+                            throw std::runtime_error("inconsistent Qwen3.5 graph layer pool");
                     }
                 }
             }
@@ -8229,7 +8235,7 @@ namespace weaveinfer {
 #ifndef USE_CUDA
         throw std::logic_error("process graph requires CUDA");
 #else
-        if (rows < 1 || rows > 2 || processGraphs.count(rows) || !processEmbedding || processProjectionSum || num_experts ||
+        if ((rows != 1 && rows != 2 && rows != 4) || processGraphs.count(rows) || !processEmbedding || processProjectionSum || num_experts ||
             processLayers.empty() || processLayers.size() != size_t(block_cnt) ||
             dataType != DataType::FLOAT16 || rope_type == RoPEType::DYMAMIC_NTK)
             throw std::logic_error("unsupported Qwen3.5 process graph binding");
@@ -8285,7 +8291,7 @@ namespace weaveinfer {
             bool firstTensorParallelRank,
             int pagedCacheLayerOffset,
             Data &logits,
-            Data *precomputedHiddenStates, bool scheduledGraph) {
+            Data *precomputedHiddenStates, bool scheduledGraph, int paddingPage) {
 #ifndef USE_CUDA
         return false;
 #else
@@ -8297,10 +8303,14 @@ namespace weaveinfer {
                 throw std::logic_error("invalid scheduled Qwen3.5 graph");
             local->graph.RequireWritable(cudaStreamPerThread);
         }
+        // 只有已捕获的四行进程图允许一个隔离尾行。预热捕获、线程和精确回放都使用完整批次。
+        if (paddingPage >= 0 && (!local || batch != 4 || !local->meta.captured))
+            throw std::logic_error("invalid decode graph padding");
+        const int realBatch = batch - int(paddingPage >= 0);
         const int maxCudaGraphDecodeBatch = local ? batch : Qwen35MaxCudaGraphDecodeBatch(this);
         if ((!local && !Qwen35CudaGraphEnabled()) || batch <= 0 || batch > maxCudaGraphDecodeBatch ||
             !all1 || isPrefill || (int)seqLens.size() < batch ||
-            (int)pastKeyValues.size() < batch * block_cnt || seqLens[0] != 1 ||
+            (int)pastKeyValues.size() < realBatch * block_cnt || seqLens[0] != 1 ||
             positionIds.Count(0) != (uint64_t)batch) {
             return false;
         }
@@ -8388,7 +8398,7 @@ namespace weaveinfer {
         int firstAttentionLayer = attentionLayers[0];
         int currentTokens = 0;
         for (int layer : attentionLayers) {
-            for (int b = 0; b < batch; b++) {
+            for (int b = 0; b < realBatch; b++) {
                 Data *pastKey = pastKeyValues[b * block_cnt + layer].first;
                 Data *pastValue = pastKeyValues[b * block_cnt + layer].second;
                 if (pastKey == nullptr || pastValue == nullptr ||
@@ -8425,7 +8435,7 @@ namespace weaveinfer {
         std::vector<const Data*> currentPastKeyHosts(batch, nullptr);
         std::vector<bool> needNewPageHost(batch, false);
         bool anyNeedNewPage = false;
-        for (int b = 0; b < batch; b++) {
+        for (int b = 0; b < realBatch; b++) {
             Data *firstKeyBeforeUpdate = pastKeyValues[b * block_cnt + firstAttentionLayer].first;
             currentPastKeyHosts[b] = firstKeyBeforeUpdate;
             needNewPageHost[b] = firstKeyBeforeUpdate->pageIndex.empty() ||
@@ -8456,7 +8466,7 @@ namespace weaveinfer {
             graphPlanPagesPerRequest = std::min(
                 graphPlanPagesPerRequest, std::max(1, contextPages));
         }
-        for (int b = 0; b < batch; b++) {
+        for (int b = 0; b < realBatch; b++) {
             Data *firstKey = pastKeyValues[b * block_cnt + firstAttentionLayer].first;
             int prospectivePages = (int)firstKey->pageIndex.size() +
                                    (needNewPageHost[b] ? 1 : 0);
@@ -8471,7 +8481,7 @@ namespace weaveinfer {
         int pageIndexCapacity = batch * graphPlanPagesPerRequest;
 
         for (int layer : linearLayers) {
-            for (int b = 0; b < batch; b++) {
+            for (int b = 0; b < realBatch; b++) {
                 Data *convCache = pastKeyValues[b * block_cnt + layer].first;
                 Data *recurrentState = pastKeyValues[b * block_cnt + layer].second;
                 if (convCache == nullptr || recurrentState == nullptr ||
@@ -8518,6 +8528,18 @@ namespace weaveinfer {
                 linearSlotIdsHost.push_back(b);
                 for (int layer : linearLayers) {
                     auto &[history, recurrent] = local->linear.at(layer);
+                    if (b == realBatch) {
+                        // 上次同规格运行可能使用过四条真实请求，尾行在原地址清零，绝不写回请求槽。
+                        for (auto *packed : {&history, &recurrent}) {
+                            if (!packed->cudaData || packed->dims.empty() || packed->dims[0] != batch)
+                                throw std::runtime_error("missing Qwen3.5 graph padding storage");
+                            const auto bytes = packed->GetBytes() / batch;
+                            auto *tail = static_cast<uint8_t *>(packed->cudaData) + realBatch * bytes;
+                            distributed::RequireWorkerCuda(cudaMemsetAsync(tail, 0, bytes, cudaStreamPerThread),
+                                                           "clear graph padding state");
+                        }
+                        continue;
+                    }
                     auto &[key, value] = pastKeyValues.at(b * block_cnt + layer);
                     // 转置可能更换请求地址。图内仅引用固定中转区，物理布局始终为 VK。
                     if (!Qwen35EnsureCudaLinearAttnStateTransposed(*value))
@@ -8531,7 +8553,7 @@ namespace weaveinfer {
                 gpuId, batch, block_cnt, linearLayers,
                 pastKeyValues, linearSlotIdsHost)) {
             for (int layer : linearLayers) {
-                for (int b = 0; b < batch; b++) {
+                for (int b = 0; b < realBatch; b++) {
                     if (!Qwen35EnsureCudaLinearAttnStateTransposed(
                             *pastKeyValues[b * block_cnt + layer].second)) {
                         return false;
@@ -8564,7 +8586,7 @@ namespace weaveinfer {
             graphPagedMetaSnapshots.reserve(graphPagedCacheCount);
             size_t graphPagedStrideCount = 0;
             for (int layer : attentionLayers) {
-                for (int b = 0; b < batch; b++) {
+                for (int b = 0; b < realBatch; b++) {
                     graphPagedStrideCount +=
                         pastKeyValues[b * block_cnt + layer].first->strides.size();
                     graphPagedStrideCount +=
@@ -8594,7 +8616,7 @@ namespace weaveinfer {
         };
         if (!compactPagedRollback) {
             for (int layer : attentionLayers) {
-                for (int b = 0; b < batch; b++) {
+                for (int b = 0; b < realBatch; b++) {
                     snapshotGraphPagedMeta(pastKeyValues[b * block_cnt + layer].first);
                     snapshotGraphPagedMeta(pastKeyValues[b * block_cnt + layer].second);
                 }
@@ -8613,7 +8635,7 @@ namespace weaveinfer {
             graphPagedRollbackArmed = false;
             if (compactPagedRollback) {
                 for (int layer : attentionLayers) {
-                    for (int b = 0; b < batch; b++) {
+                    for (int b = 0; b < realBatch; b++) {
                         Data *caches[2] = {
                             pastKeyValues[b * block_cnt + layer].first,
                             pastKeyValues[b * block_cnt + layer].second
@@ -8669,7 +8691,7 @@ namespace weaveinfer {
             &graphPagedRollbackToken, graphPagedRollbackDeleter);
 
         for (int layer : attentionLayers) {
-            for (int b = 0; b < batch; b++) {
+            for (int b = 0; b < realBatch; b++) {
                 Data *pastKey = pastKeyValues[b * block_cnt + layer].first;
                 Data *pastValue = pastKeyValues[b * block_cnt + layer].second;
                 bool layerNeedNewPage = pastKey->pageIndex.empty() || pastKey->lastPageLen >= pastKey->pageLen;
@@ -8703,7 +8725,7 @@ namespace weaveinfer {
             }
         }
 
-        for (int b = 0; b < batch; b++) {
+        for (int b = 0; b < realBatch; b++) {
             Data *firstKey = pastKeyValues[b * block_cnt + firstAttentionLayer].first;
             Data *firstValue = pastKeyValues[b * block_cnt + firstAttentionLayer].second;
             qSizesHost[b + 1] = qSizesHost[b] + 1;
@@ -8726,6 +8748,17 @@ namespace weaveinfer {
                                 pastValue->lastPageLen == firstKey->lastPageLen,
                                 "Qwen3.5 CUDA graph requires identical page metadata across attention layers.\n");
             }
+        }
+        if (paddingPage >= 0) {
+            if (paddingPage != graphMaxPagesPerRequest - 1 ||
+                std::find(pageIndexHost.begin(), pageIndexHost.end(), paddingPage) != pageIndexHost.end())
+                throw std::runtime_error("graph padding page overlaps active request");
+            // 尾行只访问独占页的第一个位置。既不构造伪请求，也不在真实页表中追加占位。
+            insertIndexHost[realBatch] = paddingPage;
+            lastPageLensHost[realBatch] = 1;
+            qSizesHost[batch] = batch;
+            pageSizesHost[batch] = pageSizesHost[realBatch] + 1;
+            pageIndexHost.push_back(paddingPage);
         }
         // From this point a failed/exceptional preparation must force the next
         // shape to refresh all shared metadata rather than trust its host cache.
@@ -9558,7 +9591,7 @@ namespace weaveinfer {
                 if (local->addresses != local->BoundAddresses(pastKeyValues))
                     throw std::runtime_error("stale Qwen3.5 graph binding");
                 local->graph.Launch(stream);
-                for (int b = 0; b < batch; ++b) {
+                for (int b = 0; b < realBatch; ++b) {
                     for (int i : linearLayers) {
                         auto &[history, recurrent] = local->linear.at(i);
                         auto &[key, value] = pastKeyValues.at(b * block_cnt + i);
@@ -9567,7 +9600,22 @@ namespace weaveinfer {
                     }
                 }
                 // 将本步分数复制到调用者的输出。采样不借用下一轮将覆盖的图工作区。
-                Qwen35PrepareGraphCudaTensor(logits, workspace.logits, gpuId, true);
+                if (realBatch == batch) {
+                    Qwen35PrepareGraphCudaTensor(logits, workspace.logits, gpuId, true);
+                } else {
+                    // 只交付真实行。公共采样器看不到尾行，不为尾行建立随机数状态或输出槽。
+                    logits.dataDevice = DataDevice::CUDA;
+                    logits.dataDeviceIds = {gpuId};
+                    logits.expansionDims.clear();
+                    const int vocab = workspace.logits.dims.at(2);
+                    logits.Resize({1, realBatch, vocab});
+                    logits.Allocate(false);
+                    const auto bytes = size_t(realBatch) * vocab * sizeof(float);
+                    if (!logits.cudaData || logits.GetBytes() != bytes || logits.expansionBytes < bytes)
+                        throw std::runtime_error("invalid graph output storage");
+                    distributed::RequireWorkerCuda(cudaMemcpyAsync(logits.cudaData, workspace.logits.cudaData,
+                        bytes, cudaMemcpyDeviceToDevice, stream), "copy real graph logits");
+                }
                 distributed::RequireWorkerCuda(cudaStreamSynchronize(stream), "complete Qwen3.5 graph");
                 local->graph.Confirm();
             }
@@ -12088,14 +12136,14 @@ namespace weaveinfer {
     }
 
     void Qwen3_5Model::ForwardProcessDecodeGraph(const std::vector<ProcessDecodeRow> &rows, Data &logits,
-                                                 Qwen35CacheProgress &writes) {
+                                                 Qwen35CacheProgress &writes, int paddingPage) {
 #ifndef USE_CUDA
         throw std::logic_error("process graph requires CUDA");
 #else
-        if (rows.empty() || rows.size() > 2 || !CanUseGPUForward() || processLayers.empty() ||
-            processLayers.size() != size_t(block_cnt))
+        if (rows.empty() || rows.size() > 4 || (rows.size() == 3) != (paddingPage >= 0) ||
+            !CanUseGPUForward() || processLayers.empty() || processLayers.size() != size_t(block_cnt))
             throw std::invalid_argument("invalid process decode batch");
-        const int batch = int(rows.size());
+        const int batch = int(rows.size()) + int(paddingPage >= 0);
         const auto &binding = processGraphs.at(batch);
         if (!binding) throw std::logic_error("missing Qwen3.5 graph binding");
         auto &spec = *binding;
@@ -12116,16 +12164,23 @@ namespace weaveinfer {
         }
 
         // 采样槽属于请求，不依赖上一批的行号。按本次计划直接在设备端收集各行。
+        if (paddingPage >= 0) {
+            positions.push_back(0);
+            distributed::RequireWorkerCuda(cudaMemsetAsync(static_cast<float *>(ids.cudaData) + rows.size(), 0,
+                sizeof(float), cudaStreamPerThread), "clear graph padding token");
+        }
         Data positionIds(DataType::FLOAT32, {1, batch}, positions);
-        for (int b = 0; b < batch; ++b)
+        for (size_t b = 0; b < rows.size(); ++b)
             distributed::RequireWorkerCuda(cudaMemcpyAsync(static_cast<float *>(ids.cudaData) + b, rows[b].token,
                 sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread), "gather Qwen3.5 decode input");
         if (!ForwardSingleGPUDecodeGraph(FastllmCudaGetDevice(), {}, batch, ids, positionIds,
                                          std::vector<int>(batch, 1), inputs, true, false, false, true,
-                                         threadTpPagedCacheBase, logits, nullptr, true))
+                                         threadTpPagedCacheBase, logits, nullptr, true, paddingPage))
             throw std::runtime_error("scheduled Qwen3.5 decode graph failed");
         for (size_t i = 0; i < rows.size(); ++i)
             if (!rows[i].tracePath.empty()) spec.TraceInput(rows[i].tracePath, i);
+        if (paddingPage >= 0 && !rows.front().tracePath.empty())
+            spec.TraceInput(rows.front().tracePath + ".padding", rows.size());
         for (const auto &entry : spec.writes) writes.Record(entry.first, entry.second, 1);
 #endif
     }

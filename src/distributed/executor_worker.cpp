@@ -23,8 +23,8 @@ std::shared_ptr<ExecutorWorker::Startup> ExecutorWorker::Prepare(const LoadParam
 }
 
 ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host,
-                               std::shared_ptr<Startup> startup, bool graph)
-    : parallel(parallel), comm(comm), graphRequested(graph), group(parallel, comm),
+                               std::shared_ptr<Startup> startup, bool graph, bool padding)
+    : parallel(parallel), comm(comm), graphRequested(graph), graphPadding(padding), group(parallel, comm),
       memory(CudaMemoryDriver(parallel.device)) {
     RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
     if (!parallel.rank) {
@@ -251,6 +251,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             params.options.modelStorageLimit = startup.modelStorageLimit;
             params.options.prefillLimit = cmd.prefillLimit;
             params.options.graph = graphRequested;
+            params.options.graphPadding = graphPadding;
             if (cmd.prefix) {
                 params.options.prefixCache = true;
                 params.options.snapshotTokens = cmd.prefix->tokens;
@@ -298,7 +299,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
                     throw std::runtime_error("inconsistent worker model plan");
 
-                graphs = DecodeGraphs::Read(next.enabled, cmd.requestSlots);
+                graphs = DecodeGraphs::Read(next.enabled, cmd.requestSlots, graphPadding);
                 if (graphRequested == graphs.Empty()) throw std::runtime_error("unexpected model graph capabilities");
                 StateQuery query{QueryScope::Resources};
                 query.cacheStorage = true;

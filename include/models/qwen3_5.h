@@ -168,9 +168,10 @@ namespace weaveinfer {
          * @param rows 按指令顺序排列的独立请求，全部为单步解码。
          * @param logits 输出连续 FP32 [1,B,V]，第 b 行对应 rows[b]。
          * @param writes 所有行共享的逐层写入证明，只有回放和状态回写完成才记录。
+         * @param paddingPage 精确命中时为 -1。需要补齐一行时，传入执行器独占的公共页号。
          */
         void ForwardProcessDecodeGraph(const std::vector<ProcessDecodeRow> &rows, Data &logits,
-                                       Qwen35CacheProgress &writes);
+                                       Qwen35CacheProgress &writes, int paddingPage);
 
         /**
          * 使用临时前缀捕获本实例的稠密 Decode，仅在本卡 KV 池建好且尚未接受请求时调用。
@@ -317,7 +318,7 @@ namespace weaveinfer {
                 int pagedCacheLayerOffset,
                 Data &logits,
                 Data *precomputedHiddenStates = nullptr,
-                bool scheduledGraph = false);
+                bool scheduledGraph = false, int paddingPage = -1);
 
         void PrepareMtpCudaServingWarmup();
         void PrepareCudaServingAfterWarmup(bool highWaterOnly = false,

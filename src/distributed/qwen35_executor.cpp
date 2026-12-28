@@ -308,6 +308,7 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
             // 固定张量和图实例进入显存读数。预热临时页归还后再次核对各池及分配顺序。
             model.CaptureProcessGraph(1);
             if (info.capacity.slots >= 2) model.CaptureProcessGraph(2);
+            if (info.capacity.slots >= 4) model.CaptureProcessGraph(4);
             usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false);
         }
         return usable;
@@ -428,6 +429,9 @@ class DenseExecutor final : public IModelExecutor {
     bool graphReady{};                   ///< 全部已声明规格捕获和临时页归还均已确认，模型卸载前清除。
     uint64_t graphReplays{};             ///< 本实例完成的单行图回放数，不包含预热、失败和普通前向。
     uint64_t batchGraphReplays{};        ///< 完成的双行回放次数，按批次计数，模型卸载时清零。
+    uint64_t fourGraphReplays{};         ///< 已完成的精确四行回放次数，卸载时清零。
+    uint64_t paddedGraphReplays{};       ///< 三个真实请求使用四行图的次数，只在全批确认后计入。
+    int paddingPage{-1};                ///< 图专用末页号，所有全注意力池各持一份引用。-1 表示未预留。
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
     ncclComm_t comm;                     ///< 借用 Worker 的当前通信组，实例不创建或销毁通信组。
     std::shared_ptr<VocabularyEmbedding> embedding; ///< 与模型共用查表状态，在前向完成后检查设备标记。
@@ -519,7 +523,9 @@ class DenseExecutor final : public IModelExecutor {
         }
         if (historyLeft || stateLeft || !decodePages || decodePages->size() < request.pages.size() ||
             !std::equal(request.pages.begin(), request.pages.end(), decodePages->begin())) return false;
-        if (request.readOnly > end / kvLayout.pageLen) return false;
+        if (request.readOnly > end / kvLayout.pageLen ||
+            (paddingPage >= 0 && std::find(decodePages->begin(), decodePages->end(), paddingPage) != decodePages->end()))
+            return false;
         for (const auto &entry : active) {
             const auto &peer = *entry.second;
             if (&peer != &request && !qwen35::CompatiblePages(*decodePages, request.readOnly,
@@ -601,6 +607,11 @@ class DenseExecutor final : public IModelExecutor {
             }
         }
 
+        if (paddingPage >= 0) {
+            if (uint64_t(paddingPage) != plan.capacity.pages ||
+                std::find(owned.begin(), owned.end(), paddingPage) != owned.end()) return false;
+            owned.push_back(paddingPage);
+        }
         if (owned.empty() && !checkEmpty) return true;
         for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
             if (model->IsLinearAttentionLayer(int(i))) continue;
@@ -626,7 +637,8 @@ class DenseExecutor final : public IModelExecutor {
     void ReportPageRoom(Report &report) {
         if (!prefixes) return;
         try {
-            const auto room = prefixes->PageRoom(plan.capacity.pages);
+            // 物理统计包含图的独占引用，实际返回的空闲量已扣除该页。
+            const auto room = prefixes->PageRoom(plan.capacity.pages + uint64_t(paddingPage >= 0));
             report.readyPages = room.first;
             report.safePages = room.second;
         } catch (...) {
@@ -1202,6 +1214,25 @@ public:
                                                 !indexTraceDir.empty(), pageLimit);
             if (p.options.graph) {
                 lookup->Check();
+                paddingPage = qwen35::PlanPaddingPage(info.capacity.pages,
+                    std::max<uint64_t>(minimum.pages, p.limits.pages), info.capacity.slots, p.options.graphPadding);
+                if (paddingPage >= 0) {
+                    // 页池已核对为空，同一物理末页由图持有到卸载，不计入请求可用量。
+                    std::vector<int> reserve{paddingPage};
+                    for (int i = 0; i < q->block_cnt; ++i) {
+                        if (q->IsLinearAttentionLayer(i)) continue;
+                        for (bool key : {true, false}) {
+                            auto *pool = q->GetPagedKVCacheManager(i, key);
+                            if (!pool || pool->maxPages != paddingPage + 1)
+                                throw std::runtime_error("invalid graph padding pool");
+                            pool->Pick(reserve);
+                            std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
+                            if (!qwen35::ExclusivePagesMatch(reserve, pool->pageRefCount, pool->freePages, pool->triePages))
+                                throw std::runtime_error("unconfirmed graph padding reservation");
+                        }
+                    }
+                    --info.capacity.pages;
+                }
                 info.enabled.emplace_back("decode_graph_1");
                 std::fprintf(stderr, "QWEN35_GRAPH ready gpu=%d rows=1 pages=%zu\n",
                              p.parallel.device, size_t(info.capacity.pages));
@@ -1209,6 +1240,12 @@ public:
                     info.enabled.emplace_back("decode_graph_2");
                     std::fprintf(stderr, "QWEN35_BATCH_GRAPH ready gpu=%d rows=2 pages=%zu\n",
                                  p.parallel.device, size_t(info.capacity.pages));
+                }
+                if (info.capacity.slots >= 4) {
+                    info.enabled.emplace_back("decode_graph_4");
+                    if (paddingPage >= 0) info.enabled.emplace_back("decode_graph_pad_4");
+                    std::fprintf(stderr, "QWEN35_FOUR_GRAPH ready gpu=%d pages=%zu padding_page=%d\n",
+                                 p.parallel.device, size_t(info.capacity.pages), paddingPage);
                 }
             }
             // 故障注入只在显式索引诊断下启用，在全注意力之后的线性层中断写入。
@@ -1253,7 +1290,7 @@ public:
             scoreWorkspace.emplace(info.capacity.slots > 1 ? info.capacity.slots : 0);
             stateSlots = std::make_unique<qwen35::DenseStateSlots>(info.capacity.slots);
             graphReady = p.options.graph;
-            graphReplays = batchGraphReplays = 0;
+            graphReplays = batchGraphReplays = fourGraphReplays = paddedGraphReplays = 0;
             plan = info;
             embedding = std::move(lookup);
             owner = std::move(loaded);
@@ -1578,7 +1615,8 @@ private:
             current = 0;
             qwen35::CachePosition::UpdateDecodeBatch(positions, plan.layerPlanId, [&](Qwen35CacheProgress &writes) {
                 failure = Code::COMPUTE_FAILED;
-                model->ForwardProcessDecodeGraph(rows, scores, writes);
+                model->ForwardProcessDecodeGraph(rows, scores, writes,
+                                                 input.graphRows == rows.size() ? -1 : paddingPage);
                 embedding->Check();
                 if (scores.dataDevice != DataDevice::CUDA || !scores.cudaData ||
                     scores.dataType != DataType::FLOAT32 || scores.Count(0) != rows.size() * plan.vocabCount)
@@ -1603,7 +1641,9 @@ private:
                 ++req.nextStep;
             }
             if (rows.size() == 1) ++graphReplays;
-            else ++batchGraphReplays;
+            else if (rows.size() == 2) ++batchGraphReplays;
+            else if (rows.size() == 3) ++paddedGraphReplays;
+            else ++fourGraphReplays;
             return std::nullopt;
         } catch (const ExecutorFailure &e) {
             return Isolate(*requests[current], input.items[current], e.detail);
@@ -1985,8 +2025,10 @@ public:
      */
     Result<BatchSubmission> ExecuteBatch(BatchInput input) override {
         if (isolated || !model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
-        if (input.graphRows && (!graphReady || input.graphRows > 2 || input.release ||
-                                input.graphRows != input.items.size() || input.allowInputRejection ||
+        const bool padded = input.graphRows == 4 && input.items.size() == 3 && paddingPage >= 0;
+        if (input.graphRows && (!graphReady || input.graphRows > plan.capacity.slots || input.release ||
+                                (input.graphRows != 1 && input.graphRows != 2 && input.graphRows != 4) ||
+                                (!padded && input.graphRows != input.items.size()) || input.allowInputRejection ||
                                 std::any_of(input.items.begin(), input.items.end(),
                                             [](const auto &item) { return item.phase != Phase::Decode; })))
             return ExecutorError{Code::UNSUPPORTED, Scope::Worker, "unavailable scheduled decode graph"};
@@ -2238,7 +2280,18 @@ public:
         }
         if (graphReady) {
             try {
+                if (paddingPage >= 0 && !CheckOwnership(true))
+                    throw std::runtime_error("invalid graph padding ownership");
                 model->ReleaseProcessGraph();
+                if (paddingPage >= 0) {
+                    for (int i = 0; i < model->block_cnt; ++i) {
+                        if (model->IsLinearAttentionLayer(i)) continue;
+                        for (bool key : {true, false})
+                            model->GetPagedKVCacheManager(i, key)->ReleasePageIndex(paddingPage);
+                    }
+                    paddingPage = -1;
+                    if (!CheckOwnership(true)) throw std::runtime_error("graph padding release failed");
+                }
             } catch (const std::exception &error) {
                 isolated = true;
                 return sync_worker::DeviceError(error, {Code::RESOURCE_UNKNOWN, Scope::Worker, error.what()});
@@ -2248,8 +2301,12 @@ public:
             if (plan.capacity.slots >= 2)
                 std::fprintf(stderr, "QWEN35_BATCH_GRAPH unloaded gpu=%d rows=2 replays=%llu\n",
                              parallel.device, static_cast<unsigned long long>(batchGraphReplays));
+            if (plan.capacity.slots >= 4)
+                std::fprintf(stderr, "QWEN35_FOUR_GRAPH unloaded gpu=%d exact=%llu padded=%llu\n", parallel.device,
+                             static_cast<unsigned long long>(fourGraphReplays),
+                             static_cast<unsigned long long>(paddedGraphReplays));
             graphReady = false;
-            graphReplays = batchGraphReplays = 0;
+            graphReplays = batchGraphReplays = fourGraphReplays = paddedGraphReplays = 0;
         }
         if (host) host->Clear();
         host.reset();

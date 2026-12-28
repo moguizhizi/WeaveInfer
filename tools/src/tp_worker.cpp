@@ -784,7 +784,9 @@ int main(int argc, char **argv) {
             }
         }
         if (args.size() != 10 + args.count("--page-size") + args.count("--tokens") + args.count("--batch-invariant") +
-                           args.count("--report-device-memory") || args.at("--control-fd") != uint64_t(kWorkerFd) ||
+                           args.count("--report-device-memory") + args.count("--cuda-graph-padding") ||
+            args.at("--control-fd") != uint64_t(kWorkerFd) ||
+            (args.count("--cuda-graph-padding") && (!args.at("--cuda-graph") || args.at("--cuda-graph-padding") > 1)) ||
             (args.count("--report-device-memory") && (args.at("--report-device-memory") != 1 || args.at("--control-only"))) ||
             args.at("--world-size") == 0 || args.at("--world-size") > 1024 ||
             args.at("--rank") >= args.at("--world-size") || args.at("--device") > INT_MAX ||
@@ -1014,7 +1016,8 @@ int main(int argc, char **argv) {
                     if (!executor)
                         executor.emplace(weaveinfer::distributed::ParallelConfig{device, uint32_t(rank), uint32_t(world)},
                                          runtime.comm, runtime.hierarchicalCache.get(), std::move(startup),
-                                         runtime.cudaGraph);
+                                         runtime.cudaGraph, !args.count("--cuda-graph-padding") ||
+                                                            args.at("--cuda-graph-padding") != 0);
                     if (retryControl) {
                         payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
                         response = Kind::ExecutorReply;

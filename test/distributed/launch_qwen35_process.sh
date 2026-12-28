@@ -209,6 +209,10 @@ elif [[ ${1:-} == --mtp-weights-only ]]; then
     shift
     name=mtp_weights
     runner=run_mtp_weights.py
+elif [[ ${1:-} == --tp-window-only ]]; then
+    shift
+    name=tp_window
+    runner=run_tp_window.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

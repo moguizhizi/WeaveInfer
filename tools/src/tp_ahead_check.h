@@ -95,7 +95,8 @@ inline void Wire(const std::string &mode) {
     auto job = std::async(std::launch::async, [&] {
         WaitContext watch;
         watch.session = 17;
-        return ExchangeWindow(sockets[0], watch, sequence, std::chrono::seconds(4), {cmd}, window);
+        watch.workers.push_back({0, sockets[0], -1, -1});
+        return ExchangeWindow(watch, sequence, std::chrono::seconds(4), {cmd}, window);
     });
     auto first = Receive(sockets[1], deadline);
     Validate(first, Kind::ExecutorCommand, 17, 9);
@@ -130,7 +131,7 @@ inline void Wire(const std::string &mode) {
     }
     if (bad) {
         try { job.get(); } catch (const std::runtime_error &e) {
-            Check(std::string(e.what()) == "process TP session/sequence mismatch", "unrelated sequence failure");
+            Check(std::string(e.what()) == "rank 0: process TP session/sequence mismatch", "unrelated sequence failure");
             return;
         }
         throw std::runtime_error("wrong sequence accepted");

@@ -68,8 +68,8 @@ def verify_stop(log, row, budget):
             count, prefills, size = map(int, line.split()[1:])
             require(2 <= count <= 3 and 0 <= prefills <= count and count <= size <= budget, "invalid frame")
             frames.append((count, prefills, size))
-        elif line.startswith("WEAVEINFER_AHEAD completed "):
-            seq, count, mask = map(int, line.split()[2:])
+        elif line.startswith(("WEAVEINFER_AHEAD completed ", "WEAVEINFER_TP_AHEAD 0 completed ")):
+            seq, count, mask = map(int, line.split()[-3:])
             require(seq > 0 and 1 <= count <= 3 and 0 <= mask < 1 << count, "invalid skip")
             if mask and count > 1:
                 masks.append((count, mask))

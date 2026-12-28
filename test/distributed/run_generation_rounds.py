@@ -9,7 +9,7 @@ from pathlib import Path
 from run_http_admission import require
 from run_process_tp import run_case
 from run_qwen35_batch import run_suite
-from weaveinfer.qwen3_process_chat import QWEN35_BACKEND, check_qwen35_process, schedule_arguments
+from weaveinfer.qwen3_process_chat import QWEN35_BACKEND, check_qwen35_process, qwen35_backend, schedule_arguments
 from weaveinfer.qwen3_process_session import Qwen3ProcessSession
 
 SESSIONS = ("mux_round_auto", "mux_round_pair", "mux_round_one", "mux_round_no_mux", "mux_round_no_kv",
@@ -112,13 +112,15 @@ def fixture(directory, name, row):
     require(valid, "accepted invalid admission limits")
 
 
-def collect_device(args, directory, row, *, sampling=None):
+def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=False):
     """/**
      * 使用同一常驻实例先独立生成，再并发提交相同输入。保留原始采样行及实际批次证据。
      * @param args 已有程序、模型目录和架构参数。
      * @param directory 本用例独占的证据目录。
      * @param row 写入各阶段输入、输出、提交身份和设备能力。
      * @param sampling 可选的逐请求采样参数。仅采样专项指定，独立生成与混排使用同一组输入。
+     * @param world 本次会话绑定的设备数量，独立生成和并发生成始终使用同一组卡。
+     * @param stop_first 是否校准 A 的首步 EOS，其他请求继续执行。
      * @return 本次模型的有效词表和本地分词器。
      */"""
     from threading import Barrier
@@ -130,7 +132,7 @@ def collect_device(args, directory, row, *, sampling=None):
     vocab = cfg.get("text_config", cfg)["vocab_size"]
     tokenizer = AutoTokenizer.from_pretrained(str(model), trust_remote_code=False, local_files_only=True)
     lengths = [3, 132] if row["case"] == "round_mixed_gpu" else [3, 5, 7]
-    stop_first = row["case"] == "ahead_eos_gpu"
+    stop_first = stop_first or row["case"] == "ahead_eos_gpu"
     if stop_first:
         # A 至少经过三块 Prefill，使 B、C 有时间加入同一运行集合。
         lengths = [35, 5, 7]
@@ -150,8 +152,10 @@ def collect_device(args, directory, row, *, sampling=None):
     if row["case"] == "ahead_pressure_gpu":
         env["WEAVEINFER_TEST_REPLY_PRESSURE"] = "1"
         row["injection"] = "WEAVEINFER_TEST_REPLY_PRESSURE=1"
-    session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker", model, "0",
-                                  directory / "session", environment=env, online=True, max_batch=len(requests),
+    devices = list(range(world))
+    session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker", model,
+                                  ",".join(map(str, devices)), directory / "session", environment=env,
+                                  online=True, max_batch=len(requests),
                                   max_batched_tokens=17, chunked_prefill_size=16)
     gate = Barrier(len(requests), timeout=15)
 
@@ -165,7 +169,7 @@ def collect_device(args, directory, row, *, sampling=None):
 
     with session, ThreadPoolExecutor(max_workers=len(requests)) as pool:
         row["ready"] = session.ready
-        require(session.ready.get("continuous_batching") == 1 and session.ready["backend"] == QWEN35_BACKEND,
+        require(session.ready.get("continuous_batching") == 1 and session.ready["backend"] == qwen35_backend(devices),
                 "batching unavailable")
         if stop_first:
             calibration = row["calibration"] = session.generate(dict(requests[0], max_new_tokens=1))

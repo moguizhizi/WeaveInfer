@@ -492,8 +492,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L3m1](#tp-04l3m1) | Worker 慢响应与故障夹具 | Python 双进程应答顺序、放行与故障注入 | 3/3 通过 | 验收成功 | 只核对控制协议夹具，未运行 C++ 进程组 |
 | [TP-04L3m2](#tp-04l3m2) | 正式进程组的通信交接与退出 | 已接 4 项 C++ 主机用例 | 待编译及验证 | 未验收 | 核对慢卡期间提交与快照、并发交接、在途停止、故障清理及重启 |
 | [TP-04L3n](#tp-04l3n) | [正常收尾取消额外全组同步查询](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-kv-cleanup) | Qwen3 普通 TP 的 KV 和 Graph 报告已复用收尾回执 | 未编译 | 未验收 | 核对正常生成后的 KV 检查和 Graph 报告均无需再向全组同步查询请求状态 |
-| [TP-04L3o](#tp-04l3o) | [并发请求的 KV 引用隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-kv-cleanup) | 已确认进程端设计，待实现 | 待验证 | 未验收 | A 收尾时只解除 A 的引用，B 的共享前缀和独占 KV 页继续有效 |
-| [TP-04L3p](#tp-04l3p) | [按需检查请求 KV 泄漏](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-kv-cleanup) | 已补单卡独占页查询对照，共享前缀与跨卡核对待接入 | 待验证 | 未验收 | 区分 A 未解除的引用、B 正常占用和公共缓存保留的页 |
+| [TP-04L3o](#tp-04l3o) | [并发请求的 KV 引用隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-kv-cleanup) | 稠密执行器已按活动引用归还，已补 TP1、TP2、TP4 进程检查 | 待设备验证 | 未验收 | A 收尾时只解除 A 的引用，B 的共享前缀和独占 KV 页继续有效 |
+| [TP-04L3p](#tp-04l3p) | [按需检查请求 KV 泄漏](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-kv-cleanup) | 已接显式逐卡查询、活动表交叉核实及共享页池检查 | 待验证 | 未验收 | 区分 A 未解除的引用、B 正常占用和公共缓存保留的页 |
+| [TP-04L3p1](#tp-04l3p1) | 逐卡请求持有状态合成报文 | 已提供独立消息体检查 | 合成 19/19 | 验收成功 | 仅验合成证据 |
+| [TP-04L3p2](#tp-04l3p2) | 逐卡诊断原生协议 | 已接正式 C++ 编解码 | 待主机验证 | 未验收 | 逐字节回编码，拒绝缺失、迟到及错代次 |
+| [TP-04L3p3](#tp-04l3p3) | 共享页池引用残留 | 已接按代次归属核对 | 待主机验证 | 未验收 | 核对合法保留、额外引用和错误淘汰 |
+| [TP-04L3p4](#tp-04l3p4) | 单卡与多卡共享前缀的按需诊断 | 已补进程组入口用例 | 待设备验证 | 未验收 | TP1、TP2、TP4 各卡分别报告请求持有、换代及退出 |
 | [TP-04L3q](#tp-04l3q) | [常驻进程与模型权重复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#session-concurrency) | 已确认保留，待验证进程端迁移 | 待验证 | 未验收 | 同一副本连续处理请求，核对协调进程与各 Worker 身份不变，普通请求结束后无需重新加载权重 |
 | [TP-04L3r](#tp-04l3r) | [Python 会话并发提交](../docs/tp/QWEN35_PROCESS_MIGRATION.md#session-concurrency) | 已接常驻会话与普通 TP HTTP 并发提交 | 待联调及设备验证 | 未验收 | A 尚未结束时，Python 已通过同一会话向 C++ 提交 B，分别核对名额充足和已满两种情况 |
 | [TP-04L3s](#tp-04l3s) | [同一会话按请求分发响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-session-concurrency) | 已接序号与 UUID 校验、逐请求事件分发 | 待联调及设备验证 | 未验收 | 核对交错返回的 Token、最终结果和错误均按内部 UUID 交给对应调用方，单个请求内 Token 顺序正确 |
@@ -2698,6 +2702,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l3p"></a>
 
 **TP-04L3p｜按需检查请求 KV 泄漏**　按需查询全组，分别对照 A 完成清理和 A 仍有未解除引用的情况，核对能识别异常残留。B 正常使用的页及公共缓存合法保留的前缀不计入 A 的泄漏。若某卡状态无法核实，按[资源状态未知规则](#tp-04ab1)处理。
+
+<a id="tp-04l3p1"></a>
+
+**TP-04L3p1｜合成查询记录**　[Python 检查](../test/distributed/run_request_references.py)按来源生成独立消息体，包括单卡残留、零页占槽、错代次、会话与序号错误及截断。2026-12-28 后台记录 `20261228T091825Z_request_references_6f4272e0`，19 项通过，退出码 0。未执行原生或设备路径。
+
+<a id="tp-04l3p2"></a>
+
+**TP-04L3p2｜原生逐卡协议**　[C++ 主机检查](../test/distributed/request_references_check.cpp)对照同一组 19 份输入，逐卡核对原始身份、位置和占用。成功载荷需逐字节还原，失败需核对具体错误。
+
+<a id="tp-04l3p3"></a>
+
+**TP-04L3p3｜页池实际引用**　主机分别验证两个活动引用、同伴独自持有、零引用可淘汰、隐藏的共享引用、孤立私有页及活动页误入淘汰集合。后面三种情况必须拒绝。
+
+<a id="tp-04l3p4"></a>
+
+**TP-04L3p4｜跨卡实测**　通过[显式组查询](../docs/tp/IMPLEMENTATION_PLAN.md#request-reference-query)核对同一代次逐卡结果。A 退出前后分别核查持有与未找到，查询不同代次须明确区分。B 续算核对真实诊断分数的贪心结果，最后新请求须还能恢复原前缀。此项不替代单独执行与混排输出的完整生成对比。
 
 <a id="tp-04l3q"></a>
 

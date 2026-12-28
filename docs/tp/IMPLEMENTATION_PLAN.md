@@ -2189,3 +2189,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [进程通信](../../src/distributed/executor_protocol.h)保留成功帧格式。拒绝项以小端标记 `BRI1`、原计划、词表大小、已有占用、带长度的诊断和可选末项页数表示，固定语义为请求级 `INVALID_ARGUMENT`。仅[普通批次入口](../../src/distributed/process_group.cpp)启用单卡解码。多卡、提前续算、复合窗口或结果不明仍按原故障边界处理。
 - [C++ 连续调度](../../src/distributed/generation_round.cpp)核实整批后对被拒绝的请求保留旧进度，按已裁定的终止原因收尾，新发现的拒绝记为错误。原资源经归还确认后才重新计入可用量。同批其他请求继续交付。
 - [Python 证据检查](../../test/distributed/run_input_rejection.py)和[C++ 主机及设备检查](../../test/distributed/input_rejection_check.cpp)由后台入口 `--input-rejection-only` 分别执行。合成帧 24 项，主机 23 项，单卡进程 1 项。验证范围见 [TP-04B10b](../../project/TODO.md#tp-04b10b) 至 [TP-04B10e](../../project/TODO.md#tp-04b10e)。
+
+<a id="request-reference-query"></a>
+
+### 7.64 共享前缀退出后的逐卡核查
+
+- [C++ 进程组](../../src/distributed/process_group.cpp)通过 `QueryRequestReferencesAsync` 明确指定 UUID 和资源代次。通信线程在同一事务内向参与卡发出已有的只读查询，按连接接收应答。仅显式诊断时收齐该组结果。正常生成、归还及额度更新不调用该接口。
+- [稠密执行器](../../src/distributed/qwen35_executor.cpp)按代次查询时用 C++ 核对各层的 K、V 页池、请求持有的只读前缀、私有尾页和线性层状态。若已无活动请求，仍检查零引用页和可淘汰页。额外残留或无法解释的引用按资源未知处理。查询不清除缓存，不提交 CUDA 计算。
+- [Worker 活动表](../../src/distributed/executor_batch.h)与执行器对同一代次交叉核实。[C++ 应答汇总](../../src/distributed/executor_protocol.h)分别报告本代仍持有、UUID 不存在、同 UUID 的其他代次。未计算过但仍占槽也算持有。出现部分卡仍持有时保留来源和进度。消息缺失、通信异常或两份记录冲突时隔离，禁止用未命中代替归还确认。
+- [Python 后台检查](../../test/distributed/run_request_references.py)使用 `--request-references-only`。19 份合成输入由[C++ 检查器](../../test/distributed/request_references_check.cpp)另行解码和回编码，主机另测 6 种页池关系。TP1、TP2、TP4 进程各测一次共享恢复、私有追加、退出、同伴续算和前缀再领取。入口及验收范围见 [TP-04L3p](../../project/TODO.md#tp-04l3p)。

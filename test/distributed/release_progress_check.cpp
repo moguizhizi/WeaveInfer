@@ -3,6 +3,7 @@
 #include "distributed/executor_batch.h"
 
 #include <array>
+#include <cerrno>
 #include <future>
 #include <iostream>
 #include <thread>
@@ -188,6 +189,120 @@ void Exchange(const std::string &mode, const ExecutorCommand &cmd) {
     Check(!TryReceive(io.remote[0], unwanted), "resent to acknowledged worker");
     std::cout << ",\"sends\":" << (sequence - original + 1) << ",\"elapsed_ms\":" << elapsed;
 }
+/**
+ * 用第二条连接截取正式编码的短帧，第一条连接按指定断点交付。
+ * @param io 仅本次场景借用的成对连接。
+ * @param message 待分段的短指令，编码错误或收不全时检查失败。
+ * @return 完整控制头和消息体，供半帧、越界及断连场景共用。
+ */
+Bytes WireFrame(Connections &io, const Message &message) {
+    Send(io.remote[1], message, Clock::now() + 1s);
+    Bytes frame(32 + message.payload.size());
+    for (size_t offset = 0; offset < frame.size();) {
+        const auto n = recv(io.group.workers[1].fd, frame.data() + offset, frame.size() - offset, 0);
+        Check(n > 0, "cannot capture control frame");
+        offset += size_t(n);
+    }
+    return frame;
+}
+
+/**
+ * 在正式 Worker 接收循环中交错归还确认与短读。收到确认才补齐半帧，检查原始字节及后续心跳。
+ * @param mode 指定断点、超出缓冲的长帧或故障类型。
+ * @param cmd 本次归还指令，只在模拟完成后回传其确认。
+ */
+void ReceiveWhilePending(const std::string &mode, const ExecutorCommand &cmd) {
+    Connections io;
+    io.Open();
+    const int fd = io.group.workers[0].fd, sender = io.remote[0];
+    const Deadline deadline = Clock::now() + 4s;
+    const Message ping{Kind::Ping, session, original + 2, {}};
+    Message expected{Kind::ExecutorCommand, session, original + 1,
+                     EncodeCommand(ExecutorCommand{ExecutorOp::QueryState, peer})};
+    const bool idle = mode == "rx_idle";
+    const bool partial = mode == "rx_header" || mode == "rx_boundary" || mode == "rx_body";
+    const size_t split = mode == "rx_header" ? 7 : mode == "rx_boundary" ? 32 : 35;
+    Bytes frame;
+    std::future<void> writer;
+    if (mode == "rx_large") {
+        int bytes = 4096;
+        Check(setsockopt(sender, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) == 0, "small buffer");
+        expected.payload.resize(kMaxPayload);
+        for (size_t i = 0; i < kMaxPayload; ++i) expected.payload[i] = uint8_t(i * 13);
+        writer = std::async(std::launch::async, [&] {
+            Send(sender, expected, deadline);
+            Send(sender, ping, deadline);
+        });
+    } else if (mode == "rx_ping") {
+        expected = {Kind::Ping, session, original + 1, {}};
+        Send(sender, expected, deadline);
+        Send(sender, ping, deadline);
+    } else if (!idle) {
+        frame = WireFrame(io, expected);
+        if (mode == "rx_oversize") frame[15] = 1;
+        Check(send(sender, frame.data(), split, MSG_NOSIGNAL) == ssize_t(split), "short initial fragment");
+    }
+
+    unsigned probes = 0;
+    bool confirmed = false;
+    auto advance = [&] {
+        Check(!confirmed && Clock::now() < deadline, "extra probe or missed deadline");
+        ++probes;
+        if (idle) {
+            confirmed = probes == 3;
+            return confirmed;
+        }
+        if (!partial && mode != "rx_closed" && mode != "rx_fault") return false;
+        uint8_t byte;
+        const auto n = recv(fd, &byte, 1, MSG_DONTWAIT | MSG_PEEK);
+        if (n > 0 || (n < 0 && errno == EINTR)) return false;
+        Check(n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK), "missing partial frame");
+        if (mode == "rx_fault") throw std::runtime_error("release failed");
+        if (mode == "rx_closed") {
+            Check(shutdown(sender, SHUT_RDWR) == 0, "shutdown");
+            return false;
+        }
+
+        const auto bytes = EncodeReply(cmd, ExecutorReply{32});
+        Send(fd, {Kind::ExecutorReply, session, original, bytes}, deadline);
+        const auto result = Receive(sender, deadline);
+        Validate(result, Kind::ExecutorReply, session, original);
+        Check(result.payload == bytes, "corrupted final confirmation");
+        confirmed = true;
+        const auto rest = frame.size() - split;
+        Check(send(sender, frame.data() + split, rest, MSG_NOSIGNAL) == ssize_t(rest), "short remaining fragment");
+        Send(sender, ping, deadline);
+        return true;
+    };
+
+    Message incoming{};
+    bool read = false;
+    std::string failure;
+    try {
+        read = ReceiveDuringRelease(fd, incoming, advance);
+    } catch (const std::runtime_error &error) {
+        failure = error.what();
+    }
+    if (writer.valid()) writer.get();
+    const std::string reason = mode == "rx_oversize" ? "process TP payload exceeds limit" :
+                               mode == "rx_closed" ? "release monitor disconnected" :
+                               mode == "rx_fault" ? "release failed" : "";
+    Check(failure == reason && confirmed == (idle || partial), "wrong progress outcome");
+    Check(read == (!idle && reason.empty()), "wrong frame status");
+    if (read) {
+        Validate(incoming, expected.kind, session, original + 1);
+        Check(incoming.payload == expected.payload, "corrupted incoming message");
+        if (partial) {
+            const auto query = DecodeCommand(incoming.payload);
+            Check(query.op == ExecutorOp::QueryState && query.key == peer, "wrong peer query");
+        }
+        Validate(Receive(fd, deadline), Kind::Ping, session, ping.sequence);
+    }
+    Check(probes >= (idle ? 3u : (partial || mode == "rx_large" ? 2u : 1u)), "missing progress checks");
+    std::cout << ",\"probes\":" << probes << ",\"confirmed\":" << (confirmed ? "true" : "false")
+              << ",\"payload_bytes\":" << (read ? int(incoming.payload.size()) : -1)
+              << ",\"error\":\"" << failure << "\"";
+}
 } // namespace
 
 int main(int argc, char **argv) {
@@ -198,6 +313,7 @@ int main(int argc, char **argv) {
         cmd.reason = FinishReason::LENGTH;
         std::cout << "{\"backend\":\"process/release-progress\"";
         if (mode == "complete" || mode == "handle" || mode == "failed" || mode == "generation") Observe(mode, cmd);
+        else if (mode.rfind("rx_", 0) == 0) ReceiveWhilePending(mode, cmd);
         else Exchange(mode, cmd);
         std::cout << ",\"status\":\"PASS\"}\n";
         return 0;

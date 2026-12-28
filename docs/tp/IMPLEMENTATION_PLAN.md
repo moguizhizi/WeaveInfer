@@ -748,7 +748,7 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 | 卷积历史 | 线性层数 × 窗口宽度 × (2 × K 头数 × K 头维度 + V 头数 × V 头维度) × 2 |
 | 递归矩阵 | 线性层数 × V 头数 × K 头维度 × V 头维度 × 2 |
 
-[公共 C++ 容量计算](../../src/distributed/startup_cache.h)按池计算「单槽字节数 × 加载时的请求槽数 + 整批额外临时字节数」。临时项由执行器按执行模式提供，当前 Eager 普通前向的验证和回滚空间均为零。前向工作区另计。
+[公共 C++ 容量计算](../../src/distributed/startup_cache.h)按池计算「单槽字节数 × 加载时的请求槽数 + 整批额外临时字节数 + 启用前缀复用时的快照预算」。临时项由执行器按执行模式提供，当前 Eager 普通前向的验证和回滚空间均为零。前向工作区另计。
 
 - 加载前先给最长请求的 KV 和两种状态留出空间，其余额度交给权重加载器。预热后，[Worker](../../src/distributed/executor_worker.cpp)按实有存储核对每池的缺口。假设卷积池需要 8 MiB、递归池需要 12 MiB，已有量分别为 10 MiB 和 9 MiB，仍须留出 3 MiB 递归空间。
 - [C++ 显存管理器](../../src/distributed/worker_budget.h)核对引擎上限、CUDA Runtime 实际空闲量以及采样存储需求。发布前从托管额度中扣除两池缺口。当前执行器在首次前向时分配每个请求的状态，启动时的预算预留不会锁定物理显存。其他进程后续占用显存仍可能使实际分配失败。常驻池复用和卸载见 [TP-04AD2](../../project/TODO.md#tp-04ad2)。
@@ -1494,3 +1494,25 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [设备对照](../../test/distributed/run_qwen35_tp_generate.py)，Python | 在 7.12 的设备命令中增加 `--resident`。模型工厂只加载一次多卡副本，两个不同 UUID 的独立生成逐次核对流式 Token 和最终输出，每次均与相同输入的 TP1 对照。两次都通过且确认进程组退出才接受 |
 
 [模拟提交](../../project/TODO.md#tp-04gc)、[双卡常驻生成](../../project/TODO.md#tp-04gd)与[四卡常驻生成](../../project/TODO.md#tp-04ge)分别验收。DP、前缀复用、分层缓存、权重卸载、CUDA Graph 和自定义归约仍不在本入口的支持范围内。
+
+<a id="tp-dense-prefix"></a>
+
+### 7.14 稠密单卡混合前缀缓存
+
+[TP-04H](../../project/TODO.md#tp-04h) 接入 Qwen3.5 稠密版 FP16、Eager 的 TP1 进程入口。显式指定 `--prefix-cache true`，单卡保持每页 128、每请求最多 2048 个位置。跨请求复用需要常驻同一模型实例。多卡共同恢复、CPU 和磁盘回载、MTP 独立验收。
+
+| 模块和技术 | 运行方式 |
+| --- | --- |
+| [模型工厂](../../tools/weaveinfer/process_tp.py)与[会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | 经正式入口传参，核对启动和退出时的同一配置，以及生成结果中的 `restored_tokens`。该值表示最后一次准入复用的输入位置数。重入时输入可能包含之前已交付的输出 |
+| [协调器](../../tools/src/tp_generate.cpp)、[协议](../../src/distributed/executor_protocol.h)和[准入预算](../../include/distributed/generation_budget.h)，C++ | 加载时传递策略，初始化时至少留下一个输入和一页可写空间。按实际恢复结果扣减原可回收页，已共享的页不重复扣减。只对续算部分消耗计算 Token。归还一份引用后，其他请求仍在用的页不恢复额度 |
+| [公共索引](../../src/distributed/worker_prefix.h)，C++ | 每个 Worker 按实际 Token、所有 K/V 池的有效前缀及页号核对快照，领取时增加各池引用。每个实例最多保留八份快照，同一请求上下文最多四份。失效时回退到更短的完整前缀或从头计算。清空索引保留活动请求的引用 |
+| [模型执行器](../../src/distributed/qwen35_executor.cpp)，C++ 和 CUDA Runtime | C++ 确认整段进度、页面归属和模型布局。CUDA Runtime 在本卡复制独立的卷积窗口与递归矩阵，保留转置标记。确认复制完成才发布或恢复。复制或设备状态无法确认时隔离 Worker |
+| [启动规划](../../src/distributed/startup_cache.h)，C++ | 按模型实际层数和形状额外预留八份线性状态，活动请求的可写副本已计入状态槽。完整页继续使用已有 KV 池 |
+
+`--prefix-cache-snapshot-interval-tokens` 接受 128 的正整数倍。显式配置后从序列起点计算所有边界，跨过边界的分块在 Worker 内部分段，只有原计划末位置可能采样。省略时沿用按页的首次整页对齐段末保存和默认 16 页周期，也可通过 `--prefix-cache-snapshot-interval-pages` 指定正页数，两个参数互斥。Decode 只登记实际输入模型并完成写入的 Token。恢复时至少重算最后一个输入，因此 2048 的显式间隔在当前 2048 上限下不会形成可用命中。可用 128 或 256 验证短输入。
+
+[后台入口](../../test/distributed/launch_qwen35_process.sh)（Bash）使用 `--prefix-only` 选择[检查脚本](../../test/distributed/run_qwen35_prefix.py)（Python），三种模式分别记录。
+
+- `--fixtures-only` 验证参数和会话收发，使用模拟子进程。
+- `--build <已有产物目录>` 调用 [C++ 主机检查器](../../test/distributed/prefix_check.cpp)，目标为 `weaveinfer_prefix_check`。
+- 另加 `--model <模型目录> --architecture <实际编译架构>` 运行正式进程入口，覆盖跨块、整页、前缀变化、主动清理、Decode、容量淘汰、短前缀回退和非边界尾段。保存每次实际恢复长度，清空后重新生成作为冷对照，按 exact、top5、top5_near_tie 逐级判定。

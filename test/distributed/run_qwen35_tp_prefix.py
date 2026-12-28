@@ -23,4 +23,4 @@ def check_entry(directory, name, row):
 
 if __name__ == "__main__":
     sys.exit(run_suite("稠密普通 TP 混合前缀恢复", FIXTURES, HOST, GPU, check_entry,
-                       partial(device, devices=(0, 1)), probe=probe))
+                       partial(device, devices=(0, 1)), probe=probe, world=2))

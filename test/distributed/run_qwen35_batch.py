@@ -218,7 +218,7 @@ def native(args, directory, row, *, peer=False, shared=False):
         return layout, text["vocab_size"], lambda ids: tokenizer.decode(ids, skip_special_tokens=False)
 
 
-def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, peer=False, probe=native):
+def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, peer=False, probe=native, world=1):
     """/**
      * 后台按指定组执行合成、主机或设备检查并增量保存报告。
      * @param title 验收范围名称。
@@ -229,6 +229,7 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
      * @param verify_device 核对实际前向记录和输出。
      * @param peer 将检查器切换到同批退出场景。
      * @param probe 已有产物的执行入口，返回设备验收所需的参数。
+     * @param world 设备用例启动的实际 TP 组大小。主机和模拟检查单独标识。
      * @return 全部检查通过时返回零，否则返回非零。
      */"""
     parser = argparse.ArgumentParser(description=title)
@@ -252,7 +253,7 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
     cases = fixtures if args.fixtures_only else (device if args.model else host)
     if not cases:
         parser.error("所选模式没有用例，请选择有对应检查的模式")
-    backend = "python/fixture" if args.fixtures_only else ("process/TP1" if args.model else "C++/host")
+    backend = "python/fixture" if args.fixtures_only else (f"process/TP{world}" if args.model else "C++/host")
     meta = dict(report_title=title, expected_case_count=len(cases),
                 report_description=backend + "。逐请求生成接受等级和缓存差异见 JSON。", model=str(args.model),
                 git=capture(["git", "rev-parse", "HEAD"]), command=shlex.join([sys.executable, *sys.argv]),

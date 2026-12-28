@@ -89,6 +89,30 @@ def reentry_fixture(directory, name, *, sampling=False):
         (directory / filename).write_bytes(data)
 
 
+def layer_pages(lines, layers, end, name):
+    """/** 对照本卡层序验证线性状态槽和全部 K、V 页，返回共同的物理页号序列。 */"""
+    if len(lines) != len(layers) + 1 or "F" not in layers:
+        raise ValueError(f"wrong layer count {name}")
+    pages = None
+    n = (end + 127) // 128
+    for i, kind in enumerate(layers):
+        rec = lines[i + 1].split()
+        where = f"{name} layer={i}"
+        if rec[:2] != [str(i), kind]:
+            raise ValueError(f"wrong layer {where}")
+        indices = tuple(map(int, rec[2:]))
+        if kind == "L":
+            if indices != (2 * i, 2 * i + 1):
+                raise ValueError(f"wrong linear slots {where}")
+            continue
+        if len(indices) != 2 * n or indices[:n] != indices[n:] or min(indices) < 0 or len(set(indices)) != n:
+            raise ValueError(f"invalid KV mapping {where}")
+        if pages is not None and indices[:n] != pages:
+            raise ValueError(f"inconsistent layer pages {where}")
+        pages = indices[:n]
+    return pages
+
+
 def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retire=None, shared=None):
     """/**
      * 对照进程组逐项回执与 Worker 在前向完成后采集的索引，检查请求和代次隔离。
@@ -139,23 +163,7 @@ def audit(directory, layers, vocab, *, batches=BATCHES, requests=REQUESTS, retir
             elif fields[3]:
                 raise ValueError(f"intermediate prefill sampled {name}")
 
-            pages = None
-            n = (end + 127) // 128
-            for i, kind in enumerate(layers):
-                rec = lines[i + 1].split()
-                where = f"{name} layer={i}"
-                if rec[:2] != [str(i), kind]:
-                    raise ValueError(f"wrong layer {where}")
-                indices = tuple(map(int, rec[2:]))
-                if kind == "L":
-                    if indices != (2 * i, 2 * i + 1):
-                        raise ValueError(f"wrong linear slots {where}")
-                    continue
-                if len(indices) != 2 * n or indices[:n] != indices[n:] or min(indices) < 0 or len(set(indices)) != n:
-                    raise ValueError(f"invalid KV mapping {where}")
-                if pages is not None and indices[:n] != pages:
-                    raise ValueError(f"inconsistent layer pages {where}")
-                pages = indices[:n]
+            pages = layer_pages(lines, layers, end, name)
             old = previous.get(ctx, ())
             if pages[:len(old)] != old:
                 raise ValueError(f"changed live pages {name}")

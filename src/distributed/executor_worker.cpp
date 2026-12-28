@@ -1,3 +1,4 @@
+#include "distributed/mtp.h"
 #include "executor_worker.h"
 #include "executor_protocol.h"
 #include "distributed/process_sampling.h"
@@ -250,6 +251,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             auto startup = memory.BeginLoad(resultBytes, cmd.gpuMemoryUtilization);
             params.options.modelStorageLimit = startup.modelStorageLimit;
             params.options.prefillLimit = cmd.prefillLimit;
+            params.options.mtp = cmd.mtp;
+            if (cmd.mtp) params.required.push_back("mtp");
             params.options.graph = graphRequested;
             params.options.graphPadding = graphPadding;
             if (cmd.prefix) {
@@ -299,6 +302,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
                     throw std::runtime_error("inconsistent worker model plan");
 
+                LocalMtpLimit(next.enabled, cmd.mtp);
                 graphs = DecodeGraphs::Read(next.enabled, cmd.requestSlots, graphPadding);
                 if (graphRequested == graphs.Empty()) throw std::runtime_error("unexpected model graph capabilities");
                 StateQuery query{QueryScope::Resources};

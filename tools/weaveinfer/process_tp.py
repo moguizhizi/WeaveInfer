@@ -15,7 +15,7 @@ import threading
 import uuid
 
 from .qwen3_process_chat import (DEFAULT_GPU_MEMORY_UTILIZATION, QWEN35_BACKEND, gpu_memory_utilization,
-                                 model_backend, prepare_request, qwen35_backend, schedule_arguments, text_config,
+                                 model_backend, mtp_arguments, prepare_request, qwen35_backend, schedule_arguments, text_config,
                                  validate_request)
 from . import hicache, process_admission
 from .qwen3_process_session import BACKEND, GenerationCancelled, Qwen3ProcessSession
@@ -88,6 +88,13 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
                'dp_restart_limit', 'dp_restart_interval_ms',
                'tp_request_timeout', 'tp_queue_size', 'tp_max_inflight_requests', 'tp_request_log', 'host', 'port',
                'model_name', 'cuda_graph', 'custom_allreduce', 'tokens', 'page_size', 'batch_invariant'}
+    mtp = getattr(args, "mtp", 0)
+    if type(mtp) is not int or mtp:
+        if allow_pd or is_attention_ep(args):
+            raise ValueError("--mtp requires the public GPU executor")
+        path = Path(getattr(args, "path", "") or getattr(args, "model", "") or "").expanduser()
+        mtp_arguments(model_backend(path), mtp)
+        allowed.add("mtp")
     if getattr(args, "cuda_graph_padding", True) is not True:
         path = Path(getattr(args, "path", "") or getattr(args, "model", "") or "").expanduser()
         if (args.cuda_graph_padding is not False or getattr(args, "cuda_graph", False) is not True
@@ -259,6 +266,8 @@ class ProcessTPModel:
         session_options = dict(page_size=getattr(args, 'page_size', -1), cache_tokens=getattr(args, 'tokens', -1))
         if self._dense_qwen35:
             from . import worker_recovery
+            if getattr(args, 'mtp', 0):
+                session_options['mtp'] = args.mtp
             session_options['cuda_graph_padding'] = getattr(args, 'cuda_graph_padding', True)
             session_options.update(worker_recovery.options(args))
             session_options.update(process_admission.options(args))

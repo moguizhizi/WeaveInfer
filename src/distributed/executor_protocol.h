@@ -95,6 +95,8 @@ inline constexpr uint32_t kReleaseAllocation = 0x314c4552; // REL1
 inline constexpr uint32_t kGpuMemoryUtilization = 0x31554d47; // GMU1
 /** 单请求 Prefill 块长扩展位于可选显存比例之后，不能跟随计算指令。 */
 inline constexpr uint32_t kPrefillLimit = 0x31574650; // PFW1
+/** 仅在显式开启 MTP 时追加，位于可选分块上限之后、前缀配置之前。 */
+inline constexpr uint32_t kMtpLimit = 0x3150544d; // MTP1
 /** 可选的本卡资源查询扩展，原查询不带标记或额外应答字段。 */
 inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
 /** 加载回执尾部的本卡逻辑页容量，旧版回执没有该段。 */
@@ -204,6 +206,8 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     Put32(out, uint32_t(cmd.op));
     const bool customMemory = cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization;
     const bool withSampling = !cmd.sampling.IsDefault();
+    if (cmd.mtp && cmd.op != ExecutorOp::LoadModel)
+        throw std::invalid_argument("mtp limit requires model load");
     if (cmd.prefix && (cmd.op != ExecutorOp::LoadModel || !cmd.prefix->Valid(128)))
         throw std::invalid_argument("invalid prefix cache options");
     if (cmd.retryPrefix && (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix >= 2048 ||
@@ -246,9 +250,9 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             }
             if (!cmd.requestSlots || cmd.requestSlots > kMaxLocalRequests)
                 throw std::invalid_argument("invalid request slots");
-            if (cmd.requestSlots > 1 || customMemory || cmd.prefillLimit || cmd.prefix) {
+            if (cmd.requestSlots > 1 || customMemory || cmd.prefillLimit || cmd.mtp || cmd.prefix) {
                 if (out.size() + 4 + (customMemory ? 12 : 0) + (cmd.prefillLimit ? 8 : 0) +
-                    (cmd.prefix ? 12 : 0) > kMaxPayload)
+                    (cmd.mtp ? 8 : 0) + (cmd.prefix ? 12 : 0) > kMaxPayload)
                     throw std::invalid_argument("oversized load command");
                 Put32(out, cmd.requestSlots);
             }
@@ -262,6 +266,10 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             if (cmd.prefillLimit) {
                 Put32(out, kPrefillLimit);
                 Put32(out, cmd.prefillLimit);
+            }
+            if (cmd.mtp) {
+                Put32(out, kMtpLimit);
+                Put32(out, cmd.mtp);
             }
             if (cmd.prefix) {
                 Put32(out, kPrefixOptions);
@@ -368,17 +376,20 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                         cmd.prefix = PrefixOptions{in.U32(), in.U32()};
                         if (!cmd.prefix->Valid(128)) throw std::runtime_error("invalid prefix cache interval");
                         break; // 加载帧最后一段。Finish 拒绝重复及乱序。
-                    } else if (tag == kGpuMemoryUtilization && !cmd.prefillLimit &&
+                    } else if (tag == kGpuMemoryUtilization && !cmd.prefillLimit && !cmd.mtp &&
                         cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization) {
                         const auto bits = in.U64();
                         std::memcpy(&cmd.gpuMemoryUtilization, &bits, sizeof(bits));
                         if (!ValidGpuMemoryUtilization(cmd.gpuMemoryUtilization) ||
                             cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization)
                             throw std::runtime_error("invalid GPU memory utilization");
-                    } else if (tag == kPrefillLimit && !cmd.prefillLimit) {
+                    } else if (tag == kPrefillLimit && !cmd.prefillLimit && !cmd.mtp) {
                         cmd.prefillLimit = in.U32();
                         if (!cmd.prefillLimit || cmd.prefillLimit > 2048)
                             throw std::runtime_error("invalid load Prefill limit");
+                    } else if (tag == kMtpLimit && !cmd.mtp) {
+                        cmd.mtp = in.U32();
+                        if (!cmd.mtp) throw std::runtime_error("invalid mtp limit");
                     } else {
                         throw std::runtime_error("invalid load extension");
                     }
@@ -919,7 +930,7 @@ inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
         if (it->op != ExecutorOp::ExecuteBatch || it->release || it->guard || !it->sampling.IsDefault() ||
-            it->memoryStats || it->prefillLimit || it->prefix || it->restoreLimit || it->restorePages || it->retryPrefix ||
+            it->memoryStats || it->mtp || it->prefillLimit || it->prefix || it->restoreLimit || it->restorePages || it->retryPrefix ||
             it->gpuMemoryUtilization != kDefaultGpuMemoryUtilization ||
             it->key.uuid == RequestId{} || !it->key.generation ||
             (it->trace && (plans.size() != 1 || !it->step)) ||

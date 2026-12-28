@@ -1,3 +1,4 @@
+#include "distributed/mtp.h"
 #include "distributed/qwen3_generation.h"
 #include "distributed/startup_schedule.h"
 #include "distributed/worker_recovery.h"
@@ -668,6 +669,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
  *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
  *                 --schedule-mode 区分 online 服务与 offline 离线生成，省略时按离线处理。
  *                 --max-batch 和 --max-batched-tokens 限制并发数和每轮计算量，-1 为自动。
+ *                 --mtp 为每请求每轮预测上限，零关闭，正数要求所有参与卡确认能力。
  *                 --cuda-graph-padding 0 仅允许精确规格，须在公共模型执行路径开启 Decode 图。
  *                 --trace-logits 1 开启有界诊断，默认不保留词表历史。
  *                 --max-tensor-bytes 指定每个 rank 单张量的读取上限，默认 1 GiB。
@@ -688,7 +690,7 @@ int main(int argc, char **argv) {
             if (key == "--max_batched_tokens") key = "--max-batched-tokens";
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--model-type" && key != "--request" &&
                 key != "--devices" && key != "--trace-logits" && key != "--session-fd" &&
-                key != "--cancel-fd" && key != "--cuda-graph" && key != "--cuda-graph-padding" &&
+                key != "--cancel-fd" && key != "--mtp" && key != "--cuda-graph" && key != "--cuda-graph-padding" &&
                 key != "--custom-allreduce" && key != "--prefix-cache" &&
                 key != "--prefix-cache-snapshot-interval-tokens" && key != "--prefix-cache-snapshot-interval-pages" &&
                 key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
@@ -800,6 +802,9 @@ int main(int argc, char **argv) {
                 throw std::invalid_argument("invalid --schedule-mode for model executor");
             if (mode == "online") scheduleMode = ScheduleMode::Online;
         }
+        const uint32_t mtp = args.count("--mtp") ? ParseMtpLimit(args.at("--mtp")) : 0;
+        if (mtp && !args.count("--model-type"))
+            throw std::invalid_argument("--mtp requires the public GPU executor");
         options.cudaGraph = args.count("--cuda-graph") && ParseCudaGraph(args.at("--cuda-graph"));
         if (args.count("--cuda-graph-padding")) {
             const auto &value = args.at("--cuda-graph-padding");
@@ -916,7 +921,7 @@ int main(int argc, char **argv) {
                 }
                 try {
                     resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
-                                                                   chunkLimit, utilization, plan, admission, prefix);
+                                                                   chunkLimit, utilization, plan, admission, prefix, mtp);
                 } catch (const PrefillBudgetError &error) {
                     attempt["status"] = "prefill_budget";
                     attempt["reason"] = error.what();
@@ -957,6 +962,10 @@ int main(int argc, char **argv) {
             for (const auto &local : resident->RankFeatures()) ranks.emplace_back(featureList(local));
             report["model_features"] = Json::object{{"common", featureList(resident->Features())},
                                                     {"ranks", std::move(ranks)}};
+            if (mtp) {
+                report["mtp"] = static_cast<long long>(mtp);
+                report["mtp_limit"] = static_cast<long long>(resident->MtpLimit());
+            }
             if (session && resident->ResidentLimit().pages) {
                 report["continuous_batching"] = 1;
                 report["admission_policy"] = Json::object{{"policy", admission.priority ? "priority" : "fcfs"},
@@ -1005,7 +1014,7 @@ int main(int argc, char **argv) {
                             throw std::runtime_error("worker configuration changed at rank " + std::to_string(i));
                     }
                     replacement = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
-                        acceptedChunk, utilization, accepted, admission, prefix);
+                        acceptedChunk, utilization, accepted, admission, prefix, mtp);
                     replacement->RequireIdle();
                     if (replacement->RankFeatures() != resident->RankFeatures() ||
                         replacement->ResidentLimit().pageTokens != resident->ResidentLimit().pageTokens)

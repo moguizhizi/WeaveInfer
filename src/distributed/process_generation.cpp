@@ -1,3 +1,4 @@
+#include "distributed/mtp.h"
 #include "distributed/process_generation.h"
 #include <algorithm>
 #include <cerrno>
@@ -124,8 +125,9 @@ GenerationBackend WorkerBackend(ProcessGroup &group) {
 
 ProcessGeneration::ProcessGeneration(ProcessGroup &group, const std::string &directory,
                                      const std::string &type, uint32_t chunkSize, double utilization,
-                                     ScheduleCandidate schedule, AdmissionPolicy policy, std::optional<PrefixOptions> cache)
-    : ProcessGeneration(WorkerBackend(group), directory, type, chunkSize, utilization, schedule, policy, cache) {}
+                                     ScheduleCandidate schedule, AdmissionPolicy policy, std::optional<PrefixOptions> cache,
+                                     uint32_t mtp)
+    : ProcessGeneration(WorkerBackend(group), directory, type, chunkSize, utilization, schedule, policy, cache, mtp) {}
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport)
     : backend(std::move(transport)), chunkSize(2048), loaded(true) {
@@ -135,7 +137,8 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport)
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::string &directory,
                                      const std::string &type, uint32_t chunk, double utilization,
-                                     ScheduleCandidate schedule, AdmissionPolicy policy, std::optional<PrefixOptions> cache)
+                                     ScheduleCandidate schedule, AdmissionPolicy policy, std::optional<PrefixOptions> cache,
+                                     uint32_t mtp)
     : ProcessGeneration(std::move(transport)) {
     if (!chunk) throw std::invalid_argument("prefill chunk size must be positive");
     if (!ValidGpuMemoryUtilization(utilization)) throw std::invalid_argument("invalid GPU memory utilization");
@@ -147,6 +150,8 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     if (cache && (backend.fusedPrefill || backend.residentPageTokens != 128 ||
                   !cache->Valid(backend.residentPageTokens)))
         throw std::invalid_argument("invalid generation prefix configuration");
+    if (mtp && (backend.fusedPrefill || backend.sample))
+        throw std::invalid_argument("mtp requires the public GPU executor");
     prefix = cache;
     queue = AdmissionQueue(policy);
     budget = schedule;
@@ -154,6 +159,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.requestSlots = budget.maxBatch;
     load.prefix = prefix;
+    load.mtp = mtp;
     load.modelDir = directory;
     load.modelType = type;
     load.gpuMemoryUtilization = utilization;
@@ -162,6 +168,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     Run(load);
     features = std::move(confirmed.enabled);
     rankFeatures = std::move(confirmed.rankFeatures);
+    if (mtp) mtpLimit = ReplicaMtpLimit(mtp, rankFeatures, backend.ranks);
     prefill = confirmed.prefill.value_or(PrefillLimits{});
     const auto required = prefill.StartupMinimum(prefix ? backend.residentPageTokens : 0);
     if (!backend.fusedPrefill && (required > load.prefillLimit ||

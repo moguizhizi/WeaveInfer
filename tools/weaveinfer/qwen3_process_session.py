@@ -23,7 +23,7 @@ from .tp_session_io import SessionResponses
 from . import worker_recovery
 from .qwen3_process_chat import (BACKEND, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
                                  check_qwen35_process, gpu_memory_utilization, model_backend, qwen35_backend,
-                                 check_model_features, graph_arguments, schedule_arguments)
+                                 check_model_features, graph_arguments, mtp_arguments, schedule_arguments)
 
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
 
@@ -192,7 +192,7 @@ class Qwen3ProcessSession:
                  cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION, online=False,
                  max_batch=-1, max_batched_tokens=-1, scheduling_policy="fcfs", admission_lookahead=8,
                  waiting_protection_ms=5000, snapshot_tokens=None, snapshot_pages=-1,
-                 worker_restart_limit=None, worker_restart_interval_ms=None, cuda_graph_padding=True):
+                 worker_restart_limit=None, worker_restart_interval_ms=None, cuda_graph_padding=True, mtp=0):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -257,6 +257,8 @@ class Qwen3ProcessSession:
         if type(request_log) is not bool:
             raise ValueError('request_log must be boolean')
         self.request_log = request_log
+        self._mtp_flags = mtp_arguments(family, mtp)  # 单次启动固定，自动重建时沿用。
+        self.mtp = mtp  # 原始预测上限，所有加载报告都必须与本值匹配。
         self._graph_flags = graph_arguments(family, cuda_graph, cuda_graph_padding)  # 固定本次启动使用的原生图参数。
         self.cuda_graph_padding = cuda_graph_padding  # 组级策略，重建和卸载时仍须与启动配置一致。
         if type(custom_allreduce) is not bool or (custom_allreduce and len(device_ids) != 2):
@@ -361,7 +363,7 @@ class Qwen3ProcessSession:
             log.write(json.dumps(frame, ensure_ascii=False) + "\n")
         if worker_recovery.check_transition(self.ready, frame, self.worker_recovering):
             check_qwen35_process(frame, self.devices, self._process.pid, cuda_graph=self.cuda_graph,
-                                 cuda_graph_padding=self.cuda_graph_padding, live=True, utilization=self.utilization,
+                                 cuda_graph_padding=self.cuda_graph_padding, mtp=self.mtp, live=True, utilization=self.utilization,
                                   online=self.online, chunked_prefill_size=self.chunked_prefill_size,
                                   max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens,
                                   initial_workers=self._initial_workers)
@@ -604,6 +606,7 @@ class Qwen3ProcessSession:
                 if self.cache_tokens > 0:
                     command += ["--tokens", str(self.cache_tokens)]
                 command += self._graph_flags
+                command += self._mtp_flags
                 if self.custom_allreduce:
                     command += ["--custom-allreduce", "1"]
                 if self.prefix_cache:
@@ -659,7 +662,7 @@ class Qwen3ProcessSession:
                 workers = self.ready.get("workers", [])
                 if self._dense_qwen35:
                     check_qwen35_process(self.ready, self.devices, self._process.pid, cuda_graph=self.cuda_graph,
-                                         cuda_graph_padding=self.cuda_graph_padding, live=True,
+                                         cuda_graph_padding=self.cuda_graph_padding, mtp=self.mtp, live=True,
                                         utilization=self.utilization, online=self.online,
                                         chunked_prefill_size=self.chunked_prefill_size,
                                         max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
@@ -1001,7 +1004,7 @@ class Qwen3ProcessSession:
                         if not worker_recovery.same(self.shutdown.get(name), self.ready.get(name)):
                             raise RuntimeError("worker recovery changed during shutdown")
                     check_qwen35_process(self.shutdown, self.devices, self._process.pid, cuda_graph=self.cuda_graph,
-                                         cuda_graph_padding=self.cuda_graph_padding, live=False,
+                                         cuda_graph_padding=self.cuda_graph_padding, mtp=self.mtp, live=False,
                                         initial_workers=self._initial_workers,
                                         utilization=self.utilization, online=self.online,
                                         chunked_prefill_size=self.chunked_prefill_size,

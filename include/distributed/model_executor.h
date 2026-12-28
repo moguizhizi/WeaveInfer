@@ -146,6 +146,7 @@ struct RuntimeOptions {
     /// 入参是按页排列的主机 0/1 标记和组内固定长度。原地返回，通信失败抛出异常，不跨进程传递。
     std::function<void(uint8_t *, size_t)> intersectPrefixes{};
     bool graphPadding{true}; ///< 进程组是否允许预留图补齐资源。关闭后只捕获精确规格，不另占 KV 页。
+    uint32_t mtp{}; ///< 本次加载要求的每请求候选上限。零关闭，非零须确认执行器支持，不代表实际验证数。
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */

@@ -162,12 +162,14 @@ public:
     ProcessGeneration(ProcessGroup &group, const std::string &directory, const std::string &type,
                       uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
                       ScheduleCandidate budget = ScheduleCandidate{1, 2048},
-                      AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt);
+                      AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt,
+                      uint32_t mtp = 0);
     /** 按指定适配层加载模型，统一管理所有参与卡的生成和收尾。 */
     ProcessGeneration(GenerationBackend backend, const std::string &directory, const std::string &type,
                       uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
                       ScheduleCandidate budget = ScheduleCandidate{1, 2048},
-                      AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt);
+                      AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt,
+                      uint32_t mtp = 0);
     /** 仅供兼容入口借用已加载的进程组，提交前由适配层核对原活动请求。 */
     explicit ProcessGeneration(GenerationBackend backend);
     ProcessGeneration(const ProcessGeneration &) = delete;
@@ -260,6 +262,8 @@ public:
 
     /** 加载完成后可供本副本使用的共同能力，旧适配器无上报时为空。 */
     const FeatureSet &Features() const { return features; }
+    /** 获取本次配置与每卡预测能力共同允许的上限。 */
+    uint32_t MtpLimit() const { return mtpLimit; }
     /** 本次模型加载的逐卡原始声明，按 Rank 排列，随模型卸载失效。 */
     const std::vector<FeatureSet> &RankFeatures() const { return rankFeatures; }
     /** 无活动请求时清理可复用前缀。 */
@@ -309,6 +313,7 @@ private:
         ExecutorCommand cmd; ///< 已绑定 UUID、代次和下一输入起点，零额度项不得提交。
     };
     std::vector<Continuation> nextRound; ///< 只准备一轮。未复核前不能据此发送指令或推进轮转游标。
+    uint32_t mtpLimit{}; ///< 本次加载确认的副本候选上限，零沿用普通解码，逐轮缩小不改变此值。
     ScheduleCandidate budget{1, 2048}; ///< 启动实测通过的每副本运行名额和单轮 Token 上限。
     std::optional<PrefixOptions> prefix; ///< 加载时确定，未设置时禁止请求持有跨请求快照。
     uint64_t sharedPages{}; ///< 当前逻辑页数超出实际占用的部分，只在确认领取或解除引用后调整。

@@ -1598,6 +1598,22 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 
 [后台脚本](../../test/distributed/launch_qwen35_process.sh)（Bash）使用 `--kv-prefill-only`。[合成轨迹与判定器](../../test/distributed/run_kv_prefill.py)（Python）使用 `--fixtures-only`，[主机检查器](../../test/distributed/kv_prefill_check.cpp)（C++）使用 `--build <已有产物目录>` 调用 `weaveinfer_kv_prefill_check`。主机案例使用合成执行器回执，不能代替 GPU 验收。
 
+<a id="tp-host-prefix"></a>
+
+#### Qwen3.5 稠密进程的主机前缀副本
+
+[GPU 页预算](../../project/TODO.md#tp-04l18b)在首次续算前按实际恢复结果更新。以两个完整页为例，若第一张卡只有第一页驻留、第二张卡两页均驻留，则第一张卡只申请一个目标页，第二张卡不申请。两张卡都从位置 256 续算，已恢复部分不消耗本轮计算 Token。
+
+| 模块与实现语言 | 责任和使用边界 |
+| --- | --- |
+| [入口](../../tools/weaveinfer/process_tp.py)和[配置](../../tools/weaveinfer/hicache.py)，Python | 通过 `--enable-hierarchical-cache` 显式启用，沿用本机容量快照和进程数。单独指定快照间隔不会建立主机目录。当前支持写穿与选择性写穿，拒绝延迟写回和未接入的服务指标 |
+| [进程入口](../../tools/src/tp_worker.cpp)与[执行服务](../../src/distributed/executor_worker.cpp)，C++ | 向本卡执行器提供进程级主机预算，生命周期覆盖模型加载到卸载。每次加载新建目录 |
+| [公共主机前缀](../../src/distributed/worker_host_prefix.h)和[候选位置](../../src/distributed/prefix_positions.h)，C++ | 逐页校验从起点开始的完整 Token、驻留页和缺口来源，缺少中间 KV 页时停止扩展。主机与显存位置合并后只执行一次原有协商，同一位置优先显存。先领取驻留页，再预检并分配缺口，失败时撤销本次领取 |
+| [本卡缓存目录](../../src/hicache_store.cpp)和[分页寻址](../../src/hicache_paged.cpp)，C++ 与已有 CUDA 传输后端 | C++ 负责主机槽位、LRU 或 ARC、分量范围与引用保护。传输后端复制完整页和状态。首条路径在快照边界排空写穿，回载完成后才注册目标页，设备访问未确认则隔离。无主机额度不产生可恢复副本 |
+| [稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++ 与 CUDA Runtime | 以本卡线性层顺序核对 FP16 卷积历史、递归状态和转置标记，重新分配独立可写状态。选择性写穿在再次直接命中显存时也登记访问。清缓存或卸载一并清理主机目录 |
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)通过 `--host-prefix-only` 选择[独立检查](../../test/distributed/run_host_prefix.py)。Python 用 `--fixtures-only` 验证入口和记录判定。提供已有构建目录时运行 [C++ 主机检查器](../../test/distributed/prefix_check.cpp)的五个协商案例。再提供模型和编译架构时，TP2 通过真实前向占用页池，逐卡核对实际缺口、恢复长度、续算页表和清空后的冷对照。仅状态回载案例另对照原始逐层二进制内容。性能、磁盘回载和更长上下文单独验收。
+
 <a id="tp-kv-pressure"></a>
 
 #### TP2 驻留页压力与独立淘汰验收

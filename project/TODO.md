@@ -528,7 +528,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L17c](#tp-04l17c) | [8.5.3 回收确认与容量更新](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-page-capacity) | 已接确认后更新及历史回执保护 | 待编译及 GPU 验证 | 未验收 | 归入空闲池后才允许分配，回收前后同一页不重复计数 |
 | [TP-04L17d](#tp-04l17d) | [8.5.3 逻辑预留对准入容量的影响](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-capacity) | 已接空闲量、本轮追加、增长预留和等待保护 | 待编译及 GPU 验证 | 未验收 | 核对准入时排除当前请求无权使用的额度，物理页统计不因预留改变 |
 | [TP-04L18a](#tp-04l18a) | [8.5.4 GPU 前缀页只读引用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已接 Qwen3.5 稠密完整页共享及逐卡来源核对 | 待编译及 GPU 验证 | 未验收 | 核对引用计数、物理页复用和后续追加页的写入范围 |
-| [TP-04L18b](#tp-04l18b) | [8.5.4 前缀回载的 GPU 页预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefix-budget) | 已接恢复时逐卡空闲量反馈，待接 CPU、磁盘传输 | 待编译及设备验证 | 未验收 | 分别从 CPU、磁盘回载，逐池核对新增目标页只计一次 |
+| [TP-04L18b](#tp-04l18b) | [8.5.4 前缀回载的 GPU 页预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefix-budget) | 已接逐卡空闲量和 CPU 回载，磁盘路径单列 | 待编译及设备验证 | 未验收 | 分别从 CPU、磁盘回载，逐池核对新增目标页只计一次 |
+| [TP-04L18b1](#tp-04l18b1) | [CPU 前缀配置与逐卡记录判定](../docs/tp/IMPLEMENTATION_PLAN.md#tp-host-prefix) | 已接 Python 入口模拟及记录检查 | 30 例后台通过 | 验收成功 | 仅覆盖配置传递、拒绝与合成证据，未执行设备传输 |
+| [TP-04L18b2](#tp-04l18b2) | 本卡两级候选与跨卡位置协商 | 已接 5 项 C++ 主机检查 | 待编译及主机执行 | 未验收 | 一次取交集、同位置显存优先、无命中和非法位置 |
+| [TP-04L18b3](#tp-04l18b3) | Qwen3.5 稠密 TP2 主机副本回载 | 已接 C++ 写穿与恢复、6 个设备用例 | 待编译及 GPU 验证 | 未验收 | 逐卡核对回载缺口、私有状态、清空和真实续算输出 |
+| [TP-04L18b4](#tp-04l18b4) | 磁盘前缀回载与目标页预算 | 未接磁盘传输 | 待开发 | 未验收 | 独立验证磁盘命中、缺页、损坏和回载页记账 |
 | [TP-04L18c](#tp-04l18c) | [8.5.4 前缀引用与可回收容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已接常驻请求[领取和归还记账](../docs/tp/IMPLEMENTATION_PLAN.md#tp-prefix-references)，分层回载另验 | 待编译及 GPU 验证 | 未验收 | 核对共享页被引用时立即排除且不重复扣减，持有期间禁止淘汰 |
 | [TP-04L18c1](#tp-04l18c1) | 共享前缀来源与逐卡引用记录 | 已接 14 项 C++ 主机检查 | 待编译及主机执行 | 未验收 | 核对共享来源、活动代次、连续范围、解除顺序及错误帧拒绝 |
 | [TP-04L18d](#tp-04l18d) | [8.5.4 缓存失效或恢复失败后的预算重算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已接[常驻前缀撤销与缩短重试](../docs/tp/IMPLEMENTATION_PLAN.md#tp-prefix-retry) | 待编译及 GPU 验证 | 未验收 | 安全清理后按有效前缀重算本轮 KV 页和 Token 预算，重新检查准入 |
@@ -540,7 +544,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L19a2](#tp-04l19a2) | 缩块、空闲量回执及提交顺序 | 已补 18 项 C++ 主机用例 | 待编译及主机执行 | 未验收 | 核对正式生成调度、四卡模拟回执、旧帧、非法证据与图 42 |
 | [TP-04L19a3](#tp-04l19a3) | 两卡页池压力记录判定 | 已接 Python 合成证据 | 24/24 通过 | 验收成功 | 核对 6 组逐层记录与 18 组损坏证据，不代表实际回收 |
 | [TP-04L19a4](#tp-04l19a4) | TP2 缩块、尾页与真实淘汰 | 已接 6 项常驻进程用例 | 待编译及 GPU 验证 | 未验收 | 逐卡逐层核对实际页号、空闲量、淘汰计数和 Decode 输入，对照清缓存后的生成 |
-| [TP-04L19b](#tp-04l19b) | [8.6.1 缩块后的 KV 页与 Token 预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefill-shrink) | 已接缩块计费及撤回，分层回载待接 | 待编译及 GPU 验证 | 未验收 | 按实际块长重算追加页数和计算量，保留必要回载页的预算 |
+| [TP-04L19b](#tp-04l19b) | [8.6.1 缩块后的 KV 页与 Token 预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefill-shrink) | 已接缩块计费、撤回和 CPU 回载后空闲量，磁盘路径另验 | 待编译及 GPU 验证 | 未验收 | 按实际块长重算追加页数和计算量，保留必要回载页的预算 |
 | [TP-04L19c](#tp-04l19c) | [8.6.1 最小合法分块与淘汰评估边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefill-shrink) | 已接普通文本最小一步，其他执行限制待接 | 待编译及 GPU 验证 | 未验收 | 区分 KV 页不足和 Token 预算不足，核对何时进入淘汰评估 |
 | [TP-04L19d](#tp-04l19d) | [8.6.1 普通 Decode 跳过缩块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefill-shrink) | 已接普通 Decode 单步计费与空闲量更新 | 待编译及 GPU 验证 | 未验收 | 本步缺页时不进入 Prefill 缩块流程 |
 | [TP-04L20](#tp-04l20) | [8.6.2 KV 页不足时的淘汰触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-demand-eviction) | 已接普通文本按阶段缩块与缺页回收，分层回载待接 | 待编译及 GPU 验证 | 未验收 | 区分 Prefill、普通 Decode 和回载的实际缺页，排除仅受 Token 预算或并发名额限制的情况 |
@@ -2734,6 +2738,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l18b"></a>
 
 **TP-04L18b｜前缀回载的 GPU 页预算**　沿用[图 41](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefix-budget)，分别核对 CPU、磁盘命中时本卡新增的 32 个回载目标页和 16 个追加页，合计 48 页。再核对其中 16 个前缀页已在本卡可直接复用时，新增需求降为 16 个回载页加 16 个追加页。完整恢复成功的三种情形均只扣 2048 个计算 Token。
+
+<a id="tp-04l18b1"></a>
+
+**TP-04L18b1｜CPU 前缀配置与逐卡记录判定**　[模拟脚本](../test/distributed/run_host_prefix.py)在 `20261228T032750Z_host_prefix_4ef253c1` 记录 5 例进程入口配置、6 例完整轨迹及 19 例损坏证据。模拟会话不分配物理页，二进制记录由脚本生成。
+
+<a id="tp-04l18b2"></a>
+
+**TP-04L18b2｜两级候选位置**　[主机检查器](../test/distributed/prefix_check.cpp)核对更长的主机命中、同位置显存优先、短公共前缀、无共同位置及错误交集。每卡只参加同一次位置协商。
+
+<a id="tp-04l18b3"></a>
+
+**TP-04L18b3｜主机副本回载**　[设备方案](../docs/tp/IMPLEMENTATION_PLAN.md#tp-host-prefix)用两页前缀验证全量与部分回载、卡间来源不同、只回载模型状态、显存优先和选择性写穿。显存命中时仍需登记选择性写穿的第二次访问。两页设备场景不替代上层 32 页预算算例。
+
+<a id="tp-04l18b4"></a>
+
+**TP-04L18b4｜磁盘前缀回载**　按[恢复与准入规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefix-budget)分别确认完整页、同位置模型状态和目标页归属。CPU 副本回载、权重文件加载均不能替代这一项。
 
 <a id="tp-04l18c"></a>
 

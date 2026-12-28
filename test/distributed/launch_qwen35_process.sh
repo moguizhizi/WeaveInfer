@@ -149,6 +149,10 @@ elif [[ ${1:-} == --http-admission-only ]]; then
     shift
     name=http_admission
     runner=run_http_admission.py
+elif [[ ${1:-} == --tp-preemption-only ]]; then
+    shift
+    name=tp_preemption
+    runner=run_tp_preemption.py
 elif [[ ${1:-} == --tp-recompute-only ]]; then
     shift
     name=tp_recompute

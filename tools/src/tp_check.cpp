@@ -3,6 +3,7 @@
 #include "tp_graph_report.h"
 #include "tp_generation_queue.h"
 #include "tp_budget_check.h"
+#include "tp_preemption_check.h"
 #include "tp_ahead_check.h"
 #include "../../src/distributed/executor_protocol.h"
 
@@ -2209,6 +2210,17 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
         ahead_check::Run(caseName, report);
         Require(OpenFdCount() == baseline, "continuation leaked descriptors");
         report["ahead_verified"] = true;
+        report["reaped"] = true;
+        return;
+    }
+    if (caseName.rfind("kv_preempt_", 0) == 0) {
+        Require(options.controlOnly, "preemption checks require control-only");
+        const int baseline = OpenFdCount();
+        report["shape"] = "KV pool deficits or TP4 host receipts; no tensor output";
+        const auto mode = caseName.substr(std::string("kv_preempt_").size());
+        if (mode.rfind("flow_", 0) == 0) preemption_check::CheckFlow(mode, report, ReplicaControl);
+        else preemption_check::CheckPlan(mode, report);
+        Require(OpenFdCount() == baseline, "preemption check leaked descriptors");
         report["reaped"] = true;
         return;
     }

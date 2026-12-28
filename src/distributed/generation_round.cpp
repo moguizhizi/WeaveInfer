@@ -702,15 +702,21 @@ bool ProcessGeneration::SubmitNext(const GenerationEvents &events, BatchWindow &
  * 核实每条实际提交记录的进度、占用与输出，任何一项不完整时拒绝整批。
  * @param plans 按提交顺序保存的执行行。
  * @param replies 进程组已按行汇总的设备回执。
+ * @param allowInputRejection 仅独立的普通单卡多请求批次可确认单项未执行。
  */
 void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &plans,
-                                            const std::vector<ExecutorReply> &replies) const {
+                                            const std::vector<ExecutorReply> &replies,
+                                            bool allowInputRejection) const {
     if (replies.size() != plans.size()) throw std::runtime_error("invalid generation batch size");
     for (size_t i = 0; i < plans.size(); ++i) {
         const auto &cmd = plans[i];
         const auto &reply = replies[i];
+        const bool rejected = !reply.rejectedInput.empty();
+        if (rejected && (!allowInputRejection || backend.ranks != 1 || plans.size() < 2 ||
+                         !reply.ValidInputRejection(cmd) || (reply.readyPages && i + 1 != plans.size())))
+            throw std::runtime_error("unexpected generation input rejection");
         if (reply.declinedPrefix || !reply.HasUsageFrom(backend.ranks) || reply.vocab != confirmed.vocab ||
-            reply.computed != cmd.start + cmd.count ||
+            (!rejected && reply.computed != cmd.start + cmd.count) ||
             reply.usage.slots != 1 || reply.usage.pages != ResidentLimit().Required(reply.computed) ||
             (cmd.step ? reply.token >= reply.vocab : reply.token != 0) ||
             reply.logits.size() != (cmd.trace ? reply.vocab : 0u))
@@ -726,12 +732,13 @@ void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &p
  * @param replies 已核对通信身份的逐项回执。
  * @param split 诊断拆帧不记录为混排。
  * @param ahead 续算阶段只能在上一轮真实结果通过后切换。
+ * @param ordinary 独立下发，未与归还、恢复或提前续算共用窗口。
  */
 void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                                     const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
-                                    bool split, bool ahead) {
+                                    bool split, bool ahead, bool ordinary) {
     if (orders.size() != plans.size()) throw std::runtime_error("invalid generation order count");
-    CheckRoundProgress(plans, replies);
+    CheckRoundProgress(plans, replies, ordinary && !split && !ahead);
     if (split) {
         for (const auto &reply : replies) ObserveReadyPages(reply);
     } else if (!replies.empty()) {
@@ -751,17 +758,28 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
     }();
     if (traceBatches && plans.size() > 1 && !split) {
         uint32_t prefills = 0, tokens = 0;
-        for (const auto &plan : plans) {
-            prefills += plan.phase == Phase::Prefill;
-            tokens += plan.count;
+        size_t computed = 0;
+        for (size_t i = 0; i < plans.size(); ++i) {
+            if (!replies[i].rejectedInput.empty()) continue;
+            ++computed;
+            prefills += plans[i].phase == Phase::Prefill;
+            tokens += plans[i].count;
         }
-        std::fprintf(stderr, "WEAVEINFER_GENERATION_BATCH %zu %u %u\n", plans.size(), prefills, tokens);
+        if (computed > 1)
+            std::fprintf(stderr, "WEAVEINFER_GENERATION_BATCH %zu %u %u\n", computed, prefills, tokens);
     }
     for (size_t i = 0; i < plans.size(); ++i) {
         auto &item = running.at(orders[i]);
         auto &request = item.request;
         const auto &cmd = plans[i];
         const auto &reply = replies[i];
+        if (!reply.rejectedInput.empty()) {
+            // 已裁定的取消和超时继续有效。保留原位置和引用，随后走正常归还确认。
+            request.Finish(FinishReason::ERROR);
+            if (request.Reason() == FinishReason::ERROR) item.error = reply.rejectedInput;
+            TraceCounts("reject", request, cmd);
+            continue;
+        }
         if (prefix) prefixRefs.Advance(cmd.key, reply.computed / ResidentLimit().pageTokens);
         // 整批回执均已核对。超时已撤销在途区间，迟到的结果不得恢复计数或交付 Token。
         if (Stopped(item, events)) {
@@ -866,7 +884,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
 
         if (events.budget) events.budget(BudgetPoint::Submit, 0, room.Available());
         if (!split && !plans.empty()) replies = execute(plans);
-        AcceptRound(events, plans, orders, replies, split, false);
+        AcceptRound(events, plans, orders, replies, split, false, !window);
         if (window) {
             Await(events, *window->done, offered ? window.get() : nullptr);
             auto tail = completion.get();

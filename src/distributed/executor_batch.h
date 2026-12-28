@@ -330,11 +330,21 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
                                        const std::optional<LogitsView> &logits,
                                        const VocabularyShard &vocab, Sample sample) {
     const auto &items = submitted.items;
-    const auto rows = size_t(std::count_if(items.begin(), items.end(), [](const auto &item) {
-        return item.sampleStep.has_value();
-    }));
+    // 先核对所有故障及原占用，再允许任何一行读取分数或推进随机流。
+    size_t rows = 0;
+    if (report.items.size() != items.size()) throw std::runtime_error("unexpected completed batch");
+    for (size_t i = 0; i < items.size(); ++i) {
+        const auto &item = items[i];
+        if (const auto *error = std::get_if<ExecutorError>(&report.items[i].second)) {
+            if (!submitted.allowInputRejection || items.size() < 2 || !error->inputRejected ||
+                item.phase != Phase::Prefill || error->code != ExecutorCode::INVALID_ARGUMENT ||
+                error->scope != ErrorScope::Request || !error->key || !(*error->key == item.key) ||
+                !(report.items[i].first == item.key) || error->nativeCode || !error->usage ||
+                error->message.empty() || error->message.size() > 4096 || error->message.find('\0') != std::string::npos)
+                throw ExecutorFailure(*error);
+        } else if (item.sampleStep) ++rows;
+    }
     if (!vocab.Valid() || submitted.release || report.release || items.empty() || items.size() > kMaxLocalRequests ||
-        report.items.size() != items.size() ||
         bool(logits) != bool(rows))
         throw std::runtime_error("unexpected completed batch");
     if (logits && (logits->rows.size() != rows || logits->vocabBegin != vocab.begin ||
@@ -354,7 +364,17 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     size_t row = 0;
     for (size_t i = 0; i < items.size(); ++i) {
         const auto &item = items[i];
-        resolve(item);
+        const auto &req = *resolve(item);
+        if (const auto *error = std::get_if<ExecutorError>(&report.items[i].second)) {
+            const auto &usage = req.begin.usage;
+            if (usage.slots != 1 || error->usage->pages != usage.pages || error->usage->slots != usage.slots ||
+                error->usage->bytes != usage.bytes)
+                throw std::runtime_error("changed allocation on rejected input");
+            replies[i].rejectedInput = error->message;
+            replies[i].computed = item.start;
+            replies[i].vocab = vocab.total;
+            continue;
+        }
         const auto progress = Require(std::move(report.items[i].second));
         if (!(report.items[i].first == item.key) || progress.count != item.count || progress.start != item.start ||
             progress.logitsRow.has_value() != item.sampleStep.has_value())
@@ -373,7 +393,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     if (logits && logits->buffer.wait) logits->buffer.wait();
     row = 0;
     for (size_t i = 0; i < items.size(); ++i) {
-        if (!items[i].sampleStep) continue;
+        if (!items[i].sampleStep || !replies[i].rejectedInput.empty()) continue;
         replies[i].token = sample(i, row++, replies[i]);
         if (replies[i].token >= vocab.total) throw std::runtime_error("invalid sampled token");
     }
@@ -389,6 +409,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         replies[i].usage.pages += pages;
     }
     for (size_t i = 0; i < items.size(); ++i) {
+        if (!replies[i].rejectedInput.empty()) continue;
         auto &req = *targets[i];
         req.computed = replies[i].computed;
         req.begin.usage = replies[i].usage;

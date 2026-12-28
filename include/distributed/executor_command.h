@@ -225,6 +225,22 @@ struct ExecutorReply {
     std::optional<PrefillLimits> prefill{}; ///< 仅加载回执。单卡声明或整组交集，旧帧缺失时沿用普通文本规则。
     FeatureSet enabled{}; ///< 仅加载时有效。单卡为本次实际可用能力，整组汇总后为所有参与卡的交集。
     std::vector<FeatureSet> rankFeatures{}; ///< 仅协调器按 Rank 保存各卡加载报告，不随本卡二进制帧重复发送。
+    std::string rejectedInput{}; ///< 非空仅表示本项输入预检失败（请求级 INVALID_ARGUMENT）。不含采样及新进度。
+
+    /**
+     * 核对单项拒绝是否只描述未执行的 Prefill 与原有占用。旧页数还须由收发双方各自核对。
+     * @param cmd 本卡已解码或协调器已提交的对应计划。
+     * @return 真表示可以作为单卡普通批次的一项拒绝证据，不代表资源已归还。
+     */
+    bool ValidInputRejection(const ExecutorCommand &cmd) const {
+        return cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && cmd.phase == Phase::Prefill &&
+               !cmd.trace && cmd.count && computed == cmd.start && vocab && vocab <= 250000 &&
+               !token && logits.empty() && usage.slots == 1 && usage.pages <= 16 && !declinedPrefix && !sharedPages &&
+               sharedWith.empty() && rankUsage.empty() && rankReadyPages.empty() &&
+               (!readyPages || *readyPages <= INT32_MAX / 128) && weights.empty() && !memory && !kvPages &&
+               rankKVPages.empty() && !prefill && enabled.empty() && rankFeatures.empty() &&
+               !rejectedInput.empty() && rejectedInput.size() <= 4096 && rejectedInput.find('\0') == std::string::npos;
+    }
 
     /**
      * 核实普通 TP 执行或控制操作的逐卡资源证据，不适用于加载和按需查询。

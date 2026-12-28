@@ -393,7 +393,7 @@ class DenseExecutor final : public IModelExecutor {
         bool waited{};                 ///< 曾观察到设备未就绪，仅供验收区分立即完成。
     };
     std::optional<ForwardTail> tail;   ///< 一次只允许一个批次占用，确认完成后清空，故障时随实例隔离。
-    uint32_t completionRank{};         ///< 加载时确定的本卡进程组编号，仅用于完成记录。
+    ParallelConfig parallel{};          ///< 当前模型绑定的设备与进程组，用于校验局部拒绝权限和标记完成来源。
     bool traceCompletion{};            ///< 仅显式验收时按卡输出末段确认信息，卸载时清空。
     std::unique_ptr<basellm> owner;       ///< 由 Worker 加载、卸载的模型。
     ncclComm_t comm;                     ///< 借用 Worker 的当前通信组，实例不创建或销毁通信组。
@@ -989,7 +989,7 @@ public:
             const char *trace = std::getenv("WEAVEINFER_QWEN35_LAYER_TRACE");
             traceLayers = trace && std::string(trace) == "1";
             const char *completion = std::getenv("WEAVEINFER_QWEN35_COMPLETION_TRACE");
-            completionRank = p.parallel.rank;
+            parallel = p.parallel;
             traceCompletion = completion && std::string(completion) == "1";
             if (traceLayers) {
                 std::string order;
@@ -1594,7 +1594,7 @@ private:
             report.readyPages = ReadyPages();
             if (item.sampleStep) ++req.nextStep;
             if (traceCompletion)
-                std::fprintf(stderr, "QWEN35_COMPLETED %u %llu %llu %u %u %u %d\n", completionRank,
+                std::fprintf(stderr, "QWEN35_COMPLETED %u %llu %llu %u %u %u %d\n", parallel.rank,
                              static_cast<unsigned long long>(req.handle),
                              static_cast<unsigned long long>(item.key.generation), tail->start, item.start, end,
                              int(tail->waited));
@@ -1696,8 +1696,10 @@ public:
             input.localTokens || input.tokens.data || input.positions.data || input.uncachedPosition)
             return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "expected local batch items"};
 
+        const bool isolateInput = input.allowInputRejection && parallel.world == 1 && input.items.size() > 1;
         std::vector<Request *> requests;
         std::vector<SampleRow> rows;
+        std::vector<bool> rejected;
         uint32_t offset = 0;
         const auto heldPages = Usage().pages;
         uint64_t pages = heldPages;
@@ -1711,22 +1713,27 @@ public:
             if ((req.selectedPrefix && !req.position.Confirmed()) ||
                 item.offset != offset || !item.count || !req.position.UsableAt(item.start) || item.context != req.handle ||
                 std::find(requests.begin(), requests.end(), &req) != requests.end() ||
-                !item.pageMap.empty() || end > req.params.capacityTokens ||
-                item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
-                (prefill && (end > length || item.count > uint32_t(model->chunkedPrefillSize) ||
-                             plan.prefill.Largest(item.start, uint32_t(length), item.count) != item.count)) ||
-                (!prefill && item.count != 1) ||
+                !item.pageMap.empty() || item.count > UINT32_MAX - offset ||
+                item.phase != (prefill ? Phase::Prefill : Phase::Decode) || (!prefill && item.count != 1) ||
                 item.sampleStep.has_value() != (end >= length) || (item.sampleStep && *item.sampleStep != req.nextStep))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid step, range or context", item.key};
             if ((prefill && (item.decodeToken || item.decodeId)) || (!prefill && !item.decodeToken) ||
                 (!prefill && prefixes && (!item.decodeId || *item.decodeId >= plan.vocabSize)))
                 return ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "invalid device token source", item.key};
+            const bool badRange = prefill && (end > length || item.count > uint32_t(model->chunkedPrefillSize) ||
+                plan.prefill.Largest(item.start, uint32_t(length), item.count) != item.count);
+            if ((badRange && !isolateInput) || (!badRange && end > req.params.capacityTokens))
+                return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid step, range or context", item.key};
+
+            // 批内原偏移覆盖所有计划，只有合法输入参与页池试算和分数行紧凑排列。
+            requests.push_back(&req);
+            rejected.push_back(badRange);
+            offset += item.count;
+            if (badRange) continue;
             pages += (end + kvLayout.pageLen - 1) / kvLayout.pageLen - req.pages.size();
             if (pages > plan.capacity.pages)
                 return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "batch exceeds KV page budget", item.key};
-            requests.push_back(&req);
             if (item.sampleStep) rows.push_back({item.key, *item.sampleStep});
-            offset += item.count;
         }
 
         if (prefixes && pages > heldPages) {
@@ -1749,6 +1756,13 @@ public:
         uint32_t row = 0;
         for (size_t i = 0; i < requests.size(); ++i) {
             const auto &item = input.items[i];
+            if (rejected[i]) {
+                ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, "invalid prefill input range", item.key};
+                error.usage = ResourceUsage{requests[i]->pages.size(), 1, 0};
+                error.inputRejected = true;
+                report.items.emplace_back(item.key, std::move(error));
+                continue;
+            }
             if (defer && i + 1 == requests.size()) {
                 tail.emplace();
                 tail->start = item.start;
@@ -1905,6 +1919,7 @@ public:
         evictSnapshot = 0;
         expireClaim = 0;
         traceLayers = false;
+        parallel = {};
         traceCompletion = false;
         ClearAllPagedCacheManagers();
         released.Clear();

@@ -73,6 +73,7 @@ struct ExecutorError {
     std::optional<RequestKey> key{};          ///< 请求相关时指定原代次。
     std::optional<int> nativeCode{};          ///< 设备或通信错误码。
     std::optional<ResourceUsage> usage{};     ///< 已确认的占用，缺失不表示零。
+    bool inputRejected{};                     ///< 仅请求级输入预检可置位，证明本项未提交且独占状态未改写。
 };
 /** 无额外负载的成功结果。 */
 struct Done {};
@@ -254,6 +255,7 @@ struct BatchInput {
     DeviceBuffer positions{};     ///< 对应的 uint32[T]。
     std::optional<uint32_t> uncachedPosition{}; ///< 仅无状态诊断填写 RoPE 起点，不得读写活动请求 KV。
     std::optional<AllocationRelease> release{}; ///< 独立的抢占释放计划，与计算项和输入缓冲互斥。
+    bool allowInputRejection{};  ///< Worker 仅授权无提前续算的普通单卡多请求批次隔离输入预检错误。
 };
 /** 将采样行映射到请求的某次生成。 */
 struct SampleRow {

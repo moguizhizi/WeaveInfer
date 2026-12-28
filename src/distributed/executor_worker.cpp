@@ -113,6 +113,9 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
     const bool eligible = prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
         return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
     });
+    // 提前计划可能已经引用本批次的结果槽。跨卡路径不得单方面跳过集合通信。
+    submitted.allowInputRejection = parallel.world == 1 && plans.size() > 1 && !eligible &&
+                                    original.empty() && !releasing;
     auto submission = Require(executor->ExecuteBatch(submitted));
     return pending.Start(std::move(submission.completion),
         [this, plans = std::move(plans), original = std::move(original), skipped,

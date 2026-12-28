@@ -1872,7 +1872,7 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
         try {
             const auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
                 Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs));
-            return protocol::DecodeGroupPlanReplies(plans, messages, impl->children.size());
+            return protocol::DecodeGroupPlanReplies(plans, messages, impl->children.size(), true);
         } catch (const ExecutorFailure &error) {
             impl->Fail(error.what());
             throw;

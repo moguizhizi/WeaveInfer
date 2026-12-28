@@ -523,6 +523,7 @@ inline std::vector<uint8_t> EncodeQueryError(const ExecutorCommand &cmd, Executo
  * @return 不含外层控制头的消息体。
  */
 inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const ExecutorReply &reply, size_t rank = 0) {
+    if (!reply.rejectedInput.empty()) throw std::invalid_argument("unexpected single input rejection");
     const bool progressOnly = rank && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
     std::vector<uint8_t> out;
     Put32(out, uint32_t(cmd.op));
@@ -925,6 +926,65 @@ inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payl
     return plans;
 }
 
+/** BRI1 固定表示单卡多请求批次中的请求级 INVALID_ARGUMENT，不能与成功行混用字段。 */
+inline constexpr uint32_t kRejectedInput = 0x31495242;
+
+/**
+ * 仅编码已确认未写入的单项拒绝。原始计划作为身份与位置证据，不传虚假的采样结果。
+ * @param cmd 被拒绝的原始行。
+ * @param reply 已核实原进度与资源占用的本卡报告。
+ * @param rank 本卡在组内的编号。
+ * @return 单项载荷。上层另行编码长度，禁止跨卡或不完整的拒绝回执。
+ */
+inline std::vector<uint8_t> EncodeRejectedInput(const ExecutorCommand &cmd, const ExecutorReply &reply, size_t rank) {
+    if (rank || !reply.ValidInputRejection(cmd) || reply.usage.pages != (uint64_t(cmd.start) + 127) / 128)
+        throw std::invalid_argument("invalid input rejection");
+    std::vector<uint8_t> out;
+    Put32(out, kRejectedInput);
+    PutPlan(out, cmd);
+    Put32(out, reply.vocab);
+    Put64(out, reply.usage.pages);
+    Put64(out, reply.usage.slots);
+    Put64(out, reply.usage.bytes);
+    Put32(out, uint32_t(reply.rejectedInput.size()));
+    out.insert(out.end(), reply.rejectedInput.begin(), reply.rejectedInput.end());
+    if (reply.readyPages) {
+        Put32(out, kReadyPages);
+        Put32(out, *reply.readyPages);
+    }
+    return out;
+}
+
+/**
+ * 对照提交快照还原单卡拒绝记录。任何字段错配均使整批失效。
+ * @param cmd 原计划，必须与回执逐项对应。
+ * @param frame 已从普通多请求批次取出的完整单项。
+ * @return 保持原位置的失败项，末项可携带整个批次结束时的可用页数。
+ */
+inline ExecutorReply DecodeRejectedInput(const ExecutorCommand &cmd, const std::vector<uint8_t> &frame) {
+    BodyReader in(frame);
+    if (in.U32() != kRejectedInput) throw std::runtime_error("missing input rejection marker");
+    const auto row = ReadPlan(in);
+    if (!(row.key == cmd.key) || row.start != cmd.start || row.count != cmd.count || row.step != cmd.step ||
+        row.phase != cmd.phase || row.trace != cmd.trace)
+        throw std::runtime_error("mismatched rejected plan");
+
+    ExecutorReply reply;
+    reply.computed = row.start;
+    reply.vocab = in.U32();
+    reply.usage = {in.U64(), in.U64(), in.U64()};
+    reply.rejectedInput = in.Text(4096);
+    if (in.NextIs(kReadyPages)) {
+        in.U32();
+        reply.readyPages = in.U32();
+    }
+    in.Finish();
+    // 本版普通协议沿用初始化帧的 128 Token 页长，拒绝项保留原尾页。
+    if (!reply.ValidInputRejection(cmd) || reply.usage.pages != (row.start + 127) / 128)
+        throw std::runtime_error("invalid input rejection");
+    return reply;
+}
+
 /**
  * 按提交顺序封装批次回执，单项无需长度前缀。
  * @param plans 实际执行的请求计划。
@@ -941,7 +1001,8 @@ inline std::vector<uint8_t> EncodePlanReplies(const std::vector<ExecutorCommand>
     for (size_t i = 0; i < plans.size(); ++i) {
         if (replies[i].readyPages && i + 1 != plans.size())
             throw std::invalid_argument("KV pages before end of batch");
-        const auto frame = EncodeReply(plans[i], replies[i], rank);
+        const auto frame = replies[i].rejectedInput.empty() ? EncodeReply(plans[i], replies[i], rank) :
+                                                               EncodeRejectedInput(plans[i], replies[i], rank);
         if (out.size() + 4 + frame.size() > kMaxPayload) throw std::invalid_argument("oversized batch reply");
         Put32(out, uint32_t(frame.size()));
         out.insert(out.end(), frame.begin(), frame.end());
@@ -954,10 +1015,12 @@ inline std::vector<uint8_t> EncodePlanReplies(const std::vector<ExecutorCommand>
  * @param plans 原请求计划。
  * @param payload 单个 Worker 返回的完整消息体。
  * @param rank 源连接组内编号，单卡为零。
+ * @param allowInputRejection 仅普通单卡批次允许拒绝个别未提交行。
  * @return 逐项回执。单项直接移动，避免复制可选诊断行。
  */
 inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCommand> &plans,
-                                                    const std::vector<uint8_t> &payload, size_t rank = 0) {
+                                                    const std::vector<uint8_t> &payload, size_t rank = 0,
+                                                    bool allowInputRejection = false) {
     std::vector<ExecutorReply> replies;
     if (plans.size() == 1) {
         replies.push_back(DecodeReply(plans.front(), payload, rank));
@@ -967,7 +1030,10 @@ inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCo
     if (plans.empty() || in.U32() != plans.size()) throw std::runtime_error("batch reply count mismatch");
     replies.reserve(plans.size());
     for (const auto &cmd : plans) {
-        auto reply = DecodeReply(cmd, in.ReplyFrame(), rank);
+        auto frame = in.ReplyFrame();
+        const bool rejected = Get32(frame, 0) == kRejectedInput;
+        if (rejected && (rank || !allowInputRejection)) throw std::runtime_error("unexpected batch input rejection");
+        auto reply = rejected ? DecodeRejectedInput(cmd, frame) : DecodeReply(cmd, frame, rank);
         if (reply.readyPages && replies.size() + 1 != plans.size())
             throw std::runtime_error("KV pages before end of batch");
         if (!replies.empty() && reply.vocab != replies.front().vocab)
@@ -983,12 +1049,14 @@ inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCo
  * @param plans 已下发的非空执行计划，各卡顺序相同。
  * @param messages 当前指令已收齐的控制帧，索引即组内编号。
  * @param world 提交时参与执行的 Worker 数量。
+ * @param allowInputRejection 普通批次可申请单卡输入隔离，提前续算及复合操作默认禁用。
  * @return 仅发布根卡的采样结果。逻辑进度或页数不一致时整批失败，不发布部分结果。
  */
 inline std::vector<ExecutorReply> DecodeGroupPlanReplies(const std::vector<ExecutorCommand> &plans,
-                                                        const std::vector<Message> &messages, size_t world) {
+                                                        const std::vector<Message> &messages, size_t world,
+                                                        bool allowInputRejection = false) {
     if (!world || messages.size() != world) throw std::runtime_error("incomplete TP batch replies");
-    auto results = DecodePlanReplies(plans, messages.front().payload);
+    auto results = DecodePlanReplies(plans, messages.front().payload, 0, world == 1 && allowInputRejection);
     if (world == 1) return results;
 
     for (auto &result : results) {

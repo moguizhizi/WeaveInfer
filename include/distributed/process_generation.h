@@ -365,11 +365,11 @@ private:
     bool SubmitNext(const GenerationEvents &events, BatchWindow &window);
     /** 验证整批回执与提交计划一致，不推进请求也不交付 Token。 */
     void CheckRoundProgress(const std::vector<ExecutorCommand> &plans,
-                            const std::vector<ExecutorReply> &replies) const;
+                            const std::vector<ExecutorReply> &replies, bool allowInputRejection = false) const;
     /** 核对全部已执行项后依次提交进度和输出，终止项仅排空回执。 */
     void AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                      const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
-                     bool split, bool ahead);
+                     bool split, bool ahead, bool ordinary = false);
     /** 在控制线程交接安全点处理到期请求，收到服务事件或持有续算窗口时同时复核活动请求取消。 */
     AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events, bool checkActive = false);
     /** 结束尚未准入或已抢占归还的请求。等待期间无设备占用，不额外发送归还。 */

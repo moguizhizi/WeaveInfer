@@ -235,7 +235,11 @@ class Executor final : public IModelExecutor {
         }
     }
 
-    /** 校验整个计划后再预留。预检失败保持原批次无写入，提交后失败隔离整卡。 */
+    /**
+     * 校验整个计划后再预留。仅单卡普通批次可在预检阶段逐项拒绝越界的 Prefill。
+     * @param input Worker 提交的本卡计划副本。紧凑排列只作用于前向和完成事件，回执保留原序。
+     * @return 全部被拒绝时直接完成。身份、位置或代次异常仍拒绝整批，提交后失败隔离整卡。
+     */
     Result<BatchSubmission> Submit(BatchInput input) {
         auto &r = *runtime;
         const auto slots = r.info.capacity.slots;
@@ -247,8 +251,11 @@ class Executor final : public IModelExecutor {
         scores.stride = scores.vocabCount = r.info.vocabSize;
         BatchReport report;
         const ResidentKVLimit limit{r.info.capacity.pages, pageSize};
+        const bool isolateInput = input.allowInputRejection && !experts && input.items.size() > 1;
         uint64_t demand = 0;
-        for (const auto &item : input.items) {
+        uint32_t offset = 0;
+        size_t valid = 0;
+        for (auto &item : input.items) {
             const auto it = r.active.find(item.key.uuid);
             if (it == r.active.end())
                 return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Request, "unknown MoE batch request", item.key};
@@ -257,16 +264,31 @@ class Executor final : public IModelExecutor {
             const auto length = req.prompt->size();
             const bool prefill = item.start < length;
             if (!(req.key == item.key) || req.context != item.context || !owners.insert(item.context).second ||
-                item.offset != tokens.size() || !item.count || end > req.capacity || !item.pageMap.empty() ||
+                item.offset != offset || !item.count || item.count > UINT32_MAX - offset || !item.pageMap.empty() ||
                 item.draftCount || item.prepareDraft || item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
-                (prefill && (item.count > r.chunk || end > length || item.decodeToken || item.decodeId)) ||
+                (prefill && (item.decodeToken || item.decodeId)) ||
                 (!prefill && (item.count != 1 || !item.decodeToken ||
                               (item.decodeId && *item.decodeId >= r.info.vocabSize))) ||
                 item.sampleStep.has_value() != (end >= length) ||
-                (item.sampleStep && *item.sampleStep != req.step) ||
-                r.cache->Query(req.key, req.context).completed != item.start)
+                (item.sampleStep && *item.sampleStep != req.step))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid MoE append", item.key};
 
+            const auto held = r.cache->Query(req.key, req.context);
+            const bool badRange = prefill && (item.count > r.chunk || end > length);
+            if (held.busy || held.completed != item.start || (badRange ? !isolateInput : end > req.capacity))
+                return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid MoE append", item.key};
+
+            // 校验原始偏移时计入被拒绝的项。拒绝项保留此前确认的占用，不申请页或分数行。
+            offset += item.count;
+            if (badRange) {
+                ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, "invalid prefill input range", item.key};
+                error.usage = ResourceUsage{held.pages, 1, 0};
+                error.inputRejected = true;
+                report.items.emplace_back(item.key, std::move(error));
+                continue;
+            }
+
+            item.offset = uint32_t(tokens.size());
             if (prefill) tokens.insert(tokens.end(), req.prompt->begin() + item.start, req.prompt->begin() + end);
             else tokens.push_back(UINT32_MAX);
             ItemProgress progress{};
@@ -279,7 +301,12 @@ class Executor final : public IModelExecutor {
                 scores.rows.push_back({item.key, *item.sampleStep});
             }
             report.items.emplace_back(item.key, std::move(progress));
+            if (&input.items[valid] != &item) input.items[valid] = std::move(item);
+            ++valid;
         }
+        input.items.resize(valid);
+        if (!valid && !experts)
+            return BatchSubmission{std::nullopt, Completion<BatchReport>(std::move(report))};
         if (experts && (tokens.size() > input.expertRows || input.expertRows > slots * r.chunk))
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "invalid MoE communication rows"};
         if (demand > r.cache->ReadyPages())

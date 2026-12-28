@@ -5,6 +5,7 @@
 #include <chrono>
 #include <future>
 #include <iostream>
+#include <thread>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -154,7 +155,13 @@ void Exchange(const std::string &mode, size_t world, const ExecutorCommand &end,
 /** 走常驻调度器，检查独立续算只提交一次、实际输出、回收前的预算与错误归属。 */
 void Drive(const std::string &mode) {
     const size_t world = mode == "tp1" ? 1 : mode == "tp4" ? 4 : 2;
-    const bool prefix = mode == "prefix", prefill = mode == "prefill", budget = mode == "budget";
+    const bool prefix = mode == "prefix", prefill = mode == "prefill";
+    const bool budget = mode == "budget" || mode == "cancel_budget";
+    const bool late = mode == "discard" || mode == "cancel_budget";
+    const bool between = mode == "prior" || mode == "expired";
+    const bool third = mode == "queued" || mode == "two_end";
+    bool firstComputed = false, cancelBetween = false;
+    std::vector<AdmissionRoom> snapshots;
     const bool skip = budget || mode == "trace";
     const bool broken = mode == "stale" || mode == "forged" || mode == "timeout" ||
                         mode == "bad_batch" || mode == "bad_release";
@@ -190,6 +197,7 @@ void Drive(const std::string &mode) {
     backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
         std::vector<ExecutorReply> result;
         for (const auto &plan : plans) result.push_back(group(Compute(plan)));
+        firstComputed = true;
         if (prefix) {
             result.back().readyPages = 14;
             result.back().rankReadyPages.assign(world, 14);
@@ -200,6 +208,14 @@ void Drive(const std::string &mode) {
                                     std::shared_ptr<ReleaseBatchWindow> window) {
         Check(!skip && ++submitted == 1 && plans.size() == 1 && end.key.uuid != plans.front().key.uuid &&
               plans.front().phase == (prefill ? Phase::Prefill : Phase::Decode), "invalid paired submission");
+        if (late || between || third) {
+            Check(snapshots.size() == 2 && !snapshots.back().slots && !snapshots.back().stateSlots &&
+                  snapshots.back().pages == (mode == "two_end" ? 13 : 14) &&
+                  snapshots.back().tokens == 2047, "released capacity or double token charge");
+            const auto reason = mode == "expired" ? FinishReason::TIMEOUT :
+                                late || between ? FinishReason::CANCELLED : FinishReason::LENGTH;
+            Check(end.reason == reason, "wrong ending request");
+        }
         return std::async(std::launch::async, [&, end, plans, window] {
             try {
                 Exchange(mode, world, end, plans, *window, delivered);
@@ -213,22 +229,34 @@ void Drive(const std::string &mode) {
     };
 
     const uint32_t chunk = budget ? 2048 : 128;
-    ProcessGeneration engine(std::move(backend), "host", "text", chunk, 0.9, {2, 2048}, {},
+    const uint32_t slots = mode == "two_end" ? 3 : 2;
+    ProcessGeneration engine(std::move(backend), "host", "text", chunk, 0.9, {slots, 2048}, {},
                              prefix ? std::optional<PrefixOptions>(PrefixOptions{}) : std::nullopt);
     GenerationOptions options;
-    options.maxNewTokens = 1;
-    engine.Enqueue(1, "10112233445546778899aabbccddeeff", {1}, options);
+    options.maxNewTokens = between ? 2 : 1;
+    const auto deadline = mode == "expired" ? Clock::now() + 500ms : Deadline::max();
+    engine.Enqueue(1, "10112233445546778899aabbccddeeff", {1}, options, RequestPriority{}, deadline);
     options.maxNewTokens = prefill ? 1 : 2;
     engine.Enqueue(2, "20112233445546778899aabbccddeeff", std::vector<uint32_t>(budget ? 1920 : prefill ? 129 : 1, 2),
                    options);
+    if (third) {
+        options.maxNewTokens = 1;
+        engine.Enqueue(3, "30112233445546778899aabbccddeeff", {3}, options);
+    }
     GenerationEvents events;
+    events.budget = [&](BudgetPoint point, uint32_t, AdmissionRoom room) {
+        if (point == BudgetPoint::Submit) snapshots.push_back(room);
+    };
     events.wake = std::make_shared<SchedulerWake>();
     events.wait = [&](const WorkerReceipt &receipt, auto until) {
         std::unique_lock<std::mutex> lock(events.wake->mutex);
         return events.wake->available.wait_until(lock, std::min(until, Clock::now() + 5s),
                                                  [&] { return receipt.Ready(lock); });
     };
-    events.cancelled = [&](uint32_t seq) { return mode == "cancel" && seq == 2 && submitted; };
+    events.cancelled = [&](uint32_t seq) {
+        if (seq == 1) return (late && firstComputed) || cancelBetween;
+        return mode == "cancel" && seq == 2 && submitted;
+    };
     events.trace = [&](uint32_t seq) { return mode == "trace" && seq == 2 && !tokens.empty(); };
     events.cleanupFailed = [&](uint32_t seq, const std::string &) {
         Check(seq == 1 && ++cleanup == 1 && engine.CleanupFailure().has_value(), "wrong cleanup owner");
@@ -238,6 +266,7 @@ void Drive(const std::string &mode) {
         if (order.size() == 1) firstDelivery.set_value();
     };
     events.token = [&](uint32_t seq, uint32_t token, const auto &) {
+        Check(seq != 1 || !late, "delivered cancelled token");
         if (seq == 2) {
             tokens.push_back(token);
             if (tokens.size() == (prefill ? 1u : 2u)) notify('B');
@@ -246,8 +275,13 @@ void Drive(const std::string &mode) {
     events.done = [&](uint32_t seq, const GenerationResult &result, const std::string &error) {
         ++done;
         if (seq == 1) {
-            Check(error.empty() && result.tokenIds == std::vector<uint32_t>{7}, "wrong A output");
+            Check(result.tokenIds == (late ? std::vector<uint32_t>{} : std::vector<uint32_t>{7}), "wrong A output");
+            Check(error.empty() == !(late || between) && result.finishReason ==
+                  (mode == "expired" ? "timeout" : late || between ? "cancelled" : "length"), "wrong A outcome");
             notify('A');
+        } else if (seq == 3) {
+            Check(third && !order.empty() && error.empty() && result.tokenIds == std::vector<uint32_t>{7},
+                  "incorrect third result");
         } else {
             Check(seq == 2 && result.tokenIds == tokens && (mode == "cancel" ? result.finishReason == "cancelled" :
                   error.empty() && result.finishReason == "length"), "wrong B output");
@@ -257,13 +291,19 @@ void Drive(const std::string &mode) {
     std::string failure;
     try {
         engine.Advance(events);
-        if (skip) engine.Advance(events);
+        if (between) {
+            Check(!done && !submitted && tokens.size() == 1, "first round not active");
+            if (mode == "expired") std::this_thread::sleep_until(deadline);
+            else cancelBetween = true;
+        }
+        if (mode == "queued") Check(engine.NextWaiting() == 3 && done == 2, "admitted before release");
+        if (skip || between || mode == "queued") engine.Advance(events);
         engine.RequireIdle();
     } catch (const std::exception &error) {
         failure = error.what();
     }
-    Check(submitted == !skip && done == (!broken ? 2 : int(mode == "bad_batch")) &&
-          cleanup == (broken && mode != "bad_batch") && ordinary == (broken ? 0 : skip ? 2 : 1), "wrong retirement");
+    Check(submitted == !skip && done == (!broken ? 2 + third : int(mode == "bad_batch")) &&
+          cleanup == (broken && mode != "bad_batch") && ordinary == (broken ? 0 : skip ? 2 : 1 + third), "wrong retirement");
     const std::string expectedFailure = mode == "stale" ? "invalid release progress" :
         mode == "forged" ? "unexpected independent batch reply" : mode == "timeout" ? "control timeout" :
         broken ? "invalid executor progress or usage" : "";

@@ -6,11 +6,12 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 
 HOST = ("tp1", "tp4", "batch_first", "release_first", "mixed", "retry", "prefill", "prefix", "cancel",
-        "budget", "trace", "stale", "forged", "timeout", "bad_batch", "bad_release")
+        "budget", "trace", "stale", "forged", "timeout", "bad_batch", "bad_release", "discard",
+        "cancel_budget", "prior", "expired", "queued", "two_end")
 GOOD = ("tp1", "tp4", "batch_first", "release_first", "mixed", "cancel", "budget", "stale", "bad_batch",
         "bad_release", "prefill", "timeout")
 BAD = ("wrong_world", "blocked", "reversed", "no_submit", "double", "no_cleanup", "lost_output",
-       "wrong_owner", "extra_token", "ignore_budget", "wrong_path", "bad_status", "missing", "bool", "bad_case")
+       "wrong_owner", "extra_token", "ignore_budget", "wrong_path", "bad_status", "missing", "bool", "bad_case", "early_slot")
 
 
 def verify(mode, data):
@@ -20,9 +21,9 @@ def verify(mode, data):
         raise ValueError("invalid release batch report")
     failure = mode in {"stale", "forged", "timeout", "bad_batch", "bad_release"}
     values = {
-        "paired": int(mode not in {"budget", "trace"}),
+        "paired": int(mode not in {"budget", "trace", "cancel_budget"}),
         "world": {"tp1": 1, "tp4": 4}.get(mode, 2),
-        "done": int(mode == "bad_batch") if failure else 2,
+        "done": int(mode == "bad_batch") if failure else 3 if mode in {"queued", "two_end"} else 2,
         "cleanup": int(failure and mode != "bad_batch"),
         "tokens": 1 if mode in {"prefill", "cancel", "stale", "forged", "bad_batch"} else 2,
     }
@@ -37,7 +38,7 @@ def verify(mode, data):
         allowed = ("B",)
     elif mode in {"batch_first", "tp4"}:
         allowed = ("BA",)
-    elif mode in {"release_first", "trace", "budget"}:
+    elif mode in {"release_first", "trace", "budget", "cancel_budget"}:
         allowed = ("AB",)
     else:
         allowed = ("AB", "BA")
@@ -54,6 +55,7 @@ def fixture(directory, name, row):
         "lost_output": ("batch_first", {"tokens": 1}), "wrong_owner": ("bad_batch", {"cleanup": 1}),
         "extra_token": ("cancel", {"tokens": 2}), "ignore_budget": ("budget", {"paired": 1}),
         "wrong_path": ("prefix", {"backend": "mock"}), "bad_status": ("tp1", {"status": "FAIL"}),
+        "early_slot": ("cancel_budget", {"paired": 1, "order": "AB"}),
         "missing": ("mixed", {}), "bool": ("retry", {"paired": True}), "bad_case": ("unknown", {}),
     }.get(name, (name, {}))
     data = dict(status="PASS", backend="process/release-batch", order="BA", world=2, paired=1,

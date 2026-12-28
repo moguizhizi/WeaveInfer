@@ -1074,7 +1074,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AO4](#tp-04ao4) | [18.3 MTP 卷积历史恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 按有效输入长度恢复本请求的窗口 | 待验证 | 未验收 | 逐层对照普通 Decode 在相同位置的卷积历史 |
 | [TP-04AO5](#tp-04ao5) | [18.3 MTP 递归状态恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 恢复本请求的递归矩阵和物理转置标记 | 待验证 | 未验收 | 逐层对照普通 Decode 在相同位置的递归状态 |
 | [TP-04AO6](#tp-04ao6) | [18.3 MTP 临时快照容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已按候选与并发上限计入两类快照容量 | 待验证 | 未验收 | 核对预测上限内的各个回退位置都有可用快照 |
-| [TP-04AO7](#tp-04ao7) | [18.3 MTP 回退后的缓存一致性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已核对写入掩码及三类布局，待设备逐层比对 | 待验证 | 未验收 | 三类缓存对应同一前缀后才确认进度 |
+| [TP-04AO7](#tp-04ao7) | [18.3 MTP 回退后的缓存一致性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 已接入提交末端对照，待实际回退和续算证据 | 待验证 | 未验收 | 三类缓存对应同一前缀后才确认进度 |
+| [TP-04AO7a](#tp-04ao7a) | [MTP 缓存对照证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-cache-evidence) | 已完成 | 模拟 21/21 | 验收成功 | 仅检查 Python 证据判读，不含设备执行 |
+| [TP-04AO7b](#tp-04ao7b) | [稠密单卡 MTP 逐层对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-cache-evidence) | 正式生成入口已接入 | 待运行 0/3 | 未验收 | 对齐真实有效前缀，单列回退及后续推进的覆盖范围 |
 | [TP-04AP1](#tp-04ap1) | [18.4 基本解码优先](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-budget) | 公共调度先安排基本解码再追加候选，待验证 | 待验证 | 未验收 | 多个请求竞争预算时，MTP 额外预测不得挤占其他请求的基本解码额度 |
 | [TP-04AP1a](#tp-04ap1a) | [预测调度的主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-scheduler-budget) | 已接入 C++ 检查与 Python 启动器 | 待编译运行 0/24 | 未验收 | 核对基本解码、预算边界、页预留、撤回与按轮恢复 |
 | [TP-04AP2](#tp-04ap2) | [18.4 本轮预算不足时的普通 Decode 回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-round-fallback) | 单请求和连续批处理按剩余额度缩小 K 或回退，待验证 | 待验证 | 未验收 | 先缩小预测数量，只够基本解码时执行一步普通 Decode，基本解码也无法执行时暂缓 |
@@ -5166,6 +5168,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ao7"></a>
 
 **TP-04AO7｜MTP 回退后的缓存一致性**　2026-12-26 用户在[第 18.3 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback)确认以普通 Decode 处理同一有效输入前缀后的状态为准。从正式进程入口对照同一有效前缀下的 KV、卷积历史和递归状态，核对后续输入及续算结果。模拟部分状态未恢复的情况，检查[进度确认规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-progress)能阻止错误续算和发布不一致的前缀缓存。
+
+<a id="tp-04ao7a"></a>
+
+**TP-04AO7a｜MTP 缓存对照证据检查**　[Python 夹具](../test/distributed/run_mtp_cache.py)模拟跨页、拒绝、部分接受、异历史跳过、矩阵转置、四类张量数值差异、已确认 KV 被改写、缺失或损坏记录。仅验证证据识别与报告。
+
+<a id="tp-04ao7b"></a>
+
+**TP-04AO7b｜稠密单卡 MTP 逐层对照**　[Python 对照工具](../test/distributed/run_mtp_cache.py)调用正式单卡进程，分别用短输入、跨页和跨分块输入对照普通解码。检查每个已提交位置的三类实际缓存、后续输入和采样。未发生回退时保留未覆盖标记。
 
 <a id="tp-04ap1"></a>
 

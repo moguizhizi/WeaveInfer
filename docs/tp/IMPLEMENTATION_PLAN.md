@@ -2544,3 +2544,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [同版 C++ 模型](../../src/models/qwen3_5.cpp)在 Prefill 中将归一化隐状态与后继 Token 配对，分块边界仅使用已知提示词。待采样的位置保存末行隐状态，下一步直接读取本卡结果槽中的 X。后续候选依次依赖前一次预测的 ID 和隐状态。预测层暂时追加的后缀只用于本条预测链。普通 Decode 也按位置维护预测历史。未配置停止条件、随机采样或恢复的前缀缺少预测历史时使用普通解码。
 - 主模型一次前向验证同一请求的 X 和 K 个候选。[CUDA C++ 算子](../../src/devices/cuda/fastllm-cuda.cu)为每个可回退位置写入 FP16 卷积历史和递归矩阵。[Worker 完成流程](../../src/distributed/executor_batch.h)按本批紧凑分数行采样，确认输出后由[进程缓存位置](../../src/distributed/qwen35_cache_state.h)提交有效前缀。若保留 M 行，部分接受时恢复下标 M−1 的两份快照，只释放整页无效的独占 KV。全部接受时直接使用完整主模型状态。预测层根据保留的真实隐状态重建对应后缀。最后一个新输出留到下一轮，页容量在所有保留操作结束后读取。
 - [Python 对照检查](../../test/distributed/run_mtp_process.py)通过 --mtp-process-only 分开检查模拟证据和正式生成。设备检查使用相同提示词、分块和缓存策略，核对真实候选、采样槽、页数、主模型及预测位置和逐级 Token 比对。--mtp-output-only 另行检查 C++ 主机提交、回退失败与回执。各层设备张量一致性和性能另行验证，见 [TP-04AO7](../../project/TODO.md#tp-04ao7)。
+
+<a id="mtp-cache-evidence"></a>
+
+### 7.105 MTP 与普通 Decode 的逐层缓存对照
+
+- [C++ 进程执行器](../../src/distributed/qwen35_executor.cpp)在各层状态校验完成、位置提交前导出实际消费的 ID、完整有效 KV、卷积历史和递归矩阵。只有显式指定诊断目录才回读设备数据。验证发生截断时使用实际保留的长度。
+- [Python 对照工具](../../test/distributed/run_mtp_cache.py)通过 --mtp-cache-only 调用[同一正式生成入口](../../test/distributed/run_mtp_process.py)，分别启用和关闭预测。逐侧核对采样身份、区间、输入和原有 KV 的逐位稳定性。以相同输入历史的提交末端对齐，按逻辑 K、V 轴还原转置的递归矩阵。各张量独立记录误差、非零差异数和首次差异，数值告警与三级生成检查分开。输入分歧后跳过异历史对照，没有任何可比验证步时证据不足。
+- 仅在实际拒绝候选、保留后的状态和后续至少一步均有同历史对照时，记录回退续算覆盖。自然生成未出现拒绝时保留未覆盖标记，不能据此通过 [TP-04AO7](../../project/TODO.md#tp-04ao7)。模拟记录和设备对照分别见 [TP-04AO7a](../../project/TODO.md#tp-04ao7a)、[TP-04AO7b](../../project/TODO.md#tp-04ao7b)。

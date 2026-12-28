@@ -916,7 +916,7 @@ struct ProcessGroup::Impl {
 
     ProcessGroupOptions options;             ///< 启动时复制，整个会话内不变。
     ProcessGroupState state = ProcessGroupState::Stopped; ///< 通信线程内部状态，退出后由 Stop 接管。
-    std::string error;                       ///< 在统一清理时补齐故障信息，再一次性发布。
+    std::string error;                       ///< 隔离时公布首个原因，回收超时则在最终快照追加诊断。
     std::vector<Child> children;              ///< 按 Rank 排列，回收未确认时保留所有权。
     uint64_t session = 0;                    ///< 每次启动生成非零会话号，整组共用。
     uint64_t sequence = 0;                   ///< 仅在实际下发事务前递增，重启清零。
@@ -981,15 +981,23 @@ struct ProcessGroup::Impl {
      */
     Queue CloseQueue(bool stopping) {
         Queue abandoned;
+        std::shared_ptr<WorkerReceipt> notify;
         {
             std::lock_guard<std::mutex> lock(mailbox);
-            if (stopping && !closing) {
+            if (!stopping) {
+                // 关闭提交与对外标记故障在同一临界区。保持已发布的进程身份直至完成回收。
+                visibleError = error;
+                visibleState = ProcessGroupState::Failed;
+                notify.swap(failureWatch);
+            } else if (!closing) {
                 Wake();
                 visibleState = ProcessGroupState::Stopping;
             }
             closing = true;
             abandoned.swap(pending);
         }
+        // 服务端可立即暂停接单。不能在持有 mailbox 时再获取调度锁。
+        if (notify) notify->Publish();
         return abandoned;
     }
 
@@ -1085,9 +1093,9 @@ struct ProcessGroup::Impl {
      * @param reason 原始事务或监控错误，回收失败时追加诊断。
      */
     void Fail(const std::string &reason) {
-        auto abandoned = CloseQueue(false);
         state = ProcessGroupState::Failed;
         error = reason;
+        auto abandoned = CloseQueue(false);
         if (!ReapAll(true)) error += "; worker reap timeout";
         Publish();
         for (auto &task : abandoned) task(false);
@@ -2449,7 +2457,7 @@ void ProcessGroup::WatchFailure(std::shared_ptr<WorkerReceipt> receipt) {
         if (impl->visibleState != ProcessGroupState::Failed)
             throw std::logic_error("worker group unavailable or already watched");
     }
-    // 空闲故障可能早于控制线程进入等待，不得因迟登记漏掉已经完成的清理。
+    // 空闲故障可能早于控制线程进入等待，不得因迟登记漏掉已经发生的隔离。
     receipt->Publish();
 }
 

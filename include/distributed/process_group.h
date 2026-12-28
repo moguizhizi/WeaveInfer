@@ -413,7 +413,8 @@ public:
     void Stop();
 
     /**
-     * 为当前会话登记一个故障通知，已发布故障时立即通知。正常停止不触发。
+     * 为当前会话登记一个隔离通知，已发布故障时立即通知。正常停止不触发。
+     * 隔离后禁止向旧组提交。通知可能早于进程退出，自动重建前仍须调用 StopForRebuild 核实回收。
      * @param receipt 本组控制线程新建的凭据，不能复用其他组的事务或再次登记。
      */
     void WatchFailure(std::shared_ptr<WorkerReceipt> receipt);

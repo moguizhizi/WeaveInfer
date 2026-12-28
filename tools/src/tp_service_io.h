@@ -80,6 +80,7 @@ class ServiceIO {
     std::thread io;            ///< 本进程内唯一直接收发 Python 会话数据的线程。
     const std::shared_ptr<SchedulerWake> signal = std::make_shared<SchedulerWake>(); ///< 本副本独享，事务只共享锁和通知。
     std::shared_ptr<WorkerReceipt> groupFailure; ///< 本次 Worker 会话的故障凭据，控制线程在启动或重建后换新。
+    bool isolationSeen = false; ///< 事务等待已观察本组隔离时置位，防止反复唤醒。只有登记新组后清除。
     std::mutex &mutex = signal->mutex; ///< 保护交接队列和通知状态，不跨网络 I/O、JSON 编解码及计算。
     std::condition_variable &available = signal->available; ///< 等待完整消息、取消、断连、异常或指定 Worker 回执。
     std::deque<Json> incoming; ///< 已收齐的命令，按会话序号交给控制线程。
@@ -327,14 +328,19 @@ public:
      */
     bool WaitWorker(const WorkerReceipt &receipt, std::chrono::steady_clock::time_point deadline) {
         std::unique_lock<std::mutex> lock(mutex);
+        const auto isolated = [&] { return groupFailure && groupFailure->Ready(lock); };
         const auto ready = [&] {
-            return receipt.Ready(lock) || receipt.HasReleases(lock) || failure || eof || !cancellations.empty() ||
-                   (!incoming.empty() && incoming.front()["op"].string_value() == "generate");
+            if (receipt.Ready(lock) || receipt.HasReleases(lock) || failure || eof || !cancellations.empty())
+                return true;
+            if (isolated()) return !isolationSeen;
+            return !incoming.empty() && incoming.front()["op"].string_value() == "generate";
         };
         if (deadline == std::chrono::steady_clock::time_point::max()) available.wait(lock, ready);
         else available.wait_until(lock, deadline, ready);
         Check();
         if (eof) throw std::runtime_error("session client disconnected");
+        // 旧组已隔离时仍需通过原事务取得完成或异常，不能拿故障通知代替结果。
+        if (isolated()) isolationSeen = true;
         return receipt.Ready(lock);
     }
 
@@ -347,6 +353,7 @@ public:
         if (groupFailure && !groupFailure->Ready(lock))
             throw std::logic_error("previous worker group watch still active");
         groupFailure = std::make_shared<WorkerReceipt>(signal);
+        isolationSeen = false;
         return groupFailure;
     }
 
@@ -369,10 +376,12 @@ public:
      * @param cancelled 本轮待处理的取消序号，调用者提供空容器，运行中请求仍按自身标记检查。
      */
     void TakeReady(std::vector<Json> &requests, std::set<uint32_t> &cancelled) {
-        std::lock_guard<std::mutex> lock(mutex);
+        std::unique_lock<std::mutex> lock(mutex);
         Check();
         if (eof) throw std::runtime_error("session client disconnected");
-        while (!incoming.empty() && incoming.front()["op"].string_value() == "generate") {
+        // 新提交保留在原队列，等待新组按自身容量准入。已在控制线程的请求仍可收到取消。
+        const bool isolated = groupFailure && groupFailure->Ready(lock);
+        while (!isolated && !incoming.empty() && incoming.front()["op"].string_value() == "generate") {
             requests.push_back(std::move(incoming.front()));
             incoming.pop_front();
         }

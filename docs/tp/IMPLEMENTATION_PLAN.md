@@ -2774,3 +2774,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 批次协议](../../src/distributed/expert_batch.h) 用每卡实际 Token 数的最大值确定本轮通信行数，发送前检查整轮重复归属和尺寸。EPB1 只下发本卡计划。EPR1 回显卡号、组规模、通信行数和实际请求数，空闲卡只报告参加完成。各连接按就绪顺序接收，原始组内编号与本地请求顺序决定输出位置。每卡拥有完整词表，所有卡都返回各自请求的采样结果。
 - [C++ Worker](../../src/distributed/executor_worker.cpp) 为当前 Qwen3.5 MoE 的 Attention TP=1 配置独立本地词表和 GPU 采样。只借用 NCCL 组做专家计算，CUDA C++ 仍用公共设备采样路径。本阶段限定 FP16 Eager，拒绝普通 TP 计划混入，不允许使用 Graph、MTP、前缀缓存或提前续算协议。
 - [Python 验收入口](../../test/distributed/run_expert_group.py) 用 --expert-group-only 区分模拟、主机和设备模式。设备模式启动已构建的 C++ 进程组和 Worker，每卡独立贪心生成两步。对照按输入独立计算的标量参考，微型模型用十进制 ID 表示词表符号。逐请求按 exact、top5、top5_near_tie 接受，身份、输出形状、资源和退出错误均判失败。
+
+<a id="tp-moe-ep-generation"></a>
+
+### 7.132 Qwen3.5 MoE 专家组接入公共生成流程
+
+- C++ [生成入口](../../tools/src/tp_generate.cpp) 仅在显式指定 `--model-type qwen3_5_moe --devices 0,1 --attention-dp 2 --ep 2` 等匹配拓扑时建立专家组。TP=1、FP16、Eager，禁止隐式多卡、前缀缓存、Graph 和 MTP。普通单卡与稠密 TP 沿用原入口。
+- C++ [通信线程](../../src/distributed/process_group.cpp) 对统一队列中已准入的请求按活动数选卡，平局轮转，可显式选择 `--dp-routing round_robin`。每代初始化确认后绑定归属，释放确认后解绑。按归属拆分计算计划，未分到请求的卡仍参与专家通信。全部必要回执按原行序交付。
+- C++ [生成控制](../../src/distributed/process_generation.cpp) 共用等待、组批、取消和资源生命周期，每请求向唯一持有状态的卡核对占用。首版对整组使用最小单卡页容量及一个批次槽位上限，[负载报告](../../tools/src/tp_generation_queue.h) 按真实归属分别统计。尚未放开逐卡独立准入预算。未启用提前提交窗口或跨卡前缀恢复。
+- CUDA C++ 与 NCCL 沿用已有专家并行前向，各卡独立采样。[Python 验收](../../test/distributed/run_expert_generation.py) 用 `--expert-generation-only` 选择，区分模拟、主机拒绝和 EP2、EP4 实际设备检查，分别保存原始记录和逐级判读结果。

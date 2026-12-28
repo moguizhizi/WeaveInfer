@@ -385,7 +385,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4b](#tp-04c4b) | [15.4 稠密 MLP 输出合并](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mlp-layout) | 已接 Down 投影、合并与残差的逐层记录及单卡对照 | 待多卡整层对照 | 未验收 | 固定输入，核对各卡合并后的输出与单卡完整 MLP 输出，检查同步边界 |
 | [TP-04C4b1](#tp-04c4b1) | [稠密输出与残差证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-output) | Python 合成归约和残差 | 20/20 通过 | 验收成功 | 仅检查合成证据与对照方法，不含 GPU 计算 |
 | [TP-04C4b2](#tp-04c4b2) | [进程双卡 MLP 与单卡完整计算对照](../docs/tp/IMPLEMENTATION_PLAN.md#dense-output) | 已接逐层同输入对照 | 待 TP2 设备验证 | 未验收 | 核对本卡贡献、各卡归约结果、全宽参考和残差只加一次 |
-| [TP-04C4c](#tp-04c4c) | [15.9 Qwen3.5 MoE 路由专家权重分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接读取、传输和 EP 回执核对及多卡进程组，待服务调度接入 | 待验证 | 未验收 | 逐层核对各组内 Rank 实际加载的专家编号及完整权重，路由专家无遗漏、无重复 |
+| [TP-04C4c](#tp-04c4c) | [15.9 Qwen3.5 MoE 路由专家权重分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接读取、传输和 EP 回执核对及多卡进程组，已接 C++ 生成，待 Python 入口 | 待验证 | 未验收 | 逐层核对各组内 Rank 实际加载的专家编号及完整权重，路由专家无遗漏、无重复 |
 | [TP-04C4c1](#tp-04c4c1) | [MoE 逐卡权重审计夹具](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-shards) | Python 原始区间与损坏证据核对 | 16/16 模拟通过 | 验收成功 | 覆盖打包、分离、非整除和空专家卡，识别错卡、错行、缺失和多读 |
 | [TP-04C4c2](#tp-04c4c2) | [MoE 主机读取及错误拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-shards) | 已实现独立 C++ 读取器和检查入口 | 待编译验证 | 未验收 | 逐卡核对专家和复制权重的源区间及完整字节，非法布局或超出单张量预算须拒绝 |
 | [TP-04C4c3](#tp-04c4c3) | [MoE 设备权重回读判定](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-device-weights) | Python 合成设备记录 | 16/16 模拟通过 | 验收成功 | 仅验证目标内容、布局、计费和绑定证据判读 |
@@ -395,7 +395,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4d](#tp-04c4d) | [15.9 MoE Token 路由与结果回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ep-weights) | 已接入整模型前向，待正式服务验证 | 待验证 | 未验收 | 核对本地及跨卡专家选择、路由信息和返回结果与原请求、Token 一一对应，合并结果与参考一致 |
 | [TP-04C4d1](#tp-04c4d1) | [专家回传记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-routes) | Python 合成证据 | 24/24 模拟通过 | 验收成功 | 仅验证位置、填充、故障判定和张量告警 |
 | [TP-04C4d2](#tp-04c4d2) | [单层专家路由与多进程回传](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-routes) | 已接 C++、CUDA C++、NCCL 单层实现和独立进程检查 | 待编译及 GPU 验证 | 未验收 | 核对 EP1、EP2、EP4 下本地与远端贡献、空闲卡、共享分支及数值故障 |
-| [TP-04C4e](#tp-04c4e) | [15.9 专家计算期间的请求与缓存归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接本卡缓存、前向及逐卡进程组，待服务调度接入 | 待验证 | 未验收 | 核对跨卡专家计算期间请求上下文、KV、卷积历史和递归状态均保留在归属卡 |
+| [TP-04C4e](#tp-04c4e) | [15.9 专家计算期间的请求与缓存归属](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接本卡缓存、前向及逐卡进程组，已接 C++ 生成，待 Python 入口 | 待验证 | 未验收 | 核对跨卡专家计算期间请求上下文、KV、卷积历史和递归状态均保留在归属卡 |
 | [TP-04C4e1](#tp-04c4e1) | [MoE 归属记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-cache) | Python 合成记录 | 35/35 模拟通过 | 验收成功 | 仅核对缓存、层绑定和专家路由证据，含 6 种缓存损坏记录 |
 | [TP-04C4e2](#tp-04c4e2) | [MoE 本卡分配和专家通信前后缓存隔离](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-cache) | 已接 C++ 页池与状态槽、CUDA 事件和设备检查 | 待编译及 GPU 验证 | 未验收 | 检查请求换序、跨页、失败冻结、旧代次拒绝和原卡回收 |
 | [TP-04C4e3](#tp-04c4e3) | [多卡 MoE 执行器结果判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-executor) | Python 逐卡核对 | 16/16 模拟通过 | 验收成功 | 仅验证五轮证据、空闲卡行数、资源归还和非首卡故障判定 |
@@ -403,6 +403,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4e5](#tp-04c4e5) | [按卡生成和空闲轮判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-group) | Python 逐请求对比 | 17/17 模拟通过 | 验收成功 | 仅覆盖逐卡分数记录、输出归属、结束证据和分级比较判读 |
 | [TP-04C4e6](#tp-04c4e6) | [专家组批次协议](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-group) | 已接 C++ 编解码及主机检查器 | 待编译及主机验证 | 未验收 | 校验多行、空闲卡、错误连接、错代、重复归属及定向拒绝 |
 | [TP-04C4e7](#tp-04c4e7) | [专家组逐卡控制与生成](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-group) | 已接 C++ 进程组、Worker 和本地采样 | 待编译及 GPU 验证 | 未验收 | EP2、EP4 逐卡验证真实生成、交错解码、归还和停机 |
+| [TP-04C4e8](#tp-04c4e8) | [专家组生成报告判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-generation) | 已补 Python 逐项故障注入 | 22/22 模拟通过 | 验收成功 | 只验组身份、逐卡能力、退出和生成结果判读 |
+| [TP-04C4e9](#tp-04c4e9) | [专家组入口参数拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-generation) | 已补 C++ 正式入口与主机用例 | 待编译及主机验证 | 未验收 | 非法 EP、普通多卡误用和不支持模式均在拉起进程前拒绝 |
+| [TP-04C4e10](#tp-04c4e10) | [专家组公共生成流程](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-generation) | 已接 C++ 生成、按卡分发及回收 | 待编译及 GPU 验证 | 未验收 | EP2、EP4 逐请求对照贪心输出，核对归属、逐卡资源与停机 |
+| [TP-04C4e11](#tp-04c4e11) | [专家组逐卡准入预算](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-generation) | 当前按最小池限制总量 | 待开发 | 未验收 | 按归属卡独立预算，验证异构容量、增长、抢占与回收 |
 | [TP-04C5](#tp-04c5) | [15.5 普通 TP 的归一化层权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#normalization-layout) | 已接双卡实际权重与原始向量对照 | 待 TP2 设备验证 | 未验收 | 逐层核对每卡五类归一化权重的形状和数值，区分 Q、K 各自的权重 |
 | [TP-04C5a](#tp-04c5a) | [15.5 本卡归一化计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-normalization-layout) | 完整隐藏向量和逐头计算已接逐卡对照 | 待设备验证 | 未验收 | 固定输入，对照单卡输出，按头计算时只核对本卡负责的头 |
 | [TP-04C5a1](#tp-04c5a1) | [本卡归一化证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-norm) | Python 合成向量与归约记录 | 26/26 通过 | 验收成功 | 仅验合成数据对照和拒绝规则 |
@@ -1034,7 +1038,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AHg](#tp-04ahg) | [MoE 普通 DP 副本工厂与分发](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-dp) | Python 服务接入单卡副本 | 12/12 模拟通过 | 验收成功 | 按负载或轮询路由，核验进程身份、重建和拒绝路径 |
 | [TP-04AHh](#tp-04ahh) | [MoE 普通 DP 同副本并发转交](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-dp) | HTTP 服务和会话已接入 | 7/7 模拟通过 | 验收成功 | 每副本两个请求、乱序响应、取消、限流和故障隔离 |
 | [TP-04AHi](#tp-04ahi) | [MoE 普通 DP 实机批次执行](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-dp) | 已补两种专家布局的双卡生成检查 | 待编译及 GPU 验证 | 未验收 | 单卡副本独立加载、真实组批、逐请求输出对照与收尾 |
-| [TP-04AH1](#tp-04ah1) | [15.9 Qwen3.5 Attention DP/EP 的复制权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接 TP=1 复制、传输及 EP 回执核对及多卡进程组，待服务调度接入 | 待验证 | 未验收 | 逐卡核对完整词表、注意力、归一化、路由器及配置中存在的稠密 MLP、共享专家和门控权重 |
+| [TP-04AH1](#tp-04ah1) | [15.9 Qwen3.5 Attention DP/EP 的复制权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接 TP=1 复制、传输及 EP 回执核对及多卡进程组，已接 C++ 生成，待 Python 入口 | 待验证 | 未验收 | 逐卡核对完整词表、注意力、归一化、路由器及配置中存在的稠密 MLP、共享专家和门控权重 |
 | [TP-04AI](#tp-04ai) | [模型休眠与唤醒](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-sleep) | 后续可选扩展，待单独讨论 | 待确定验证方案 | 未验收 | 评估临时释放显存与恢复同一模型的需求，独立于[模型卸载](#tp-04q3) |
 | [TP-04AJ1](#tp-04aj1) | [17.1 CUDA Graph 公共机制与执行器分工](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-capture-replay) | 已接[公共图管理](../docs/tp/IMPLEMENTATION_PLAN.md#worker-graph)与存量进程路径 | 待验证 | 未验收 | 仅迁移现有两处捕获入口。Qwen3.5 预热与执行能力另列 |
 | [TP-04AJ1a](#tp-04aj1a) | 原进程图会话证据 | Python | 5/5 方法 | 验收成功 | 仅模拟协调器和报告检查 |
@@ -2436,6 +2440,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c4e7"></a>
 
 **TP-04C4e7｜专家组逐卡控制与生成**　同一检查器的设备模式调用[进程组入口](../src/distributed/process_group.cpp) 并启动正式 Worker。每卡独立加载、初始化和采样，奇偶卡分轮续算，核对本卡进度、归还和组退出。覆盖进程组 API，外部服务调度单列。
+
+<a id="tp-04c4e8"></a>
+
+**TP-04C4e8｜专家组生成报告判读**　使用 [Python 判读](../test/distributed/run_expert_generation.py) 合成 4 种正例、2 种宽松通过及 16 种异常。独立记录 `20261228T183155Z_expert_generation_78aed735`。未执行 C++ 或设备路径。
+
+<a id="tp-04c4e9"></a>
+
+**TP-04C4e9｜专家组入口参数拒绝**　使用 [正式生成入口](../tools/src/tp_generate.cpp) 的 9 个主机拒绝用例，要求取得预期错误、退出码 1，且无 Worker 启动记录。
+
+<a id="tp-04c4e10"></a>
+
+**TP-04C4e10｜专家组公共生成流程**　使用 [进程组设备检查](../test/distributed/expert_group_check.cpp) 对照按负载和轮转分配、逆序提交、错误代次及空闲卡参与。[单次生成](../test/distributed/run_expert_generation.py) 对照四种源权重布局与分块生成。
+
+<a id="tp-04c4e11"></a>
+
+**TP-04C4e11｜专家组逐卡准入预算**　验证同一轮可以累计使用超过单卡上限的页，任何卡均不得超额。用真实归属对照逐卡页数、各请求生成、取消及抢占后的回收。
 
 <a id="tp-04c5"></a>
 

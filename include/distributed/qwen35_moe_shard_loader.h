@@ -65,10 +65,18 @@ public:
     const Qwen35MoeShardPlan &Plan() const { return plan; }
 
     /**
-     * 生成单卡加载区间回执。仅合并已逐项核实的相邻专家，保留每层、每个投影的源布局。
-     * @return 有序源区间。非单卡计划、编号断裂、维度变化或重复源抛出异常。
+     * Worker 上报本卡已逐项核实的权重区间。单卡保留原格式，EP 路由专家以 [起点:上限:步长] 标识。
+     * @return 本卡加载顺序下的区间。专家编号断裂、维度变化或重复源抛出异常。
      */
-    std::vector<ShardSlice> SingleDeviceReport() const;
+    std::vector<ShardSlice> WeightReport() const { return WeightReport(plan.rank, plan.world); }
+
+    /**
+     * 协调器从全量源索引复算目标卡应有的加载回执，不读取张量数据或重新打开索引。
+     * @param rank 目标卡在本次 EP 组内的编号。
+     * @param world 本次 EP 组大小，Attention TP 固定为 1。
+     * @return 有序区间。分片计划只能核对自身，不能据此推断其他卡。
+     */
+    std::vector<ShardSlice> WeightReport(int rank, int world) const;
 
     /** @return 按源文件交替派发的任务下标，单文件为空，目标物理布局不受读取次序影响。 */
     std::vector<size_t> ParallelReadOrder() const { return checkpoint::ReadOrder(sources, plan.tensors); }

@@ -287,8 +287,13 @@ Qwen35MoeShardLoader::Qwen35MoeShardLoader(const std::string &directory, int ran
         Require(positions.emplace(plan.tensors[i].name, i).second, "duplicate local MoE target");
 }
 
-std::vector<ShardSlice> Qwen35MoeShardLoader::SingleDeviceReport() const {
-    Require(plan.world == 1 && !plan.rank, "MoE report requires one device");
+std::vector<ShardSlice> Qwen35MoeShardLoader::WeightReport(int rank, int world) const {
+    Require(rank >= 0 && rank < world && (plan.world == 1 || (rank == plan.rank && world == plan.world)),
+            "invalid MoE report topology");
+    const uint64_t first = rank, stride = world;
+    const auto local = first < plan.experts ? 1 + (plan.experts - 1 - first) / stride : 0;
+    const auto selector = "[" + std::to_string(rank) + ":" + std::to_string(plan.experts) +
+                          ":" + std::to_string(world) + "].";
     std::vector<ShardSlice> result;
     size_t index = 0;
     auto next = [&]() -> const ShardSlice & {
@@ -297,8 +302,8 @@ std::vector<ShardSlice> Qwen35MoeShardLoader::SingleDeviceReport() const {
         return tensor.slices.front();
     };
 
-    // 专家编号必须完整连续才可缩写。分离文件的名称区间表示多个同形矩阵，
-    // 三维打包源则直接合并首轴范围。避免把数万条专家记录挤入单条加载回执。
+    // Worker 检查本地每个专家；协调器沿完整索引逐层取对应子序列。
+    // 打包源按选中后的逻辑专家行计，分离源保留单矩阵行列形状。
     const std::string marker = ".mlp.experts.";
     while (index < plan.tensors.size()) {
         const auto &name = plan.tensors[index].name;
@@ -309,11 +314,18 @@ std::vector<ShardSlice> Qwen35MoeShardLoader::SingleDeviceReport() const {
         }
 
         const auto base = name.substr(0, pos + marker.size());
-        const bool packed = name == base + "0.gate_up_proj";
+        const bool packed = name == base + std::to_string(plan.rank) + ".gate_up_proj";
         const auto projections = packed ? std::vector<std::string>{"gate_up_proj", "down_proj"} :
             std::vector<std::string>{"gate_proj.weight", "up_proj.weight", "down_proj.weight"};
-        const auto first = result.size();
-        for (uint64_t id = 0; id < plan.experts; ++id) {
+        uint64_t selected = 0;
+        for (uint64_t id = plan.rank; id < plan.experts; id += plan.world) {
+            // 全量索引会被每个目标 Rank 查一次，仅在归属卡展开检查该专家的投影。
+            if (id % stride != first) {
+                Require(index <= plan.tensors.size() && projections.size() <= plan.tensors.size() - index,
+                        "missing MoE expert projections for " + base);
+                index += projections.size();
+                continue;
+            }
             for (size_t part = 0; part < projections.size(); ++part) {
                 const auto target = base + std::to_string(id) + "." + projections[part];
                 Require(plan.tensors.at(index).name == target, "missing MoE expert target " + target);
@@ -324,14 +336,19 @@ std::vector<ShardSlice> Qwen35MoeShardLoader::SingleDeviceReport() const {
                 Require(actual.source == (packed ? base + projections[part] : target) &&
                         actual.rowBegin == (packed ? id : 0) && actual.rowEnd == (packed ? id + 1 : rows) &&
                         !actual.columnBegin && actual.columnEnd == width, "wrong MoE slice for " + target);
-                if (!id) {
-                    result.push_back(actual);
-                    if (!packed)
-                        result.back().source = base + "[0," + std::to_string(plan.experts) + ")." + projections[part];
+                if (selected) continue;
+                auto &slice = result.emplace_back(actual);
+                if (world > 1) slice.source = base + selector + projections[part];
+                else if (!packed)
+                    slice.source = base + "[0," + std::to_string(plan.experts) + ")." + projections[part];
+                if (packed) {
+                    slice.rowBegin = 0;
+                    slice.rowEnd = local;
                 }
-                if (packed) result[first + part].rowEnd = id + 1;
             }
+            ++selected;
         }
+        Require(selected == local, "incomplete MoE expert sequence for " + base);
     }
     return result;
 }

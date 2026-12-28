@@ -109,7 +109,7 @@ struct Runtime {
             info.layerPlanId += layer.full ? 'F' : 'L';
             info.layerPlanId += layer.denseWidth ? 'D' : 'S';
         }
-        info.weights = loader.SingleDeviceReport();
+        info.weights = loader.WeightReport();
 
         const auto per = Cache::Storage(c, pageSize, 1, 1);
         info.convolution.perSlot = per.convolution;

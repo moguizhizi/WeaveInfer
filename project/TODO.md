@@ -536,6 +536,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L19a](#tp-04l19a) | [8.6.1 KV 页不足时优先缩小 Prefill 分块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefill-shrink) | 已接[驻留前缀下的逐卡空闲量与缩块](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-prefill) | 待编译及 GPU 验证 | 未验收 | 核对最大合法块长，能缩块执行时保留缓存 |
 | [TP-04L19a1](#tp-04l19a1) | 逐轮缩块记录判定 | 已接 Python 合成证据 | 31/31 通过 | 验收成功 | 仅含预期长度、预算和异常记录判定 |
 | [TP-04L19a2](#tp-04l19a2) | 缩块、空闲量回执及提交顺序 | 已补 17 项 C++ 主机用例 | 待编译及主机执行 | 未验收 | 核对正式生成调度、四卡模拟回执、旧帧、非法证据与图 42 |
+| [TP-04L19a3](#tp-04l19a3) | 两卡页池压力记录判定 | 已接 Python 合成证据 | 24/24 通过 | 验收成功 | 核对 6 组逐层记录与 18 组损坏证据，不代表实际回收 |
+| [TP-04L19a4](#tp-04l19a4) | TP2 缩块、尾页与真实淘汰 | 已接 6 项常驻进程用例 | 待编译及 GPU 验证 | 未验收 | 逐卡逐层核对实际页号、空闲量、淘汰计数和 Decode 输入，对照清缓存后的生成 |
 | [TP-04L19b](#tp-04l19b) | [8.6.1 缩块后的 KV 页与 Token 预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefill-shrink) | 已接缩块计费及撤回，分层回载待接 | 待编译及 GPU 验证 | 未验收 | 按实际块长重算追加页数和计算量，保留必要回载页的预算 |
 | [TP-04L19c](#tp-04l19c) | [8.6.1 最小合法分块与淘汰评估边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefill-shrink) | 已接普通文本最小一步，其他执行限制待接 | 待编译及 GPU 验证 | 未验收 | 区分 KV 页不足和 Token 预算不足，核对何时进入淘汰评估 |
 | [TP-04L19d](#tp-04l19d) | [8.6.1 普通 Decode 跳过缩块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefill-shrink) | 已接普通 Decode 单步计费与空闲量更新 | 待编译及 GPU 验证 | 未验收 | 本步缺页时不进入 Prefill 缩块流程 |
@@ -2758,6 +2760,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l19a2"></a>
 
 **TP-04L19a2｜主机缩块与回执交接**　[主机检查器](../test/distributed/kv_prefill_check.cpp)通过[正式调度器和协议](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-prefill)接收四卡合成回执，核对单请求入口及连续批处理提交范围、最终输出、整组旧帧、清缓存、缺卡、超限、共享和零余量。单轮另查图 42、逻辑保护、撤回和预排增量。真实页池计数及设备执行分别由 [TP-04L17b2](#tp-04l17b2) 与 [TP-04L19a](#tp-04l19a) 覆盖。
+
+<a id="tp-04l19a3"></a>
+
+**TP-04L19a3｜两卡页池压力记录判定**　[合成验收](../test/distributed/run_tp_kv_pressure.py)逐段生成页表与各层计数，检查伪命中、记录缺失、错误分块、页号重叠、未确认传输、过量回收、跨请求污染及错误的 Decode 输入等。证据目录 `20261228T025935Z_tp_kv_pressure_a9bf763d`。
+
+<a id="tp-04l19a4"></a>
+
+**TP-04L19a4｜两卡真实页池压力**　[正式入口对照](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-pressure)在稠密 TP2 Eager 下按卡限制可用页数，要求实际池容量和加载回执一致。对调容量较小的卡、同时填满、只余一页、Decode 跨页及不跨页六种场景分别核对。确认两个不同输入之间无误命中、各池只回收本卡所缺的页，并将生成与同一会话清缓存后的独立请求按三级规则对照。
 
 <a id="tp-04l19b"></a>
 

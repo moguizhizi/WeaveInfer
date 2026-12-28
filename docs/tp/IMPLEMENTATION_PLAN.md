@@ -1579,6 +1579,14 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 
 [后台脚本](../../test/distributed/launch_qwen35_process.sh)（Bash）使用 `--kv-prefill-only`。[合成轨迹与判定器](../../test/distributed/run_kv_prefill.py)（Python）使用 `--fixtures-only`，[主机检查器](../../test/distributed/kv_prefill_check.cpp)（C++）使用 `--build <已有产物目录>` 调用 `weaveinfer_kv_prefill_check`。主机案例使用合成执行器回执，不能代替 GPU 验收。
 
+<a id="tp-kv-pressure"></a>
+
+#### TP2 驻留页压力与独立淘汰验收
+
+[稠密执行器](../../src/distributed/qwen35_executor.cpp)使用 C++ 和原有 CUDA 预热、显存评估及分页分配流程。在前缀缓存和索引诊断同时开启时，检查器通过 `WEAVEINFER_QWEN35_TEST_KV_PAGES` 按 Rank 指定每个物理池的页数上限。每个上限必须满足最低上下文保障，只能收紧启动预算。实际容量不足时不得把配置值当作实测值。每段前向后单独记录各层 K、V 池容量、空闲量、未引用缓存页、累计淘汰数及在途传输数。
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--tp-kv-pressure-only`。[Python 用例](../../test/distributed/run_tp_kv_pressure.py)用 `--fixtures-only` 验证合成记录，设备验收使用 `--build <已有产物目录> --model <模型目录> --architecture <编译架构>`。先保存整页前缀，随后发送不共享前缀的新请求，逐层比对实际追加页与旧页的交集，再清空缓存，以同样的模型、并行、采样和输入参数生成对照。举例，16 页和 18 页的两张卡同时保留 14 页时，首块最多安排 256 个位置。后续再需一页时仅 16 页的卡淘汰一个叶子。该用例只检查正确性，不用诊断耗时评价性能。
+
 <a id="tp-prefix-retry"></a>
 
 #### 选定共同位置后有卡无法领取

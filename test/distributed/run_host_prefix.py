@@ -106,13 +106,13 @@ def audit(root, row, layers, scenario):
                                    compared_snapshot_bytes=size))
 
 
-def device(directory, args, row):
-    """/** 真实入口执行同一模型的冷热请求。仅状态用例开启完整逐层采集，避免长压力请求反复导出显存。 */"""
+def capture(directory, args, row, name, state_failure=(0, 0)):
+    """/** 正式 TP2 主机缓存入口。仅对指定卡的状态分配注入一次缺额，保留真实调度、回载与输出。 */"""
     trace = directory / "trace"
     trace.mkdir()
-    name = row["case"]
     limits, pressure, evicted = CASES[name]
     settings = dict(WEAVEINFER_QWEN35_INDEX_TRACE_DIR=str(trace.resolve()),
+                    WEAVEINFER_QWEN35_TEST_RESTORE_STATE=",".join(map(str, state_failure)),
                     WEAVEINFER_QWEN35_TEST_KV_PAGES=",".join(map(str, limits)),
                     WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0",
                     WEAVEINFER_SKIP_WARMUP="0", USE_TORCH="0")
@@ -152,7 +152,14 @@ def device(directory, args, row):
                 result["text"] = model.hf_tokenizer.decode(result["token_ids"], skip_special_tokens=False)
         if not model.session.process_group_reaped:
             raise RuntimeError("unreleased Worker group")
-    audit(trace, row, layers, name)
+    return layers
+
+
+def device(directory, args, row):
+    """/** 从逐卡证据核实恢复来源、回载内容和生成结果。 */"""
+    name = row["case"]
+    layers = capture(directory, args, row, name)
+    audit(directory / "trace", row, layers, name)
     row["comparison"] = compare_generation_top5(row["result"], row["reference"])
     if row["comparison"]["status"] != "PASS":
         raise ValueError("generation mismatch")

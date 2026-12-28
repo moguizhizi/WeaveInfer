@@ -83,7 +83,7 @@ def audit(directory, layers, scenario, row):
                 if scenario.startswith("state_") and not held:
                     # 失败点在第一个递归矩阵分配前，应只撤销一份卷积历史。种子请求已经退出。
                     release = (folder / f"restore_release_{ctx}.txt").read_text().split()
-                    if release != [key, "1", str(ctx), str(end), str(end // 128), "1", "0"]:
+                    if release != [key, "1", str(ctx), str(end), str(end // 128), "1", "0", "gpu", "0"]:
                         raise ValueError("invalid state receipt")
                     row.setdefault("state_releases", []).append(dict(rank=rank, uuid=key, context=ctx,
                                                                     pages=end // 128, parts=1))
@@ -130,7 +130,7 @@ def fixture(directory, name, row):
                 if scenario.startswith("state_") and not held and name != "state_missing":
                     pages = 0 if name == "state_pages" else end // 128
                     parts = 2 if name == "state_slots" else 1
-                    (folder / f"restore_release_{ctx}.txt").write_text(f"{key} 1 {ctx} {end} {pages} {parts} 0")
+                    (folder / f"restore_release_{ctx}.txt").write_text(f"{key} 1 {ctx} {end} {pages} {parts} 0 gpu 0")
                 (folder / f"rollback_{ctx}.txt").write_text(f"{key} 1 {ctx} {end} {held}")
                 maximum = end - 128
                 continue

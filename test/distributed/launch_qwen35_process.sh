@@ -285,6 +285,10 @@ elif [[ ${1:-} == --model-features-only ]]; then
     shift
     name=model_features
     runner=run_model_features.py
+elif [[ ${1:-} == --host-rollback-only ]]; then
+    shift
+    name=host_rollback
+    runner=run_host_rollback.py
 elif [[ ${1:-} == --host-prefix-only ]]; then
     shift
     name=host_prefix

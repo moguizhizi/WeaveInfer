@@ -105,6 +105,10 @@ elif [[ ${1:-} == --kv-release-only ]]; then
     shift
     name=kv_release
     runner=run_kv_release.py
+elif [[ ${1:-} == --tp-cancel-only ]]; then
+    shift
+    name=tp_cancel
+    runner=run_tp_cancel.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

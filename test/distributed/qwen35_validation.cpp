@@ -104,7 +104,12 @@ void VerifyCapacity(const ExecutorReply &result, uint32_t world, const std::stri
     if (result.rankKVPages != expected || result.kvPages != (world == 2 ? 980u : 960u))
         throw std::runtime_error("lost per-rank capacity");
     ResidentKVPools pools(world, {result.kvPages, 128}, result.rankKVPages);
-    if (mode == "valid") return;
+    if (mode == "valid") {
+        if (!result.prefill || result.prefill->minimum != 8 || result.prefill->alignment != 192 ||
+            result.prefill->tailMinimum != 2)
+            throw std::runtime_error("incorrect TP Prefill limits");
+        return;
+    }
 
     std::vector<uint64_t> needs(world, mode == "kv_above" ? 961 : 960);
     if (mode == "kv_per_rank") needs = {990, 970, 950, 990};
@@ -159,8 +164,10 @@ void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode
             ++reply.vocab;
             reason = {"vocabulary mismatch"};
         }
-        // 先写合法容量扩展，再追加一个多余字节，避免把扩展标记截断误作尾部检查。
+        // 合法回执同时核对各卡约束交集。尾部破坏用例先写完扩展，区别于截断场景。
         if (mode == "trailing") reply.kvPages = 16;
+        if ((mode == "valid" && world > 1) || mode == "trailing")
+            reply.prefill = rank ? PrefillLimits{8, 96, 1} : PrefillLimits{4, 64, 2};
         auto frame = protocol::EncodeReply(cmd, reply);
         if (last && mode == "truncated") {
             frame.pop_back();

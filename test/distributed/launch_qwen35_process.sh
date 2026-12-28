@@ -169,6 +169,10 @@ elif [[ ${1:-} == --tp-kv-pressure-only ]]; then
     shift
     name=tp_kv_pressure
     runner=run_tp_kv_pressure.py
+elif [[ ${1:-} == --prefill-limits-only ]]; then
+    shift
+    name=prefill_limits
+    runner=run_prefill_limits.py
 elif [[ ${1:-} == --kv-prefill-only ]]; then
     shift
     name=kv_prefill

@@ -189,6 +189,10 @@ elif [[ ${1:-} == --dp-recovery-only ]]; then
     shift
     name=dp_recovery
     runner=run_dp_recovery.py
+elif [[ ${1:-} == --resident-load-only ]]; then
+    shift
+    name=resident_load
+    runner=run_resident_load.py
 elif [[ ${1:-} == --kv-progress-only ]]; then
     shift
     name=kv_progress

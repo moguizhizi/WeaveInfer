@@ -243,7 +243,10 @@ void Drive(const std::string &mode) {
         options.maxNewTokens = 1;
         engine.Enqueue(3, "30112233445546778899aabbccddeeff", {3}, options);
     }
+    Check(engine.ActivePages() == 0 && engine.ResidentCapacity(world - 1) == 16, "wrong startup load");
+    std::vector<uint64_t> active;
     GenerationEvents events;
+    events.resident = [&](uint32_t) { active.push_back(engine.ActivePages()); };
     events.budget = [&](BudgetPoint point, uint32_t, AdmissionRoom room) {
         if (point == BudgetPoint::Submit) snapshots.push_back(room);
     };
@@ -299,6 +302,10 @@ void Drive(const std::string &mode) {
         if (mode == "queued") Check(engine.NextWaiting() == 3 && done == 2, "admitted before release");
         if (skip || between || mode == "queued") engine.Advance(events);
         engine.RequireIdle();
+        Check(engine.ActivePages() == 0, "activity persisted after group release");
+        const uint64_t firstPages = budget ? 16 : mode == "two_end" ? 3 : 2;
+        Check(active.size() >= slots && active[0] == firstPages && active[1] == firstPages,
+              "inconsistent first batch load");
     } catch (const std::exception &error) {
         failure = error.what();
     }

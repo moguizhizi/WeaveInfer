@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+"""核对常驻批处理副本的活动 KV 页反馈。使用正式 Python 会话与模拟协调器。"""
+
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from run_http_admission import require
+from run_qwen35_batch import run_suite
+from weaveinfer.util import make_normal_llm_model, make_normal_parser
+
+FAILURES = {
+    "version": "invalid load telemetry version", "bool": "invalid load telemetry version",
+    "missing": "missing resident load capability", "wrong_limit": "inconsistent resident KV load",
+    "at_start": "invalid KV load page counts", "zero": "inconsistent resident KV load",
+    "pressure": "invalid KV load usage", "unbalanced": "inconsistent resident KV load",
+    "drift": "inconsistent resident KV load", "sequence": "out-of-order KV load event",
+    "incomplete": "missing final KV load statistics",
+}
+CASES = tuple("resident_load_" + n for n in ("tp1", "tp2", "tp4", "other", "stream", "off", *FAILURES))
+
+
+def factory(directory, tp, *extra):
+    """/** 由正式解析器启动本地 FP16 稠密模拟模型，保持嵌套文本配置与设备选择。 */"""
+    (directory / "config.json").write_text(json.dumps(
+        dict(model_type="qwen3_5", text_config=dict(model_type="qwen3_5_text", vocab_size=16, eos_token_id=15))))
+    binary = Path(__file__).with_name("qwen35_entry_fixture.py").resolve()
+    args = make_normal_parser("process").parse_args([
+        str(directory), "--tp-backend", "process", "--tp", str(tp), "--tp-binary", str(binary),
+        "--tp-worker", str(binary), "--tp-output", str(directory / "logs"), "--tp-timeout", "10", "--tp-request-timeout", "8",
+        "--max_batch", "2", "--max_batched_tokens", "128", "--chunked_prefill_size", "64", *extra])
+    args.command = "serve"
+    return args
+
+
+def tokenizer_module():
+    tok = SimpleNamespace(chat_template="fixture", eos_token_id=15, apply_chat_template=lambda *a, **kw: [1, 2],
+                          decode=lambda ids, **kw: "答" if ids == [3] else "unexpected")
+    return SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: tok))
+
+
+def fixture(directory, name, row):
+    """/** 检查回调、序号、逐卡容量、运行与完成的页压力以及真实返回 Token。 */"""
+    kind = name.removeprefix("resident_load_")
+    size = {"tp1": 1, "tp4": 4}.get(kind, 2)
+    request = dict(token_ids=[1] * 129, max_new_tokens=1, top_k=0, top_p=1, temperature=0, seed=0, eos_token_ids=[])
+    actions = row["samples"] = []
+    tokens = row["tokens"] = []
+    args = factory(directory, size)
+    with patch.dict(sys.modules, transformers=tokenizer_module()):
+        try:
+            with make_normal_llm_model(args) as model:
+                row["workers"] = model.ready["workers"]
+                require(model.session.load_state["kv_cache_usage"] == 0, "not empty at startup")
+                if kind != "off":
+                    model.session.load_observer = actions.append
+                result = model.generate(request, on_token=tokens.append if kind == "stream" else None)
+                row["result"] = result
+                require(result["token_ids"] == [3] and len(row["workers"]) == size, "wrong output or rank count")
+                require(tokens == ([3] if kind == "stream" else []), "wrong Token event")
+                if kind == "off":
+                    require(not actions and "load_samples" not in result, "unsubscribed data")
+                else:
+                    require([(s["sequence"], s["phase"]) for s in result["load_samples"]] ==
+                            [(0, "running"), (1, "complete")], "invalid sampling order")
+                    expected = [2, 1 if kind == "other" else 0]
+                    for sample, used in zip(result["load_samples"], expected):
+                        require(sample["kv_cache_usage"] == used / 16 and sample["workers"] == [
+                            dict(rank=i, total_pages=16 + i, free_pages=16 + i - used) for i in range(size)],
+                            "wrong active pages")
+                    require([s["kv_cache_usage"] for s in actions] == [n / 16 for n in expected] and
+                            actions[-1]["sampled_at"] >= actions[0]["sampled_at"], "out-of-order observation")
+        except RuntimeError as error:
+            row["error"] = str(error)
+            if kind not in FAILURES or FAILURES[kind] not in str(error):
+                raise
+        else:
+            require(kind not in FAILURES, "accepted invalid resident evidence")
+
+
+if __name__ == "__main__":
+    if "--fixtures-only" not in sys.argv:
+        sys.exit("仅使用本地模拟协调器")
+    sys.exit(run_suite("稠密常驻副本 KV 负载反馈", CASES, (), (), fixture, None))

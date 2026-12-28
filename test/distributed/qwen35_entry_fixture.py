@@ -248,6 +248,37 @@ def concurrent(channel, model, report, cache):
         send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
 
 
+def resident_load(report, active):
+    """/** 模拟各卡有效单池上限不同、同一请求占用的活动页数相同。 */"""
+    workers = [dict(rank=w["rank"], total_pages=16 + w["rank"], free_pages=16 + w["rank"] - active)
+               for w in report["workers"]]
+    return dict(workers=workers, kv_cache_usage=active / 16)
+
+
+def resident_events(channel, report, data, case):
+    """/** 仅在入口显式订阅后返回按提交编号和 UUID 关联的常驻负载。 */"""
+    if not data.get("stream_load"):
+        return
+    first = resident_load(report, 2)
+    if case == "resident_load_unbalanced":
+        first["workers"][1]["free_pages"] += 1
+    if case == "resident_load_drift":
+        first["workers"][1].update(total_pages=18, free_pages=16)
+    if case == "resident_load_zero":
+        first = resident_load(report, 0)
+    if case == "resident_load_pressure":
+        first["kv_cache_usage"] = 0.75
+    event = dict(event="load", id=data["id"], uuid=data["uuid"], sequence=0, phase="running", **first)
+    if case == "resident_load_sequence":
+        event["sequence"] = 1
+    send(channel, event)
+    if data.get("stream_tokens"):
+        send(channel, dict(event="token", id=data["id"], uuid=data["uuid"], index=0, token_id=3))
+    if case != "resident_load_incomplete":
+        final = resident_load(report, 1 if case == "resident_load_other" else 0)
+        send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=1, phase="complete", **final))
+
+
 def serve(args, report):
     """/** 按原始请求标识返回单个固定 Token，或等待 Python 入口完成收尾。 */"""
     cache = [dict(active=False, tokens=0, capacity=0, device_bytes=0) for _ in report["workers"]]
@@ -321,6 +352,18 @@ def serve(args, report):
         if case.startswith("resident_"):
             capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=16),
                               request_deadline="monotonic_ns")
+            if case.startswith("resident_load_"):
+                capability.update(load_stats=2, load=resident_load(report, 0))
+                if case == "resident_load_version":
+                    capability["load_stats"] = 3
+                if case == "resident_load_bool":
+                    capability["load_stats"] = True
+                if case == "resident_load_missing":
+                    capability.pop("kv_capacity")
+                if case == "resident_load_wrong_limit":
+                    capability["kv_capacity"]["max_available_pages"] = 17
+                if case == "resident_load_at_start":
+                    capability.update(load=resident_load(report, 1))
             if case == "resident_no_batch":
                 report.pop("continuous_batching")
             elif case == "resident_no_capacity":
@@ -385,6 +428,8 @@ def serve(args, report):
                         result["kv_rejection"] = evidence
                     send(channel, result)
                     continue
+                if case.startswith("resident_load_"):
+                    resident_events(channel, report, data, case)
                 if case.startswith("resident_prefix_") and data["op"] == "clear_prefix_cache":
                     send(channel, dict(event="prefix_cache_cleared", id=data["id"], status="PASS",
                                        execution="eager", cache=cache))

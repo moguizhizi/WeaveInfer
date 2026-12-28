@@ -206,6 +206,7 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     Put32(out, uint32_t(cmd.op));
     const bool customMemory = cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization;
     const bool withSampling = !cmd.sampling.IsDefault();
+    if (cmd.draftCount) throw std::invalid_argument("mtp verification requires batch submission");
     if (cmd.mtp && cmd.op != ExecutorOp::LoadModel)
         throw std::invalid_argument("mtp limit requires model load");
     if (cmd.prefix && (cmd.op != ExecutorOp::LoadModel || !cmd.prefix->Valid(128)))
@@ -929,6 +930,9 @@ ExecutorReply CompletePrefixRestore(const ExecutorCommand &begin, ExecutorReply 
 inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
+        if (it->draftCount && (it->phase != Phase::Decode || it->trace || !it->start || it->step < 2 ||
+                               uint64_t(it->draftCount) + 1 != it->count))
+            throw std::invalid_argument("invalid mtp verification plan");
         if (it->op != ExecutorOp::ExecuteBatch || it->release || it->guard || !it->sampling.IsDefault() ||
             it->memoryStats || it->mtp || it->prefillLimit || it->prefix || it->restoreLimit || it->restorePages || it->retryPrefix ||
             it->gpuMemoryUtilization != kDefaultGpuMemoryUtilization ||
@@ -945,6 +949,26 @@ inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
         }
     }
     if (invalid) throw RequestPlanError(invalid->key);
+}
+
+/** 混排批次按真实行顺序附带 K，普通行填零，纯普通批次保持原帧。 */
+inline constexpr uint32_t kMtpVerification = 0x3152564d; // MVR1
+
+/**
+ * 核对批次对加载能力的要求，避免部分卡先执行超出其他卡上限的计划。
+ * @param plans 本轮真实请求行。
+ * @param limit 本次加载的共同预测上限。不允许预测的路径传零。
+ * @return 有任一预测行时返回真，缺失扩展或超出共同上限时拒绝。
+ */
+inline bool CheckMtpPlans(const std::vector<ExecutorCommand> &plans, uint32_t limit) {
+    bool required = false;
+    for (const auto &cmd : plans) {
+        if (cmd.draftCount > limit) throw std::invalid_argument("mtp prediction limit exceeded");
+        if (cmd.phase == Phase::Decode && uint64_t(cmd.draftCount) + 1 != cmd.count)
+            throw std::invalid_argument("inconsistent decode verification count");
+        required = required || cmd.draftCount;
+    }
+    return required;
 }
 
 /** 提前续算固定为普通单步 Decode。禁止未绑定上一步结果的计划和越界撤销。 */
@@ -977,6 +1001,10 @@ inline std::vector<uint8_t> EncodePlans(const std::vector<ExecutorCommand> &plan
     Put32(out, uint32_t(plans.size()));
     if (ahead) Put32(out, revoked);
     for (const auto &cmd : plans) PutPlan(out, cmd);
+    if (std::any_of(plans.begin(), plans.end(), [](const auto &cmd) { return cmd.draftCount != 0; })) {
+        Put32(out, kMtpVerification);
+        for (const auto &cmd : plans) Put32(out, cmd.draftCount);
+    }
     return out;
 }
 
@@ -1017,7 +1045,11 @@ inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payl
     plans.reserve(count);
     while (plans.size() < count) plans.push_back(ReadPlan(in));
     uint32_t rows = 0;
-    if (!ahead && in.NextIs(kDecodeGraphRows)) {
+    if (!ahead && in.NextIs(kMtpVerification)) {
+        in.U32();
+        for (auto &cmd : plans) cmd.draftCount = in.U32();
+        if (!CheckMtpPlans(plans, UINT32_MAX)) throw std::runtime_error("empty mtp verification extension");
+    } else if (!ahead && in.NextIs(kDecodeGraphRows)) {
         in.U32();
         rows = in.U32();
         if (rows < count || rows > kMaxLocalRequests ||

@@ -226,10 +226,11 @@ struct BatchItem {
     uint32_t offset{};                    ///< 批内起点。
     uint32_t count{};                     ///< 本次实际计算的 Token 数。
     uint32_t start{};                     ///< 请求内起点。
-    std::optional<uint64_t> sampleStep;   ///< 末位置需要采样时指定从 1 起的生成步。
+    std::optional<uint64_t> sampleStep;   ///< 从 1 起的生成步。预测时对应首个待验证输出，普通批次仅末位置采样。
     std::vector<ResourceRef> pageMap{};   ///< 本卡外部页映射，内部管理时为空。
     const float *decodeToken{};           ///< 可选本卡只读 FP32[1] 整数 ID。Worker 保留至前向完成，不跨进程传递。
     std::optional<uint32_t> decodeId{};   ///< 同槽上次采样回执的 ID，仅供本卡登记已计算前缀，前向仍读设备槽。
+    uint32_t draftCount{}; ///< 本卡须生成并验证的候选数。正数时 offset 和 count 按主模型验证位置计，仅首个位置来自结果槽。
 };
 /** 只在 Worker 内传递的设备内存及其等待依赖。 */
 struct DeviceBuffer {

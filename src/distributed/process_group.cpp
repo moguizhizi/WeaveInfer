@@ -1,3 +1,4 @@
+#include "distributed/mtp.h"
 #include "distributed/qwen3_limits.h"
 #include "distributed/process_group.h"
 #include "distributed/batch_invariant.h"
@@ -924,6 +925,7 @@ struct ProcessGroup::Impl {
     inline static thread_local Impl *owner = nullptr; ///< 回调期间防止同步等待本线程自己的任务。
 
     ProcessGroupOptions options;             ///< 启动时复制，整个会话内不变。
+    uint32_t mtpLimit{}; ///< 仅通信线程维护当前模型的共同候选上限。未加载或已卸载时为零。
     DecodeGraphs graphs;                     ///< 仅通信线程在模型加载确认后发布。跨控制事务不复用失效规格。
     ProcessGroupState state = ProcessGroupState::Stopped; ///< 通信线程内部状态，退出后由 Stop 接管。
     std::string error;                       ///< 隔离时公布首个原因，回收超时则在最终快照追加诊断。
@@ -1673,6 +1675,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
     }
     impl->options = options;
     impl->graphs = {};
+    impl->mtpLimit = 0;
     impl->state = ProcessGroupState::Starting;
     impl->reapTimedOut = false;
     impl->error.clear();
@@ -1859,6 +1862,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                         throw std::runtime_error("model rollback not confirmed");
                     protocol::DecodeGroupControlReply(unload, results, impl->children.size());
                 });
+                impl->mtpLimit = ReplicaMtpLimit(command.mtp, loaded.rankFeatures, impl->children.size());
                 impl->graphs = impl->options.cudaGraph ?
                     DecodeGraphs::Read(loaded.enabled, command.requestSlots, impl->options.graphPadding) : DecodeGraphs{};
                 return loaded;
@@ -1870,7 +1874,10 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             if (command.op == ExecutorOp::QueryState)
                 return protocol::DecodeReply(command, messages.at(0).payload);
             auto result = protocol::DecodeGroupControlReply(command, messages, impl->children.size(), true);
-            if (command.op == ExecutorOp::UnloadModel) impl->graphs = {};
+            if (command.op == ExecutorOp::UnloadModel) {
+                impl->graphs = {};
+                impl->mtpLimit = 0;
+            }
             return protocol::CompletePrefixRestore(command, std::move(result), [&](const ExecutorCommand &next) {
                 if (impl->sequence == UINT64_MAX || Clock::now() >= deadline)
                     throw std::runtime_error("prefix recovery expired");
@@ -1976,6 +1983,7 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
     return impl->Submit([this, plans = std::move(plans)]() -> std::vector<ExecutorReply> {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
             throw std::logic_error("executor requires a ready GPU group");
+        protocol::CheckMtpPlans(plans, impl->mtpLimit);
         try {
             const auto payload = protocol::EncodeScheduledPlans(plans, impl->graphs);
             const auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
@@ -2003,6 +2011,7 @@ std::future<void> ProcessGroup::ExecuteReleaseBatchAsync(
     return impl->Submit([this, end = std::move(end), plans = std::move(plans), window] {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.empty())
             throw std::logic_error("release batch requires a ready GPU group");
+        protocol::CheckMtpPlans(plans, impl->mtpLimit);
         try {
             protocol::ExchangeReleaseBatch(impl->WatchWorkers(), impl->sequence, impl->options.operationTimeoutMs,
                                            impl->options.releaseRetry, end, plans, *window, impl->graphs);
@@ -2028,6 +2037,7 @@ std::future<RestoreBatchReply> ProcessGroup::ExecuteRestoreBatchAsync(
     return impl->Submit([this, begin = std::move(begin), plans = std::move(plans)] {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() < 2)
             throw std::logic_error("restore batch requires a ready TP group");
+        protocol::CheckMtpPlans(plans, impl->mtpLimit);
         try {
             return protocol::ExchangeRestoreBatch(impl->WatchWorkers(), impl->sequence,
                 std::chrono::milliseconds(impl->options.operationTimeoutMs), begin, plans, impl->graphs);
@@ -2054,6 +2064,7 @@ std::future<BatchWindow::Tail> ProcessGroup::ExecuteWindowAsync(
     return impl->Submit([this, window, plans = std::move(plans)]() -> BatchWindow::Tail {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || impl->children.size() != 1)
             throw std::logic_error("window requires a ready TP1 GPU group");
+        protocol::CheckMtpPlans(plans, 0);
         try {
             return ExchangeWindow(impl->children.front().fd, impl->WatchWorkers(), impl->sequence,
                                   std::chrono::milliseconds(impl->options.operationTimeoutMs), plans, *window, impl->graphs);

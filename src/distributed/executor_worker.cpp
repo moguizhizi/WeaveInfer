@@ -116,14 +116,15 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "unavailable decode graph"});
 
     auto *results = static_cast<float *>(memory.Address(output));
-    auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots);
-    const bool eligible = prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
+    const bool verify = protocol::CheckMtpPlans(plans, mtpLimit);
+    auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots, mtpLimit);
+    const bool eligible = !verify && prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
         return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
     });
     // 图行数已经固定。提前计划也可能引用本批次的结果槽。两者都不能在本卡单独删行。
     // 跨卡路径不得单方面跳过集合通信。
     submitted.graphRows = graphRows;
-    submitted.allowInputRejection = !graphRows && parallel.world == 1 && plans.size() > 1 && !eligible &&
+    submitted.allowInputRejection = !verify && !graphRows && parallel.world == 1 && plans.size() > 1 && !eligible &&
                                     original.empty() && !releasing;
     auto submission = Require(executor->ExecuteBatch(submitted));
     return pending.Start(std::move(submission.completion),
@@ -302,7 +303,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
                     throw std::runtime_error("inconsistent worker model plan");
 
-                LocalMtpLimit(next.enabled, cmd.mtp);
+                mtpLimit = std::min(cmd.mtp, LocalMtpLimit(next.enabled, cmd.mtp));
                 graphs = DecodeGraphs::Read(next.enabled, cmd.requestSlots, graphPadding);
                 if (graphRequested == graphs.Empty()) throw std::runtime_error("unexpected model graph capabilities");
                 StateQuery query{QueryScope::Resources};
@@ -504,5 +505,6 @@ void ExecutorWorker::Unload() {
     executor.reset();
     model = {};
     graphs = {};
+    mtpLimit = 0;
 }
 }

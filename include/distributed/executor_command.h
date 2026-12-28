@@ -145,6 +145,7 @@ struct ExecutorCommand {
     uint32_t restorePages{}; ///< 允许领取的原零引用页数，剩余页留给本轮的实际输入。
     uint32_t retryPrefix{}; ///< 仅协调器内部缩短恢复时携带，单位 Token。非零表示撤销本代上次选中的位置。
     uint32_t mtp{}; ///< 本次加载要求的每请求候选上限。零关闭，非零须确认执行器支持，不代表实际验证数。
+    uint32_t draftCount{}; ///< 本次 Decode 计划验证的候选数 K，正数时 count 必须为 K+1。与加载上限及最终接受数独立。
 };
 
 /**

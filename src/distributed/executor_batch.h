@@ -281,10 +281,11 @@ inline void FinishPreempted(ActiveRequests &active, const RequestKey &key, const
  * @param active 控制线程当前持有的请求与本卡上下文。
  * @param results 本卡加载期分配的 FP32[capacity]。本轮前向完成前不写入新结果。
  * @param capacity 本卡采样槽总数。
+ * @param mtpLimit 本次加载允许的候选上限。普通解码和可撤销提前提交传零。
  * @return 保留到完成时的提交快照。仅 Decode 项引用本代上一步已确认的设备采样结果。
  */
 inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active,
-                               const float *results, uint32_t capacity) {
+                               const float *results, uint32_t capacity, uint32_t mtpLimit = 0) {
     if (!results) throw std::runtime_error("missing worker sample storage");
     FirstFreeSlot(active, capacity);
 
@@ -304,8 +305,14 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
             if (cmd.step - 1 != req.accepted) throw std::runtime_error("unexpected worker sample step");
             item.sampleStep = cmd.step;
         }
+        if (cmd.draftCount) {
+            if (cmd.draftCount > mtpLimit || cmd.phase != Phase::Decode || cmd.trace ||
+                req.sampling.temperature != 0 || !cmd.start || uint64_t(cmd.start) + cmd.count > 2048)
+                throw std::runtime_error("unsupported worker mtp plan");
+            item.draftCount = cmd.draftCount;
+        }
         if (cmd.phase == Phase::Decode) {
-            if (!req.sample || !req.accepted || !cmd.step || cmd.count != 1)
+            if (!req.sample || !req.accepted || !cmd.step || uint64_t(cmd.draftCount) + 1 != cmd.count)
                 throw std::runtime_error("missing per-request decode token");
             item.decodeToken = results + req.resultSlot;
             item.decodeId = req.sample;

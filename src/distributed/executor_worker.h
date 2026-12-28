@@ -62,6 +62,7 @@ private:
     std::optional<VocabularyLogits> vocabulary;   ///< 预热时建立，加载后核对本卡词表，卸载时清空。
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。
     std::unique_ptr<IModelExecutor> executor;     ///< 成功加载后持有至卸载确认。
+    uint32_t mtpLimit{};                         ///< 本卡加载时确认的预测上限，卸载时清零。
     DecodeGraphs graphs;                         ///< 当前实例实际预热的本卡图，卸载后清空。
     ModelInfo model;                             ///< 实际词表和容量。
     sync_worker::ActiveRequests active;          ///< 本卡请求索引，不依赖本轮批次的位置。

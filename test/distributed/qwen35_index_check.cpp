@@ -10,6 +10,7 @@
 #include "distributed/worker_budget.h"
 #include "models/qwen3_5_progress.h"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -1471,7 +1472,7 @@ void SharedUsage(ProcessGroup &group, const char *stage, uint32_t slots, uint32_
  * @param exitMode 非空时检查同批成员在两次提交之间结束、取消或计划参数出错。
  * @param shared 预先由独立请求发布快照，使两个请求实际领取同一整页。
  * @param draws 四行图专项使用独立随机流，第二个请求保持贪心以检查混合采样。
- * @param world 普通 TP 组的卡数，默认单卡。多卡仅用于四行图模式。
+ * @param world 普通 TP 组的卡数，默认单卡。多卡用于四行图和整批回退验收。
  */
 void Exercise(const char *worker, const char *model, const char *path, bool compare = false,
               const std::string &exitMode = "", bool shared = false, bool draws = false,
@@ -1485,13 +1486,15 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     options.cacheTokens = 2048;
     options.operationTimeoutMs = 300000;
     const bool four = exitMode == "padded_four" || exitMode == "exact_four";
-    options.cudaGraph = four || exitMode == "graph_pair";
-    options.graphPadding = exitMode != "exact_four";
+    const uint32_t fallback = exitMode == "graph_three" || exitMode == "eager_three" ? 3u :
+                              exitMode == "graph_five" || exitMode == "eager_five" ? 5u : 0u;
+    options.cudaGraph = four || exitMode == "graph_pair" || exitMode == "graph_three" || exitMode == "graph_five";
+    options.graphPadding = exitMode != "exact_four" && fallback != 3;
     group.Start(options);
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelDir = model;
     load.modelType = "qwen3_5";
-    load.requestSlots = four ? 4 : 2;
+    load.requestSlots = fallback ? 5 : (four ? 4 : 2);
     if (shared) load.prefix = PrefixOptions{128, 0};
     const auto loaded = group.ExecuteModel(load);
     const auto vocab = loaded.vocab;
@@ -1522,7 +1525,7 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         if (compare) cmd.sampling.seed = first == 1000 ? 0u : (first == 2000 ? 17u : UINT32_MAX);
         if (draws && key.uuid.front() != 2)
             cmd.sampling = {0.75, 32, 0.875, uint32_t(key.uuid.front()) * 17u};
-        if (!four && !exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
+        if (!four && !fallback && !exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
         if (shared) {
             cmd.restoreLimit = 128;
             cmd.restorePages = 1;
@@ -1570,6 +1573,32 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         }
         out.flush();
     };
+
+    if (fallback) {
+        // 两种模式使用同一请求、相同顺序和实际设备采样槽。两个 Decode 批次均无匹配图。
+        const auto graphs = DecodeGraphs::Read(loaded.enabled, load.requestSlots, options.graphPadding);
+        Check(options.cudaGraph ? graphs.Supports(4, 4) : graphs.Empty(), "unexpected fallback graph set");
+        std::vector<ExecutorCommand> prefill, reverse, forward;
+        for (uint32_t n = 1; n <= fallback; ++n) {
+            const RequestKey key{{uint8_t(n)}, 1};
+            begin(key, n * 100, n + 1);
+            prefill.push_back(Item(key, Phase::Prefill, 0, n + 1, 1));
+            reverse.push_back(Item(key, Phase::Decode, n + 1, 1, 2));
+            forward.push_back(Item(key, Phase::Decode, n + 2, 1, 3));
+        }
+        std::reverse(reverse.begin(), reverse.end());
+        Check(!graphs.Select(reverse) && !graphs.Select(forward), "unexpected graph selected before dispatch");
+        batch(prefill);
+        batch(reverse);
+        batch(forward);
+        for (const auto &cmd : forward) end(cmd.key);
+        usage(0, 0);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        Check(group.LastError().empty() && group.Workers().empty(), "fallback shutdown failed");
+        out.close();
+        return;
+    }
 
     if (four) {
         const auto graphs = DecodeGraphs::Read(loaded.enabled, load.requestSlots);
@@ -1824,6 +1853,16 @@ int main(int argc, char **argv) {
             const auto planned = qwen35::PlanPaddingPage(pages, 16, name == "small" ? 3 : 4, name != "disabled");
             Check(planned == (name == "extra" ? 16 : -1), "wrong padding reservation");
             std::cout << "QWEN35_PAGE_PASS " << name << '\n';
+            return 0;
+        }
+        if (argc == 7 && (std::string(argv[1]) == "--fallback-three" ||
+                          std::string(argv[1]) == "--fallback-five")) {
+            const std::string mode = argv[2], devices = argv[6];
+            Check(mode == "graph" || mode == "eager", "invalid fallback mode");
+            Check(devices == "2" || devices == "4", "invalid fallback TP group");
+            const auto tag = mode + (std::string(argv[1]) == "--fallback-three" ? "_three" : "_five");
+            Exercise(argv[3], argv[4], argv[5], false, tag, false, false, size_t(devices.front() - '0'));
+            std::cout << "QWEN35_FALLBACK_PASS " << tag << " tp=" << devices << '\n';
             return 0;
         }
         if ((argc == 6 || argc == 7) &&

@@ -941,9 +941,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ10](#tp-04aq10) | [18.5 MTP 验证图的捕获规格评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 按请求数和验证长度评估预热成本、显存占用、覆盖率与实际性能 |
 | [TP-04AR1](#tp-04ar1) | [19.1 故障组回收与资源隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery) | C++ 已接强制回收超时保护，设备安全性待核实 | 待编译和故障注入 | 未验收 | 旧组未全部回收或资源安全性不明时，阻止重建并上报 |
 | [TP-04AR1a](#tp-04ar1a) | [空闲会话的故障交接](../docs/tp/IMPLEMENTATION_PLAN.md#idle-group-failure) | 已接 C++ 唤醒与故障诊断 | 待编译和主机控制模式验证 | 未验收 | 首尾卡退出、心跳超时和健康组隔离 |
-| [TP-04AR2](#tp-04ar2) | [19.1 受影响 TP 组的自动重建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery) | 已确认，待实现 | 待验证 | 未验收 | 由存活的 C++ 协调进程重建整组 Worker，隔离新旧会话 |
-| [TP-04AR3](#tp-04ar3) | [19.1 进程组自动重建次数限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery) | 已确认，待实现 | 待验证 | 未验收 | 重建失败先清理，达到次数上限后保持隔离并上报。次数与间隔留待配置设计 |
-| [TP-04AR4](#tp-04ar4) | [19.1 重建后恢复接单](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery) | 已确认，待实现 | 待验证 | 未验收 | 确认新组权重、通信和必要资源全部就绪后才恢复调度 |
+| [TP-04AR2](#tp-04ar2) | [19.1 受影响 TP 组的自动重建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery) | C++ 空闲组重建已接入，运行中恢复待接入 | 待编译及实机验证 | 未验收 | 由存活的 C++ 协调进程重建整组 Worker，隔离新旧会话 |
+| [TP-04AR2a](#tp-04ar2a) | [空闲组重建控制流程](../docs/tp/IMPLEMENTATION_PLAN.md#idle-worker-rebuild) | 已接入六项主机用例 | 待编译和主机验证 | 未验收 | 验证有限重建、连续故障、主动关停与健康组保护 |
+| [TP-04AR3](#tp-04ar3) | [19.1 进程组自动重建次数限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery) | 已接显式上限与间隔，默认值未定 | 待编译及实机验证 | 未验收 | 重建失败先清理，达到次数上限后保持隔离并上报。次数与间隔留待配置设计 |
+| [TP-04AR4](#tp-04ar4) | [19.1 重建后恢复接单](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery) | 空闲组已核验加载和容量，服务交接待接入 | 待编译及实机验证 | 未验收 | 确认新组权重、通信和必要资源全部就绪后才恢复调度 |
 | [TP-04AS1](#tp-04as1) | [19.2 未执行请求保留原队列](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 首次排队的请求保留顺序和已等待时间，新组就绪后再检查准入 |
 | [TP-04AS2](#tp-04as2) | [19.2 未对外输出的 Prefill 重算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 确认输入完整且尚未输出后才可从头重算，旧代次收尾与重算资格的衔接待细化 |
 | [TP-04AS3](#tp-04as3) | [19.2 Decode 中断反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已确认，待实现 | 待验证 | 未验收 | 终止受影响的生成并明确报错，不重复发送已返回内容 |
@@ -4450,6 +4451,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ar2"></a>
 
 **TP-04AR2｜受影响 TP 组的自动重建**　2026-12-26 用户确认[第 19.1 节设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery)。以 TP4 的 Worker 2 异常退出为例。确认旧组已回收且重建所需资源可安全使用后，核对原协调进程自动创建完整的四个 Worker，按原配置建立新会话。检查[旧会话迟到应答](#tp-04l3f)不会改变新组状态。恢复期间[健康独立副本继续服务](#tp-04s10)。
+
+<a id="tp-04ar2a"></a>
+
+**TP-04AR2a｜空闲组重建控制流程**　通过[会话专项](../test/distributed/run_session_io.py)主机模式分别验证首次成功、加载失败后恢复、尝试耗尽、同一协调进程多次故障、关闭时中止和健康组拒绝重建。每次重启前核对旧组全部退出，按实际创建次数计数。控制模式只使用真实子进程和握手，加载失败由检查器注入。2026-12-28 的 8 组 180 项 Python 兼容模拟未执行此 C++ 检查。
 
 <a id="tp-04ar3"></a>
 

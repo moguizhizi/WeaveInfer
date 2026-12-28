@@ -1412,7 +1412,8 @@ public:
         std::vector<Request *> requests;
         std::vector<SampleRow> rows;
         uint32_t offset = 0;
-        uint64_t pages = Usage().pages;
+        const auto heldPages = Usage().pages;
+        uint64_t pages = heldPages;
         for (const auto &item : input.items) {
             auto found = Lookup(item.key);
             if (auto *error = std::get_if<ExecutorError>(&found)) return *error;
@@ -1438,6 +1439,16 @@ public:
             requests.push_back(&req);
             if (item.sampleStep) rows.push_back({item.key, *item.sampleStep});
             offset += item.count;
+        }
+
+        if (prefixes && pages > heldPages) {
+            try {
+                if (!prefixes->PrepareAppend(size_t(pages - heldPages)))
+                    return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "insufficient safe KV pages"};
+            } catch (const std::exception &error) {
+                isolated = true;
+                return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, error.what()};
+            }
         }
 
         BatchReport report;

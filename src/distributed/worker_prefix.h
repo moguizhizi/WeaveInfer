@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -54,6 +55,54 @@ public:
             std::any_of(pools.begin(), pools.end(), [&](auto *p) {
                 return !p || p->pageLen <= 0 || size_t(p->pageLen) != pageSize;
             })) throw std::invalid_argument("invalid worker prefix cache");
+    }
+
+    /**
+     * 在本卡首次写入前检查整批新增页。只有每个 K/V 池都能满足且领页顺序一致才兑现。
+     * 仅由串行执行入口调用，已领取的前缀及已分配的尾页不计入新增页。
+     * @param count 每个池需要新增的物理页数，零表示本轮不增加页。
+     * @return 容量不足返回 false 且不改动任何池。布局不符或状态失效时抛出异常隔离本卡。
+     */
+    bool PrepareAppend(size_t count) {
+        if (!count) return true;
+
+        // 普通追加只检查栈顶的目标页。涉及传输保护或缓存回收时才遍历前缀树。
+        std::vector<int> order;
+        bool direct = true;
+        for (auto *pool : pools) {
+            std::lock_guard<std::mutex> guard(pool->pageIndexLocker);
+            if (pool->freePages.size() < count || !pool->transfers.empty()) {
+                direct = false;
+                break;
+            }
+            auto first = pool->freePages.rbegin();
+            if (order.empty()) {
+                order.assign(first, first + count);
+                if (std::unordered_set<int>(order.begin(), order.end()).size() != count)
+                    throw std::runtime_error("duplicate worker free page");
+            } else if (!std::equal(order.begin(), order.end(), first)) {
+                throw std::runtime_error("inconsistent worker free page order");
+            }
+            for (int page : order) {
+                if (page < 0 || page >= pool->maxPages || pool->pageRefCount.at(page) ||
+                    !pool->freePagesSet.count(page) || pool->triePagesSet.count(page) || pool->pageToTrieNode.count(page))
+                    throw std::runtime_error("unsafe worker free page");
+            }
+        }
+        if (direct) return true;
+
+        std::vector<KVAppendPlan> plans;
+        plans.reserve(pools.size());
+        for (auto *pool : pools) {
+            plans.push_back(pool->PlanWorkerAppend(count));
+            if (plans.back().order.size() != count) return false;
+            if (plans.back().order != plans.front().order)
+                throw std::runtime_error("inconsistent worker append order");
+        }
+
+        for (size_t i = 0; i < pools.size(); ++i) pools[i]->ConfirmWorkerAppend(plans[i]);
+        Prune();
+        return true;
     }
 
     /** 在新页分配或重登记后撤销已失效的快照，防止相同页号后续复用造成误命中。 */

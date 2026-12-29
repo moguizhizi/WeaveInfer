@@ -1,4 +1,5 @@
 #include "distributed/executor_protocol.h"
+#include "distributed/process_group.h"
 #include "distributed/qwen3_shard_loader.h"
 #include "distributed/weight_validation.h"
 #include <algorithm>
@@ -75,12 +76,56 @@ void CheckLoad(const std::string &directory, const std::string &type, const std:
         std::cerr << e.what() << '\n';
     }
 }
+/**
+ * 使用正式联合轮次的请求绑定检查，验证无标识旧帧、合法连续动作及跨请求误用。
+ * @param mode 只执行一个独立主机用例，意外接受或拒绝均以非零状态退出。
+ */
+void CheckRound(const std::string &mode) {
+    const auto a = ParseRequestUuid("1234567812344abc80121234567890ab");
+    const auto b = ParseRequestUuid("1234567812344abc80121234567890ac");
+    QwenMoeStep step;
+    step.action = QwenMoeAction::Begin;
+    if (mode == "ep_legacy") {
+        if (NextMoeIdentity({}, step) != RequestId{}) throw std::logic_error("legacy UUID");
+        return;
+    }
+    step.uuid = a;
+    const auto key = NextMoeIdentity({}, step);
+    if (key != a) throw std::logic_error("missing bound request");
+    step.action = QwenMoeAction::Decode;
+    if (mode == "ep_reuse") {
+        if (NextMoeIdentity(key, step) != a) throw std::logic_error("lost request during decode");
+        step.action = QwenMoeAction::End;
+        const auto released = NextMoeIdentity(key, step);
+        step.action = QwenMoeAction::Begin;
+        step.uuid = b;
+        if (released != RequestId{} || NextMoeIdentity(released, step) != b)
+            throw std::logic_error("incorrect release and reuse");
+        return;
+    }
+    if (mode == "ep_missing") step.uuid = {};
+    else if (mode == "ep_swap") step.uuid = b;
+    else if (mode == "ep_end") {
+        step.uuid = b;
+        step.action = QwenMoeAction::End;
+    } else throw std::invalid_argument("unknown EP identity case");
+
+    try {
+        NextMoeIdentity(key, step);
+    } catch (const std::invalid_argument &) {
+        return;
+    }
+    throw std::logic_error("accepted mismatched EP identity");
+}
 } // namespace
 
 int main(int argc, char **argv) {
     try {
         if (argc != 4) throw std::invalid_argument("expected directory, model and fault");
-        CheckLoad(argv[1], argv[2], argv[3]);
+        if (std::string(argv[2]) == "qwen2_moe" && std::string(argv[3]).rfind("ep_", 0) == 0)
+            CheckRound(argv[3]);
+        else
+            CheckLoad(argv[1], argv[2], argv[3]);
         std::cout << "PASS " << argv[3] << '\n';
         return 0;
     } catch (const std::exception &e) {

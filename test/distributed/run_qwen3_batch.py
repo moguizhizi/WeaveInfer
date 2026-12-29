@@ -154,17 +154,19 @@ def fixture(directory, name, row, *, moe=False):
         require(session.process_group_reaped, "session still alive")
 
 
+EP_IDENTITY = ("ep_legacy", "ep_reuse", "ep_missing", "ep_swap", "ep_end")
 HOST = ("load_valid", "load_weight", "load_pool", "load_identity", "load_feature")
 
 
 def probe(args, directory, row, *, peer=False, moe=False):
     """/** 调用正式常驻入口。单卡与双卡分别对照同一实例的独立生成和并发生成。 */"""
-    if row["case"] in HOST:
+    if row["case"] in HOST or (moe and row["case"] in EP_IDENTITY):
         from qwen_moe_reference import fixture as expert_model
         from run_qwen3_shards import fixture as dense_model
 
         model = directory / "model"
-        (expert_model if moe else dense_model)(model, indexed=True)
+        if row["case"] in HOST:
+            (expert_model if moe else dense_model)(model, indexed=True)
         mode = row["case"].removeprefix("load_")
         cmd = [str(args.build.resolve() / "weaveinfer_compat_batch_check"), str(model),
                "qwen2_moe" if moe else "qwen3", mode]
@@ -172,7 +174,7 @@ def probe(args, directory, row, *, peer=False, moe=False):
         with (directory / "stdout.log").open("w") as out, (directory / "stderr.log").open("w") as err:
             row["exit_code"] = subprocess.run(cmd, stdout=out, stderr=err, timeout=30).returncode
         row["result"] = (directory / "stdout.log").read_text().strip()
-        require(row["exit_code"] == 0 and row["result"] == f"PASS {mode}", "weight validation contract")
+        require(row["exit_code"] == 0 and row["result"] == f"PASS {mode}", f"host contract failed: {mode}")
         return
     world = 2 if row["case"] == "round_mixed_gpu" else 1
     row["world"] = world

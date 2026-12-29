@@ -2018,6 +2018,16 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 [会话模拟](../../test/distributed/test_moe_round_sampling.py)和[协议主机检查](../../test/distributed/compat_batch_check.cpp)分别覆盖会话和二进制帧。[兼容对照](../../test/distributed/run_qwen2_moe_compat.py)核对新旧入口结果，[完整前向回归](../../test/distributed/run_qwen_moe_full.py)核对实际设备步、输入来源和逐步输出。验收范围见 [TP-04O5a](../../project/TODO.md#tp-04o5a) 至 [TP-04O5d](../../project/TODO.md#tp-04o5d)。
 
+<a id="moe-round-state"></a>
+
+#### Qwen2 MoE 联合轮次随结果回报状态
+
+- [C++ Worker](../../tools/src/tp_worker.cpp)完成本卡计算或收尾后，沿用独立查询的编码返回本卡 KV 用量、完整前缀目录、图和通信计数。该操作只读取已有状态。[CUDA C++ 前向](../../src/distributed/qwen3_layer.cu)及 NCCL 通信次序保持不变。
+- [C++ 进程组](../../src/distributed/process_group.cpp)在全组加载确认 EPD2 后启用[轮次状态扩展](../../src/distributed/moe_round_protocol.h)。结果与状态共用原会话和指令序号。临时帧包含原结果、可容纳的完整状态、结果长度、状态长度和 EPS1 标记。逐卡校验原结果、状态和实际动作。首次计算须达到提示词末尾，续算须保持容量和起始位置并恰好增加一个位置，空闲和收尾均不得持有活动请求。确认整轮后才更新已知状态。
+- 新协调器配 EPD1 Worker 时沿用独立查询。诊断分数和目录合计超过 1 MiB 时，Worker 只附状态长度，协调器按原截止时间补查整组，核对各卡长度和已经收到的状态。最大兼容词表无法留出尾部空间时预先选择查询。截断、状态错位或超时均使本轮失败，禁止重发计算。升级时先更新协调器或同版部署。独立 P/D 调用沿用原协议。
+- [C++ 常驻入口](../../tools/src/moe_generate.cpp)使用本轮已确认的状态生成响应，启动、清理和卸载仍显式查询。轮次计时包含状态核验。[Python 会话](../../tools/weaveinfer/qwen_moe_process_session.py)按步记录状态来源，旧响应缺少该字段时不推断来源。该改动减少正常路径的控制查询次数，吞吐和延迟仍待实测。
+- [主机协议用例](../../test/distributed/compat_batch_check.cpp)随 `--qwen2-moe-batch-only` 执行。[Python 模拟](../../test/distributed/test_moe_round_sampling.py)与[双版本设备对照](../../test/distributed/run_qwen2_moe_compat.py)分开验收，见 [TP-04O5e](../../project/TODO.md#tp-04o5e) 至 [TP-04O5g](../../project/TODO.md#tp-04o5g)。
+
 <a id="dp-isolation"></a>
 
 ### 7.33 普通 DP 协调进程失联与请求隔离

@@ -864,6 +864,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04O5b](#tp-04o5b) | Qwen2 MoE 联合轮次采样协议 | 已接 C++ 加载确认、动作和回执 | 待编译运行 11 个主机用例 | 未验收 | 逐卡能力及词表、输入来源、错位和截断帧 |
 | [TP-04O5c](#tp-04o5c) | Qwen2 MoE EP 贪心采样及设备续算 | 已接 CUDA C++ Eager 和 Graph 输入 | 待编译及 GPU 验证 | 未验收 | 核对冷、热前缀、多卡并发及空闲卡的逐步输出和本卡续算路径 |
 | [TP-04O5d](#tp-04o5d) | Qwen2 MoE EP 随机采样与重复惩罚 | 已接公共 GPU 采样和本卡历史 | 待编译及 GPU 验证 | 未验收 | 核对旧版种子流、正温度、非默认惩罚及取消后同卡复用 |
+| [TP-04O5e](#tp-04o5e) | [Qwen2 MoE 轮次状态来源判读](../docs/tp/IMPLEMENTATION_PLAN.md#moe-round-state) | Python 已接逐步记录和非法来源拒绝 | 12/12 会话模拟通过 | 验收成功 | 仅限会话层，覆盖随帧回报、独立查询与交付前中止 |
+| [TP-04O5f](#tp-04o5f) | Qwen2 MoE 联合轮次状态协议 | 已接 C++ 随帧状态、超帧补查和逐卡进度核验 | 待编译及主机验证 | 未验收 | 8 项，覆盖长度、缺失、旧进度和收尾 |
+| [TP-04O5g](#tp-04o5g) | Qwen2 MoE EP 双卡随轮回报 | 已接常驻进程和真实路径检查 | 待编译及 GPU 验证 | 未验收 | Eager 和 Graph 小模型各步均随帧回报，前缀与请求状态正确 |
 | [TP-04P](#tp-04p) | 进程通信协议与具体模型解耦 | 已接 Qwen3.5 稠密 TP 与 MoE 公共指令，旧模型及 PD 保留专用消息 | 待验证 | 未验收 | 核对不同模型的正式推理路径是否复用公共协议 |
 | [TP-04Q](#tp-04q) | [进程通信协议的具体设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-design) | 第 10 章设计讨论已完成，已确认[公共指令集与消息格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands)、[扩展方式](#tp-04q10)、[能力上报](#tp-04q11)、[必要能力缺失时的错误反馈](#tp-04q12)、[两条链路的编码格式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding)和[GPU 集合通信的管理边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 待分项验证 | 未验收 | Worker 内统一模型执行接口见 [TP-04B](#tp-04b)。重试参数和记录保留期见 [TP-04Q9](#tp-04q9)、[TP-04S17](#tp-04s17) |
 | [TP-04Q1](#tp-04q1) | [10.1 协调器与 GPU Worker 的公共指令集](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-commands) | 已确认七条公共指令，已接 TP1 七条公共指令 | 待验证 | 未验收 | 核对七条指令的发送和分派，同一条 `ExecuteBatch` 可下发多个请求的 Prefill 和 Decode 任务。混排执行结果见 [TP-04L26](#tp-04l26) |
@@ -4533,6 +4536,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04o5d"></a>
 
 **TP-04O5d｜随机采样**　按[联合轮次采样](../docs/tp/IMPLEMENTATION_PLAN.md#moe-round-sampling)使用相同种子和已接受历史核对正温度结果，取消后换请求再次使用同一卡。设备结果与服务协议分别验收。
+
+<a id="tp-04o5e"></a>
+
+**TP-04O5e｜会话状态来源**　`20261229T114759Z_epStatesSessions_static_84e5e3a6` 中 12 个 [Python 会话用例](../test/distributed/test_moe_round_sampling.py)覆盖混排与槽复用、逐步来源、兼容补查及异常隔离。另有 Qwen2 MoE 和 Qwen3 两组常驻入口离线回归，分别见 `20261229T114759Z_qwen2_moe_batch_6f1bf1a7` 和 `20261229T114759Z_qwen3_batch_9265e668`，各 19 项。均未执行 C++ 或 GPU。
+
+<a id="tp-04o5f"></a>
+
+**TP-04O5f｜随帧状态协议**　[C++ 检查器](../test/distributed/compat_batch_check.cpp)通过真实协议核对普通帧、恰好装满、超出一字节、截断、擅自省略状态、进度停滞、容量变化和结束后仍活动。
+
+<a id="tp-04o5g"></a>
+
+**TP-04O5g｜双卡联合轮次**　[候选版对照](../test/distributed/run_qwen2_moe_compat.py)要求两种 EP 配置的小模型每步报告随帧状态，并按原有标准核验实际生成、页池和 Graph 证据。仅适用于可完整装入一帧的目录及分数。
 
 <a id="tp-04p"></a>
 

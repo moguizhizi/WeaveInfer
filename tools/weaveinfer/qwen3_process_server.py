@@ -572,8 +572,10 @@ class ChatService:
         except Exception as error:
             self.failure = str(error)
             status, response = 503, error_body("generation failed; inspect server logs")
+
         with self._condition:
-            if (self._direct or self._load_routing) and status == 200:
+            # 原生成功到文本交付之间仍可能收到取消或到达时限。所有入口在同一把锁内复核并收尾。
+            if status == 200:
                 if job.cancel.is_set():
                     status, response = job.cancel_status, error_body(job.cancel_reason)
                 elif time.monotonic() >= job.deadline:

@@ -1011,7 +1011,7 @@ Qwen3.5 稠密模型的单卡常驻入口先保留一个运行名额。A 正在�
 
 ### 6.7 等待队列排序、有限跳过与累计等待保护
 
-本步在[逐轮调度](#generation-rounds)的 Qwen3.5 稠密单卡常驻路径接入[准入策略](QWEN35_PROCESS_MIGRATION.md#request-priority)。排序、等待计时与抢占选择属于公共 C++ 协调器。其余进程路径及线程后端尚未接入非默认策略。
+各副本的[逐轮调度](#generation-rounds)在公共 C++ 协调器中执行[准入策略](QWEN35_PROCESS_MIGRATION.md#request-priority)，负责排序、等待计时和抢占选择。Python 服务经常驻会话传递参数并核对回执。普通 DP 的优先级只在选中的副本内生效。
 
 | 服务参数 | 默认值 | 作用 |
 | --- | --- | --- |
@@ -1024,6 +1024,7 @@ Qwen3.5 稠密模型的单卡常驻入口先保留一个运行名额。A 正在�
 | 模块与技术 | 责任 |
 | --- | --- |
 | [参数](../../tools/weaveinfer/util.py)、[策略配置](../../tools/weaveinfer/process_admission.py)、[HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)，Python | 在登记请求和分词前检查字段与权限。配置文件兼容连字符与下划线参数名 |
+| [子进程启动](../../tools/weaveinfer/tp_process_utils.py)与[副本监督](../../tools/weaveinfer/process_dp.py)，Python | 首次启动、重建副本和单独复查设备时，从子进程环境副本中移除优先级凭据。保持父进程的授权配置和原 CUDA 设备顺序，见[重建验证](../../project/TODO.md#tp-04l7b3) |
 | [模型入口](../../tools/weaveinfer/process_tp.py)和[会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | 校验原生启动与关闭回执。非零优先级以规范十进制文本放在私有生成消息的外层，绕开 JSON 浮点精度限制 |
 | [原生启动](../../tools/src/tp_generate.cpp)与[消息接入](../../tools/src/tp_generation_queue.h)，C++ | 解析启动选项，随启动重试沿用同一配置。仅向等待队列传递已校验的优先级，不下发给 Worker |
 | [准入队列](../../include/distributed/admission_queue.h)和[生成会话](../../src/distributed/process_generation.cpp)，C++ | 同一记录按准入策略、累计排队时间和可选的绝对时限索引。抢占重排沿用首次序号、累计等待时间和原始时限。撤销及准入时清除保护并移除排队索引 |

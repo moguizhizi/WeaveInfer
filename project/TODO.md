@@ -622,9 +622,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L6](#tp-04l6) | [8.2.2 等待请求默认按 FCFS 准入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-scheduling-policy) | 稠密单卡已接[逐轮调度](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)、FCFS 与抢占重排 | 待验证 | 未验收 | 同一副本使用默认配置，多个等待请求均满足条件且只剩一个名额时，核对先入队的请求先获准执行 |
 | [TP-04L6a](#tp-04l6a) | [正式抢占后保留首次入队序号](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-requeue) | 稠密单卡已接[逐轮调度](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)、FCFS 与抢占重排 | 待验证 | 未验收 | 核对各副本独立分配递增序号，反复抢占仍沿用原序号。FCFS 按原序号排序，优先级模式同级按原序号排序 |
 | [TP-04L7a](#tp-04l7a) | [8.2.3 服务启动时选择调度策略](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority) | 单卡常驻入口已接[调度策略与启动回执](../docs/tp/IMPLEMENTATION_PLAN.md#admission-policy) | 参数模拟通过，待原生确认 | 未验收 | 核对省略参数、显式 fcfs 和 priority 时各副本实际采用的策略 |
-| [TP-04L7b](#tp-04l7b) | [8.2.3 请求优先级字段与授权](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | HTTP 已校验并向稠密单卡会话传递整数，原生排序待联调 | 入口与消息模拟通过 | 未验收 | 两种模式均接受省略字段和整数 0，优先级模式下授权客户端的非零整数原样传给 C++ 调度器 |
+| [TP-04L7b](#tp-04l7b) | [8.2.3 请求优先级字段与授权](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | HTTP 已校验并向单副本及普通 DP 常驻会话传递整数，原生排序待联调 | 入口与消息模拟通过 | 未验收 | 两种模式均接受省略字段和整数 0，优先级模式下授权客户端的非零整数原样传给 C++ 调度器 |
 | [TP-04L7b1](#tp-04l7b1) | [优先级参数错误的 HTTP 400 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | 正式 HTTP 入口已在登记前拒绝非法优先级 | 回环 HTTP 400，模拟接收端零提交 | 验收成功 | 字段类型非法或 FCFS 收到非零整数时，Python 服务返回 400，请求不入队 |
 | [TP-04L7b2](#tp-04l7b2) | [优先级权限不足的 HTTP 403 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#priority-validation) | 非零优先级需要服务端授权 | 回环 HTTP 403，模拟接收端零提交 | 验收成功 | 优先级模式下，无相应权限的客户端指定非零整数时，Python 服务返回 403，请求不入队 |
+| [TP-04L7b3](#tp-04l7b3) | [服务优先级凭据的子进程隔离](../docs/tp/IMPLEMENTATION_PLAN.md#admission-policy) | 已接公共启动入口及副本设备复查 | 本地模拟重建 5/5 | 验收成功 | 首次启动、设备复查和副本重建的子进程均未收到测试凭据，父进程仍持有凭据 |
 | [TP-04L7c](#tp-04l7c) | [8.2.3 优先级模式的准入顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-priority) | 已接单卡按数值与首次入队序号稳定排序 | 待编译与原生联调 | 未验收 | 核对同一副本内数值小的请求优先，同值按 FCFS 准入 |
 | [TP-04L7d](#tp-04l7d) | [服务策略与常驻会话模拟](../docs/tp/IMPLEMENTATION_PLAN.md#admission-policy) | 已接正式 Python 适配与模拟协调器 | 30/30 通过 | 验收成功 | 校验参数、HTTP、授权、整数传递、能力回执与交错返回 |
 | [TP-04L7e](#tp-04l7e) | [单卡准入与抢占主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#admission-policy) | 已编写 20 项 C++ 用例 | 待编译与主机运行 | 未验收 | 核对排序、搜索、时间、预留与抢占重算 |
@@ -3645,6 +3646,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l7b2"></a>
 
 **TP-04L7b2｜优先级权限不足的 HTTP 403 响应**　启用优先级调度后，用可访问推理服务但无优先级权限的客户端分别传入 `-10` 和 `5`，核对均返回 403，说明权限不足。检查 C++ 调度记录，确保请求未按指定值或默认值入队。 本次[回环 HTTP 证据](#tp-04l7d)涵盖响应说明及原生转发前的零提交检查。
+
+<a id="tp-04l7b3"></a>
+
+**TP-04L7b3｜服务优先级凭据的子进程隔离**　2026-12-29 在[普通 DP 重建用例](../test/distributed/run_qwen35_dp.py)中设置临时测试凭据。[模拟协调器和设备检查进程](../test/distributed/qwen35_entry_fixture.py)发现凭据即报错，父进程在重建后核对原值。修复前 4 个用例在设备复查时失败。修复后稠密与 MoE 两组报告中共 5 个重建用例均记录 `priority_key_isolated=true`，对应 `20261229T194640Z_qwen35_dp_d66bee35` 和 `20261229T194640Z_qwen35_moe_dp_67ed5826`，退出码均为 0。另有准入策略回归 30 项通过。此项仅验收 Python 启动边界，未运行原生排序或 GPU 推理。
 
 <a id="tp-04l7c"></a>
 

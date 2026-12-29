@@ -1876,8 +1876,10 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             (command.op != ExecutorOp::LoadModel || command.modelType != impl->options.startupModelType ||
              command.mtp || command.prefix))
             throw std::invalid_argument("expert requests must target their owner");
-        if (impl->children.size() > 1 && (command.op == ExecutorOp::QueryState || command.guard))
-            throw std::invalid_argument("group query or multi-worker continuation unsupported");
+        // BeginRequest 的停止条件随同一代上下文发往所有 TP 卡，供提前续算和 MTP 接受判断使用。
+        // 只读查询仍应明确指定目标连接，不能将某张卡的应答当作整组状态。
+        if (impl->children.size() > 1 && command.op == ExecutorOp::QueryState)
+            throw std::invalid_argument("multi-worker query requires a target rank");
         try {
             const int timeout = command.op == ExecutorOp::LoadModel ? 300000 : impl->options.operationTimeoutMs;
             const auto deadline = Clock::now() + std::chrono::milliseconds(timeout);

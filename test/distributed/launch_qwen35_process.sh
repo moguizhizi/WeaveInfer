@@ -649,6 +649,10 @@ elif [[ ${1:-} == --expert-generation-only ]]; then
     shift
     name=expert_generation
     runner=run_expert_generation.py
+elif [[ ${1:-} == --lookahead-perf-only ]]; then
+    shift
+    name=lookahead_perf
+    runner=run_lookahead_perf.py
 elif [[ ${1:-} == --expert-capacity-only ]]; then
     shift
     name=expert_capacity

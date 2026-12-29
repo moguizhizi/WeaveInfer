@@ -325,6 +325,47 @@ void DeviceMapping(const std::string &name) {
     Check(FirstFreeSlot(active, 3) == 3, "full allocation has room");
     auto left = Item(c, Phase::Decode, 128, 1, 2);
     const auto right = Item(a, Phase::Decode, 128, 1, 2);
+    if (name.rfind("slot_finish_", 0) == 0) {
+        // C 使用自己的上轮 ID，A 执行末块 Prefill，B 不在本批。按真实控制帧重建本卡映射。
+        auto &prefill = active.at(a.uuid);
+        prefill.sample.reset();
+        prefill.accepted = 0;
+        const auto payload = protocol::EncodePlans({left, Item(a, Phase::Prefill, 128, 4, 1)});
+        const auto plans = protocol::DecodePlans(payload);
+        SampleBindings bindings;
+        const auto batch = PrepareBatch(plans, active, slots, 3, 0, &bindings);
+        bindings.Check(batch, active, slots, 3);
+        Check(!batch.localTokens && batch.items.size() == 2 && batch.items[0].decodeToken == slots + 2 &&
+              *batch.items[0].decodeToken == 308 && batch.items[0].decodeId == 308u &&
+              !batch.items[1].decodeToken && !batch.items[1].decodeId &&
+              bindings.slots[0] == 2 && bindings.slots[1] == 0, "wrong mixed input or destination");
+
+        float other[3]{};
+        const float *base = slots;
+        std::string expected;
+        if (name == "slot_finish_prefill") {
+            std::swap(prefill.resultSlot, active.at(b.uuid).resultSlot);
+            expected = "changed worker sample binding";
+        } else if (name == "slot_finish_alias") {
+            active.at(b.uuid).resultSlot = prefill.resultSlot;
+            expected = "invalid worker sample slot";
+        } else if (name == "slot_finish_base") {
+            base = other;
+            expected = "changed worker sample storage";
+        } else if (name == "slot_finish_token") {
+            active.at(c.uuid).sample = 0;
+            expected = "changed worker decode source";
+        } else throw std::invalid_argument("unknown binding case");
+
+        try {
+            bindings.Check(batch, active, base, 3);
+        } catch (const std::runtime_error &error) {
+            Check(error.what() == expected && slots[0] == 0 && slots[1] == 205 && slots[2] == 308 &&
+                  prefill.computed == 128 && !prefill.sample, "wrong failure or slot mutation");
+            return;
+        }
+        throw std::logic_error("accepted changed sample binding");
+    }
     if (name == "slot_order") {
         const auto batch = PrepareBatch({left, right}, active, slots, 3);
         Check(!batch.localTokens && batch.items.size() == 2 && batch.items[0].decodeToken == slots + 2 &&

@@ -100,42 +100,48 @@ def request(mode):
     return data
 
 
-def execute(args, world, mode, row, meta, *, independent=False, reference_dir=None):
-    """/** 仅显式取证会话开启日志，沿用正式稠密模型加载、采样、回传与流式输出。 */"""
+def sampling_session(args, world, path, *, independent=False, reference_dir=None, timing=False):
+    """/** 诊断及计时使用同一配置和正式常驻入口。计时仅核对启动角色，禁用逐步取证和故障注入。 */"""
     devices = list(range(world))
     expected = qwen35_backend(devices)
-    path = args.output / row["case"]
     build, model = args.build.resolve(), args.model.resolve()
     config = json.loads((model / "config.json").read_text())
     vocab = config.get("text_config", config)["vocab_size"]
-    env = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_TEST_")}
-    for key in ("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR", "WEAVEINFER_TRACE_VOCAB_SHARDS",
-                "WEAVEINFER_BENCH_CONTINUATION", "WEAVEINFER_CONTINUATION_TIMELINE"):
-        env.pop(key, None)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_") or
+           not (k.startswith(("WEAVEINFER_TEST_", "WEAVEINFER_BENCH_")) or "TRACE" in k or
+                k in (MARK, "WEAVEINFER_CONTINUATION_TIMELINE", "WEAVEINFER_SAMPLING_PROFILE",
+                      "WEAVEINFER_QWEN35_VERIFY_SCORES_DIR"))}
     if reference_dir is not None:
         env["WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"] = str(reference_dir.resolve())
-    env[MARK] = "1"
+    if timing:
+        require(not independent and reference_dir is None, "timing with verification")
+        env["WEAVEINFER_SAMPLING_PROFILE"] = "1"
+    else:
+        env[MARK] = "1"
     if independent:
         env["WEAVEINFER_TEST_VERIFY_TP_SAMPLING"] = "1"
     session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker",
                                   model, ",".join(map(str, devices)), path, environment=env, online=True,
                                   request_log=False, max_batch=2, max_batched_tokens=128,
                                   chunked_prefill_size=128, cuda_graph=False, prefix_cache=False, mtp=0)
-    streamed = row["streamed"] = []
-    row.update(model=str(model), vocab=vocab, backend=expected, prompt_length=16, output_tokens=OUTPUT)
-    with session:
-        ready = row["ready"] = session.ready
-        require(ready["backend"] == expected and ready["execution"] == "eager" and
-                ready.get("continuous_batching") == 1 and not ready.get("mtp") and
-                "prefix_cache" not in ready and len(ready["workers"]) == world, "unexpected backend")
-        require(ready.get("sampling_audit") == ("independent_checked" if independent else None),
-                "unconfirmed sampling mode")
-        for rank, worker in enumerate(ready["workers"]):
-            require(worker["rank"] == worker["device"] == rank, "unexpected rank")
-            for name, value in (("gpu", worker["gpu"]), ("cuda", worker["cuda_runtime_version"])):
-                require(value and meta[name].setdefault(str(rank), value) == value, "hardware mismatch")
-        result = row["output"] = session.generate(request(mode), on_token=streamed.append)
-    require(session.process_group_reaped, "worker leak")
+    return session, expected, vocab
+
+
+def check_ready(ready, expected, world, meta, independent=False):
+    """/** 关联每个会话的设备顺序和运行时信息，不允许切换模型、执行方式或采样模式。 */"""
+    require(ready["backend"] == expected and ready["execution"] == "eager" and
+            ready.get("continuous_batching") == 1 and not ready.get("mtp") and
+            "prefix_cache" not in ready and len(ready["workers"]) == world, "unexpected backend")
+    require(ready.get("sampling_audit") == ("independent_checked" if independent else None),
+            "unconfirmed sampling mode")
+    for rank, worker in enumerate(ready["workers"]):
+        require(worker["rank"] == worker["device"] == rank, "unexpected rank")
+        for name, value in (("gpu", worker["gpu"]), ("cuda", worker["cuda_runtime_version"])):
+            require(value and meta[name].setdefault(str(rank), value) == value, "hardware mismatch")
+
+
+def check_output(result, streamed, ready, expected, mode, vocab):
+    """/** 对照流式交付、最终输出、逐步候选、原始输入、执行模式和参与卡。 */"""
     require(result["status"] == "PASS" and result["finish_reason"] == "length" and
             result["admitted"] is True and result["request"] == request(mode) and result["backend"] == expected and
             result["execution"] == "eager" and result["workers"] == ready["workers"] and
@@ -144,6 +150,20 @@ def execute(args, world, mode, row, meta, *, independent=False, reference_dir=No
         require(step["token_id"] == token and ("top5" in step) == (mode == "top5"), "wrong step")
         if mode == "top5":
             _native_top5(step, token, vocab)
+
+
+def execute(args, world, mode, row, meta, *, independent=False, reference_dir=None):
+    """/** 仅显式取证会话开启日志，沿用正式稠密模型加载、采样、回传与流式输出。 */"""
+    path = args.output / row["case"]
+    session, expected, vocab = sampling_session(args, world, path, independent=independent, reference_dir=reference_dir)
+    streamed = row["streamed"] = []
+    row.update(model=str(args.model.resolve()), vocab=vocab, backend=expected, prompt_length=16, output_tokens=OUTPUT)
+    with session:
+        ready = row["ready"] = session.ready
+        check_ready(ready, expected, world, meta, independent)
+        result = row["output"] = session.generate(request(mode), on_token=streamed.append)
+    require(session.process_group_reaped, "worker leak")
+    check_output(result, streamed, ready, expected, mode, vocab)
     log = (path / "native.stderr.log").read_text()
     audit(log, result["uuid"], streamed, world, vocab, mode, row, independent=independent)
     if not independent:

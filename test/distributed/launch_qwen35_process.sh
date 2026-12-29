@@ -305,6 +305,10 @@ elif [[ ${1:-} == --sample-failure-only ]]; then
     shift
     name=sample_failure
     runner=run_sample_failure.py
+elif [[ ${1:-} == --sampling-perf-only ]]; then
+    shift
+    name=sampling_perf
+    runner=run_sampling_perf.py
 elif [[ ${1:-} == --tp-sampling-reference-only ]]; then
     shift
     name=tp_sampling_reference

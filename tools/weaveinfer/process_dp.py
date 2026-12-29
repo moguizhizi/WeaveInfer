@@ -20,6 +20,7 @@ from .parallel_config import build_parallel_plan
 from .process_tp import ProcessTPModel, validate_options
 from .qwen3_process_chat import validate_request, visible_tokens
 from .qwen3_process_session import BACKEND, GenerationCancelled
+from .tp_process_utils import native_environment
 
 
 class ReplicaUnavailable(RuntimeError):
@@ -90,7 +91,7 @@ class ProcessDPModel:
         self._replica_args.dp, self._replica_args.tp = 1, str(self.tp_size)
         self._replica_args.dp_routing = self.routing if self.ep_size > 1 else 'round_robin'
         self._replica_args.dp_restart_limit = self._replica_args.dp_restart_interval_ms = None
-        self._environment = dict(os.environ)  # 保持原 CUDA 可见设备及编号顺序。
+        self._environment = native_environment()  # 冻结原 CUDA 设备顺序，不保留服务授权凭据。
         self._environment.setdefault('USE_TORCH', '0')
         from .hicache import startup_config
         self._cache_config = startup_config(args, self.plan["total_gpus"], allow_disk=True)  # 统一沿用首次启动的分层缓存配置。
@@ -275,6 +276,7 @@ class ProcessDPModel:
             raise RuntimeError('rebuild device mapping changed')
 
         deadline = time.monotonic() + self.timeout
+        environment = native_environment(session.environment)
         probes = {}
         try:
             for device in devices:
@@ -288,7 +290,7 @@ class ProcessDPModel:
                 command = [str(session.worker), '--parent-pid', str(os.getpid()), '--device', str(index),
                            '--check-device-low', str(int.from_bytes(identity[:8], 'little')),
                            '--check-device-high', str(int.from_bytes(identity[8:], 'little'))]
-                probes[index] = subprocess.Popen(command, env=session.environment,
+                probes[index] = subprocess.Popen(command, env=environment,
                                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
 
             pending = set(probes)

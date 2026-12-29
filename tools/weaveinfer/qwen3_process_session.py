@@ -727,8 +727,8 @@ class Qwen3ProcessSession:
                 (self.output / "command.txt").write_text(shlex.join(command) + "\n")
                 stdout = self._stack.enter_context((self.output / "native.stdout.log").open("wb"))
                 stderr = self._stack.enter_context((self.output / "native.stderr.log").open("wb"))
+                # 先固定本次核对的配置，公共进程入口统一过滤服务凭据。
                 environment = dict(self.environment if self.environment is not None else os.environ)
-                environment.pop(process_admission.PRIORITY_KEY, None)
                 if self._uses_executor:
                     from .hicache import WORKER_CONFIG
                     native_config = json.loads(environment.get(WORKER_CONFIG, "{}"))

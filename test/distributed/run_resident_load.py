@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""核对常驻批处理副本的活动 KV 页反馈。使用正式 Python 会话与模拟协调器。"""
+"""核对常驻批处理的活动 KV 页反馈。模拟服务和已有主机检查器独立运行。"""
 
 import json
 from pathlib import Path
@@ -8,7 +8,9 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from run_http_admission import require
+from run_input_rejection import probe
 from run_qwen35_batch import run_suite
+from weaveinfer.qwen3_process_session import GenerationRejected
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 RETRY = {
@@ -28,7 +30,9 @@ FAILURES = {
     "drift": "inconsistent resident KV load", "sequence": "out-of-order KV load event",
     "incomplete": "missing final KV load statistics",
 }
-CASES = tuple("resident_load_" + n for n in ("tp1", "tp2", "tp4", "other", "stream", "off", *RETRY, *FAILURES))
+CASES = tuple("resident_load_" + n for n in ("tp1", "tp2", "tp4", "other", "stream", "off", "rejected",
+                                             *RETRY, *FAILURES))
+HOST = ("round_all_rejected",)
 
 
 def factory(directory, tp, *extra, moe=False):
@@ -56,7 +60,7 @@ def tokenizer_module():
 def fixture(directory, name, row):
     """/** 检查回调、序号、逐卡容量、运行与完成的页压力以及真实返回 Token。 */"""
     kind = name.removeprefix("resident_load_")
-    size = {"tp1": 1, "tp4": 4}.get(kind, 2)
+    size = {"tp1": 1, "tp4": 4, "rejected": 1}.get(kind, 2)
     request = dict(token_ids=[1] * 129, max_new_tokens=1, top_k=0, top_p=1, temperature=0, seed=0, eos_token_ids=[])
     actions = row["samples"] = []
     tokens = row["tokens"] = []
@@ -81,6 +85,18 @@ def fixture(directory, name, row):
                 require(model.session.load_state["kv_cache_usage"] == 0, "not empty at startup")
                 if kind != "off":
                     model.session.load_observer = actions.append
+                if kind == "rejected":
+                    try:
+                        model.generate(request, on_token=tokens.append)
+                    except GenerationRejected as error:
+                        row["rejection"] = error.report
+                        require(str(error) == "invalid prefill input range" and not tokens and len(actions) == 1 and
+                                actions[0]["kv_cache_usage"] == 0 and
+                                error.report["load_samples"] == [dict(actions[0], phase="complete", sequence=0)],
+                                "unexpected progress for rejected request")
+                    else:
+                        raise AssertionError("accepted rejected input")
+                    actions.clear()
                 result = model.generate(request, on_token=tokens.append if kind == "stream" else None)
                 row["result"] = result
                 require(result["token_ids"] == [3] and len(row["workers"]) == size, "wrong output or rank count")
@@ -106,6 +122,4 @@ def fixture(directory, name, row):
 
 
 if __name__ == "__main__":
-    if "--fixtures-only" not in sys.argv:
-        sys.exit("仅使用本地模拟协调器")
-    sys.exit(run_suite("稠密常驻副本 KV 负载反馈", CASES, (), (), fixture, None))
+    sys.exit(run_suite("稠密常驻副本 KV 负载反馈", CASES, HOST, (), fixture, None, probe=probe))

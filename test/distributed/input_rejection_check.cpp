@@ -176,6 +176,8 @@ void Wire(const std::string &mode) {
 /** 在公共调度器实际推进三条请求，核实拒绝后的收尾与释放和占用异常时的整批保护。 */
 void Round(const std::string &mode) {
     const bool missing = mode == "round_history";
+    const bool all = mode == "round_all_rejected";
+    const auto rejected = [all](uint32_t id) { return all || id == 2; };
     GenerationBackend backend;
     backend.ranks = 1;
     backend.residentPageTokens = 128;
@@ -194,7 +196,7 @@ void Round(const std::string &mode) {
             reply.usage.slots = 1;
         } else if (cmd.op == ExecutorOp::EndRequest) {
             Check(live.erase(id) && released.insert(id).second &&
-                  cmd.reason == (id == 2 ? FinishReason::ERROR : FinishReason::LENGTH), "incorrect release");
+                  cmd.reason == (rejected(id) ? FinishReason::ERROR : FinishReason::LENGTH), "incorrect release");
         } else Check(cmd.op == ExecutorOp::UnloadModel, "unexpected control");
         return reply;
     };
@@ -204,7 +206,7 @@ void Round(const std::string &mode) {
         for (const auto &cmd : commands) {
             const uint32_t id = cmd.key.uuid.front() >> 4;
             ExecutorReply reply{32, cmd.start + 1, cmd.step ? id + 7 : 0u, {1, 1, 0}};
-            if (id == 2 && cmd.step) {
+            if (rejected(id) && cmd.step) {
                 reply.missingState = missing;
                 reply.rejectedInput = missing ? "missing private linear history" : "invalid prefill input range";
                 reply.token = 0;
@@ -218,14 +220,18 @@ void Round(const std::string &mode) {
 
     ProcessGeneration session(std::move(backend), "host", "text", missing ? 1 : 2, 0.9, {3, 3});
     GenerationEvents events;
-    std::vector<uint32_t> output;
+    std::vector<uint32_t> output, notices;
+    events.resident = [&](uint32_t id) {
+        Check(session.ActivePages() == (missing ? 3u : 2u), "unexpected running KV load");
+        notices.push_back(id);
+    };
     events.token = [&](uint32_t id, uint32_t token, const auto &) {
-        Check(id != 2 && token == id + 7, "invalid token callback");
+        Check(!rejected(id) && token == id + 7, "invalid token callback");
         output.push_back(id);
     };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
         Check(released.count(id) && delivered.insert(id).second, "duplicate or premature finish");
-        if (id == 2)
+        if (rejected(id))
             Check(result.finishReason == "error" && result.tokenIds.empty() &&
                   error == (missing ? "missing private linear history" : "invalid prefill input range"),
                   "wrong isolated error");
@@ -241,17 +247,20 @@ void Round(const std::string &mode) {
     try {
         if (missing) {
             session.Advance(events);
-            Check(output.empty() && delivered.empty() && live.size() == 3, "invalid history setup");
+            Check(output.empty() && delivered.empty() && live.size() == 3 &&
+                  notices == std::vector<uint32_t>{1, 2, 3}, "invalid history setup");
+            notices.clear();
         }
         session.Advance(events);
     } catch (const std::runtime_error &error) {
         Check(mode == "round_bad_usage" && std::string(error.what()) == "invalid generation batch progress" &&
-              delivered.empty() && released.empty() && output.empty(), "bad invalidation");
+              delivered.empty() && released.empty() && output.empty() && notices.empty(), "bad invalidation");
         return;
     }
+    Check(notices == output, "running load reported for an unexecuted request");
     if (missing) std::sort(output.begin(), output.end());
-    Check((mode == "round" || missing) && live.empty() && delivered.size() == 3 && output == std::vector<uint32_t>{1, 3},
-          "missing results");
+    Check((mode == "round" || missing || all) && live.empty() && delivered.size() == 3 &&
+          (all ? output.empty() : output == std::vector<uint32_t>{1, 3}), "missing results");
     session.Unload();
 }
 
@@ -430,7 +439,8 @@ int main(int argc, char **argv) {
                           mode == "moe_prefix_middle" || mode == "moe_prefix_tail" ||
                           mode == "moe_prefix_all" || mode == "moe_prefix_decode"))
             Device(argv[2], argv[3], mode);
-        else if (mode == "round" || mode == "round_bad_usage" || mode == "round_history") Round(mode);
+        else if (mode == "round" || mode == "round_bad_usage" || mode == "round_history" ||
+                 mode == "round_all_rejected") Round(mode);
         else if (mode.rfind("wire_", 0) == 0) Wire(mode);
         else Worker(mode);
         std::cout << "CHECKED " << mode << '\n';

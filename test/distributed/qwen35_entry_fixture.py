@@ -844,6 +844,15 @@ def serve(args, report, children, stack):
                     handoff(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
                     continue
                 if case.startswith("resident_load_"):
+                    if case == "resident_load_rejected" and data["id"] == 1:
+                        # 首块预检未通过，没有设备执行或占页。归还确认后只发布完成负载。
+                        send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=0,
+                                           phase="complete", **resident_load(report, 0)))
+                        send(channel, dict(report, event="result", id=data["id"], uuid=data["uuid"],
+                                           request=data["request"], status="FAIL", finish_reason="error",
+                                           reusable=True, steps=[], cancelled=False, admitted=True,
+                                           cache_after_error=cache, error="invalid prefill input range"))
+                        continue
                     if deferred and data["id"] == 1:
                         reject_resize(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
                         continue

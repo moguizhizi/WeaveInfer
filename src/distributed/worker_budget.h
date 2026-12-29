@@ -4,6 +4,8 @@
 #include "distributed/startup_schedule.h"
 #include "startup_cache.h"
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <utility>
 #include <cstdint>
 #include <cstddef>
@@ -22,6 +24,8 @@ struct DeviceMemoryInfo {
 
 /**
  * 按总显存计算本卡引擎上限，默认比例采用整数计算，安全预留向上取整。
+ * 自定义比例按加载帧实际传递的二进制值拆成整数有效位和二的幂。
+ * 先精确相乘再向下取整，避免不同主机的浮点中间精度把上限多算一字节。
  * @param total 本卡总显存字节数。
  * @param utilization 本次启动使用的比例，范围 (0, 1]。
  * @return 本卡预算字节数。显存总量或使用比例无效时拒绝规划。
@@ -31,7 +35,15 @@ inline size_t WorkerEngineLimit(size_t total, double utilization) {
         throw std::invalid_argument("invalid GPU memory utilization or device total");
     if (utilization == kDefaultGpuMemoryUtilization) return total - total / 10 - (total % 10 != 0);
     if (utilization == 1) return total;
-    return size_t(static_cast<long double>(total) * utilization);
+
+    constexpr int digits = std::numeric_limits<double>::digits;
+    static_assert(std::numeric_limits<double>::radix == 2 && digits <= 64 && sizeof(size_t) <= 8);
+    int exponent = 0;
+    const double fraction = std::frexp(utilization, &exponent);
+    const int shift = digits - exponent;
+    if (shift >= 128) return 0;
+    const auto mantissa = static_cast<uint64_t>(std::ldexp(fraction, digits));
+    return size_t((static_cast<unsigned __int128>(total) * mantissa) >> shift);
 }
 
 /** 本卡单次加载计划。只在同一 Worker 的加载和预热之间使用，不能跨模型复用。 */

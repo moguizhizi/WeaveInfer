@@ -889,7 +889,8 @@ def main():
     moe = Path(args["--model"]).name.startswith(
         ("resident_moe_", "resident_load_dp_moe_", "resident_load_dp_pair_moe_", "resident_load_moe_ep_"))
     dense3 = Path(args["--model"]).name.startswith("mux_round_qwen3_")
-    target = "qwen3" if dense3 else ("qwen3_5_moe" if moe else "qwen3_5")
+    moe2 = Path(args["--model"]).name.startswith("mux_round_qwen2_moe_")
+    target = "qwen2_moe" if moe2 else "qwen3" if dense3 else ("qwen3_5_moe" if moe else "qwen3_5")
     if args.get("--model-type") != target or len(devices) != len(set(devices)) or min(devices) < 0:
         raise ValueError("unexpected executor or devices")
     model = Path(args["--model"])
@@ -977,16 +978,21 @@ def main():
             report["startup_attempts"] = [
                 dict(max_batch=min(16, batch), max_batched_tokens=tokens, prefill_limit=min(2048, tokens),
                      worker_pid=child.pid, status="ready")]
-        if dense3:
+        if dense3 or moe2:
             names = ["text", "greedy", "chunked_prefill", "preempt_release", "gpu_sampling", "random_sampling"]
-            report.update(backend=f"qwen3_batch_process_tp{len(devices)}_eager", model_type="qwen3",
+            if moe2:
+                names.append("moe")
+            report.update(backend=f"{target}_batch_process_tp{len(devices)}_eager", model_type=target,
                           model_features=dict(common=list(names), ranks=[list(names) for _ in devices]))
             report["startup_attempts"][0]["worker_pids"] = [w["pid"] for w in workers]
             if model.name.endswith("_legacy"):
                 report["model_features"]["ranks"][-1].append("single_request")
-            if model.name.endswith("_sampling"):
-                report["model_features"]["ranks"][-1].remove("random_sampling")
-                report["model_features"]["common"].remove("random_sampling")
+            if model.name.endswith(("_sampling", "_expert")):
+                missing = "moe" if model.name.endswith("_expert") else "random_sampling"
+                report["model_features"]["ranks"][-1].remove(missing)
+                report["model_features"]["common"].remove(missing)
+            if model.name.endswith("_ep"):
+                report["model_features"]["ranks"][-1].append("expert_parallel")
             if model.name.endswith("_missing"):
                 report.pop("model_features")
             if model.name.endswith("_identity"):

@@ -364,6 +364,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B15p](#tp-04b15p) | [MoE 本卡前缀入口与回执](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix) | Python 已接参数和能力检查 | 29/29 模拟通过 | 验收成功 | 含页和 Token 间隔、清缓存及不兼容组合 |
 | [TP-04B15q](#tp-04b15q) | [公共前缀页表引用归还](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix) | C++ 主机用例已补 | 0/1 待编译运行 | 未验收 | 两请求同时引用，清索引后逐次归还 |
 | [TP-04B15r](#tp-04b15r) | [MoE 单卡前缀恢复与生成](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix) | C++ 已接 GPU 状态快照和 KV 页复用 | 0/6 待编译及 GPU 验证 | 未验收 | 两种间隔、前缀变更、Decode 跨页及长块内多个快照 |
+| [TP-04B15s](#tp-04b15s) | [MoE 单卡前缀与 MTP 组合入口](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-mtp) | Python 配置及会话已接 | 入口模拟 35/35 | 验收成功 | 含既有入口，仅模拟 |
+| [TP-04B15t](#tp-04b15t) | [MoE 前缀与预测加载回执](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-mtp) | C++ 协调器已接组合能力 | 0/1 待编译及主机运行 | 未验收 | 权重和页池核对 |
+| [TP-04B15u](#tp-04b15u) | [MoE 验证后发布前缀和实际恢复](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-mtp) | 已接保留位置、预测资格及可用页回报 | 0/3 待编译及 GPU 运行 | 未验收 | 分段、全接受、跨页回退 |
 | [TP-04B16](#tp-04b16) | Qwen3 请求初始化与首次 Prefill 分离 | 已拆分 Worker 内调用，保留原协议 | 未编译 | 未验收 | 核对前缀恢复、首个输出、重复执行拒绝和取消清理 |
 | [TP-04B17](#tp-04b17) | Qwen3 接入统一执行接口 | 普通 TP Worker 已接入七项操作，保留旧协议与主机采样兼容 | 未编译 | 未验收 | 用正式 Worker 核对各卡分片、前缀恢复、取消收尾、清理及重载 |
 | [TP-04B18](#tp-04b18) | Qwen3 使用公共协调流程 | 普通 TP 已传递 UUID、代次、进度与结束原因，按全组能力选择采样路径 | 未编译 | 未验收 | 回归正式入口生成、采样、取消、收尾及故障反馈 |
@@ -2477,6 +2480,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04b15r"></a>
 
 **TP-04B15r｜MoE 单卡前缀恢复与生成**　2026-12-29 [设备用例](../test/distributed/run_qwen35_moe_entry.py)在常驻会话中核对恢复长度与清缓存结果，并按生成三级规则比较冷、热输出。范围仅限 FP16 Eager 单卡。
+
+<a id="tp-04b15s"></a>
+
+**TP-04B15s｜MoE 单卡前缀与 MTP 组合入口**　2026-12-29 [入口模拟](../test/distributed/run_qwen35_moe_entry.py) `20261229T135357Z_qwen35_moe_entry_f547f3c0`，核对同时启用时的请求参数、逐卡回执、命中和清空，保留 EP 非法配置拒绝。
+
+<a id="tp-04b15t"></a>
+
+**TP-04B15t｜MoE 前缀与预测加载回执**　[主机检查](../test/distributed/qwen35_moe_report_check.cpp)用 `mtp_prefix` 经正式二进制回执与权重核验，检查候选上限和 KV 页池，沿用 [MoE 生成套件](../test/distributed/run_qwen35_moe_generate.py)。
+
+<a id="tp-04b15u"></a>
+
+**TP-04B15u｜MoE 验证后发布前缀和实际恢复**　[设备用例](../test/distributed/run_qwen35_moe_entry.py)在同一会话依次生成、复用、清空并重算。按 UUID 和上下文识别候选及采样行，命中时禁止续用旧预测历史，冷请求必须实际验证候选。
 
 <a id="tp-04b16"></a>
 

@@ -2883,7 +2883,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [Worker 工厂](../../src/distributed/executor_worker.cpp)以精确模型类型选择专用读取器和执行器。[C++ 执行器](../../src/distributed/qwen35_moe_executor.cpp)先绑定权重、KV 页池和每槽状态，再执行真实的短前向。公共预算只抵回已建 KV 数据，扩容时扣除新增页映射并先销毁旧池。
 - C++ 在提交前检查每行的请求代次、输入区间、资源需求和采样步。CUDA C++ 与 cuBLAS 复用整模型前向，设备事件完成后才能确认追加。公共 Worker 持有 FP32 分数视图期间禁止下一批覆盖。抢占只在已计算位置和已接受步数均匹配时执行，历史回执不能释放新代次。
-- 当前注册范围为单卡文本、FP16 Eager、每页 128 个位置、每请求至多 2048 个位置。单卡可显式开启[贪心 MTP](#moe-mtp)，也可单独启用 [GPU 前缀缓存](#moe-prefix)。单卡可显式启用[普通 Decode 图](#moe-graph)和 [MTP 验证图](#moe-verification-graph)，暂不注册分层缓存。
+- 当前注册范围为单卡文本、FP16 Eager、每页 128 个位置、每请求至多 2048 个位置。单卡可分别或同时开启[贪心 MTP](#moe-mtp)和 [GPU 前缀缓存](#moe-prefix)。单卡可显式启用[普通 Decode 图](#moe-graph)和 [MTP 验证图](#moe-verification-graph)，暂不注册分层缓存。
 - [Python 判读](../../test/distributed/run_qwen35_moe_executor.py)使用独立逐请求参考。后台启动参数 `--qwen35-moe-executor-only --fixtures-only` 仅检查报告逻辑。设备验收使用预先构建的 `weaveinfer_qwen35_moe_executor_check`，同时检查 C++ 回收行为和四行原始分数，图模式还检查五行追加分数。
 
 <a id="tp-moe-native"></a>
@@ -2926,16 +2926,25 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 #### Qwen3.5 MoE 单卡 GPU 前缀复用
 
 - Python [模型工厂](../../tools/weaveinfer/process_tp.py)透传配置，[会话](../../tools/weaveinfer/qwen3_process_session.py)核对启动回执。使用 `--tp-backend process --tp 1 --prefix-cache true --prefix-cache-snapshot-interval-tokens 128`。间隔也可按页指定，两种单位互斥。普通 DP 的每个单卡副本单独缓存。按前缀选副本还需要原生前缀目录，单独开启本卡缓存不提供该目录。
-- C++ [MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)在 FP16 预热前计入 8 份混合状态快照的显存，每个上下文最多保留 4 份。仅支持本卡 GPU 前缀，不能与 MTP、分层缓存或多卡专家组同开。
+- C++ [MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)在 FP16 预热前计入 8 份混合状态快照的显存，每个上下文最多保留 4 份。仅支持本卡 GPU 前缀。支持与[贪心预测组合](#moe-prefix-mtp)，分层缓存及多卡专家组仍不支持。
 - C++ [MoE 缓存](../../src/distributed/qwen35_moe_cache.cpp)只在已确认的 Prefill 段末或 Decode 步末发布整页。按 Token 配置时要求命中指定间隔。一次 Prefill 跨多个边界时先预检整批容量，中间段按原位置保存，末段按原批序采样。共享页按物理页扣容量，按每个引用者分别预留页表空间。按页配置时允许首个完整边界，后续按绝对位置检查间隔，缺省为 16 页。通过 CUDA Runtime 在本卡执行流复制卷积历史与递归状态，复制成功后才登记快照或确认恢复进度。
 - C++ [公共前缀索引](../../src/distributed/worker_prefix.h)按预算和 Token 内容选择最长可复用位置，保留至少一个输入位置继续前向。逐层核对 K、V 页并增加引用，请求仅写入自己的后续页和私有状态。清除索引不会收回仍在使用的页，最后一个请求解除引用后才恢复可用额度。
 - [入口用例](../../test/distributed/run_qwen35_moe_entry.py)分别检查页间隔、Token 间隔、前缀变更未命中、Decode 补齐整页、单块跨两次保存和第二页变更后回退至第一页。设备执行需比较清缓存前后的真实输出。[主机用例](../../test/distributed/worker_kv_room_check.cpp)覆盖两个请求同时引用、发布者退出、清除索引和逐次归还。Python 模拟仅检查协议、路由和报告判定。
+
+<a id="moe-prefix-mtp"></a>
+
+#### 单卡 MoE 同时启用前缀缓存和 MTP
+
+- **入口**。可在单卡进程模式同时指定 `--prefix-cache true --mtp 4`。Python [常驻会话](../../tools/weaveinfer/qwen3_process_session.py)和 [C++ 加载核对](../../src/distributed/weight_validation.cpp)同时检查前缀能力与预测上限。专家并行仍不接受该组合。
+- **命中与未命中**。C++ [执行器](../../src/distributed/qwen35_moe_executor.cpp)按每次请求分配区分实际命中和未命中。主模型快照只含完整 KV 页、卷积历史及递归状态。实际恢复时，本代没有预测层 KV 和尾行，下一步候选上限为零，继续普通解码。同批从零计算的请求仍可正常预测。跨快照间隔的 Prefill 在每段执行后更新预测历史。
+- **发布与页数**。CUDA C++ [线性注意力](../../src/distributed/qwen35_moe_linear.cu)保存各验证位置的临时状态。采样器确认后，C++ [本卡缓存](../../src/distributed/qwen35_moe_cache.cpp)先选定有效状态并截断页表，再登记实际输入及接受的连续候选。补采样的 Token 要等下轮真正送入主模型才算输入。保留终点符合保存条件时仅复制一份状态。全批完成回退和引用更新后，[公共 Worker](../../src/distributed/executor_batch.h)再读取实际可用及可回收页数。
+- **验证**。[入口专项](../../test/distributed/run_qwen35_moe_entry.py)的设备用例覆盖跨 128 和 256 两处边界、全接受落到 128、首候选拒绝退回 128。每次检查恢复位置、预测记录、清空后重算、逐步采样及完整输出。[主机回执](../../test/distributed/qwen35_moe_report_check.cpp)检查两项能力同时出现时的权重和页池报告。
 
 <a id="moe-mtp"></a>
 
 #### Qwen3.5 MoE 单卡多 Token 预测
 
-单卡 FP16 Eager 使用 `--tp-backend process --tp 1 --mtp 4` 显式开启贪心预测，默认关闭。每请求仍限 2048 个位置。该执行器最多支持 4 个候选，取配置与执行器上限的较小值上报。公共调度器按剩余位置和预算缩减本轮数量。普通 Decode 没有候选时仍维护已启用的预测历史。多卡 EP 和前缀恢复暂不与此路径组合。可同时启用普通单步 Decode 图和独立的 [MTP 验证图](#moe-verification-graph)。
+单卡 FP16 Eager 使用 `--tp-backend process --tp 1 --mtp 4` 显式开启贪心预测，默认关闭。每请求仍限 2048 个位置。该执行器最多支持 4 个候选，取配置与执行器上限的较小值上报。公共调度器按剩余位置和预算缩减本轮数量。普通 Decode 没有候选时仍维护已启用的预测历史。前缀命中后按[恢复规则](#moe-prefix-mtp)执行。多卡 EP 暂不与此路径组合。可同时启用普通单步 Decode 图和独立的 [MTP 验证图](#moe-verification-graph)。
 
 - **入口与加载**。Python 单次请求和常驻会话校验配置及启动回执。[MoE 专有读取器](../../src/distributed/qwen35_moe_shard_loader.cpp)与 [C++ 权重核验](../../src/distributed/weight_validation.cpp)检查独立的一层全注意力、融合矩阵、归一化参数、路由与专家分片。预测使用本模型的词嵌入和输出头。只含主模型的预读计划不能直接发布为支持预测的实例。
 - **候选与验证**。[C++ 执行器](../../src/distributed/qwen35_moe_executor.cpp)按请求槽持有预测 KV 和主模型尾行，预热时计入常驻预算。[CUDA C++ 前向与 cuBLAS](../../src/distributed/qwen35_moe_forward.cu)把上一隐藏行与下一真实输入配对，跨 Prefill 分块补齐历史。预测层逐个生成候选，主模型一次验证原始输入和全部候选，公共采样器决定连续接受长度。

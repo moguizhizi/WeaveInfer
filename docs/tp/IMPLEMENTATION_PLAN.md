@@ -3257,3 +3257,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ Worker](../../src/distributed/executor_worker.cpp)仅在指定独占诊断目录时留证。Rank 0 广播路径只记录根卡。独立采样诊断按 Rank 分目录，避免上下文编号相同的记录互相覆盖。[CUDA C++](../../src/distributed/executor_sampling.cu)在采样完成确认前一并回读有效 FP32 分数，先完成回读再复用汇总区。[公共 C++ 参考采样](../../src/distributed/process_sampling.cpp)使用这行分数、本请求参数和实际抽样值，逐步核对 ID，不推进随机流。
 - [Python 会话](../../test/distributed/run_sampling_traffic.py)核对后端、采样角色、通信和真实输出。[参考检查](../../test/distributed/run_tp_sampling_reference.py)按 UUID、代次、生成步关联各卡，分别检查槽位、随机流、参数和 CPU 参考。独立采样还核对汇总行是否逐字复制，记录首个不同位置、最大和平均绝对误差、非零差值数量。数值告警单列。复制结果的位模式不同属于通信数据一致性故障，即使本步选择相同也不能通过。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--tp-sampling-reference-only`。离线附加 `--fixtures-only`，设备检查指定 `--build`、`--model` 和 `--architecture`，可用 `--world` 选择 2 或 4。每会话仅一个请求，禁用前缀缓存与 MTP。[报告](../../test/distributed/run_process_tp.py)分列诊断回读量与实际回传量。此处只检查同输入采样，不衡量自由生成准确性或生产时延。
+
+<a id="sampling-perf"></a>
+
+### 7.190 普通 TP 采样的端到端性能基线
+
+- [C++ Worker](../../src/distributed/executor_worker.cpp)在显式设置 `WEAVEINFER_SAMPLING_PROFILE=1` 时，加载阶段报告本卡实际采样、广播及诊断状态。计时期间沿用[CUDA C++ 采样](../../src/distributed/executor_sampling.cu)和组内 NCCL 广播，单卡无广播。未增加逐步日志或同步点。
+- [Python 会话](../../test/distributed/run_sampling_traffic.py)统一两组参数。取证组逐步检查通信和输出，计时组关闭故障注入与逐步诊断。两次加载须具有相同的 GPU、CUDA、NCCL、模型能力、KV 容量和调度参数。[性能脚本](../../test/distributed/run_sampling_perf.py)复核每轮输出与诊断序列。若输出分歧且缺少候选证据，本次比较不能通过。
+- 每组固定 16 个提示 Token、8 个生成 Token、单并发、Eager、关闭前缀缓存和 MTP。分别测试贪心和固定种子的随机采样。预热一次后独立调用五次，保存原始单调时钟，按完整请求计算中位耗时、最近秩 P95、总体 CV 和生成吞吐量。首 Token 从公开调用开始计算，后续按相邻流式回调的时间差统计。单列取证组单次请求的通信量。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--sampling-perf-only`，离线附加 `--fixtures-only`，实测提供 `--build`、`--model` 与 `--architecture`，可按 `--world` 选择 1、2 或 4。此基线不将带额外通信的逐卡核对和 Worker 内 CPU 复算计作三路性能对照。

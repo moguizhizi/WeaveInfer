@@ -784,10 +784,13 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Ob4](#tp-04ob4) | [各卡独立采样的核对证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-agreement) | 已接独立诊断判读 | 离线 23/23 通过 | 验收成功 | 仅验收请求、步号、各卡独立角色、抽样值、ID 一致与核对先于回执 |
 | [TP-04Ob5](#tp-04ob5) | [一致性核对记录主机校验](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-agreement) | 已接公共 C++ 采样检查器 | 待编译及执行 0/10 | 未验收 | 完整记录与损坏的 UUID、代次、步号、抽样值、采样角色、Token 或缺卡分开校验 |
 | [TP-04Ob6](#tp-04ob6) | [稠密多卡独立采样的逐步诊断](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-agreement) | 已接常驻服务和进程组 | 待编译及设备执行 0/4 | 未验收 | TP2、TP4 贪心和随机逐步核对。诊断额外通信单列，不作为取消部署广播的依据 |
-| [TP-04Oc](#tp-04oc) | [采样通信与性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-payload) | 已接[单卡](#tp-04oc2)与[多卡广播](#tp-04oc3)回传取证，待补三路对照 | 待测量 | 未验收 | 对照各卡一致性采样、Rank 0 广播和 CPU 参考路径，分别记录回传量、跨卡通信、逐 Token 延迟和吞吐量 |
+| [TP-04Oc](#tp-04oc) | [采样通信与性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-payload) | 已接[单卡](#tp-04oc2)与[多卡广播](#tp-04oc3)回传取证及[部署基线](#tp-04oc6)，三路对照待补 | 待测量 | 未验收 | 对照各卡一致性采样、Rank 0 广播和 CPU 参考路径，分别记录回传量、跨卡通信、逐 Token 延迟和吞吐量 |
 | [TP-04Oc1](#tp-04oc1) | [单行采样回执与集合通信计量判读](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-traffic) | 已接逐卡证据核对 | 离线 35/35 通过 | 验收成功 | 仅核对非均分词表、逐卡结果、采样角色、随机流、普通和提前帧、诊断分数和字节统计 |
 | [TP-04Oc2](#tp-04oc2) | [单卡采样回传量对照](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-traffic) | 已接正式稠密 TP1 单行采样 | 待编译及设备执行 0/3 | 未验收 | 单卡无 AllGather、无广播，贪心、随机和 Top5 三组分别核对回执与实际输出 |
 | [TP-04Oc3](#tp-04oc3) | [普通 TP 采样广播与回传量](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-traffic) | 已接正式稠密 TP2、TP4 | 待编译及设备执行 0/6 | 未验收 | 逐步核对非根卡不抽样、ID 一致、根卡单独回报、各卡分片与实际回执长度 |
+| [TP-04Oc4](#tp-04oc4) | [部署采样基线判读](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-perf) | Python 合成计时与角色记录 | 34/34 离线通过 | 验收成功 | 只核对路径、预热剔除、计时、原始输出和统计，不作为性能结论 |
+| [TP-04Oc5](#tp-04oc5) | [稠密单卡采样性能基线](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-perf) | 已接普通 TP1 正式生成 | 待编译及设备测量 0/2 | 未验收 | 贪心和正温度各预热一次、测五轮，输出和采样角色须与取证组一致 |
+| [TP-04Oc6](#tp-04oc6) | [稠密多卡广播采样性能基线](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-perf) | 已接普通 TP2、TP4 正式生成 | 待编译及设备测量 0/4 | 未验收 | 各规模分别测贪心和随机。仅根卡采样，逐卡参与广播，逐步取证与计时分组 |
 | [TP-04O1](#tp-04o1) | [12.3 Token 占位与设备端输入映射](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-async) | 已接[稠密单卡设备结果槽](../docs/tp/IMPLEMENTATION_PLAN.md#device-decode-token)，多卡待接 | 待编译及 GPU 验证 | 未验收 | 核对批次重排、暂缓及恢复后各请求使用的 Token 来源和生成步，禁止将占位值送入模型 |
 | [TP-04O1a](#tp-04o1a) | 单卡采样槽主机映射 | 已接 12 项 C++ 主机用例 | 待编译及运行 | 未验收 | 核对换序、暂缓、重入及无效槽位、生成步和资源代次的拒绝 |
 | [TP-04O1b](#tp-04o1b) | 设备结果映射记录判定 | Python 合成输入、槽号和采样证据 | 14/14 通过 | 验收成功 | 只覆盖证据判定，含冲突、错代、错误输入、记录截断和缺失 |
@@ -4192,6 +4195,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04oc3"></a>
 
 **TP-04Oc3｜普通 TP 采样广播与回传量**　[多卡](../test/distributed/run_sampling_traffic.py)按请求和生成步核对所有 Rank。协议分为外层控制头和实际编码后的消息体，集合通信仅按有效接收方统计逻辑载荷，包含分片补齐。单次生成一致性不证明独立采样路径或性能收益。
+
+<a id="tp-04oc4"></a>
+
+**TP-04Oc4｜部署采样基线判读**　离线报告 `20261229T074634Z_sampling_perf_702d23ad` 验证 6 项正常判读和 28 项单独错误注入。复验通信、独立采样与 CPU 参考判读共 90 项。
+
+<a id="tp-04oc5"></a>
+
+**TP-04Oc5｜稠密单卡采样性能基线**　计时以公开常驻生成调用为界，保留首 Token、逐 Token 间隔、整体延迟和实际输出。采样通信量从同配置的独立诊断运行获得。
+
+<a id="tp-04oc6"></a>
+
+**TP-04Oc6｜稠密多卡广播采样性能基线**　核对计时组每张卡的实际角色及设备配置。缺少任一卡或开启逐步取证都拒绝计时结论。本项不覆盖独立采样和 CPU 协调器对照。
 
 <a id="tp-04o1"></a>
 

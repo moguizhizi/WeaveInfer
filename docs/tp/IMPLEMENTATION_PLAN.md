@@ -2883,7 +2883,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [Worker 工厂](../../src/distributed/executor_worker.cpp)以精确模型类型选择专用读取器和执行器。[C++ 执行器](../../src/distributed/qwen35_moe_executor.cpp)先绑定权重、KV 页池和每槽状态，再执行真实的短前向。公共预算只抵回已建 KV 数据，扩容时扣除新增页映射并先销毁旧池。
 - C++ 在提交前检查每行的请求代次、输入区间、资源需求和采样步。CUDA C++ 与 cuBLAS 复用整模型前向，设备事件完成后才能确认追加。公共 Worker 持有 FP32 分数视图期间禁止下一批覆盖。抢占只在已计算位置和已接受步数均匹配时执行，历史回执不能释放新代次。
-- 当前注册范围为单卡文本、FP16 Eager、每页 128 个位置、每请求至多 2048 个位置。暂不注册分层缓存或 Graph 路径，不启用前缀恢复、MTP 或多卡服务。协调器回执校验和服务入口另行接入。
+- 当前注册范围为单卡文本、FP16 Eager、每页 128 个位置、每请求至多 2048 个位置。单卡可显式开启[贪心 MTP](#moe-mtp)，暂不注册分层缓存、前缀恢复或 Graph 路径。
 - [Python 判读](../../test/distributed/run_qwen35_moe_executor.py)使用独立逐请求参考。后台启动参数 `--qwen35-moe-executor-only --fixtures-only` 仅检查报告逻辑。设备验收使用预先构建的 `weaveinfer_qwen35_moe_executor_check`，同时检查 C++ 回收行为和四行原始分数。
 
 <a id="tp-moe-native"></a>
@@ -2892,17 +2892,28 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [专有读取器](../../src/distributed/qwen35_moe_shard_loader.cpp)在 C++ 中逐一检查专家来源、连续编号和对应矩阵范围。打包权重报告首轴区间，独立矩阵以 `experts.[0,N)` 记录专家编号和相同的行列范围。每层每种投影保留一条，不放宽公共二进制帧大小限制。
 - [C++ 协调器](../../src/distributed/weight_validation.cpp)从模型目录重新读取索引，逐条核对本卡回执。在完整分片、词表和缓存能力确认前禁止接单。加载失败走已有卸载与隔离流程。
-- [进程生成入口](../../tools/src/tp_generate.cpp)传入 `--model-type qwen3_5_moe` 和单个显式设备后复用公共调度、GPU 采样和回收。返回 `qwen35_moe_process_tp1_eager`。多卡、前缀缓存、CUDA Graph 和 MTP 在创建进程组前拒绝。稠密版本、旧入口及默认后端保持原有选择。
+- [进程生成入口](../../tools/src/tp_generate.cpp)传入 `--model-type qwen3_5_moe` 和单个显式设备后复用公共调度、GPU 采样和回收。返回 `qwen35_moe_process_tp1_eager`。普通多卡 TP、前缀缓存、CUDA Graph 及多卡 EP 与 MTP 的组合在创建进程组前拒绝。稠密版本、旧入口及默认后端保持原有选择。
 - [Python 检查](../../test/distributed/run_qwen35_moe_generate.py)以 `--qwen35-moe-generate-only` 区分模拟、已构建主机和已构建设备三种模式。主机检查对照原文件，设备检查使用 CUDA C++ 正式前向和公共 GPU 采样，与 Python 独立重算的自由生成轨迹逐级比对。
 
 <a id="tp-moe-entry"></a>
 
 ### 7.127 Qwen3.5 MoE 单卡 Python 入口
 
-- [Python 模型工厂](../../tools/weaveinfer/process_tp.py)在显式进程模式识别未量化的 Qwen3.5 MoE 文本配置。用 `--tp-backend process --tp 1` 选择单卡 Eager，支持 `run`、`chat`、`serve`、`server`。默认后端保持原样。多卡 TP、前缀缓存、MTP 和 CUDA Graph 在启动前拒绝。
+- [Python 模型工厂](../../tools/weaveinfer/process_tp.py)在显式进程模式识别未量化的 Qwen3.5 MoE 文本配置。用 `--tp-backend process --tp 1` 选择单卡 Eager，支持 `run`、`chat`、`serve`、`server`。默认后端保持原样。多卡 TP、前缀缓存和 CUDA Graph 在启动前拒绝。单卡 MTP 还需校验执行器的预测上限。
 - [单次请求](../../tools/weaveinfer/qwen3_process_chat.py)和[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)从本地配置固定模型类型和预期后端，校验启动与重建回执、批处理能力和会话退出。[服务层](../../tools/weaveinfer/qwen3_process_server.py)按请求 UUID 关联生命周期。Python 只做分词、配置和协议适配，C++ 负责调度和资源管理，CUDA C++ 负责 MoE 前向和公共 GPU 采样。
 - [C++ 权重读取公共参数](../../src/distributed/weight_transfer.h)从各 Worker 环境解析读取线程数，默认 2，范围 1 到 32。稠密与 MoE 专有加载器分别使用该值，各自解释权重布局。
 - [Python 验证](../../test/distributed/run_qwen35_moe_entry.py)通过 `--qwen35-moe-entry-only --fixtures-only` 检查入口参数和进程协议。使用已有构建目录及架构参数时运行单卡生成和服务就绪检查，不打开网络端口。
+
+<a id="moe-mtp"></a>
+
+#### Qwen3.5 MoE 单卡多 Token 预测
+
+单卡 FP16 Eager 使用 `--tp-backend process --tp 1 --mtp 4` 显式开启贪心预测，默认关闭。每请求仍限 2048 个位置。该执行器最多支持 4 个候选，取配置与执行器上限的较小值上报。公共调度器按剩余位置和预算缩减本轮数量。普通 Decode 没有候选时仍维护已启用的预测历史。多卡 EP、前缀恢复和 Graph 暂不与此路径组合。
+
+- **入口与加载**。Python 单次请求和常驻会话校验配置及启动回执。[MoE 专有读取器](../../src/distributed/qwen35_moe_shard_loader.cpp)与 [C++ 权重核验](../../src/distributed/weight_validation.cpp)检查独立的一层全注意力、融合矩阵、归一化参数、路由与专家分片。预测使用本模型的词嵌入和输出头。只含主模型的预读计划不能直接发布为支持预测的实例。
+- **候选与验证**。[C++ 执行器](../../src/distributed/qwen35_moe_executor.cpp)按请求槽持有预测 KV 和主模型尾行，预热时计入常驻预算。[CUDA C++ 前向与 cuBLAS](../../src/distributed/qwen35_moe_forward.cu)把上一隐藏行与下一真实输入配对，跨 Prefill 分块补齐历史。预测层逐个生成候选，主模型一次验证原始输入和全部候选，公共采样器决定连续接受长度。
+- **提交与回退**。[CUDA C++ 线性注意力](../../src/distributed/qwen35_moe_linear.cu)为验证位置保留卷积和递归状态。[C++ 缓存](../../src/distributed/qwen35_moe_cache.cpp)在采样确认后才提交进度，截断时切换到对应状态并归还多余整页。若主模型保留了前 N 个位置，预测 KV 只允许读取前 N−1 个位置，主模型第 N 行留待与下一输入配对。未接受部分在复用前覆盖。
+- **验证**。[Python 入口模拟](../../test/distributed/run_qwen35_moe_entry.py)与[生成专项](../../test/distributed/run_qwen35_moe_generate.py)分别使用 `--qwen35-moe-entry-only` 和 `--qwen35-moe-generate-only`。附加 `--fixtures-only` 仅校验模拟与合成参考。主机模式还需运行 [C++ 报告检查](../../test/distributed/qwen35_moe_report_check.cpp)。设备模式通过正式入口比较普通生成、预测生成和独立参考，核对全接受、跨页拒绝、输出预算不足及资源归还。
 
 <a id="tp-moe-dp"></a>
 

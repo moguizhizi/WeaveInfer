@@ -1262,14 +1262,18 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AL5b](#tp-04al5b) | TP4 下发后图失效 | 已接入故障检查 | 待编译及四卡运行 | 未验收 | 核对四个进程的处置及未发布故障步输出 |
 | [TP-04AL6](#tp-04al6) | [分段 CUDA Graph 的本地模式选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-tp-execution) | 后续评估，待讨论 | 待确定验证方案 | 未验收 | 集合通信放在图外时，评估各卡独立选择本地计算模式的可行性 |
 | [TP-04AM1](#tp-04am1) | [18.1 公共 MTP 框架](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 公共配置、调度、贪心验证和交付已接入，待模型联调 | 待验证 | 未验收 | 核对候选管理、接受规则和结果提交共用同一流程，公共层无模型专有分支 |
-| [TP-04AM2](#tp-04am2) | [18.1 GPU Worker 内的 MTP 流程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-architecture) | 单卡和 TP 稠密贪心候选、验证与保留已接入 | 待验证 | 未验收 | 跟踪候选生成、主模型验证和结果反馈，核对未接受的候选不会推进生成进度 |
+| [TP-04AM2](#tp-04am2) | [18.1 GPU Worker 内的 MTP 流程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-architecture) | 稠密单卡和 TP、MoE 单卡贪心候选、验证与保留已接入 | 待验证 | 未验收 | 跟踪候选生成、主模型验证和结果反馈，核对未接受的候选不会推进生成进度 |
 | [TP-04AM3](#tp-04am3) | [18.1 MTP 调度与预算分工](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | C++ 调度器已按请求核算候选和基本解码，待验证 | 待验证 | 未验收 | 核对请求选择、预测数量及预算均来自调度计划，计数细节见 [TP-04L12g](#tp-04l12g) |
 | [TP-04AM4](#tp-04am4) | [18.1 MTP 批次计划传递](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-architecture) | 已接入混合计划传输及本卡映射，待实际执行 | 待验证 | 未验收 | 核对一轮计划可以驱动多个候选的计算，无需逐候选往返协调进程 |
 | [TP-04AM4a](#tp-04am4a) | 预测行传输与 Worker 输入映射 | 已接入 C++ 主机检查及三种选图边界 | 0/29 | 未验收 | 真实编解码、不同 K、换序、设备槽归属及错误路径 |
-| [TP-04AM5](#tp-04am5) | [18.1 MTP 专有代码隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 稠密预测层已接入同版执行器，MoE 待独立实现 | 待验证 | 未验收 | 核对稠密和 MoE 执行器各自维护网络、权重、前向和专有状态，无交叉依赖 |
+| [TP-04AM5](#tp-04am5) | [18.1 MTP 专有代码隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 稠密和 MoE 已分别接入专有预测层，MoE 限单卡，待编译 | 待验证 | 未验收 | 核对稠密和 MoE 执行器各自维护网络、权重、前向和专有状态，无交叉依赖 |
 | [TP-04AM5a](#tp-04am5a) | [稠密预测层权重夹具](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-dense-weights) | Python 合成数据及分片参考 | 6/6 通过 | 验收成功 | 仅覆盖夹具的源区间、目标布局和转换后长度 |
 | [TP-04AM5b](#tp-04am5b) | [稠密预测层主机加载](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-dense-weights) | C++ 读取、预读交接及分片回执核对已编码 | 待编译运行 0/16 | 未验收 | 核对主机原始字节、模型配置及非法权重拒绝 |
 | [TP-04AM5c](#tp-04am5c) | [稠密预测层设备权重](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-dense-weights) | 已补 CUDA 回读入口 | 待编译运行 0/7 | 未验收 | 预热前逐张量核对指定分片的数据、形状和总占用 |
+| [TP-04AM5d](#tp-04am5d) | [MoE 预测入口与回执](../docs/tp/IMPLEMENTATION_PLAN.md#moe-mtp) | Python 单次及常驻入口模拟 | 25/25 通过 | 验收成功 | 含预测开关、上限、错误回执和 EP 冲突 |
+| [TP-04AM5e](#tp-04am5e) | [MoE 预测权重与目标序列夹具](../docs/tp/IMPLEMENTATION_PLAN.md#moe-mtp) | Python 合成权重与独立重算 | 5/5 通过 | 验收成功 | 只验证新增的五组预测输入和目标序列 |
+| [TP-04AM5f](#tp-04am5f) | [MoE 预测主机加载与核验](../docs/tp/IMPLEMENTATION_PLAN.md#moe-mtp) | C++ 分片报告检查已接入 | 待编译运行 0/6 | 未验收 | 打包及独立专家，四种非法输入或回执 |
+| [TP-04AM5g](#tp-04am5g) | [MoE 单卡预测与回退](../docs/tp/IMPLEMENTATION_PLAN.md#moe-mtp) | C++ 和 CUDA C++ 正式生成及判读已接入 | 待编译运行 0/5 | 未验收 | 贪心预测与普通生成对照，逐次核对保留位置和回收 |
 | [TP-04AM6](#tp-04am6) | [18.1 MTP 能力校验](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-architecture) | 已接入单卡上报及缺失拒绝，待设备核验 | 待验证 | 未验收 | 核对实际可用能力，显式要求 MTP 而无法支持时须明确报错 |
 | [TP-04AM6a](#tp-04am6a) | 进程 MTP 参数及能力回执 | Python 模拟 | 25/25 | 验收成功 | 旧协议、越界、双卡上限不同及缺失拒绝 |
 | [TP-04AM6b](#tp-04am6b) | MTP 加载扩展与能力校验 | 已接入 C++ 主机检查 | 0/25 | 未验收 | 开关、加载帧、回执往返与逐卡取小 |
@@ -6204,6 +6208,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04am5c"></a>
 
 **TP-04AM5c｜稠密预测设备权重**　指定设备检查器和实际编译架构，分别回读单卡和双卡布局的本地分片，包括预读交接。逐字节核对转换后的权重，模型前向和 GPU 通信另验。
+
+<a id="tp-04am5d"></a>
+
+**TP-04AM5d｜MoE 预测入口与回执**　2026-12-29 后台运行 --qwen35-moe-entry-only --fixtures-only，记录 20261229T130616Z_qwen35_moe_entry_d4e4c835。仅核对入口命令、能力回执、会话与拒绝路径。
+
+<a id="tp-04am5e"></a>
+
+**TP-04AM5e｜MoE 预测权重与目标序列夹具**　2026-12-29 后台运行 --qwen35-moe-generate-only --fixtures-only，记录 20261229T130616Z_qwen35_moe_generate_dc0ebe20。21 项通过，其中 5 项检查预测层权重区间和主模型重算参考。未运行原生预测层。
+
+<a id="tp-04am5f"></a>
+
+**TP-04AM5f｜MoE 预测主机加载与核验**　用生成专项主机模式核对两种有效专家布局。缺失路由、融合形状错误、层数冲突及上限回执错误均应拒绝。
+
+<a id="tp-04am5g"></a>
+
+**TP-04AM5g｜MoE 单卡预测与回退**　用生成专项设备模式对照普通 Decode、预测输出和独立参考。检查候选全接受、位置 128 截断归还多余页、剩余预算只能执行普通解码，以及各轮采样映射和退出时资源占用。
 
 <a id="tp-04am6"></a>
 

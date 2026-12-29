@@ -1304,12 +1304,19 @@ AdmissionTicket::Clock::time_point ProcessGeneration::PollRecovery(const Generat
     return deadline;
 }
 
+bool ProcessGeneration::MatchesExecution(const ProcessGeneration &old) const {
+    return loaded && old.loaded && backend.ranks == old.backend.ranks &&
+           backend.expertWorld == old.backend.expertWorld && confirmed.vocab == old.confirmed.vocab &&
+           features == old.features && rankFeatures == old.rankFeatures && mtpLimit == old.mtpLimit &&
+           prefill.minimum == old.prefill.minimum && prefill.alignment == old.prefill.alignment &&
+           prefill.tailMinimum == old.prefill.tailMinimum &&
+           ResidentLimit().pageTokens == old.ResidentLimit().pageTokens;
+}
+
 void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEvents &events) {
     RequireIdle();
-    if (!old.interrupted || !events.done || !loaded || lastOrder || !waiting.empty() ||
-        old.delivery || old.backend.ranks != backend.ranks || old.backend.expertWorld != backend.expertWorld ||
-        old.confirmed.vocab != confirmed.vocab ||
-        old.ResidentLimit().pageTokens != ResidentLimit().pageTokens || !ResidentLimit().pages)
+    if (!old.interrupted || !events.done || lastOrder || !waiting.empty() ||
+        old.delivery || !MatchesExecution(old) || !ResidentLimit().pages)
         throw std::logic_error("invalid generation handoff");
     // EP 重建可能只缩小最大卡的容量。按新组可容纳的完整输入复查，准入时重新筛选归属卡。
     const auto limit = InputLimit();

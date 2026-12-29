@@ -1095,8 +1095,8 @@ int main(int argc, char **argv) {
                     replacement = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
                         acceptedChunk, utilization, accepted, admission, prefix, mtp);
                     replacement->RequireIdle();
-                    if (replacement->RankFeatures() != resident->RankFeatures() ||
-                        replacement->ResidentLimit().pageTokens != resident->ResidentLimit().pageTokens)
+                    // 在重建重试范围内完成检查。发布就绪或移交旧队列后才发现不兼容已无法安全重试。
+                    if (!replacement->MatchesExecution(*resident))
                         throw std::runtime_error("replacement worker capabilities changed");
                     // 新组可用页数受启动时显存余量影响。逐卡核实最低保障，随后由新会话复查原队列。
                     for (size_t i = 0; i < next.size(); ++i)

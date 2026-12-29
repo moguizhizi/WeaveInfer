@@ -268,6 +268,13 @@ public:
      */
     AdmissionTicket::Clock::time_point PollRecovery(const GenerationEvents &events);
     /**
+     * 核对新组能否沿用旧组的输入、采样和分块约束。只使用加载时已确认的信息。
+     * @param old 故障组原会话。空闲重建和带队列恢复都须在宣布就绪前检查。
+     * @return 执行约束相同时为真。允许页数变化，调用方仍须检查启动保障并复查等待请求。
+     */
+    bool MatchesExecution(const ProcessGeneration &old) const;
+
+    /**
      * 在旧组回收和新组加载全部通过后接收原控制线程保管的请求，不重发旧批次。
      * @param old 已完成故障分类的旧会话。转交一次后不可再使用。
      * @param events 新组的服务回调，按原提交序号交付已终止请求。

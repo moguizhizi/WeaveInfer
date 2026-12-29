@@ -577,6 +577,7 @@ test/distributed/launch_qwen35_process.sh --peer-only --build "$BUILD" --model "
 | [协调器](../../tools/src/tp_generate.cpp) | C++ 在模型加载成功后将模型类型和自身 PID 写入报告。Worker 身份来自实际进程组。单次结果、常驻就绪与关闭回执共用这些信息 |
 | [入口校验](../../tools/weaveinfer/qwen3_process_chat.py) | Python 对照本次启动的子进程 PID，检查后端、模型类型、执行模式、唯一 Worker、Rank 0 及逻辑设备编号。仅在常驻启动时核实 Worker 属于协调器进程组。单次调用返回时进程已退出，不再查询旧 PID |
 | [生成成功回执](../../tools/weaveinfer/qwen3_process_chat.py) | Python 核对 C++ 协调器发送的逐步 Token 与最终序列，顺序、数量和整数 ID 必须一致。Qwen3.5 单次调用必须同时提供逐步记录、生成后和卸载后的逐卡零占用证明，单卡 Eager 同样适用。常驻会话显式返回准入标记时，成功要求已准入且逐步记录完整。兼容旧会话同时省略这两个字段 |
+| [常驻拒绝回执](../../tools/weaveinfer/qwen3_process_session.py) | C++ [入队检查](../../tools/src/tp_generation_queue.h)拒绝请求时上报未准入、空步骤和错误信息。执行中失败由[协调器](../../tools/src/tp_generate.cpp)附上原请求、结束原因和已交付步骤。Python 只在核对进度、错误信息和资源归还凭据后允许复用会话。证据矛盾时关闭连接并通知同组等待者。取消、超时和 KV 容量拒绝仍按各自规则检查 |
 | [常驻会话](../../tools/weaveinfer/qwen3_process_session.py) | Python 核对通过后才发布就绪状态。退出时核对原协调器与 Worker 身份。启动或关闭失败均沿用进程组回收逻辑。旧版 Qwen3.5 协调器缺少身份字段时会显式失败，须配套更新。其他模型的应答要求不变 |
 | [启动与证据](../../test/distributed/launch_qwen35_process.sh) | Bash 后台启动[入口检查](../../test/distributed/run_qwen35_entry.py)。Python 模拟模式通过[独立子进程](../../test/distributed/qwen35_entry_fixture.py)和固定分词器核对协议及错误路径。设备模式只使用已有原生产物、本地模型和实际分词器 |
 
@@ -919,7 +920,7 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 
 **协议兼容。** 就绪帧含整数 `session_multiplex=1` 时采用并发协议。连接序号从 1 连续递增。生成请求携带内部 UUID，Token、负载、最终应答都回显该标识。取消使用原序号与 UUID，不占新序号。收到最终应答后迟到的取消不再生效。未协商并发能力时仍按原协议逐次收发，旧客户端可以继续使用四字节取消数据报。独立命令行和默认推理入口保持原选择逻辑。
 
-**验收。** [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--session-io-only`。加 `--fixtures-only` 检查 12 项 Python 用例。加 `--build` 并指定已有产物目录执行本节 8 项收发用例及[等待队列的 6 项主机用例](#generation-queue)。两类检查分别记录在主表，均不覆盖真实 GPU 调度。
+**验收。** [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--session-io-only`。加 `--fixtures-only` 检查 15 项 Python 用例。加 `--build` 并指定已有产物目录执行本节 8 项收发用例及[等待队列的 6 项主机用例](#generation-queue)。两类检查分别记录在主表，均不覆盖真实 GPU 调度。
 
 <a id="http-admission"></a>
 
@@ -1205,7 +1206,7 @@ Qwen3.5 稠密单卡 HTTP 服务在接受请求时确定一次绝对截止时间
 | --- | --- |
 | [C++ 消息交接](../../tools/src/tp_generation_queue.h)与[结果组装](../../tools/src/tp_generate.cpp) | 连续批处理的取消回执带上原请求、准入标志、取消原因和已交付的生成步骤。未准入时步骤为空。清理失败仍走独立故障应答 |
 | [Python 会话适配](../../tools/weaveinfer/qwen3_process_session.py) | 用本次提交的实际取消记录复核回执。兼容旧版缺少结束原因的应答，未准入的旧版回执可缺原请求。检查取消和到期的有效前缀、流式结果以及空闲缓存字段类型。身份、输出或资源证据矛盾时隔离连接 |
-| [Python 协议检查](../../test/distributed/run_generation_cancel.py)与[模拟端](../../test/distributed/qwen35_entry_fixture.py) | [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--cancel-receipt-only --fixtures-only`。以真实取消帧安排回包，检查结果先确定、回调异常、旧版应答、错误隔离和后续请求复用 |
+| [Python 协议检查](../../test/distributed/run_generation_cancel.py)与[模拟端](../../test/distributed/qwen35_entry_fixture.py) | [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--cancel-receipt-only --fixtures-only`。以真实取消帧安排回包，检查结果先确定、回调异常、旧版应答、错误隔离和后续请求复用。另用两个并发请求验证[普通拒绝](../../project/TODO.md#tp-04ff)只结束当前请求，损坏的回执会唤醒另一个等待者 |
 
 [TP-04O3f](../../project/TODO.md#tp-04o3f)只覆盖 Python 协议。原生执行和多卡回收仍分别按 [TP-04O3a](../../project/TODO.md#tp-04o3a) 和 [TP-04O3b](../../project/TODO.md#tp-04o3b) 验收。
 

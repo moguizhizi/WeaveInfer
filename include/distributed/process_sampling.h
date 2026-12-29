@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <random>
+#include <stdexcept>
 #include <vector>
 
 namespace weaveinfer::distributed {
@@ -60,6 +61,14 @@ private:
 bool ValidSamplingParameters(const GenerationOptions &options);
 
 /**
+ * CPU 参考采样在原始分数或重复惩罚后的 FP32 分数中发现非有限值。
+ * 此时只有本卡知道异常。多卡根卡须先广播无效标记，再由各卡确认设备结果。
+ */
+struct NonfiniteCpuLogits final : std::runtime_error {
+    NonfiniteCpuLogits() : std::runtime_error("nonfinite logits") {}
+};
+
+/**
  * 对一行完整词表执行 CPU 参考采样，供兼容生成和设备结果核对共用。
  *
  * 贪心及候选排序同分时取较小 ID。正温度按降序先截取 Top-K，再按截断后
@@ -79,7 +88,7 @@ uint32_t SampleCpuReference(const std::vector<float> &logits, const GenerationOp
  * @param options 本请求当前分配持有的参数。
  * @param uniform 当前步的 [0,1) 随机数，贪心诊断传零。
  * @param history 当前采样步之前的有效生成历史。空记录表示首步。
- * @return 全局 Token ID。非法参数和分数抛异常。
+ * @return 全局 Token ID。非有限分数抛出 NonfiniteCpuLogits，参数或历史非法时另行报错。
  */
 uint32_t SampleCpuRow(const std::vector<float> &logits, const SamplingParameters &options, double uniform,
                       const RepeatHistory &history = RepeatHistory{});

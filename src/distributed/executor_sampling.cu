@@ -210,18 +210,16 @@ static uint32_t SampleScores(const SamplingGroup &group, const float *scores, ui
     if (dependency && dependency->wait) dependency->wait();
     // 固定输入对照中的主机路径使用相同有效词表、请求历史与抽样值。
     // 只有根卡读回 FP32[vocab]，设备槽仍是后续广播和下一步 Decode 唯一的结果来源。
-    float hostId = -1.0f;
+    float hostId;
     if (group.CpuReference()) {
         std::vector<float> raw(vocab);
         Check(cudaMemcpyAsync(raw.data(), scores, sizeof(float) * vocab, cudaMemcpyDeviceToHost, cudaStreamPerThread));
         Check(cudaStreamSynchronize(cudaStreamPerThread));
         try {
             hostId = float(SampleCpuRow(raw, params, uniform, history));
-        } catch (const std::runtime_error &) {
-            // 非法分数时也必须让同一广播中的其他卡收到失败标志。其他异常仍交由组故障处理。
-            bool invalid = false;
-            for (float value : raw) invalid |= !std::isfinite(value);
-            if (!invalid) throw;
+        } catch (const NonfiniteCpuLogits &) {
+            // 有限的原始分数也可能在重复惩罚后溢出。沿用设备的失败标记，其他异常仍上抛。
+            hostId = -1.0f;
         }
         Check(cudaMemcpyAsync(output, &hostId, sizeof(hostId), cudaMemcpyHostToDevice, cudaStreamPerThread));
     } else if (group.Samples()) {

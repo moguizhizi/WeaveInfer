@@ -50,7 +50,7 @@ uint32_t SampleCpuRow(const std::vector<float> &raw, const SamplingParameters &o
     const auto &logits = adjusted.empty() ? raw : adjusted;
     for (float value : logits) {
         if (!std::isfinite(value)) {
-            throw std::runtime_error("nonfinite logits");
+            throw NonfiniteCpuLogits();
         }
     }
     if (options.temperature == 0) {

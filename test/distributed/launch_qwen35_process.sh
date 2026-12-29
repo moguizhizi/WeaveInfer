@@ -701,6 +701,10 @@ elif [[ ${1:-} == --expert-concurrency-only ]]; then
     shift
     name=expert_concurrency
     runner=run_expert_concurrency.py
+elif [[ ${1:-} == --expert-coordinator-only ]]; then
+    shift
+    name=expert_coordinator
+    runner=run_expert_coordinator.py
 elif [[ ${1:-} == --expert-entry-only ]]; then
     shift
     name=expert_entry

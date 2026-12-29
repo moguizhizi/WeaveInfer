@@ -365,6 +365,9 @@ def recovery_mode(case):
 def replace_workers(channel, root, report, ready, children, stack, during=None):
     """/** 在同一模拟协调器内实际回收旧子进程并换新。父进程用标记文件控制故障和恢复时机。 */"""
     mode = recovery_mode(root.name)
+    if mode == "supervised" and (root / "resume").exists():
+        # 只在初始协调器注入一次 Worker 故障。替换协调器必须从新组第零代开始。
+        return
     if report["workers"][0]["device"] and mode != "all":
         return
 
@@ -787,6 +790,13 @@ def serve(args, report, children, stack):
                 if case.startswith("resident_"):
                     marker = f'dev{report["workers"][0]["device"]}-' if case.startswith("resident_load_dp_") else ""
                     (Path(args["--model"]) / f'{marker}frame-{data["id"]}.json').write_text(json.dumps(data))
+                    if case == "resident_load_moe_ep_supervise_busy":
+                        # 故障组只记录已接收的提交，替换组单独留证，检查失联请求没有被自动重发。
+                        root = Path(args["--model"])
+                        with (root / f"submitted-{os.getpid()}").open("a") as log:
+                            print(data["uuid"], file=log)
+                        if (root / "hold-submission").exists():
+                            time.sleep(20)
                     if case.startswith("resident_growth_") and data["id"] == 1:
                         growth_response(channel, case, report, cache, data)
                         continue

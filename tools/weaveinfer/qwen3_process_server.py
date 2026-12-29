@@ -27,7 +27,7 @@ from . import process_admission
 from .process_dp import ReplicaUnavailable
 from .worker_recovery import RequestRecoveryFailed, WorkerUnavailable
 from .qwen3_limits import MAX_CONTEXT_TOKENS
-from .qwen3_process_chat import ROOT, QWEN35_EXECUTORS, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request
+from .qwen3_process_chat import ROOT, QWEN35_EXECUTORS, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request, visible_tokens
 from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationInterrupted, GenerationObserverError,
                                     GenerationRejected, GenerationTimedOut, Qwen3ProcessSession)
 
@@ -55,11 +55,14 @@ def validate_payload(payload, model_name):
     if not isinstance(payload, dict):
         raise HTTPError(400, "request must be a JSON object")
     fields = {"model", "messages", "max_tokens", "temperature", "top_p", "top_k", "seed", "stream", "stream_options",
-              "priority"}
+              "priority", "stop_token_ids"}
     if set(payload) - fields:
         raise HTTPError(400, "unsupported fields: " + ", ".join(sorted(set(payload) - fields)))
     if payload.get("model") != model_name:
         raise HTTPError(404, "unknown model")
+    stops = payload.get("stop_token_ids", [])
+    if not isinstance(stops, list) or any(type(t) is not int or not 0 <= t <= 4294967295 for t in stops):
+        raise HTTPError(400, "stop_token_ids must be a list of nonnegative integer IDs")
     if type(payload.get("priority", 0)) is not int:
         raise HTTPError(400, "priority must be an integer")
     if type(payload.get("stream", False)) is not bool:
@@ -443,6 +446,7 @@ class ChatService:
             request = prepare_request(self.model, self.tokenizer, None, messages=payload["messages"],
                 max_new_tokens=payload.get("max_tokens", 32), temperature=payload.get("temperature", 0.0),
                 top_k=payload.get("top_k", 0), top_p=payload.get("top_p", 1.0), seed=payload.get("seed", 0),
+                stop_token_ids=payload.get("stop_token_ids"),
                 coordinator_length_check=self._direct and (self._dp_identity or "kv_capacity" in self.session.ready))
         if job.cancel.is_set() or time.monotonic() >= job.deadline:
             raise HTTPError(job.cancel_status if job.cancel.is_set() else 504,
@@ -466,7 +470,7 @@ class ChatService:
                     for suffix, delta in (("_ns", int(elapsed * 1e9)), ("_count", 1)):
                         self._metrics[key + suffix] = self._metrics.get(key + suffix, 0) + delta
                 last_token = now
-            if decoder is None:
+            if decoder is None or token in request.get("stop_token_ids", ()):
                 return
             with self._tokenizer_lock:
                 text = decoder.push(token)
@@ -519,10 +523,11 @@ class ChatService:
                 raise HTTPError(job.cancel_status, job.cancel_reason)
         else:
             with self._tokenizer_lock:
-                text = self.tokenizer.decode(report["token_ids"], skip_special_tokens=True, clean_up_tokenization_spaces=False)
+                text = self.tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True,
+                                             clean_up_tokenization_spaces=False)
         return dict(id="chatcmpl-" + job.id, object="chat.completion", created=job.created, model=self.model_name,
                     choices=[dict(index=0, message=dict(role="assistant", content=text),
-                                  finish_reason="stop" if report["finish_reason"] == "eos" else "length")],
+                                  finish_reason="stop" if report["finish_reason"] in ("eos", "stop") else "length")],
                     usage=dict(prompt_tokens=len(request["token_ids"]), completion_tokens=len(report["token_ids"]),
                                total_tokens=len(request["token_ids"]) + len(report["token_ids"])))
 

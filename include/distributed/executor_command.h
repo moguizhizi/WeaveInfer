@@ -129,7 +129,7 @@ public:
 /** 提前续算或多 Token 验证的固定停止条件。初始化时传一次，由本代 Worker 保留到归还。 */
 struct ContinuationGuard {
     uint64_t deadlineNs{}; ///< 同主机单调时钟的绝对纳秒值，零表示无时限。
-    std::vector<uint32_t> eos; ///< 本请求的停止 ID，空列表表示仅按时限、取消和长度控制。
+    std::vector<uint32_t> eos; ///< 模型 EOS 与请求指定停止 ID 的并集。仅用于阻止续算和截断验证，具体原因由协调器裁决。
 };
 
 /** 协调进程的文本命令。公共 TP 帧按操作编码，兼容适配层把首批计划转换成原启动帧。 */

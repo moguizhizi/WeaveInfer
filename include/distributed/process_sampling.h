@@ -14,7 +14,8 @@ struct GenerationOptions {
     uint32_t topK = 0;                 ///< 零表示不截断。
     double topP = 1.0;                 ///< 累计概率阈值。
     uint32_t seed = 0;                 ///< 请求级随机种子。
-    std::vector<uint32_t> eosTokenIds; ///< 实际词表中的停止 ID。
+    std::vector<uint32_t> eosTokenIds; ///< 本请求启用的模型 EOS，命中时优先于指定停止条件。
+    std::vector<uint32_t> stopTokenIds{}; ///< 用户指定的停止 ID，独立于 EOS，抢占重入时原样保留。
 
     /** 提取 Worker 按请求保留的数值参数，长度和停止条件分别管理。 */
     SamplingParameters Sampling() const { return {temperature, topK, topP, seed}; }

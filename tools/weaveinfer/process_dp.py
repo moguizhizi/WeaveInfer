@@ -17,7 +17,7 @@ import uuid
 from .worker_recovery import RequestRecoveryFailed
 from .parallel_config import build_parallel_plan
 from .process_tp import ProcessTPModel, validate_options
-from .qwen3_process_chat import validate_request
+from .qwen3_process_chat import validate_request, visible_tokens
 from .qwen3_process_session import BACKEND, GenerationCancelled
 
 
@@ -701,16 +701,16 @@ class ProcessDPModel:
             return dict(result, dp_rank=rank, dp_request_id=request_id, dp_routing=decision)
 
     def _prepare_request(self, query, history=None, max_length=32, top_k=0, top_p=1.0,
-                         temperature=0.0, repeat_penalty=1.0, seed=0):
+                         temperature=0.0, repeat_penalty=1.0, seed=0, stop_token_ids=None):
         """/** 分配前只分词一次；采用正式TP请求构造器，不在分发后改变Token或采样参数。 */"""
         with self._prepare_lock:
-            return self.replicas[0]._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed)
+            return self.replicas[0]._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed, stop_token_ids)
 
     def response(self, query, *args, **kwargs):
         request = self._prepare_request(query, *args, **kwargs)
         report = self.generate(request)
         with self._prepare_lock:
-            return self.hf_tokenizer.decode(report['token_ids'], skip_special_tokens=True, clean_up_tokenization_spaces=False)
+            return self.hf_tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True, clean_up_tokenization_spaces=False)
 
     def stream_response(self, query, *args, **kwargs):
         """/** 流结束或迭代器关闭后才归还副本，复用 TP 取消与 KV 回收语义。 */"""

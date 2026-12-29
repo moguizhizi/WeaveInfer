@@ -17,7 +17,7 @@ import uuid
 from .qwen3_process_chat import (DEFAULT_GPU_MEMORY_UTILIZATION, MOE_TYPES, QWEN35_BACKEND,
                                  QWEN35_EXECUTORS, QWEN35_MOE_BACKEND, gpu_memory_utilization,
                                  model_backend, mtp_arguments, prepare_request, qwen35_backend, schedule_arguments, text_config,
-                                 validate_request)
+                                 validate_request, visible_tokens)
 from . import hicache, process_admission
 from .qwen3_process_session import BACKEND, GenerationCancelled, Qwen3ProcessSession
 
@@ -397,7 +397,8 @@ class ProcessTPModel:
             with self._lifecycle_lock:
                 self._pending_cancels.remove(cancel_event)
 
-    def _request(self, query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed):
+    def _request(self, query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed,
+                 stop_token_ids=None):
         if repeat_penalty != 1.0:
             raise ValueError('process TP currently requires repeat_penalty=1.0')
         if not isinstance(query, str) or not query.strip():
@@ -410,6 +411,7 @@ class ProcessTPModel:
         messages.append(dict(role='user', content=query))
         return prepare_request(self.model_path, self.hf_tokenizer, None, messages=messages,
                                max_new_tokens=max_length, top_k=top_k, top_p=top_p, temperature=temperature, seed=seed,
+                               stop_token_ids=stop_token_ids,
                                coordinator_length_check=self._uses_executor and "kv_capacity" in self.ready)
 
     def _text_submission(self):
@@ -419,21 +421,21 @@ class ProcessTPModel:
         return self._serial_text
 
     def response(self, query, history=None, max_length=32, top_k=0, top_p=1.0,
-                 temperature=0.0, repeat_penalty=1.0, seed=0):
+                 temperature=0.0, repeat_penalty=1.0, seed=0, stop_token_ids=None):
         """/** 分词和解码分别访问共享分词器，等待原生结果时保留本次调用的私有输入。 */"""
         with self._text_submission():
             with self._text_lock:
-                request = self._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed)
+                request = self._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed, stop_token_ids)
             report = self.generate(request)
             with self._text_lock:
-                return self.hf_tokenizer.decode(report['token_ids'], skip_special_tokens=True,
+                return self.hf_tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True,
                                                 clean_up_tokenization_spaces=False)
 
     def stream_response(self, query, history=None, max_length=32, top_k=0, top_p=1.0,
-                        temperature=0.0, repeat_penalty=1.0, seed=0):
+                        temperature=0.0, repeat_penalty=1.0, seed=0, stop_token_ids=None):
         """/** 将文本转换为请求，复用有界流的取消、排空和KV清理语义。 */"""
         with self._text_lock:
-            request = self._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed)
+            request = self._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed, stop_token_ids)
         yield from self._stream_request(request)
 
     def _stream_request(self, request, *, _uuid=None):
@@ -453,6 +455,8 @@ class ProcessTPModel:
                     raise RuntimeError('text stream consumer too slow')
 
             def on_token(token):
+                if token in request.get("stop_token_ids", ()):
+                    return
                 with self._text_lock:
                     delta = decoder.push(token)
                 emit(delta)

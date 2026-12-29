@@ -471,7 +471,10 @@ def validate_request(request, vocab, *, coordinator_length_check=False):
     if request["max_new_tokens"] < 1 or (not coordinator_length_check and
                                          len(ids) + request["max_new_tokens"] - 1 > MAX_CONTEXT_TOKENS):
         raise ValueError("max_new_tokens must be positive and prompt + max_new_tokens - 1 <= 2048")
-    for token in ids + request["eos_token_ids"]:
+    stops = request.get("stop_token_ids", [])
+    if not isinstance(stops, list):
+        raise ValueError("stop_token_ids must be a list")
+    for token in ids + request["eos_token_ids"] + stops:
         if type(token) is not int or not 0 <= token < vocab:
             raise ValueError(f"token ID outside model vocabulary: {token}")
     temperature, top_p = request["temperature"], request["top_p"]
@@ -482,7 +485,7 @@ def validate_request(request, vocab, *, coordinator_length_check=False):
 
 def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_new_tokens=32,
                     temperature=0.0, top_k=0, top_p=1.0, seed=0, eos_ids=None, ignore_eos=False,
-                    messages=None, coordinator_length_check=False):
+                    messages=None, coordinator_length_check=False, stop_token_ids=None):
     """复用本地模型的聊天模板和 EOS 配置，保存实际送入模型的完整 token ID。"""
     config = json.loads((model / "config.json").read_text())
     if config.get("model_type") not in ('qwen3', 'qwen2_moe', 'qwen3_5', *MOE_TYPES):
@@ -527,8 +530,44 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
                 raise ValueError("model has no EOS ID; specify --eos-token-id or --ignore-eos")
     request = dict(token_ids=list(ids), max_new_tokens=max_new_tokens, temperature=temperature,
         top_k=top_k, top_p=top_p, seed=seed, eos_token_ids=list(dict.fromkeys(eos)))
+    if stop_token_ids is not None:
+        if not isinstance(stop_token_ids, (tuple, list)):
+            raise ValueError("stop_token_ids must be a list")
+        request["stop_token_ids"] = list(stop_token_ids)
     validate_request(request, config["vocab_size"], coordinator_length_check=coordinator_length_check)
     return request
+
+
+def token_finish(request, token):
+    """/** 按协调器的优先级核对单个已接受 ID，EOS 与指定停止 ID 可重叠。 */"""
+    if token in request.get("eos_token_ids", ()):
+        return "eos"
+    if token in request.get("stop_token_ids", ()):
+        return "stop"
+    return None
+
+
+def check_generation_stop(request, report):
+    """/**
+     * 按原请求核对已接受序列和最终原因。不能将首个停止位置之后的 Token 当成有效输出。
+     * @param request 已提交的固定请求参数。
+     * @param report 单次或常驻会话的成功回执，原始序列保留触发停止的采样 ID。
+     */"""
+    ids = report.get("token_ids")
+    limit = request.get("max_new_tokens", 32)
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= limit or
+            any(type(token) is not int or not 0 <= token <= 4294967295 for token in ids)):
+        raise RuntimeError("invalid session generated output")
+    reason = token_finish(request, ids[-1]) or "length"
+    if (report.get("finish_reason") != reason or (reason == "length" and len(ids) != limit)
+            or any(token_finish(request, token) for token in ids[:-1])):
+        raise RuntimeError("invalid session stopping condition")
+
+
+def visible_tokens(request, report):
+    """/** 仅在文本解码前去除指定停止符，原始结果、事件及用量仍包含这一步。 */"""
+    ids = report["token_ids"]
+    return ids[:-1] if ids and ids[-1] in request.get("stop_token_ids", ()) else ids
 
 
 def parse_report(text):
@@ -590,6 +629,7 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
         validate_graph(report.get("graph_after_unload"), world, True)
     if report.get("request") != request or report.get("shutdown_complete") is not True:
         raise RuntimeError("generation request mismatch or incomplete shutdown")
+    check_generation_stop(request, report)
     return report
 
 
@@ -612,9 +652,10 @@ def run_interactive(args, tokenizer, output):
                 request = prepare_request(args.model.resolve(), tokenizer, prompt, raw=args.raw,
                     thinking=args.thinking, max_new_tokens=args.max_new_tokens, temperature=args.temperature,
                     top_k=args.top_k, top_p=args.top_p, seed=args.seed, eos_ids=args.eos_token_id,
-                    ignore_eos=args.ignore_eos)
+                    ignore_eos=args.ignore_eos, stop_token_ids=getattr(args, "stop_token_id", None))
                 report = session.generate(request)
-                text = tokenizer.decode(report["token_ids"], skip_special_tokens=True, clean_up_tokenization_spaces=False)
+                text = tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True,
+                                        clean_up_tokenization_spaces=False)
                 item.update(status="PASS", text=text, native=report)
                 print(text, flush=True)
                 print(f"request={count}, finish={report['finish_reason']}, tokens={len(report['token_ids'])}", file=sys.stderr)
@@ -661,6 +702,7 @@ def main():
     stop = parser.add_mutually_exclusive_group()
     stop.add_argument("--eos-token-id", type=int, action="append")
     stop.add_argument("--ignore-eos", action="store_true")
+    parser.add_argument("--stop-token-id", type=int, action="append", help="指定停止 ID，可重复传入，独立于模型 EOS")
     parser.add_argument("--output", type=Path, default=Path("generation-results"), help="日志根目录；每次创建独立子目录")
     args = parser.parse_args()
     output = args.output.resolve() / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8])
@@ -681,18 +723,15 @@ def main():
             return 0 if result["status"] == "PASS" else 1
         request = prepare_request(args.model.resolve(), tokenizer, args.prompt, raw=args.raw,
             thinking=args.thinking, max_new_tokens=args.max_new_tokens, temperature=args.temperature,
-            top_k=args.top_k, top_p=args.top_p, seed=args.seed, eos_ids=args.eos_token_id, ignore_eos=args.ignore_eos)
+            top_k=args.top_k, top_p=args.top_p, seed=args.seed, eos_ids=args.eos_token_id, ignore_eos=args.ignore_eos,
+            stop_token_ids=args.stop_token_id)
         report = run_native(args.binary.resolve(), args.worker.resolve(), args.model.resolve(), request, args.devices, output,
                             utilization=args.gpu_memory_utilization, max_batch=args.max_batch,
                             max_batched_tokens=args.max_batched_tokens, cuda_graph=args.cuda_graph,
                             cuda_graph_padding=args.cuda_graph_padding, mtp=args.mtp)
         ids = report["token_ids"]
-        if (not isinstance(ids, list) or not 1 <= len(ids) <= request["max_new_tokens"] or
-            any(type(token) is not int or token < 0 for token in ids)):
-            detail = repr(ids)[:256]
-            types = [type(token).__name__ for token in ids[:8]] if isinstance(ids, list) else type(ids).__name__
-            raise RuntimeError(f"invalid generated token IDs: values={detail}, types={types}")
-        text = tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+        text = tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True,
+                                clean_up_tokenization_spaces=False)
         result.update(status="PASS", text=text, native=report)
         print(text)
         print(f"finish={report['finish_reason']}, tokens={len(ids)}, logs={output}", file=sys.stderr)

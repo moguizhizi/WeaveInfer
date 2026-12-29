@@ -170,7 +170,8 @@ GenerationBackend WorkerBackend(ProcessGroup &group) {
             throw std::invalid_argument("invalid request length");
         auto outside = [vocab](uint32_t id) { return id >= vocab; };
         if (std::any_of(prompt.begin(), prompt.end(), outside) ||
-            std::any_of(options.eosTokenIds.begin(), options.eosTokenIds.end(), outside))
+            std::any_of(options.eosTokenIds.begin(), options.eosTokenIds.end(), outside) ||
+            std::any_of(options.stopTokenIds.begin(), options.stopTokenIds.end(), outside))
             throw std::invalid_argument("token outside vocabulary");
     };
     return backend;
@@ -398,6 +399,32 @@ ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uin
 }
 
 /**
+ * 判断已接受 Token 的结束原因。重叠配置沿用 EOS 优先规则，其他同时事件交给生命周期裁决。
+ * @param options 本请求固定的两份停止列表。
+ * @param token 本步已确认的全局词表 ID。
+ * @return 命中的 EOS 或 STOP，均未命中时返回 NONE。
+ */
+FinishReason ProcessGeneration::TokenReason(const GenerationOptions &options, uint32_t token) {
+    auto matches = [token](const auto &ids) { return std::find(ids.begin(), ids.end(), token) != ids.end(); };
+    if (matches(options.eosTokenIds)) return FinishReason::EOS;
+    return matches(options.stopTokenIds) ? FinishReason::STOP : FinishReason::NONE;
+}
+
+/**
+ * 用已有续算保护字段一次传递设备端所需的全部停止 ID，不在每轮重复下发。
+ * @param options 本次准入或抢占后重新准入的原始参数。
+ * @return 去重后的并集。仅配置 EOS 时保留原帧。
+ */
+std::vector<uint32_t> ProcessGeneration::GuardTokens(const GenerationOptions &options) {
+    auto ids = options.eosTokenIds;
+    if (options.stopTokenIds.empty()) return ids;
+    ids.insert(ids.end(), options.stopTokenIds.begin(), options.stopTokenIds.end());
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+/**
  * 单请求和连续批处理共享的验证结果检查。拒绝越过停止词或长度边界的任何输出。
  * @param cmd 原始生成段，验证步号对应首个候选位置。
  * @param reply 合并后的参与卡回执，下一步额度按本代各卡最小值计算。
@@ -409,8 +436,7 @@ void ProcessGeneration::CheckPrediction(const ExecutorCommand &cmd, const Execut
         ((reply.verified || reply.nextDraftLimit) && options.temperature != 0))
         throw std::runtime_error("invalid prediction capability or result");
     if (!reply.verified) return;
-    const auto &ids = options.eosTokenIds;
-    auto stop = [&](uint32_t token) { return std::find(ids.begin(), ids.end(), token) != ids.end(); };
+    auto stop = [&](uint32_t token) { return TokenReason(options, token) != FinishReason::NONE; };
     const auto &out = *reply.verified;
     if (cmd.step > options.maxNewTokens || cmd.draftCount > options.maxNewTokens - cmd.step ||
         std::any_of(out.prefix.begin(), out.prefix.end(), stop) ||
@@ -798,7 +824,7 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
                 begin.expertEligible = room.Eligible(room.Minimum(request.PrefillEnd()).pages,
                                                      ResidentLimit().Required(request.PrefillEnd()));
             }
-            if (mtpLimit) begin.guard.emplace().eos = options.eosTokenIds;
+            if (mtpLimit) begin.guard.emplace().eos = GuardTokens(options);
             if (prefix) {
                 begin.restorePages = uint32_t((prompt.size() - prefill.tailMinimum) / backend.residentPageTokens);
                 begin.restoreLimit = begin.restorePages * backend.residentPageTokens;
@@ -842,6 +868,9 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
                 for (auto eos : options.eosTokenIds) {
                     if (eos >= confirmed.vocab) throw std::runtime_error("EOS token outside vocabulary");
                 }
+                for (auto stop : options.stopTokenIds) {
+                    if (stop >= confirmed.vocab) throw std::runtime_error("stop token outside vocabulary");
+                }
             } else {
                 check();
             }
@@ -865,12 +894,11 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
                 TraceCounts("sample", request, compute, token);
                 result.tokenIds.push_back(token);
                 if (observer) observer(token, confirmed.logits);
-                // 兼容主机采样在下一次 Decode 前检查取消，末次回调后优先保留 EOS 或长度终止。
+                // 兼容主机采样在下一次 Decode 前检查取消，末次回调后优先保留停止条件或长度终止。
                 const bool cancel = !backend.sample && cancelled && cancelled();
-                const auto &eos = options.eosTokenIds;
                 request.FinishIfNeeded({
                     request.Counts().generated == options.maxNewTokens ? FinishReason::LENGTH : FinishReason::NONE,
-                    std::find(eos.begin(), eos.end(), token) != eos.end() ? FinishReason::EOS : FinishReason::NONE,
+                    TokenReason(options, token),
                     cancel ? FinishReason::CANCELLED : FinishReason::NONE
                 });
                 if (request.Reason() == FinishReason::CANCELLED) throw GenerationCancelled();

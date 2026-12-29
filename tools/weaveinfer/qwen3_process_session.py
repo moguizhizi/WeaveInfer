@@ -23,7 +23,7 @@ from .tp_session_io import SessionResponses, decode_session_object, encode_sessi
 from . import worker_recovery
 from .qwen3_process_chat import (BACKEND, QWEN35_EXECUTORS, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
                                  check_qwen35_process, gpu_memory_utilization, model_identity, qwen35_backend,
-                                 check_compat_features,
+                                 check_compat_features, check_generation_stop, token_finish,
                                  check_model_features, graph_arguments, mtp_arguments, schedule_arguments)
 
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
@@ -133,7 +133,7 @@ def _valid_stopped_progress(result, request):
             and len(steps) <= request.get("max_new_tokens", 32)
             and all(isinstance(step, dict) and type(step.get("token_id")) is int
                     and 0 <= step["token_id"] <= 4294967295 for step in steps)
-            and not any(step["token_id"] in request.get("eos_token_ids", []) for step in steps[:-1]))
+            and not any(token_finish(request, step["token_id"]) for step in steps[:-1]))
 
 
 def _check_kv_growth(result, request, capacity):
@@ -162,7 +162,7 @@ def _check_kv_growth(result, request, capacity):
         raise RuntimeError("unexpected KV growth owner")
     limit = capacity["page_tokens"] * maximum
     if (not steps or len(steps) >= request.get("max_new_tokens", 32)
-            or steps[-1]["token_id"] in request.get("eos_token_ids", [])
+            or token_finish(request, steps[-1]["token_id"])
             or len(request["token_ids"]) + len(steps) != limit + 1):
         raise RuntimeError("inconsistent KV growth evidence")
 
@@ -871,7 +871,7 @@ class Qwen3ProcessSession:
                 if (type(event.get("index")) is not int or event["index"] != len(tokens) or
                         type(token) is not int or not 0 <= token <= 4294967295 or
                         len(tokens) >= request.get("max_new_tokens", 32) or len(tokens) >= 2048 or
-                        (tokens and tokens[-1] in request.get("eos_token_ids", []))):
+                        (tokens and token_finish(request, tokens[-1]))):
                     raise RuntimeError("invalid or out-of-order token event")
                 tokens.append(token)
                 if observer_error is None:
@@ -938,11 +938,9 @@ class Qwen3ProcessSession:
                 elif result.get("status") == "PASS":
                     self._empty(result.get("cache_after_generate"))
                     ids = result.get("token_ids")
-                    if (result.get("request") != request or not isinstance(ids, list) or not ids or
-                        any(type(token) is not int or token < 0 for token in ids) or
-                        len(ids) > request.get("max_new_tokens", 32) or
-                        result.get("finish_reason") not in ("eos", "length")):
+                    if result.get("request") != request:
                         raise RuntimeError("invalid session generated output")
+                    check_generation_stop(request, result)
                     if self._prefix_options is not None:
                         restored = result.get("restored_tokens")
                         # 抢占重入后，已提交的输出也可能成为输入，末尾仍须实际计算。
@@ -950,11 +948,6 @@ class Qwen3ProcessSession:
                         if (type(restored) is not int or not 0 <= restored < limit or
                                 restored % (self._prefix_options["snapshot_tokens"] or 128)):
                             raise RuntimeError("invalid Qwen3.5 restored prefix length")
-                    eos = request.get("eos_token_ids", [])
-                    finish = "eos" if ids[-1] in eos else "length"
-                    if (result["finish_reason"] != finish or any(token in eos for token in ids[:-1]) or
-                        (finish == "length" and len(ids) != request.get("max_new_tokens", 32))):
-                        raise RuntimeError("invalid session stopping condition")
                 else:
                     raise RuntimeError("invalid session result status")
                 if responses is None:

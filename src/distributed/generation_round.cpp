@@ -13,18 +13,18 @@ namespace weaveinfer::distributed {
  * 在每个安全边界只裁决本次已知的事件，已确定的原因保持不变。
  * @param item 对应原始请求，抢占后的代次共用同一截止时间。
  * @param events 从本次会话读取消标志，不修改 Worker 状态。
- * @param eos 已采样到停止 Token。
+ * @param reason 当前已接受的 Token 命中的 EOS 或 STOP，无命中时为 NONE。
  * @param length 已达到允许生成的长度。与其他事件一起由请求生命周期裁决。
  * @return 已进入收尾或已完成时为真。调用者须单独确认在途访问和资源归还。
  */
-bool ProcessGeneration::Stopped(Waiting &item, const GenerationEvents &events, bool eos, bool length) {
+bool ProcessGeneration::Stopped(Waiting &item, const GenerationEvents &events, FinishReason reason, bool length) {
     auto &request = item.request;
     if (request.Reason() != FinishReason::NONE) return true;
     const bool cancel = events.cancelled && events.cancelled(item.sequence);
     const bool expired = item.ticket.deadline <= AdmissionTicket::Clock::now();
     return request.FinishIfNeeded({cancel ? FinishReason::CANCELLED : FinishReason::NONE,
                                    expired ? FinishReason::TIMEOUT : FinishReason::NONE,
-                                   eos ? FinishReason::EOS : FinishReason::NONE,
+                                   reason,
                                    length ? FinishReason::LENGTH : FinishReason::NONE});
 }
 
@@ -593,7 +593,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                                                      ResidentLimit().Required(request.PrefillEnd()));
             if (mtpLimit || (events.wait && backend.windowAsync)) {
                 auto &guard = begin.guard.emplace();
-                guard.eos = item.options.eosTokenIds;
+                guard.eos = GuardTokens(item.options);
                 if (item.ticket.deadline != AdmissionTicket::Clock::time_point::max())
                     guard.deadlineNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
                         item.ticket.deadline.time_since_epoch()).count();
@@ -1032,7 +1032,6 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
             continue;
         }
         if (!cmd.step) continue;
-        const auto &eos = item.options.eosTokenIds;
         const size_t lastIndex = reply.verified ? reply.verified->prefix.size() : 0;
         for (size_t j = 0; j <= lastIndex; ++j) {
             const auto token = j == lastIndex ? reply.token : reply.verified->prefix[j];
@@ -1046,8 +1045,8 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
                 request.Finish(FinishReason::ERROR);
                 break;
             }
-            const bool stop = std::find(eos.begin(), eos.end(), token) != eos.end();
-            if (Stopped(item, events, stop, cmd.step + j == item.options.maxNewTokens)) break;
+            const auto reason = TokenReason(item.options, token);
+            if (Stopped(item, events, reason, cmd.step + j == item.options.maxNewTokens)) break;
         }
     }
 }

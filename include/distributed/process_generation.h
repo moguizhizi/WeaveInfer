@@ -440,8 +440,12 @@ private:
     void DiagnoseKVBlockage(bool peersSelected);
     /** 在完整方案中执行第一项，归还确认后重建预算并复核是否还需要抢占。 */
     void PreemptOne(uint64_t order, const GenerationEvents &events);
+    /** 只在协调器区分两种停止事件，Worker 仅需知道哪些 Token 后不得续算。 */
+    static FinishReason TokenReason(const GenerationOptions &options, uint32_t token);
+    static std::vector<uint32_t> GuardTokens(const GenerationOptions &options);
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
-    static bool Stopped(Waiting &item, const GenerationEvents &events, bool eos = false, bool length = false);
+    static bool Stopped(Waiting &item, const GenerationEvents &events,
+                        FinishReason reason = FinishReason::NONE, bool length = false);
     /** 交接已确认的非末卡归还。多个独立批次共用一份归还记录，整组交付前必须排空。 */
     void CollectReleases(const GenerationEvents &events, const WorkerReceipt &receipt, RequestLifecycle &request);
     /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */

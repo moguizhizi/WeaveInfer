@@ -14,7 +14,7 @@ import threading
 import time
 
 from .tp_session_io import decode_session_object
-from .qwen3_process_chat import validate_request
+from .qwen3_process_chat import token_finish, validate_request
 from .qwen3_limits import MAX_CONTEXT_TOKENS
 from .qwen3_process_session import (Qwen3ProcessSession, GenerationCancelled,
                                     GenerationObserverError)
@@ -213,10 +213,11 @@ class QwenMoeProcessSession:
         request = decode_session_object(json.dumps(request, allow_nan=False))
         validate_request(request, self.config['vocab_size'])
         if teacher_forced_tokens is not None:
-            if (not self.trace or request['eos_token_ids'] or not isinstance(teacher_forced_tokens, list) or
+            if (not self.trace or request['eos_token_ids'] or request.get('stop_token_ids') or
+                    not isinstance(teacher_forced_tokens, list) or
                     len(teacher_forced_tokens) != request['max_new_tokens'] - 1 or
                     any(type(x) is not int or not 0 <= x < self.config['vocab_size'] for x in teacher_forced_tokens)):
-                raise ValueError('teacher forcing requires trace, no EOS and exactly max_new_tokens-1 valid IDs')
+                raise ValueError('teacher forcing requires trace, no EOS or stop IDs and exactly max_new_tokens-1 valid IDs')
             teacher_forced_tokens = list(teacher_forced_tokens)
         if on_token is not None and not callable(on_token):
             raise ValueError('on_token must be callable')
@@ -412,9 +413,8 @@ class QwenMoeProcessSession:
                         job['events'].put_nowait(token)
                     except queue.Full:
                         job['cancel'].set()
-                    if token in job['request']['eos_token_ids']:
-                        job['finish'] = 'eos'
-                    elif len(job['tokens']) == job['request']['max_new_tokens']:
+                    job['finish'] = token_finish(job['request'], token)
+                    if not job['finish'] and len(job['tokens']) == job['request']['max_new_tokens']:
                         job['finish'] = 'length'
 
     def _run(self):

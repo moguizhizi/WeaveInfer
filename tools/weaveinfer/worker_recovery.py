@@ -211,6 +211,6 @@ def check_outcome(frame, epoch):
                 frame.get("status") != "FAIL" or frame.get("cancelled") is not False):
             raise RuntimeError("invalid interruption reason")
     elif (info["kind"] != "cleanup" or frame.get("error") == INTERRUPTED or
-          frame.get("finish_reason") not in ("length", "eos", "error", "cancelled", "timeout") or
-          (frame.get("status") == "PASS") != (frame["finish_reason"] in ("eos", "length"))):
+          frame.get("finish_reason") not in ("length", "eos", "stop", "error", "cancelled", "timeout") or
+          (frame.get("status") == "PASS") != (frame["finish_reason"] in ("eos", "stop", "length"))):
         raise RuntimeError("invalid cleanup recovery reason")

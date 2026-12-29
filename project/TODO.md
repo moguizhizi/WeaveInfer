@@ -457,6 +457,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4e20](#tp-04c4e20) | [专家组按卡生成证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-native) | 已接独立请求与逐轮、逐卡校验 | 28/28 模拟通过 | 验收成功 | 核对归属、空闲卡、通信行数、采样步、释放、准确性逐级接受和证据缺失 |
 | [TP-04C4e21](#tp-04c4e21) | [专家组启动容量回执判读](../docs/tp/IMPLEMENTATION_PLAN.md#ep-startup-gate) | Python 逐卡检查限制来源、降档类型和重载 | 验收成功（20/20 模拟，含原执行器回归） |
 | [TP-04C4e22](#tp-04c4e22) | [专家通信前的容量确认](../docs/tp/IMPLEMENTATION_PLAN.md#ep-startup-gate) | C++ 执行器已接 NCCL 组内裁决和 EP2、EP4 检查 | 0/4 待编译和多卡验收 |
+| [TP-04C4e23](#tp-04c4e23) | [专家组设备前缀入口](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix) | Python 已接正式配置及逐卡校验 | 42/42 入口模拟通过 | 验收成功 | 仅入口和协议，含 EP 显式快照间隔，设备命中另验 |
+| [TP-04C4e24](#tp-04c4e24) | [归属卡前缀页预算](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix) | C++ 已接逐卡领取上限、共享页去重和回收 | 待编译及主机验证 | 未验收 | 双卡同一输入，一卡两请求共享，另一卡分块重算 |
+| [TP-04C4e25](#tp-04c4e25) | [专家组设备前缀冷暖对照](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix) | 已接本卡快照、按边界组批和整组清空 | 待编译及 GPU 验证 | 未验收 | EP2、EP4 检查冷启动、首卡复用、清空后重算及输出 |
 | [TP-04C5](#tp-04c5) | [15.5 普通 TP 的归一化层权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#normalization-layout) | 已接双卡实际权重与原始向量对照 | 待 TP2 设备验证 | 未验收 | 逐层核对每卡五类归一化权重的形状和数值，区分 Q、K 各自的权重 |
 | [TP-04C5a](#tp-04c5a) | [15.5 本卡归一化计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-normalization-layout) | 完整隐藏向量和逐头计算已接逐卡对照 | 待设备验证 | 未验收 | 固定输入，对照单卡输出，按头计算时只核对本卡负责的头 |
 | [TP-04C5a1](#tp-04c5a1) | [本卡归一化证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-norm) | Python 合成向量与归约记录 | 26/26 通过 | 验收成功 | 仅验合成数据对照和拒绝规则 |
@@ -2882,6 +2885,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c4e22"></a>
 
 **TP-04C4e22｜专家通信前的容量确认**　[设备检查](../test/distributed/qwen35_moe_executor_check.cpp) 在三种 EP2 权重布局和 EP4 中，以首次加载实测值限制末卡，再叠加首卡工作区不足。各卡须返回一致的可重试类型和失败 Rank，拒绝时无已加载模型，恢复预算后重载成功。检查器复用测试通信组，正式进程降档仍须先回收旧进程组。
+
+<a id="tp-04c4e23"></a>
+
+**TP-04C4e23｜专家组设备前缀入口**　[公开入口](../test/distributed/run_expert_entry.py)使用正式模型工厂和模拟协调器。运行 `20261229T163104Z_expert_entry_168cadc3` 中的前缀用例核对开关和一页间隔，其他用例覆盖负载、异常能力与恢复。[单卡入口回归](../test/distributed/run_qwen35_moe_entry.py) `20261229T163104Z_qwen35_moe_entry_ed537c7e` 共 35 项，含 EP 非整页间隔拒绝。未加载真实权重。
+
+<a id="tp-04c4e24"></a>
+
+**TP-04C4e24｜归属卡前缀页预算**　[主机调度](../test/distributed/expert_group_check.cpp)的 `budget_prefix` 用 3 页和 4 页模拟两卡，同卡第二个请求不领取额外前缀页。首轮活动占用应为 3 页和 1 页。结合后续续算、最后引用归还和全组清空判断。
+
+<a id="tp-04c4e25"></a>
+
+**TP-04C4e25｜专家组设备前缀冷暖对照**　[原生测试](../test/distributed/run_expert_native.py)的 `prefix_ep2`、`prefix_ep4` 分别核对实际绑定与恢复位置，逐请求以首卡冷启动为参考执行三级生成比对。缺少任一卡通信记录、样本、归还或退出证据均失败。此前的模拟判读不覆盖本项。
 
 <a id="tp-04c5"></a>
 

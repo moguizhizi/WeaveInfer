@@ -58,7 +58,7 @@ flowchart TD
 
 1. **构建与主机回归。** 分开核对[主机目标](../../project/TODO.md#tp-04a1)和 [CUDA 目标](../../project/TODO.md#tp-04a2)。从控制契约开始，验证命令与应答归属、超时、取消、跨代回执及资源回滚。
 2. **单卡基线。** 从[首轮 Qwen3.5-4B](#first-round-tasks)的短、长、短三次生成开始。再用常驻入口检查并发混排、跨页续算、抢占恢复、前缀复用和回收。分别验证稠密及 MoE 的单卡路径。Qwen3 与 Qwen2 MoE 的旧入口和显式常驻组批分开回归。
-3. **多卡与高级功能。** 稠密 TP2、TP4 核对权重分片、逐卡缓存、集合通信和采样结果。按支持组合分别对照 Eager 与 Decode Graph、普通生成与贪心 MTP。[MoE 专家组](#tp-moe-ep-generation)检查 TP=1 的 EP2、EP4，使用 Eager，关闭前缀缓存、Graph 与 MTP。
+3. **多卡与高级功能。** 稠密 TP2、TP4 核对权重分片、逐卡缓存、集合通信和采样结果。按支持组合分别对照 Eager 与 Decode Graph、普通生成与贪心 MTP。[MoE 专家组](#tp-moe-ep-generation)检查 TP=1 的 EP2、EP4，使用 Eager，分别验证关闭前缀缓存和开启[归属卡前缀复用](#expert-prefix)的路径。关闭 Graph 与 MTP。
 4. **故障与性能。** 注入慢卡、断连和进程退出，分别复验 [Worker 组](../../project/TODO.md#tp-04ar1)与[协调进程](../../project/TODO.md#tp-04at3b)重建、请求终态和资源隔离。正确性通过后，采集[调度重叠时间线](#continuation-timeline)并执行[固定负载三路采样对照](#sampling-comparison)。[普通 TP](QWEN35_PROCESS_MIGRATION.md#tp-sampling)在一致性验证前保持 Rank 0 采样并广播。
 
 **保留的限制。** 当前常驻执行器采用 FP16、每页 128 个位置、容量 2048 个位置。[非整数页映射与独立增长的异构页池](#kv-pool-geometry)、[同组在线扩缩容](../../project/TODO.md#tp-04l23e)没有对应的设备执行路径。[随机 MTP](../../project/TODO.md#tp-04an8)仍须确定接受和补采样算法。任何离线结果均不解除这些限制，也不触发默认入口切换。
@@ -3056,7 +3056,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.132 Qwen3.5 MoE 专家组接入公共生成流程
 
-- C++ [生成入口](../../tools/src/tp_generate.cpp) 仅在显式指定 `--model-type qwen3_5_moe --devices 0,1 --attention-dp 2 --ep 2` 等匹配拓扑时建立专家组。TP=1、FP16、Eager，禁止隐式多卡、前缀缓存、Graph 和 MTP。普通单卡与稠密 TP 沿用原入口。
+- C++ [生成入口](../../tools/src/tp_generate.cpp) 仅在显式指定 `--model-type qwen3_5_moe --devices 0,1 --attention-dp 2 --ep 2` 等匹配拓扑时建立专家组。TP=1、FP16、Eager，支持显式开启本卡设备前缀。禁止隐式多卡、分层缓存、Graph 和 MTP。普通单卡与稠密 TP 沿用原入口。
 - C++ [通信线程](../../src/distributed/process_group.cpp) 对统一队列中已准入的请求按活动数选卡，平局轮转，可显式选择 `--dp-routing round_robin`。每代初始化确认后绑定归属，释放确认后解绑。按归属拆分计算计划，未分到请求的卡仍参与专家通信。全部必要回执按原行序交付。
 - C++ [生成控制](../../src/distributed/process_generation.cpp) 共用等待、组批、取消和资源生命周期，每请求向唯一持有状态的卡核对占用。整组共用批次槽位上限，[负载报告](../../tools/src/tp_generation_queue.h) 按真实归属分别统计。逐卡独立准入预算见 [7.134](#tp-moe-ep-budget)。未启用提前提交窗口或跨卡前缀恢复。
 - CUDA C++ 与 NCCL 沿用已有专家并行前向，各卡独立采样。[Python 验收](../../test/distributed/run_expert_generation.py) 用 `--expert-generation-only` 选择，区分模拟、主机拒绝和 EP2、EP4 实际设备检查，分别保存原始记录和逐级判读结果。
@@ -3066,8 +3066,20 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 ### 7.133 Qwen3.5 MoE 专家组显式 Python 入口
 
 - Python [模型工厂](../../tools/weaveinfer/util.py) 依据本地模型架构和显式并行参数分发。[模型会话](../../tools/weaveinfer/process_tp.py) 复用设备规划，显式进程模式下用 `--tp 1 --attention-dp 2 --ep 2` 选择两卡专家组，四卡时两个组规模均为 4。默认按负载选卡，可显式指定 `--dp-routing round_robin`。普通 DP、单卡、稠密 TP 及既有 Qwen2 MoE 保持各自路径。
-- Python [会话](../../tools/weaveinfer/qwen3_process_session.py) 向一个 C++ 协调器传递拓扑、路由、批次上限和分块参数。[握手](../../tools/weaveinfer/qwen3_process_chat.py) 核对各卡专家能力、路由及实际组规模，[负载校验](../../tools/weaveinfer/tp_load.py) 允许 EP 卡间活动页数不同。拒绝未支持的 Graph、前缀缓存、MTP 与批次不变性选项。
+- Python [会话](../../tools/weaveinfer/qwen3_process_session.py) 向一个 C++ 协调器传递拓扑、路由、批次上限和分块参数。[握手](../../tools/weaveinfer/qwen3_process_chat.py) 核对各卡专家能力、路由及实际组规模，[负载校验](../../tools/weaveinfer/tp_load.py) 允许 EP 卡间活动页数不同。拒绝未支持的 Graph、分层缓存、MTP 与批次不变性选项。
 - C++ 负责统一排队、请求归属和逐卡资源管理，CUDA C++ 执行本卡前向与采样，NCCL 进行专家通信。Python 不复制调度状态。[入口检查](../../test/distributed/run_expert_entry.py) 通过 `--expert-entry-only` 选择。模拟与设备独立，服务在监听前检查健康状态，未覆盖网络并发。
+
+<a id="expert-prefix"></a>
+
+#### 专家组的归属卡前缀缓存
+
+适用于 Qwen3.5 MoE、TP=1、Attention DP 与 EP 同为 2 或 4 的 FP16 Eager 组。按[多卡缓存设计](QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout)，启用 `--prefix-cache true` 后，各卡保存本卡完整 KV 页以及同一位置的卷积历史和递归状态。默认路由和轮转路由仍按原规则选卡。相同输入第一次到另一张卡时可以冷启动。CPU、磁盘回载和跨卡复制均不在此范围内。
+
+- **入口与加载。** Python 传递 Token 或页间隔并核对逐卡能力。C++ [模型加载](../../src/distributed/weight_validation.cpp)核实所有卡启用同一能力，[Worker](../../src/distributed/executor_worker.cpp)仅对实际共享同一输入的 TP 组协商前缀。专家组的初始化和归还只发给归属卡。
+- **预算和归属。** C++ [预算](../../include/distributed/generation_budget.h)依据每张卡空闲页、安全可回收页和已排入本轮的增长，先保障首次实际输入。[进程组](../../src/distributed/process_group.cpp)选定归属后只发送该卡可领取的页数。[调度器](../../src/distributed/generation_round.cpp)按本卡活动代次核验共享来源，重复整页只计一次。每卡批末及归还回执更新本卡额度。空闲时清缓存须核对全组回执。
+- **执行。** C++ [协调器](../../src/distributed/process_generation.cpp)在下发前把 Prefill 限制到下一快照位置。[MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)拒绝跨边界的专家计划，避免单卡自行增加一次前向。[本卡缓存](../../src/distributed/qwen35_moe_cache.cpp)复用完整页引用，用 CUDA 设备内拷贝恢复独立的线性状态。CUDA C++ 前向和 NCCL 专家通信沿用现有路径。空闲卡参与专家交换，无请求行就不附带页数。
+
+[Python 入口](../../test/distributed/run_expert_entry.py)模拟检查配置与回执。[C++ 主机用例](../../test/distributed/expert_group_check.cpp) `budget_prefix` 检查同卡共享、异卡冷启动、分块和归还。[设备测试](../../test/distributed/run_expert_native.py)在 EP2、EP4 各让同一 129 Token 输入轮转一圈，要求前一圈均从零计算，回到首卡恢复 128 个位置，清空后从零计算。核对实际归属、逐轮通信、完整生成序列与归还。验收范围见 [TP-04C4e23](../../project/TODO.md#tp-04c4e23) 至 [TP-04C4e25](../../project/TODO.md#tp-04c4e25)。
 
 <a id="tp-moe-ep-budget"></a>
 

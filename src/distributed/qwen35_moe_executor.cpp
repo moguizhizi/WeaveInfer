@@ -6,7 +6,7 @@
 #include "hicache.h"
 #include "worker_cuda.h"
 #include "worker_cuda_graph.h"
-#include "worker_nccl.h"
+#include "worker_collective.h"
 #include "release_history.h"
 #include "worker_memory.h"
 #include "weight_transfer.h"
@@ -444,8 +444,21 @@ struct Runtime {
         }
     }
 
-    /** 用与推理相同的前向执行一条短请求。同步只发生在加载预热，预热请求不进入活动表。 */
-    void Warmup(const LoadParams &p, const Qwen35MoeShardLoader &loader) {
+    /** 启动与扩池后均为新缓存绑定快照，活动状态和快照分别计入常驻量。 */
+    void EnablePrefixes(const LoadParams &p) {
+        if (!prefix) return;
+        cache->EnablePrefixes(p.options.snapshotTokens, p.options.snapshotPages);
+        storage.convolution += info.convolution.snapshots;
+        storage.recurrent += info.recurrent.snapshots;
+    }
+
+    /**
+     * 只准备本卡权重报告、缓存、索引与前向工作区，不提交专家通信。
+     * @param p 当前加载参数，预算不足按固定槽位或可变工作区分类。
+     * @param loader 本卡已绑定的权重计划。
+     * @return 本卡扣除常驻分配后的剩余额度（字节）。设备或权重错误不能按容量不足降档。
+     */
+    uint64_t PrepareWarmup(const LoadParams &p, const Qwen35MoeShardLoader &loader) {
         const auto &c = model.Config();
         // 当前执行器应答帧的词表上限，拒绝无法编码的加载结果。
         if (c.positions < positions || c.vocab > 250000)
@@ -495,13 +508,6 @@ struct Runtime {
             charge(info.convolution.snapshots, true);
             charge(info.recurrent.snapshots, true);
         }
-        // 扩池重建时只修改 KV 容量。快照按实际预分配状态上报，避免再次扣减。
-        auto enablePrefixes = [&] {
-            if (!prefix) return;
-            cache->EnablePrefixes(p.options.snapshotTokens, p.options.snapshotPages);
-            storage.convolution += info.convolution.snapshots;
-            storage.recurrent += info.recurrent.snapshots;
-        };
         auto need = ForwardBytes(model, rows);
         uint64_t draftBytes = 0;
         if (c.draftLimit) {
@@ -528,14 +534,46 @@ struct Runtime {
         if (draftBytes) draft = static_cast<uint8_t *>(driver.Allocate(draftBytes));
         workspace = static_cast<uint8_t *>(driver.Allocate(scratch + io));
         cache = std::make_unique<Cache>(c, p.parallel.device, pageSize, minimumPages, slots, budget);
-        enablePrefixes();
+        EnablePrefixes(p);
         index = std::make_unique<BatchIndex>(*cache, rows, p.options.graph);
         charge(index->DeviceBytes(), false);
+        info.residentScratch = draftBytes + scratch + io;
+        return room;
+    }
+
+    /**
+     * 在首轮专家通信前统一判定是否能预热。任一卡槽位不足时缩小分块也无效，
+     * 优先反馈槽位限制。同类取最小失败 Rank，确保协调器先读哪张卡都得到同一原因。
+     * @param p 当前加载配置，组大小已限制在 INT_MAX 以内。
+     * @param loader 仅在本地准备期间借用。组通信和设备错误交由加载失败路径处置。
+     */
+    void Warmup(const LoadParams &p, const Qwen35MoeShardLoader &loader) {
+        const auto world = p.parallel.world;
+        const auto ready = world * 2u;
+        auto localStatus = ready;
+        uint64_t room = 0;
+        try {
+            room = PrepareWarmup(p, loader);
+        } catch (const WarmupCapacityError &error) {
+            if (!experts) throw;
+            localStatus = p.parallel.rank + (error.slotsOnly ? 0u : world);
+        }
+        if (experts) {
+            const auto status = WorkerWarmupMin(experts, localStatus);
+            if (status < ready) {
+                const bool slotsOnly = status < world;
+                throw WarmupCapacityError("MoE preflight capacity on expert rank " +
+                    std::to_string(status % world) + (slotsOnly ? ": slots" : ": workspace"), slotsOnly);
+            }
+        }
+
+        const auto &c = model.Config();
+        const auto slots = uint32_t(p.limits.slots);
         WarmupMemory sample{};
         sample.weights = model.WeightBytes();
         sample.activeState = sample.states = storage.convolution + storage.recurrent;
         // 预测 KV 和所有尾行在预热前已经实际分配。与驱动观测取最大值，禁止二次预留。
-        sample.residentScratch = info.residentScratch = draftBytes + scratch + io;
+        sample.residentScratch = info.residentScratch;
         sample.kv = storage.kvPool;
         sample.vocab = c.vocab;
         auto observe = [&] {
@@ -588,6 +626,7 @@ struct Runtime {
         if (local < storage.kvPool) throw WarmupCapacityError("insufficient MoE base KV capacity");
         // 前缀和图均已按槽上限预留映射。扩池时只更新映射内容，保留图借用的地址。
         const bool fixed = prefix || p.options.graph;
+        const auto per = Cache::Storage(c, pageSize, 1, 1);
         const auto more = (local - storage.kvPool) / (per.kvPool + (fixed ? 0 : c.fullLayers * sizeof(Page)));
         if (!more) return;
 
@@ -595,9 +634,12 @@ struct Runtime {
         const auto pages = uint32_t(std::min<uint64_t>(minimumPages * slots, minimumPages + more));
         if (!fixed) index.reset();
         storage = Cache::Storage(c, pageSize, pages, slots);
-        cache->Expand(c, p.parallel.device, pages, budget);
-        enablePrefixes();
-        if (!fixed) index = std::make_unique<BatchIndex>(*cache, rows);
+        cache->Expand(c, p.parallel.device, pages, p.options.modelStorageLimit);
+        EnablePrefixes(p);
+        if (!fixed) {
+            const auto rows = slots * std::max(chunk, 1u + c.draftLimit);
+            index = std::make_unique<BatchIndex>(*cache, rows);
+        }
         info.capacity.pages = pages;
     }
 };

@@ -1750,7 +1750,9 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 
 四卡缩短恢复用例中，独立请求先占一页，计算回执还有 15 页。重试再恢复两页，初始化回执还有 13 页。两份回执各自按产生时的占用核对，继续安排恢复请求时只用后者，见[逐卡页余量](#tp-resident-room)。
 
-[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--tp-retry-batch-only`。[Python 判定器](../../test/distributed/run_tp_retry_batch.py)通过 `--fixtures-only` 检查 32 项合成记录，逐项核实下发与进度交接顺序，见 [TP-04W2d](../../project/TODO.md#tp-04w2d)。改用 `--build <已有产物目录>` 运行 [TP-04W2e](../../project/TODO.md#tp-04w2e)。另覆盖独立请求取消、恢复位置冲突和两个阶段的旧序号回执。该组不执行 GPU 计算。
+若第二次选中的最后一页也失效，[稠密执行器](../../src/distributed/qwen35_executor.cpp)在撤销引用后重新统计余量，不再查找快照。[Worker](../../src/distributed/executor_batch.h)和[控制协议](../../src/distributed/executor_protocol.h)按原 C++ 页容量扩展传递最新值，普通无前缀初始化不带该扩展。[调度器](../../src/distributed/generation_round.cpp)先检查重试回执是否保留独立批次已上报的空闲量和安全可用量，再更新请求和额度。例中独立请求占 1 页，其余卡中有卡仍持有原前缀 4 页，安全余量为 11 页。撤销至零后安全余量回到 15 页，直接空闲量仍可为 11 页。重算 513 个位置需 5 页，剩余 10 页。末次缺少已启用的容量信息时隔离，不重放独立批次。
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--tp-retry-batch-only`。[Python 判定器](../../test/distributed/run_tp_retry_batch.py)通过 `--fixtures-only` 检查 36 项合成记录，逐项核实下发与进度交接顺序，见 [TP-04W2d](../../project/TODO.md#tp-04w2d)。改用 `--build <已有产物目录>` 运行 [TP-04W2e](../../project/TODO.md#tp-04w2e) 的 10 项主机用例。另覆盖独立请求取消、恢复位置冲突和两个阶段的旧序号回执。该组不执行 GPU 计算。
 
 <a id="tp-recompute-first"></a>
 

@@ -3173,3 +3173,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 公共解码](../../tools/src/tp_session_json.h)检查完整对象、UTF-8 文本和数值范围。合法 JSON 每个字符串外的冒号对应一个字段，逐层统计解析后保留的键数，识别重复键造成的覆盖。检查发生在[常驻消息分发](../../tools/src/tp_service_io.h)、[单次请求读取](../../tools/src/tp_generate.cpp)和[既有 MoE 通道](../../tools/src/moe_generate.cpp)交给业务逻辑之前。各模型保留自己的执行器和请求参数约束。
 - [Python 会话收发](../../tools/weaveinfer/tp_session_io.py)在登记前完成请求编码和长度检查。同步与并发响应及[单次报告](../../tools/weaveinfer/qwen3_process_chat.py)都在分发前拒绝重复键、非有限值和非法文本。[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)和[专家会话](../../tools/weaveinfer/qwen_moe_process_session.py)制作本地请求副本时也核对序列化后的字段。长度头、取消标识和提交顺序不变。
 - [Python 检查](../../test/distributed/run_session_json.py)经 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--session-json-only`。添加 `--fixtures-only` 运行 29 项 Python 检查，或用 `--build` 指向已有 [C++ 检查器](../../tools/src/tp_check.cpp)运行 12 项主机检查。全模型双向联调独立验收。
+
+<a id="worker-frame-header"></a>
+
+### 7.180 协调器与 Worker 共用的二进制消息头
+
+- [C++ 协议](../../src/distributed/process_protocol.h)与[进程组收发](../../src/distributed/process_group.cpp)沿用第 7 版的 32 字节小端消息头。标识、版本、类型和正文长度各占 4 字节，会话和指令序号各占 8 字节。来源 Rank 由连接确定，请求信息随消息体传递。
+- 普通发送与延后写回应答在发出首字节前校验。接收、分段读取和 Worker 提前查看在收齐头部后立即检查，非法帧无需等待正文。有效半帧继续留给同一读者。握手采用更小的正文限制，卸载帧保持空正文。会话必须非零，Hello 的序号为零，启动失败允许用零序号报告错误。正常应答仍由事务检查会话、序号和来源。
+- [C++ 主机检查](../../tools/src/tp_check.cpp)使用本地流式套接字对照独立列出的字节，覆盖半帧、握手、非法类型、超长正文及归还期间收帧。[Python 报告入口](../../test/distributed/run_worker_io.py)在 `--worker-io-only --build` 下逐例核对结果和错误原因。新增 15 项待运行，已有三项 Python 模拟仅覆盖连接交接。

@@ -2848,3 +2848,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [执行器](../../src/distributed/qwen35_executor.cpp)用本卡[有界工作区](../../src/distributed/batch_workspace.h)管理验证槽。在淘汰前缀或提交前向前，为每个验证请求分别取得租约。按已核准的最大宽度预留 FP32 输入和 FP16 隐状态，卷积窗口和递归矩阵按实际触及的回退位置分配，后续不换地址。采样确认与回退持有同一租约，未归还时禁止覆盖和卸载。
 - C++ [模型](../../src/models/qwen3_5.cpp)通过 CUDA Runtime 将本卡真实 Token 和候选写入同一行，直接写回归一化隐状态。CUDA C++ 沿用卷积、递归及其快照算子。每轮清空有效写入标记，完成后逐项检查地址和布局。图捕获与页表适配仍单独跟踪，本次不发布验证图能力。
 - [Python 常驻会话检查](../../test/distributed/run_mtp_rounds.py)通过 `--mtp-rounds-only` 核对每卡槽号、使用次数与验证步的对应关系。槽号只在本卡内比较。41 项模拟和 9 项设备检查分开运行。新增覆盖见 [TP-04AQ4a](../../project/TODO.md#tp-04aq4a) 和 [TP-04AQ4b](../../project/TODO.md#tp-04aq4b)。
+
+<a id="mtp-verification-pages"></a>
+
+### 7.141 Qwen3.5 稠密进程的 MTP 验证页表与逐位对照
+
+- [C++ 执行器](../../src/distributed/qwen35_executor.cpp)在候选确定后、验证前向之前，按真实输入加候选的总长度为每层 K、V 领取后缀页。保留历史页号，检查目标独占、无在途传输、各层映射一致。验证槽留出固定地址存放查询长度、页数、页表和末页长度。部分领取失败时隔离，主模型的有效进度仍由接受结果决定。
+- [C++ 模型](../../src/models/qwen3_5.cpp)一次上传该行的元数据。每个全注意力层的 [CUDA C++ 写页算子](../../src/devices/cuda/attention/fastllm-attention.cu)按同一设备页表和末页长度，从两个连续的 FP16 张量按头、按位置同时写入独立的 K、V 页池。分页注意力复用该表。普通 Prefill 和单步 Decode 沿用原路径。此处尚未捕获验证图。
+- 显式启用 [C++ 诊断](../../src/distributed/qwen35_paged_kv.cpp)时，在缩短缓存前导出整个验证段，包括最终拒绝的位置。[Python 检查](../../test/distributed/run_mtp_cache.py)通过 `--mtp-cache-only` 先比对每个源行与物理页中的原始字节，再检查有效前缀和后续执行。模拟与设备验收分见 [TP-04AQ4c](../../project/TODO.md#tp-04aq4c)、[TP-04AQ4d](../../project/TODO.md#tp-04aq4d)。

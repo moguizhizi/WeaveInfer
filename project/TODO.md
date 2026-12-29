@@ -1160,6 +1160,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ4](#tp-04aq4) | [18.5 MTP 验证图的捕获范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 验证工作区已接入，待主模型捕获 | 待验证 | 未验收 | 首版只捕获主模型批量验证前向，各 Worker 持有本卡验证图和固定缓冲区 |
 | [TP-04AQ4a](#tp-04aq4a) | [MTP 验证槽复用记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-slots) | 已核对每卡每轮记录 | 模拟 7/7 | 验收成功 | 仅覆盖并发槽及异常证据判读 |
 | [TP-04AQ4b](#tp-04aq4b) | [MTP 验证槽独占与复用](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-slots) | 稠密执行器已接入真实验证路径 | 待编译和设备实测 0/3 | 未验收 | TP1、TP2、TP4 分别核对三请求同轮验证、跨轮复用及生成结果 |
+| [TP-04AQ4c](#tp-04aq4c) | [验证段 KV 页表与拷贝记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-pages) | 已增加逐位置检查 | 模拟 17/17 | 验收成功 | 仅覆盖模拟记录完整性及错误检测 |
+| [TP-04AQ4d](#tp-04aq4d) | [验证段预分配与设备写页](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-pages) | 稠密验证已共用一份页表 | 待编译和 GPU 运行 0/6 | 未验收 | 逐层核对候选保留前后写页和后续生成 |
 | [TP-04AQ5](#tp-04aq5) | [18.5 MTP 验证图的匹配与回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已接公共选图与计划，待模型捕获及回放 | 待验证 | 未验收 | 按请求数与等长验证输入匹配全组共同规格，核对实际回放路径 |
 | [TP-04AQ5a](#tp-04aq5a) | [验证图逐卡能力与共同规格判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 Python 正式入口 | 模拟 21/21 | 验收成功 | 仅检查启动报告、候选上限及交集 |
 | [TP-04AQ5b](#tp-04aq5b) | [验证图选图与进程组计划](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 C++ 选图、编解码和本卡复核 | 待编译，主机 0/27 | 未验收 | 等长精确匹配、Eager 回退、拒绝错误帧 |
@@ -5585,6 +5587,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aq4b"></a>
 
 **TP-04AQ4b｜MTP 验证槽独占与复用**　[稠密执行器](../src/distributed/qwen35_executor.cpp)按本卡并发上限设置验证槽。每轮 15 个位置的三项设备检查要求每卡同批三个不同请求同时占槽，核对使用序号、验证长度、实际保留进度和逐请求输出。普通解码和没有预测历史的请求不借槽。
+
+<a id="tp-04aq4c"></a>
+
+**TP-04AQ4c｜验证段 KV 页表与拷贝记录判读**　[Python 模拟](../test/distributed/run_mtp_cache.py)在 `20261229T015422Z_mtp_cache_d8a4c262` 覆盖跨页、满页、回退后重新分配，以及记录缺失、映射变动、拒绝位置写错等 14 类故障。原 21 项同时通过。
+
+<a id="tp-04aq4d"></a>
+
+**TP-04AQ4d｜验证段预分配与设备写页**　[C++ 执行器](../src/distributed/qwen35_executor.cpp)在验证前核对可写页。单卡 `--mtp-cache-only` 的 6 个设备用例需逐位对照每层 K、V 入池前后的 FP16 数据，并验证回退后的有效缓存。未执行设备检查，验证图捕获另验。
 
 <a id="tp-04aq5"></a>
 

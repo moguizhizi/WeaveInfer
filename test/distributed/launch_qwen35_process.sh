@@ -93,14 +93,30 @@ elif [[ ${1:-} == --request-references-only ]]; then
     shift
     name=request_references
     runner=run_request_references.py
+elif [[ ${1:-} == --tier-reentry-only ]]; then
+    shift
+    name=tier_reentry
+    runner=run_tier_reentry.py
 elif [[ ${1:-} == --prefix-budget-only ]]; then
     shift
     name=prefix_budget
     runner=run_prefix_budget.py
+elif [[ ${1:-} == --kv-pool-geometry-only ]]; then
+    shift
+    name=kv_pool_geometry
+    runner=run_kv_pool_geometry.py
+elif [[ ${1:-} == --kv-pool-report-only ]]; then
+    shift
+    name=kv_pool_report
+    runner=run_kv_pool_report.py
 elif [[ ${1:-} == --capacity-recheck-only ]]; then
     shift
     name=capacity_recheck
     runner=run_capacity_recheck.py
+elif [[ ${1:-} == --kv-independent-only ]]; then
+    shift
+    name=kv_independent
+    runner=run_kv_independent.py
 elif [[ ${1:-} == --kv-demand-only ]]; then
     shift
     name=kv_demand
@@ -245,6 +261,10 @@ elif [[ ${1:-} == --mtp-weights-only ]]; then
     shift
     name=mtp_weights
     runner=run_mtp_weights.py
+elif [[ ${1:-} == --tp-reply-pressure-only ]]; then
+    shift
+    name=tp_reply_pressure
+    runner=run_tp_reply_pressure.py
 elif [[ ${1:-} == --tp-window-only ]]; then
     shift
     name=tp_window
@@ -257,10 +277,26 @@ elif [[ ${1:-} == --disk-prefix-only ]]; then
     shift
     name=disk_prefix
     runner=run_disk_prefix.py
+elif [[ ${1:-} == --decode-rejection-only ]]; then
+    shift
+    name=decode_rejection
+    runner=run_decode_rejection.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection
     runner=run_input_rejection.py
+elif [[ ${1:-} == --prefix-participation-only ]]; then
+    shift
+    name=prefix_participation
+    runner=run_prefix_participation.py
+elif [[ ${1:-} == --begin-partial-only ]]; then
+    shift
+    name=begin_partial
+    runner=run_begin_partial.py
+elif [[ ${1:-} == --begin-allocation-only ]]; then
+    shift
+    name=begin_allocation
+    runner=run_begin_allocation.py
 elif [[ ${1:-} == --begin-rejection-only ]]; then
     shift
     name=begin_rejection
@@ -269,6 +305,10 @@ elif [[ ${1:-} == --executor-failure-only ]]; then
     shift
     name=executor_failure
     runner=run_executor_failure.py
+elif [[ ${1:-} == --batch-plan-only ]]; then
+    shift
+    name=batch_plan
+    runner=run_batch_plan.py
 elif [[ ${1:-} == --group-replies-only ]]; then
     shift
     name=group_replies
@@ -277,6 +317,22 @@ elif [[ ${1:-} == --sample-failure-only ]]; then
     shift
     name=sample_failure
     runner=run_sample_failure.py
+elif [[ ${1:-} == --sampling-perf-only ]]; then
+    shift
+    name=sampling_perf
+    runner=run_sampling_perf.py
+elif [[ ${1:-} == --tp-sampling-reference-only ]]; then
+    shift
+    name=tp_sampling_reference
+    runner=run_tp_sampling_reference.py
+elif [[ ${1:-} == --sampling-agreement-only ]]; then
+    shift
+    name=sampling_agreement
+    runner=run_sampling_agreement.py
+elif [[ ${1:-} == --sampling-traffic-only ]]; then
+    shift
+    name=sampling_traffic
+    runner=run_sampling_traffic.py
 elif [[ ${1:-} == --sampling-group-only ]]; then
     shift
     name=sampling_group
@@ -341,6 +397,10 @@ elif [[ ${1:-} == --ahead-late-only ]]; then
     shift
     name=generation_late
     runner=run_generation_late.py
+elif [[ ${1:-} == --tp-decode-mapping-only ]]; then
+    shift
+    name=tp_decode_mapping
+    runner=run_tp_decode_mapping.py
 elif [[ ${1:-} == --decode-mapping-only ]]; then
     shift
     name=qwen35_decode_mapping
@@ -365,6 +425,14 @@ elif [[ ${1:-} == --progress-only ]]; then
     shift
     name=qwen35_progress
     runner=run_qwen35_progress.py
+elif [[ ${1:-} == --continuation-timeline-only ]]; then
+    shift
+    name=continuation_timeline
+    runner=run_continuation_timeline.py
+elif [[ ${1:-} == --continuation-perf-only ]]; then
+    shift
+    name=continuation_perf
+    runner=run_continuation_perf.py
 elif [[ ${1:-} == --round-budget-only ]]; then
     shift
     name=generation_budget
@@ -441,10 +509,18 @@ elif [[ ${1:-} == --tp-preemption-only ]]; then
     shift
     name=tp_preemption
     runner=run_tp_preemption.py
+elif [[ ${1:-} == --kv-reload-room-only ]]; then
+    shift
+    name=kv_reload_room
+    runner=run_kv_reload_room.py
 elif [[ ${1:-} == --kv-room-only ]]; then
     shift
     name=kv_room
     runner=run_kv_room.py
+elif [[ ${1:-} == --family-features-only ]]; then
+    shift
+    name=family_features
+    runner=run_family_features.py
 elif [[ ${1:-} == --model-features-only ]]; then
     shift
     name=model_features
@@ -481,6 +557,10 @@ elif [[ ${1:-} == --deadline-only ]]; then
     shift
     name=request_deadline
     runner=run_request_deadline.py
+elif [[ ${1:-} == --session-json-only ]]; then
+    shift
+    name=session_json
+    runner=run_session_json.py
 elif [[ ${1:-} == --session-io-only ]]; then
     shift
     name=session_io
@@ -513,6 +593,10 @@ elif [[ ${1:-} == --kv-budget-only ]]; then
     shift
     name=qwen35_kv_budget
     runner=run_qwen35_kv_budget.py
+elif [[ ${1:-} == --tp-startup-capacity-only ]]; then
+    shift
+    name=tp_startup_capacity
+    runner=run_tp_startup_capacity.py
 elif [[ ${1:-} == --capacity-only ]]; then
     shift
     name=qwen35_capacity
@@ -617,6 +701,14 @@ elif [[ ${1:-} == --expert-generation-only ]]; then
     shift
     name=expert_generation
     runner=run_expert_generation.py
+elif [[ ${1:-} == --lookahead-perf-only ]]; then
+    shift
+    name=lookahead_perf
+    runner=run_lookahead_perf.py
+elif [[ ${1:-} == --expert-capacity-only ]]; then
+    shift
+    name=expert_capacity
+    runner=run_expert_capacity.py
 elif [[ ${1:-} == --expert-group-only ]]; then
     shift
     name=expert_group
@@ -625,6 +717,10 @@ elif [[ ${1:-} == --qwen35-moe-ep-executor-only ]]; then
     shift
     name=qwen35_moe_ep_executor
     runner=run_qwen35_moe_ep_executor.py
+elif [[ ${1:-} == --qwen35-moe-registration-only ]]; then
+    shift
+    name=qwen35_moe_registration
+    runner=run_qwen35_moe_registration.py
 elif [[ ${1:-} == --qwen35-moe-ep-report-only ]]; then
     shift
     name=qwen35_moe_ep_report

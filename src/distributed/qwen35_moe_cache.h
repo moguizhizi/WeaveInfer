@@ -48,6 +48,8 @@ public:
     static CacheStorage Storage(const Qwen35MoeText &config, uint32_t pageTokens, uint32_t pages, uint32_t slots);
     /** 领取一个新槽，返回实例内不会重复分配的非零句柄。首次写入前清理旧线性状态。 */
     ContextRef Acquire(const RequestKey &key, uint32_t capacity);
+    /** 按各池的独立页号预检。缺页或目标页受传输保护时返回假，所有槽和页表保持原样。 */
+    bool TryReserve(const std::vector<BatchItem> &items);
     /** 整个批次先检查再领页，未提交前允许撤销。每个请求只出现一次。 */
     void Reserve(const std::vector<BatchItem> &items);
     /** 仅撤销本轮尚未提交的增量，不改变已完成位置和原有页。 */
@@ -60,6 +62,19 @@ public:
     bool Complete(const BatchItem &item, bool success);
     /** 只在没有在途设备访问时归还本代次所持的槽和页面。 */
     void Release(const RequestKey &key, ContextRef context);
+    /**
+     * 登记失败后只读核对槽表与句柄索引。无需新建容器或访问设备。
+     * @param uuid 不能仍有本卡上下文的请求 UUID。
+     * @param retained 执行器仍持有的请求数，不含本次失败的登记。
+     * @return 空槽无残留页、其他槽与索引双向一致且该请求不占槽时为真。
+     */
+    bool RegistrationCleared(const RequestId &uuid, size_t retained) const;
+    /**
+     * 在预热和扩池完成后读取本卡各层物理上限。
+     * @param config 构建本实例的文本层计划，只为全注意力层报告页池。
+     * @return 与实际分配顺序对应的独立快照，层数或容量不一致时抛出异常。
+     */
+    KVPoolReport PoolReport(const Qwen35MoeText &config) const;
     /** 读取本卡当前可直接领取的最小页数。 */
     uint32_t ReadyPages() const;
     /** 核实代次和上下文再读取占用。 */

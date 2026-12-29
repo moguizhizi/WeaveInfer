@@ -174,7 +174,7 @@ public:
         entry.status = Resource::InUse;
     }
 
-    /** 只接受本次分配明确未占用资源的应答。超时、断连及部分分配必须走隔离路径。 */
+    /** 只接受本卡明确未分配的应答。超时、断连及归还未确认时必须走隔离路径。 */
     void AllocationRejected(const RequestKey &ack, size_t rank) {
         Pending(ack, rank).pending = false;
         CompleteIfReleased();
@@ -424,12 +424,37 @@ private:
     }
 
     /**
+     * 消费首次申请失败的逐卡证据。通信线程已核实所有成功卡停止访问并完成归还。
+     * 整组预检拒绝可由调用方按原因选择延后，部分成功只允许收尾，已裁定的取消和超时保留。
+     * @param rejection 与本代全部在途分配对应的拒绝和最终归还记录。
+     */
+    void RejectInitialAllocation(const BeginRejected &rejection) {
+        if (!rejection.Confirmed(key, resources.size()) ||
+            std::any_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
+                return !entry.pending || entry.status != Resource::Unallocated;
+            })) throw std::logic_error("unconfirmed initial allocation rejection");
+
+        if (!rejection.released.empty()) Finish(FinishReason::ERROR);
+        for (size_t rank = 0; rank < resources.size(); ++rank) {
+            if (rejection.released.empty() || !rejection.released[rank]) {
+                AllocationRejected(key, rank);
+                continue;
+            }
+            Allocated(key, rank);
+            Quiescent(key, rank);
+            Released(key, rank);
+        }
+    }
+
+    /**
      * 消费全组首次初始化结果。期间已取消或到期时保留原裁决，即使迟到的分配成功也只做收尾。
-     * @param allocated 全部参与卡已确认占用为真，全部明确未分配为假。
+     * @param allocated 全部参与卡已确认占用为真，全部未分配或结束且完成回滚为假。
      */
     void ResolveInitialAdmission(bool allocated) {
         if (!admitting || std::any_of(resources.begin(), resources.end(), [&](const WorkerResource &entry) {
-                return entry.pending || entry.status != (allocated ? Resource::InUse : Resource::Unallocated);
+                if (allocated) return entry.pending || entry.status != Resource::InUse;
+                return entry.pending || (entry.status != Resource::Unallocated &&
+                                         !(state == State::Finished && entry.status == Resource::Released));
             }))
             throw std::logic_error("unconfirmed initial admission");
         admitting = false;

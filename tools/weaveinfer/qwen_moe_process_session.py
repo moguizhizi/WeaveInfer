@@ -13,6 +13,7 @@ import socket
 import threading
 import time
 
+from .tp_session_io import decode_session_object
 from .qwen3_process_chat import validate_request
 from .qwen3_limits import MAX_CONTEXT_TOKENS
 from .qwen3_process_session import (Qwen3ProcessSession, GenerationCancelled,
@@ -209,7 +210,7 @@ class QwenMoeProcessSession:
          *        它替换下一步输入而不替换采样结果，复用正式KV/算子/通信路径；HTTP不暴露此参数。
          * @return 实际采样结果和可选logits；教师强制报告同时保留真正使用的输入历史。
          */"""
-        request = json.loads(json.dumps(request, allow_nan=False))
+        request = decode_session_object(json.dumps(request, allow_nan=False))
         validate_request(request, self.config['vocab_size'])
         if teacher_forced_tokens is not None:
             if (not self.trace or request['eos_token_ids'] or not isinstance(teacher_forced_tokens, list) or

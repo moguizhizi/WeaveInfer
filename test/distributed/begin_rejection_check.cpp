@@ -1,4 +1,6 @@
 #include "distributed/executor_failure.h"
+#include "distributed/executor_pending.h"
+#include "distributed/prefix_participation.h"
 #include "distributed/process_generation.h"
 #include "distributed/process_group.h"
 #include "distributed/process_sampling.h"
@@ -67,14 +69,91 @@ void VerifyReceipts(const std::string &mode) {
 }
 
 /**
+ * 核对首次初始化的私有分配失败。先检查 Worker 对即时和延迟回执的处置，再独立核对协议证据。
+ * @param mode 每次仅注入一个异常条件。错误的拒绝回执必须扩大隔离范围。
+ */
+void VerifyAllocation(const std::string &mode) {
+    ExecutorCommand cmd{ExecutorOp::BeginRequest, {{1}, 1}};
+    const size_t ranks = mode == "single" || mode == "owner" ? 1 : 4;
+    const uint32_t owner = mode == "owner" ? 3 : 0;
+    std::vector<Message> replies;
+    for (size_t i = 0; i < ranks; ++i) {
+        const bool last = i + 1 == ranks;
+        const ExecutorOrigin origin{19, 8, uint32_t(owner + i), cmd.op};
+        ExecutorError failure{ExecutorCode::RESOURCE_EXHAUSTED, ErrorScope::Request, "allocation failed",
+                              cmd.key, std::nullopt, ResourceUsage{}};
+        if (last) {
+            if (mode == "pages") failure.usage->pages = 1;
+            if (mode == "slots") failure.usage->slots = 1;
+            if (mode == "bytes") failure.usage->bytes = 64;
+            if (mode == "absent") failure.usage.reset();
+            if (mode == "native") failure.nativeCode = 1;
+            if (mode == "scope") failure.scope = ErrorScope::Worker;
+            if (mode == "generation") ++failure.key->generation;
+            if (mode == "uuid") ++failure.key->uuid[0];
+            if (mode == "retry") cmd.retryPrefix = 128;
+            if (mode == "late") failure.inputRejected = true;
+        }
+
+        sync_worker::PendingExecution pending;
+        const bool delayed = last && mode == "pending";
+        const bool untrusted = last && (mode == "absent" || mode == "pages" || mode == "slots" ||
+            mode == "bytes" || mode == "native" || mode == "scope" || mode == "generation" || mode == "uuid" ||
+            mode == "retry" || mode == "late" || delayed);
+        Completion<BeginInfo> value([failure, wait = delayed]() mutable -> std::optional<Result<BeginInfo>> {
+            if (std::exchange(wait, false)) return std::nullopt;
+            return Result<BeginInfo>{failure};
+        });
+        try {
+            pending.Start(std::move(value), [](BeginInfo) -> std::vector<uint8_t> {
+                throw std::logic_error("unexpected context registration");
+            }, nullptr, cmd.retryPrefix ? nullptr : &cmd.key);
+            Check(delayed && pending.Pending(), "missing pending error");
+            pending.Poll();
+            Check(false, "accepted unconfirmed completion");
+        } catch (const BeginRejected &error) {
+            Check(!untrusted && error.usage && !pending.Pending() && !error.SlotsBusy(), "unproven local rejection");
+            replies.push_back(EncodeBeginRejection(error, origin));
+        } catch (const ExecutorFailure &) {
+            Check(untrusted, "valid rejection lost");
+            if (mode == "late" || delayed) {
+                std::cout << "ISOLATE\n";
+                return;
+            }
+            // 本地已拒绝降级。再构造伪造的拒绝帧验证协调器也独立拒绝。
+            auto frame = EncodeExecutorFailure(failure, origin);
+            frame.kind = Kind::ExecutorRejected;
+            replies.push_back(std::move(frame));
+        }
+    }
+    if (mode == "partial") replies.pop_back();
+    if (mode == "success") replies.back().kind = Kind::ExecutorReply;
+    if (mode == "different")
+        replies.back() = EncodeBeginRejection(BeginRejected(cmd.key, ExecutorCode::BUSY, "busy"), {19, 8, 3, cmd.op});
+
+    const bool valid = mode == "single" || mode == "group" || mode == "owner";
+    try {
+        const auto confirmed = ConfirmBeginRejection(cmd, replies, 19, 8, ranks, owner);
+        Check(valid && confirmed.Confirmed(cmd.key, ranks) && confirmed.usage && !confirmed.SlotsBusy() &&
+              confirmed.code == ExecutorCode::RESOURCE_EXHAUSTED, "wrong confirmed allocation failure");
+        std::cout << "CLEAN " << ranks << '\n';
+    } catch (const std::runtime_error &) {
+        Check(!valid, "lost allocation rejection");
+        std::cout << "ISOLATE\n";
+    }
+}
+
+/**
  * 用内存后端驱动正式调度器。拒绝 B 后 A、C 仍可使用完整预算，严禁向 B 发归还指令。
  * @param mode 直接调用、同步连续批次或带等待通知的异步连续批次。
+ * @param allocation 为真时走零占用分配拒绝协议，默认模拟输入越界。
+ * @param partial 模拟两张卡分别确认未分配和归还，调度器不应再次归还或重复增加额度。
  */
-void Drive(const std::string &mode) {
+void Drive(const std::string &mode, bool allocation = false, bool partial = false) {
     std::set<uint8_t> held;
     std::vector<uint8_t> executed, released;
     GenerationBackend backend;
-    backend.ranks = 1;
+    backend.ranks = partial ? 2 : 1;
     backend.residentPageTokens = 128;
     backend.validate = [](const auto &, const auto &, uint32_t) {};
     const auto forward = [&](const ExecutorCommand &cmd) {
@@ -85,6 +164,7 @@ void Drive(const std::string &mode) {
         reply.computed = 1;
         reply.usage = {1, 1, 0};
         reply.token = id / 16 + 7;
+        if (partial) reply.rankUsage.assign(2, reply.usage);
         return reply;
     };
     backend.batch = [&](const std::vector<ExecutorCommand> &commands) {
@@ -99,16 +179,26 @@ void Drive(const std::string &mode) {
         if (cmd.op == ExecutorOp::LoadModel) {
             reply.kvPages = 16;
             reply.prefill = PrefillLimits{1, 1, 1};
-            return DecodeReply(cmd, EncodeReply(cmd, reply));
+            auto loaded = DecodeReply(cmd, EncodeReply(cmd, reply));
+            if (partial) loaded.rankKVPages.assign(2, loaded.kvPages);
+            return loaded;
         }
         if (cmd.op == ExecutorOp::BeginRequest) {
-            if (id == 0x20) throw BeginRejected(cmd.key, ExecutorCode::INVALID_ARGUMENT, "bad token", 1);
+            if (id == 0x20) {
+                if (!allocation) throw BeginRejected(cmd.key, ExecutorCode::INVALID_ARGUMENT, "bad token", 1);
+                if (partial) throw BeginRejected(cmd.key, ExecutorCode::RESOURCE_EXHAUSTED,
+                                                 "allocation failed", 2, ResourceUsage{}, {1, 0});
+                const auto frame = EncodeBeginRejection(BeginRejected(cmd.key, ExecutorCode::RESOURCE_EXHAUSTED,
+                    "allocation failed", 0, ResourceUsage{}), {19, 8, 0, cmd.op});
+                throw ConfirmBeginRejection(cmd, {frame}, 19, 8, 1);
+            }
             Check(held.insert(id).second, "duplicate initialization");
             reply.usage.slots = 1;
         } else if (cmd.op == ExecutorOp::EndRequest) {
             Check(held.erase(id) == 1, "foreign release");
             released.push_back(id);
         } else if (cmd.op == ExecutorOp::ExecuteBatch) return forward(cmd);
+        if (partial) reply.rankUsage.assign(2, reply.usage);
         return reply;
     };
     backend.submit = control;
@@ -149,7 +239,7 @@ void Drive(const std::string &mode) {
             session.Generate({5}, options, id(2), false, {}, {});
             Check(false, "unexpected successful generation");
         } catch (const BeginRejected &error) {
-            Check(error.confirmedRanks == 1, "incomplete evidence");
+            Check(error.confirmedRanks == (partial ? 2u : 1u) && bool(error.usage) == allocation, "incomplete evidence");
         }
         for (uint32_t seq : {1u, 3u}) {
             const auto result = session.Generate({5}, options, id(seq), false, {}, {});
@@ -163,7 +253,7 @@ void Drive(const std::string &mode) {
             if (seq == 2)
                 Check(result.tokenIds.empty() &&
                       (notified ? (result.finishReason == "cancelled" && error == GenerationCancelled().what()) :
-                                (result.finishReason == "error" && error == "bad token")),
+                                (result.finishReason == "error" && error == (allocation ? "allocation failed" : "bad token"))),
                       "unexpected failed row");
             else
                 Check(error.empty() && result.finishReason == "length" &&
@@ -307,6 +397,186 @@ void DriveBusy(const std::string &mode) {
 }
 
 /**
+ * 通过实际完成句柄检查求交前的请求错误。验证失败不会伪造成功、变更错误类型或重发集合通信。
+ * @param mode 分别注入重入、缩短重试、延迟完成、资源错误、通信异常及提交后失败。
+ */
+void FailedVote(const std::string &mode) {
+    const bool initial = mode == "vote_fail_initial";
+    const bool later = mode == "vote_fail_delayed";
+    const bool after = mode == "vote_fail_after";
+    const bool device = mode == "vote_fail_native";
+    const bool group = mode == "vote_fail_group";
+    const bool retry = mode == "vote_fail_retry";
+    const bool memory = mode == "vote_fail_memory";
+    Check(initial || later || after || device || group || retry || memory || mode == "vote_fail_resume",
+          "unknown failure scenario");
+    const RequestKey key{{1}, initial || retry ? 1u : 2u};
+    ExecutorError fault{retry ? ExecutorCode::INVALID_STATE : ExecutorCode::RESOURCE_EXHAUSTED,
+                        group ? ErrorScope::Group : ErrorScope::Request, "begin failed", key,
+                        std::nullopt, ResourceUsage{}};
+    if (device) fault.nativeCode = 1;
+
+    int calls = 0;
+    auto intersect = [&](uint8_t *flags, size_t count) {
+        Check(++calls == 1 && count == 16, "wrong participation count");
+        Check(flags[0] == uint8_t(after) && std::all_of(flags + 1, flags + count, [](auto bit) { return !bit; }),
+              "wrong local candidate");
+    };
+    PrefixParticipation vote(16);
+    vote.Begin(true);
+    sync_worker::PendingExecution pending;
+    Completion<BeginInfo> operation([fault, wait = later]() mutable -> std::optional<Result<BeginInfo>> {
+        if (std::exchange(wait, false)) return std::nullopt;
+        return Result<BeginInfo>{fault};
+    });
+    try {
+        vote.Guard([&] {
+            if (memory) throw std::bad_alloc();
+            if (after) {
+                uint8_t flags[16] = {1};
+                vote.Submit(flags, 16, intersect);
+            }
+            return pending.Start(std::move(operation), [](BeginInfo) -> std::vector<uint8_t> {
+                throw std::logic_error("unexpected allocation");
+            }, nullptr, initial ? &key : nullptr);
+        }, intersect);
+        Check(later && pending.Pending() && !calls, "vote before completion");
+        vote.Guard([&] { return pending.Poll(); }, intersect);
+        Check(false, "lost failure");
+    } catch (const BeginRejected &error) {
+        Check(initial && error.key == key && error.code == fault.code, "unsafe downgrade");
+    } catch (const ExecutorFailure &failure) {
+        const auto &error = failure.detail;
+        Check(!initial && !memory && error.key && *error.key == key && error.code == fault.code &&
+              error.scope == fault.scope && error.nativeCode == fault.nativeCode, "changed failure");
+    } catch (const std::bad_alloc &) {
+        Check(memory, "unexpected host error");
+    }
+    Check(calls == int(!group && !device), "incorrect collective count");
+    if (calls) vote.Confirm();
+    std::cout << "CHECKED " << mode << '\n';
+}
+
+/**
+ * 在主机上检查单次前缀协商。通信回调模拟位置求交，失败后不得再次进入。
+ * @param mode 正常、拒绝、故障或跳过协商的用例名。
+ */
+void Vote(const std::string &mode) {
+    PrefixParticipation vote(16);
+    uint8_t flags[16] = {1};
+    int calls = 0;
+    auto intersect = [&](uint8_t *data, size_t width) {
+        ++calls;
+        Check(width == 16 && data, "incorrect vote shape");
+        if (mode == "vote_zero" || mode == "vote_corrupt") {
+            Check(std::all_of(data, data + width, [](uint8_t x) { return !x; }), "nonzero rejected vote");
+            if (mode == "vote_corrupt") data[1] = 1;
+        } else {
+            Check(data[0] == 1, "lost local candidate");
+            if (mode == "vote_failure") throw std::runtime_error("collective error");
+        }
+    };
+    auto expect = [](auto action, const std::string &why) {
+        try {
+            action();
+        } catch (const std::exception &error) {
+            Check(why == error.what(), error.what());
+            return;
+        }
+        Check(false, "missed invalid vote");
+    };
+
+    vote.Begin(mode != "vote_bypass");
+    if (mode == "vote_missing") {
+        expect([&] { vote.Confirm(); }, "missing prefix participation");
+    } else if (mode == "vote_width") {
+        expect([&] { vote.Submit(flags, 15, intersect); }, "unexpected prefix participation");
+    } else if (mode == "vote_corrupt") {
+        expect([&] { vote.Reject(intersect); }, "nonempty rejected prefix");
+    } else if (mode == "vote_zero") {
+        vote.Reject(intersect);
+        vote.Confirm();
+    } else if (mode == "vote_bypass") {
+        vote.Confirm();
+        PrefixParticipation local;
+        local.Begin(true);
+        local.Confirm();
+    } else {
+        if (mode == "vote_failure")
+            expect([&] { vote.Submit(flags, 16, intersect); }, "collective error");
+        else {
+            Check(mode == "vote_hit" || mode == "vote_duplicate", "unknown vote test");
+            vote.Submit(flags, 16, intersect);
+            vote.Confirm();
+        }
+        if (mode != "vote_hit")
+            expect([&] { vote.Reject(intersect); }, "unexpected prefix participation");
+    }
+    const bool skip = mode == "vote_missing" || mode == "vote_width" || mode == "vote_bypass";
+    Check(calls == int(!skip), "wrong number of votes");
+    std::cout << "CHECKED " << mode << '\n';
+}
+
+/**
+ * 通过真实通信线程对接两个独立协议对端，验证非对称首次申请的定向归还。
+ * @param name 场景名及实际持有槽位的卡号。
+ * @param worker 只模拟控制协议的可执行文件。
+ */
+void Partial(const std::string &name, const std::string &worker) {
+    const auto mode = name.substr(0, name.find('_'));
+    const bool valid = mode == "rollok" || mode == "rollretry" || mode == "rollpending" || mode == "rollxok";
+    ProcessGroupOptions options;
+    options.workerPath = worker;
+    options.devices = {0, 1};
+    options.heartbeatIntervalMs = 30000;
+    options.operationTimeoutMs = 3000;
+    if (mode == "rollretry") options.releaseRetry = {100, 1};
+    ProcessGroup group;
+    group.Start(options);
+
+    ExecutorCommand begin{ExecutorOp::BeginRequest, {{1}, 1}};
+    begin.capacity = 3;
+    begin.prompt = {1};
+    if (mode.rfind("rollx", 0) == 0) {
+        begin.capacity = 130;
+        begin.prompt.assign(129, 1);
+        begin.restoreLimit = 128;
+        begin.restorePages = 1;
+    }
+    try {
+        group.ExecuteModelAsync(begin).get();
+        Check(false, "accepted partial allocation");
+    } catch (const BeginRejected &error) {
+        const uint8_t owner = name.back() == '1' ? 1 : 0;
+        Check(valid && error.Confirmed(begin.key, 2) && error.released.size() == 2 &&
+              error.released[owner] == 1 && error.released[1 - owner] == 0 &&
+              std::string(error.what()) == "test" && group.State() == ProcessGroupState::Ready,
+              "invalid partial allocation evidence");
+    } catch (const std::runtime_error &error) {
+        const std::string why = error.what();
+        const std::string expected = mode == "rollbusy" ? "inconsistent process TP replies" :
+            mode == "rollrank" ? "invalid executor failure source" :
+            mode == "rollkey" || mode == "rollusage" ? "inconsistent initial request rejection" :
+            mode == "rollxclaim" || mode == "rollxbytes" || mode == "rollxmissing" || mode == "rollxdecline" ?
+                "inconsistent partial prefix allocation" :
+            mode == "rollxabsent" || mode == "rollxready" || mode == "rollxsafe" ?
+                "changed partial prefix capacity" :
+            mode == "rollvocab" ? "inconsistent rollback receipt" :
+            mode == "rollstale" ? "unmatched control reply sequence" : "invalid executor progress or usage";
+        Check(!valid && why.find(expected) != std::string::npos &&
+              group.State() == ProcessGroupState::Failed && group.Workers().empty(), error.what());
+        std::cout << "ISOLATED " << name << '\n';
+        return;
+    }
+
+    group.Ping();
+    group.Stop();
+    Check(group.State() == ProcessGroupState::Stopped && group.Workers().empty() &&
+          group.LastError().empty(), "failed after selective release");
+    std::cout << "RECOVERED " << name << '\n';
+}
+
+/**
  * 使用正式独立 GPU Worker，验证未知模型类型的终止错误或首次请求冲突后的续算。
  * @param mode 对应真实设备用例。
  * @param worker 已构建的工作进程可执行文件。
@@ -329,7 +599,9 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     load.modelDir = directory;
     const bool busy = mode == "busy";
     load.requestSlots = busy ? 1 : 2;
-    load.prefillLimit = 8;
+    const bool prefix = mode == "prefix";
+    load.prefillLimit = prefix ? 256 : 8;
+    if (prefix) load.prefix = PrefixOptions{128, 0};
     if (mode == "unregistered") {
         Check(ranks == 1, "expected a single worker");
         try {
@@ -347,9 +619,26 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     }
 
     const bool guarded = mode == "guarded";
-    Check(mode == "duplicate" || mode == "invalid" || busy || guarded, "unknown device case");
+    const bool allocation = mode == "allocation" || mode == "partial" || prefix;
+    Check(mode == "duplicate" || mode == "invalid" || busy || guarded || allocation, "unknown device case");
     const auto loaded = group.ExecuteModel(load);
     Check(loaded.vocab > 1001, "unexpected vocabulary");
+    ExecutorCommand seed{ExecutorOp::BeginRequest, {{4}, 1}};
+    if (prefix) {
+        // 独立发布一页快照，B 的健康卡必须放弃该命中，C 则必须能恢复它。
+        seed.prompt.assign(129, 1000);
+        seed.capacity = 132;
+        seed.restoreLimit = 128;
+        seed.restorePages = 1;
+        Check(!group.ExecuteModel(seed).computed, "unexpected seed hit");
+        ExecutorCommand publish{ExecutorOp::ExecuteBatch, seed.key};
+        publish.count = 128;
+        Check(group.ExecuteModel(publish).computed == 128, "missing prefix publication");
+        ExecutorCommand release{ExecutorOp::EndRequest, seed.key};
+        release.reason = FinishReason::CANCELLED;
+        Check(group.ExecuteModel(release).HasUsageFrom(ranks), "seed release failed");
+    }
+
     const RequestKey key{{1}, 1};
     ExecutorCommand begin{ExecutorOp::BeginRequest, key};
     begin.capacity = 3;
@@ -373,24 +662,46 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     Check(first.computed == 2 && first.logits.size() == loaded.vocab &&
           first.token == SampleCpuRow(first.logits, SamplingParameters{}, 0.0), "incorrect first token");
 
-    auto invalid = begin;
+    auto invalid = prefix ? seed : begin;
     const bool duplicate = mode == "duplicate";
     if (!duplicate) {
         invalid.key.uuid[0] = 2;
         if (guarded) invalid.guard->eos = {loaded.vocab};
-        else if (!busy) invalid.prompt[0] = loaded.vocab;
+        else if (!busy && !allocation) invalid.prompt[0] = loaded.vocab;
     }
     try {
         group.ExecuteModelAsync(invalid).get();
         Check(false, "unexpected successful allocation");
     } catch (const BeginRejected &error) {
         Check(error.Confirmed(invalid.key, ranks) && error.code == (duplicate ? ExecutorCode::REQUEST_EXISTS :
-              busy ? ExecutorCode::BUSY : ExecutorCode::INVALID_ARGUMENT), "invalid rejection reason");
+              busy ? ExecutorCode::BUSY : allocation ? ExecutorCode::RESOURCE_EXHAUSTED :
+              ExecutorCode::INVALID_ARGUMENT), "invalid rejection reason");
+        if (allocation)
+            Check(error.usage && !error.SlotsBusy() && std::string(error.what()) == "request descriptor allocation failed",
+                  "missing verified descriptor rollback");
+        if (mode == "partial" || prefix) {
+            Check(error.released.size() == ranks, "missing per-rank release");
+            for (size_t rank = 0; rank < ranks; ++rank)
+                Check(error.released[rank] == (ranks == 2 ? rank : 1 - rank % 2), "wrong rollback rank");
+        } else Check(error.released.empty(), "unexpected owner");
     }
 
     for (size_t i = 0; i < ranks; ++i) {
         Check(group.Workers().at(i).pid == workers[i].pid &&
               group.QueryWorker(i, {ExecutorOp::QueryState, key}).computed == 2, "original request changed");
+    }
+    if (allocation) {
+        // A 仍持有一槽，C 必须能立即领到 B 撤回的另一槽，禁止借 A 的归还掩盖泄漏。
+        auto other = prefix ? seed : begin;
+        other.key.uuid[0] = 3;
+        const auto admitted = group.ExecuteModel(other);
+        Check(admitted.HasUsageFrom(ranks) && admitted.computed == (prefix ? 128u : 0u) &&
+              admitted.usage.pages == uint64_t(prefix) && !admitted.sharedPages && admitted.usage.slots == 1,
+              "lost released slot or snapshot");
+        ExecutorCommand release{ExecutorOp::EndRequest, other.key};
+        release.reason = FinishReason::CANCELLED;
+        Check(group.ExecuteModel(release).HasUsageFrom(ranks), "unconfirmed replacement release");
+        std::cout << "REUSED " << ranks << '\n';
     }
     step.phase = Phase::Decode;
     step.start = 2;
@@ -429,9 +740,16 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
 /** 每次进程只检查一个场景，任何证据异常以非零状态保留。 */
 int main(int argc, char **argv) {
     try {
-        Check(argc == 2 || argc == 5, "expected case [worker model world]");
+        Check(argc == 2 || argc == 5 || (argc == 3 && std::string(argv[1]).rfind("roll", 0) == 0),
+              "expected case [worker [model world]]");
         const std::string mode = argv[1];
         if (argc == 5) Device(mode, argv[2], argv[3], std::stoul(argv[4]));
+        else if (argc == 3) Partial(mode, argv[2]);
+        else if (mode.rfind("vote_fail_", 0) == 0) FailedVote(mode);
+        else if (mode.rfind("vote_", 0) == 0) Vote(mode);
+        else if (mode.rfind("rollback_", 0) == 0) Drive(mode.substr(9), true, true);
+        else if (mode.rfind("alloc_drive_", 0) == 0) Drive(mode.substr(12), true);
+        else if (mode.rfind("alloc_", 0) == 0) VerifyAllocation(mode.substr(6));
         else if (mode == "defer" || mode == "defer_cancel" || mode == "defer_wait" || mode == "untracked")
             DriveBusy(mode);
         else if (mode == "direct" || mode == "round" || mode == "async" || mode == "cancel" ||

@@ -19,7 +19,7 @@ from . import process_admission
 from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
-from .tp_session_io import SessionResponses
+from .tp_session_io import SessionResponses, decode_session_object, encode_session_frame
 from . import worker_recovery
 from .qwen3_process_chat import (BACKEND, QWEN35_EXECUTORS, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
                                  check_qwen35_process, gpu_memory_utilization, model_backend, qwen35_backend,
@@ -56,6 +56,22 @@ class GenerationCleanupError(RuntimeError):
         super().__init__(f"session failed: {report['error']} (request cleanup failed)")
 
 
+def _capacity_evidence(capacity, load, expert):
+    """/**
+     * 从握手或重建时已校验的静态容量和负载构造本组只读快照，组内后续占用变化不影响裁决。
+     * @param capacity 就绪回执的共同上限，无常驻容量协议时为空。
+     * @param load 已按逻辑 Rank 核实的空闲负载。EP 必须提供逐卡总量。
+     * @param expert 是否仅在归属卡保留请求状态。
+     * @return 只保留已核实的字段，逐卡上限来自负载，不能信任应答自行指定的可选卡。
+     */"""
+    if capacity is None:
+        return None
+    snapshot = dict(page_tokens=capacity["page_tokens"], max_available_pages=capacity["max_available_pages"])
+    if expert:
+        snapshot["expert_pages"] = tuple(worker["total_pages"] for worker in load["workers"])
+    return snapshot
+
+
 def _check_kv_rejection(result, request, capacity):
     """/** 核对协调器的容量拒绝证据，禁止把缺页等待、一般参数错误或协议损坏当作永久超限。 */"""
     exceeded = result.get("error") == "kv_cache_capacity_exceeded"
@@ -72,7 +88,7 @@ def _check_kv_rejection(result, request, capacity):
         raise RuntimeError("invalid KV rejection result")
     tokens = len(request["token_ids"])
     size = capacity["page_tokens"]
-    maximum = capacity["max_available_pages"]
+    maximum = max(capacity["expert_pages"]) if "expert_pages" in capacity else capacity["max_available_pages"]
     expected = dict(input_tokens=tokens, required_pages=(tokens + size - 1) // size,
                     max_available_pages=maximum, max_supported_input_tokens=maximum * size)
     if (evidence != expected or any(type(value) is not int for value in evidence.values())
@@ -127,13 +143,23 @@ def _check_kv_growth(result, request, capacity):
      * @param capacity 就绪回执的单池上限，不使用当前空闲量或用户指定的最大生成量推算页数。
      */"""
     if result.get("error") != "next generation step exceeds resident KV capacity":
+        if "kv_growth_rank" in result:
+            raise RuntimeError("unexpected KV growth owner")
         return
     if (not capacity or result.get("finish_reason") != "error" or result.get("admitted") is not True
             or result.get("cancelled") is not False or result.get("request") != request
             or not _valid_stopped_progress(result, request)):
         raise RuntimeError("invalid KV growth result")
     steps = result["steps"]
-    limit = capacity["page_tokens"] * capacity["max_available_pages"]
+    maximum = capacity["max_available_pages"]
+    if "expert_pages" in capacity:
+        rank = result.get("kv_growth_rank")
+        if type(rank) is not int or not 0 <= rank < len(capacity["expert_pages"]):
+            raise RuntimeError("invalid EP KV growth owner")
+        maximum = capacity["expert_pages"][rank]
+    elif "kv_growth_rank" in result:
+        raise RuntimeError("unexpected KV growth owner")
+    limit = capacity["page_tokens"] * maximum
     if (not steps or len(steps) >= request.get("max_new_tokens", 32)
             or steps[-1]["token_id"] in request.get("eos_token_ids", [])
             or len(request["token_ids"]) + len(steps) != limit + 1):
@@ -282,7 +308,8 @@ class Qwen3ProcessSession:
         self.prefix_cache = prefix_cache
         self.cuda_graph = cuda_graph
         self._graph_state = None
-        self._resident_load_limit = None  # v2 负载协议的共同页容量，只有稠密常驻会话握手确认后可用。
+        self._resident_load_limit = None  # v2 负载协议各卡共同页容量，握手或重建确认后可用。
+        self._capacity_evidence = None  # 对应当前组的静态容量快照，换组时整体替换，旧结果继续引用原快照。
         self.timeout, self.trace = timeout, trace
         self.state = "new"
         # 只有隔离进程组退出且回收成功后才置位。会话不能重启，P/D 可据此清理失效的本地记录。
@@ -327,23 +354,21 @@ class Qwen3ProcessSession:
         size = struct.unpack("!I", self._receive(4, deadline))[0]
         if not 0 < size <= 512 * 1024 * 1024:
             raise RuntimeError("invalid session response size")
-        result = json.loads(self._receive(size, deadline))
-        if not isinstance(result, dict):
-            raise RuntimeError("session response must be object")
-        return result
+        try:
+            return decode_session_object(self._receive(size, deadline))
+        except ValueError as error:
+            raise RuntimeError(f"invalid session response: {error}") from error
 
     def _exchange(self, message, on_event=None, on_load=None):
         if self._responses is not None:
             ticket = self._responses.submit(message)
             self._next_id += 1
             return self._responses.wait(ticket)
-        data = json.dumps(message, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        if len(data) > 1024 * 1024:
-            raise ValueError("session request exceeds 1 MiB")
+        frame = encode_session_frame(message)
         deadline = time.monotonic() + self.timeout
         self._send_cancel()
         self._socket.settimeout(self.timeout)
-        self._socket.sendall(struct.pack("!I", len(data)) + data)
+        self._socket.sendall(frame)
         while True:
             result = self._read(deadline)
             if type(result.get("id")) is not int or result["id"] != message["id"]:
@@ -398,6 +423,7 @@ class Qwen3ProcessSession:
                 frame["nccl_libraries"] = [verify_process(w["pid"], w.get("nccl_version")) for w in frame["workers"]]
             self._workers = copy.deepcopy(frame["workers"])
             self._resident_load_limit = limit
+            self._capacity_evidence = _capacity_evidence(capacity, load, self._expert_routing is not None)
             self.load_state = load
             self.ready = dict(frame, event="ready")
             self.worker_recovering = False
@@ -416,7 +442,7 @@ class Qwen3ProcessSession:
             worker_recovery.check_stop(result, self.ready.get("worker_epoch"))
         if self._restart_limit is not None and result.get("event") in ("load", "result"):
             # 在读者线程绑定收到此帧时的就绪记录。即使慢回调跨过重建，也只核对本帧对应的页池。
-            result["_received_capacity"] = self.ready["kv_capacity"]
+            result["_received_capacity"] = self._capacity_evidence
         if result.get("event") == "result":
             if self._restart_limit is not None and not worker_recovery.same(result.get("workers"), self._workers):
                 raise RuntimeError("wrong worker generation in response")
@@ -726,6 +752,8 @@ class Qwen3ProcessSession:
                     self.load_state = validate_load(self.ready.get('load'), len(self.devices), idle=True,
                                                     expert_parallel=self._expert_routing is not None,
                                                     resident_limit=self._resident_load_limit)
+                self._capacity_evidence = _capacity_evidence(self.ready.get("kv_capacity"), self.load_state,
+                                                              self._expert_routing is not None)
                 multiplex = self.ready.get("session_multiplex", 0)
                 if type(multiplex) is not int or multiplex not in (0, 1):
                     raise RuntimeError("invalid session multiplex capability")
@@ -771,7 +799,7 @@ class Qwen3ProcessSession:
                                         not can_cancel):
                 raise ValueError("token callback requires native token events and cancellation support")
             # 先检查本地序列化；尚未提交的非法输入不能破坏正在复用的会话。
-            request = json.loads(json.dumps(request, allow_nan=False))
+            request = decode_session_object(json.dumps(request, allow_nan=False))
             message = dict(id=self._next_id, op="generate", request=request)
             if _deadline_ns is not None:
                 if (type(_deadline_ns) is not int or not 0 < _deadline_ns < 2**63 - 1
@@ -863,7 +891,7 @@ class Qwen3ProcessSession:
                         result = responses.wait(ticket, token_callback, load_callback, cancel_event)
                     finally:
                         self._lock.acquire()
-                capacity = self.ready.get("kv_capacity")
+                capacity = self._capacity_evidence
                 if responses is not None and self._restart_limit is not None:
                     capacity = result.pop("_received_capacity")
                 # 归还故障不会发送空闲负载事件，先保留归还证据，避免被缺少该事件的错误覆盖。

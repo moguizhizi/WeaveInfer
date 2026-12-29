@@ -94,6 +94,13 @@ def save_report(output, rows, metadata):
                 'speedup', 'prompt_length', 'output_tokens', 'concurrency', 'repeats', 'ttft_median_ms', 'itl_median_ms', 'queue_median_ms',
                 'ttft_p95_ms', 'ttft_p99_ms', 'itl_p95_ms', 'itl_p99_ms', 'goodput_requests_s',
                 'offload_bytes', 'reload_bytes', 'gpu_evictions', 'peak_used_bytes', 'd2h_gb_s', 'h2d_gb_s',
+                'search_limit', 'scan_rounds', 'checked_per_round', 'head_wait_rounds', 'queue_median_rounds',
+                'queue_p95_rounds', 'admissions_per_s', 'scan_median_us',
+                'batches', 'cpu_prepare_ns', 'kernel_ns', 'kernel_overlap_ns', 'gpu_gap_ns', 'overlapping_batches',
+                'sampling_calls', 'token_bytes', 'score_bytes', 'control_bytes', 'reply_bytes',
+                'gather_peer_bytes', 'broadcast_peer_bytes', 'verification_peer_bytes',
+                'reference_rows', 'diagnostic_score_bytes', 'different_words',
+                'continuation_mode', 'drafted', 'adopted', 'ahead', 'shared_decode', 'queue_p95_ms',
                 'reserved_kv_bytes', 'graph_workspace_bytes', 'effective_tops', 'baseline_median_ms',
                 'baseline_p95_ms', 'baseline_cv', 'baseline_tokens_per_second', 'elapsed_change_percent', 'comparison_eligible'):
         if any(key in row for row in rows):

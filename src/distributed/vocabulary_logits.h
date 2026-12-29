@@ -29,6 +29,9 @@ public:
     /** 返回本卡应提交的紧凑分片，物理行跨度由每批输出视图提供。 */
     const VocabularyShard &Local() const { return shard; }
 
+    /** 每次 AllGather 的本卡 FP32 输入元素数，含通信填充，单卡无通信。 */
+    uint32_t GatherCount() const { return group ? width : 0; }
+
     /** 返回一行的总工作区字节数。均分时直接接收，非均分时追加一份紧凑输出。 */
     size_t Bytes() const {
         if (!group) return 0;

@@ -46,6 +46,7 @@ struct ProcessGroupOptions {
     bool graphPadding = true; ///< 普通执行器仅可向上补齐到所有卡都确认隔离的规格。关闭后只精确选图。
     bool expertParallel = false; ///< 显式创建 Attention TP=1 的专家组，普通 TP 和独立 DP 副本保持关闭。
     bool expertRoundRobin = false; ///< EP 默认按已分配请求数选择归属卡，同分轮转。显式轮转时忽略负载。
+    bool auditSampling = false; ///< 仅显式多卡诊断时由协调器固定。各卡独立采样并在提交结果前核对一致性。
 };
 
 /** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */
@@ -268,7 +269,7 @@ public:
      * 向本副本所有 Worker 提交同一轮有序的公共执行计划。
      * 提交前的单项范围或阶段错误抛出 RequestPlanError，附带原请求键。此时整批均未发送，
      * 调用方可对故障请求收尾并为其他请求重新制定计划。发送后仅单卡普通多项批次允许
-     * 通过 rejectedInput 报告已证明未执行的 Prefill 拒绝。该行须另行收尾，不得读取 token。
+     * 通过 rejectedInput 报告已证明未执行的 Prefill 越界或普通 Decode 容量耗尽。该行须另行收尾，不得读取 token。
      * 多请求的非有限分数经全组核实后抛出 BatchSamplingFailure，仅能按原代次归还这一批。
      * @param plans 各请求的计算指令，每个 UUID 最多出现一次。
      * @return 按计划顺序核对后的逐请求结果，通信或设备异常时隔离进程组。

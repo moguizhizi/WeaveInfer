@@ -5,6 +5,7 @@
 #include "weight_transfer.h"
 #include "worker_cuda.h"
 #include "worker_memory.h"
+#include "worker_page_room.h"
 #include <algorithm>
 #include <climits>
 #include <new>
@@ -84,6 +85,7 @@ struct Cache::Impl {
             std::unique_ptr<PagedCacheManager> pool(CreatePagedCacheManager(
                 PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, int(pageTokens), int(pages)));
             if (!pool || !pool->cudaData || pool->dataDevice != DataDevice::CUDA ||
+                pool->maxPages != int(pages) || pool->pageLen != int(pageTokens) ||
                 pool->dataDeviceIds != desc.dataDeviceIds || pool->GetBytes() != storage.kvPool / c.fullLayers / 2 ||
                 pool->dims != std::vector<int>{int(pages), int(pageTokens), int(c.kv), int(c.headDim)})
                 throw std::runtime_error("invalid MoE KV allocation");
@@ -164,6 +166,23 @@ ContextRef Cache::Acquire(const RequestKey &key, uint32_t capacity) {
     return empty->context;
 }
 
+KVPoolReport Cache::PoolReport(const Qwen35MoeText &config) const {
+    KVPoolReport report;
+    report.reserve(config.fullLayers);
+    for (size_t layer = 0; layer < config.layers.size(); ++layer) {
+        if (!config.layers[layer].full) continue;
+        const auto index = 2 * report.size();
+        if (layer > UINT32_MAX || index + 1 >= impl->pools.size())
+            throw std::logic_error("missing MoE KV layer");
+        report.push_back({uint32_t(layer), uint64_t(impl->pools[index]->maxPages),
+                          uint64_t(impl->pools[index + 1]->maxPages)});
+    }
+
+    if (2 * report.size() != impl->pools.size() || !ValidKVPoolReport(report, impl->limit.pages))
+        throw std::logic_error("inconsistent MoE KV pools");
+    return report;
+}
+
 uint32_t Cache::ReadyPages() const {
     auto result = uint32_t(impl->limit.pages);
     for (const auto &pool : impl->pools) result = std::min(result, uint32_t(pool->FreePageCount()));
@@ -171,6 +190,15 @@ uint32_t Cache::ReadyPages() const {
 }
 
 void Cache::Reserve(const std::vector<BatchItem> &items) {
+    if (!TryReserve(items)) throw std::length_error("no MoE KV pages");
+}
+
+/**
+ * 单卡正式组批和预热均按本卡各层独立页表领取本次增量。
+ * @param items 已筛除被拒绝输入的本地行。纯专家参与卡允许没有本地请求。
+ * @return 确认全批可领取并完成预留时返回真。领页中途发生异常则撤销本次所有增量后上抛。
+ */
+bool Cache::TryReserve(const std::vector<BatchItem> &items) {
     if (items.size() > impl->slots.size()) throw std::invalid_argument("too many MoE cache writers");
     uint64_t demand = 0;
     std::set<ContextRef> writers;
@@ -184,7 +212,7 @@ void Cache::Reserve(const std::vector<BatchItem> &items) {
                 throw std::logic_error("incomplete MoE KV map");
         demand += impl->limit.Additional(slot.completed, item.count);
     }
-    if (demand > ReadyPages()) throw std::length_error("no MoE KV pages");
+    if (!WorkerIndependentPages(impl->pools, impl->limit.pageTokens, demand)) return false;
 
     try {
         for (const auto &item : items) {
@@ -205,6 +233,7 @@ void Cache::Reserve(const std::vector<BatchItem> &items) {
         }
         throw;
     }
+    return true;
 }
 
 void Cache::Rollback(const BatchItem &item) {
@@ -251,6 +280,23 @@ void Cache::Release(const RequestKey &key, ContextRef context) {
     impl->active.erase(context);
     slot.context = 0;
     slot.key = {};
+}
+
+bool Cache::RegistrationCleared(const RequestId &uuid, size_t retained) const {
+    if (impl->active.size() != retained) return false;
+    size_t occupied = 0;
+    for (const auto &slot : impl->slots) {
+        if (slot.context) {
+            const auto found = impl->active.find(slot.context);
+            if (slot.key.uuid == uuid || found == impl->active.end() || found->second != &slot) return false;
+            ++occupied;
+            continue;
+        }
+        if (!(slot.key == RequestKey{}) || slot.capacity || slot.completed || slot.count ||
+            slot.stage != Stage::Idle || std::any_of(slot.pages.begin(), slot.pages.end(),
+                [](const auto &pages) { return !pages.empty(); })) return false;
+    }
+    return occupied == retained;
 }
 
 Occupancy Cache::Query(const RequestKey &key, ContextRef context) const {

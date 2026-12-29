@@ -17,6 +17,7 @@ using Clock = std::chrono::steady_clock;
 using Deadline = Clock::time_point;
 constexpr int kWorkerFd = 3;
 constexpr uint32_t kVersion = 7;
+constexpr size_t kHeaderBytes = 32; ///< 四个 32 位字段及两个 64 位标识，按小端逐字段编码。
 constexpr uint32_t kMaxPayload = 1024 * 1024;
 /** 控制帧类型。取消帧复用所属 Begin 的会话和序号，不单独推进命令序列。 */
 enum class Kind : uint32_t {
@@ -38,11 +39,12 @@ enum class Kind : uint32_t {
     ExecutorRejected, ///< 执行前拒绝，未修改已有执行器或请求资源。各操作独立核对拒绝依据。
     ExecutorUnload   ///< 独立的公共模型卸载，操作由帧头标识，线上消息体必须为空。
 };
+/** 协调器与单个 Worker 连接上的一帧消息。来源由已核验的连接确定，批次内请求共享信封。 */
 struct Message {
-    Kind kind;
-    uint64_t session;
-    uint64_t sequence;
-    std::vector<uint8_t> payload;
+    Kind kind; ///< 当前协议版本的指令或应答编号，线上按 32 位小端整数编码。
+    uint64_t session; ///< 本次进程组启动生成的非零会话，重建后不可沿用。
+    uint64_t sequence; ///< 会话内的指令序号，关联应答及附属通知。零仅用于启动握手及启动错误。
+    std::vector<uint8_t> payload; ///< 本帧独占的消息体，长度从字节数生成。请求标识、代次与进度按条目编码。
 };
 
 struct ControlTail;
@@ -90,7 +92,7 @@ inline uint64_t HelloDeviceMemory(const std::vector<uint8_t> &payload) {
 }
 
 /**
- * TP1 Worker 的单帧发送缓冲。只保留上一轮已编码的主机结果，不持有设备槽或请求对象。
+ * 普通 TP Worker 的单帧发送缓冲。只保留上一轮已编码的主机结果，不持有设备槽或请求对象。
  * 工作线程独占，归还资源、发送下一轮应答或更换会话前必须写完。失败后禁止重放。
  */
 class PendingReply {
@@ -119,6 +121,8 @@ public:
 
 /** 仅在进度跟踪与独立故障注入同时启用时，对多请求续算制造写端压力。 */
 bool TestReplyPressure();
+/** 返回本次测试唯一受压的组内卡号。未指定多卡目标或未开启诊断时返回 world。 */
+size_t ReplyPressureRank(size_t world);
 /** 诊断模式下短暂延迟读端，保持原事务时限和校验不变。 */
 void HoldReplyReader(int fd, Deadline deadline);
 

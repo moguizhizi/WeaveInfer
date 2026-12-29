@@ -159,6 +159,78 @@ def heartbeat_peer(conn, root, mode, slow, session, rank, payload):
     conn.sendall(frame(BYE, session, seq + 1))
 
 
+def partial_begin(conn, root, mode, owner, session, rank):
+    """/**
+     * 模拟双卡分配结果不同的首次准入，拒绝卡始终禁止收到归还。
+     * @param conn 本卡控制连接，首条业务指令序号为 3。
+     * @param root 独立的证据目录，保留本卡实际收到的归还帧。
+     * @param mode 每个异常模式仅损坏一个条件。
+     * @param owner 本卡是否获得新槽位。
+     * @param session 本次进程组会话。
+     * @param rank 本卡的连接编号。
+     */"""
+    key = bytes([1]) + bytes(15)
+    prefix = mode.startswith("rollx")
+    begin = struct.pack("<I16sQIII", 2, key, 1, 3, 1, 1)
+    if prefix:
+        begin = struct.pack("<I16sQII129IQ4sII", 2, key, 1, 130, 129, *([1] * 129), 0, b"RST1", 128, 1)
+    if receive(conn) != (EXECUTE, session, 3, begin):
+        raise ValueError("unexpected initial request")
+    if owner:
+        pages = int(mode == "rollxclaim")
+        reply_body = struct.pack("<I16sQQIIIQQQI", 2, key, 1, 0, 8, pages * 128, 0, pages,
+                                 int(mode != "rollslot"), int(mode == "rollxbytes"), 0)
+        if mode == "rollxdecline":
+            reply_body += struct.pack("<4sI", b"DCL1", 128)
+        elif prefix:
+            reply_body += struct.pack("<4sI", b"SHR1", 0)
+            if mode != "rollxmissing":
+                reply_body += struct.pack("<4sII", b"KVR2", 9, 12)
+        conn.sendall(frame(REPLY, session, 3, reply_body))
+    else:
+        busy = mode == "rollbusy"
+        rejection = struct.pack("<4s5I16sQ", b"EFR1", rank ^ int(mode == "rollrank"), 2, 9 if busy else 10,
+                                2, 1 if busy else 5, key, 1 + int(mode == "rollkey"))
+        if not busy:
+            rejection += struct.pack("<3Q", 0, 0, int(mode == "rollusage"))
+        conn.sendall(frame(50, session, 3, rejection + struct.pack("<I", 4) + b"test"))
+
+    invalid = mode in ("rollslot", "rollbusy", "rollrank", "rollkey", "rollusage", "rollxclaim",
+                       "rollxbytes", "rollxdecline", "rollxmissing")
+    if owner and not invalid:
+        end = struct.pack("<I16sQI", 4, key, 1, 6)
+        if mode == "rollretry":
+            end = struct.pack("<4sQ", b"RTY1", 4) + end
+        for seq in range(4, 6 if mode == "rollretry" else 5):
+            actual = receive(conn)
+            (root / f"received_{rank}_{seq}.bin").write_bytes(frame(*actual))
+            if actual != (EXECUTE, session, seq, end):
+                raise ValueError("unexpected rollback")
+        if mode == "rollpending":
+            conn.sendall(frame(48, session, 4, end))
+        ack = struct.pack("<I16sQQIIIQQQI", 4, key, 1, 0, 8 + int(mode == "rollvocab"), 0, 0,
+                          int(mode == "rollresidual"), 0, 0, 0)
+        if prefix and mode != "rollxabsent":
+            ack += struct.pack("<4sII", b"KVR2", 9 - int(mode == "rollxready"), 12 - int(mode == "rollxsafe"))
+        conn.sendall(frame(REPLY, session, 3 if mode == "rollstale" else 4, ack))
+        if mode == "rollretry":
+            conn.sendall(frame(REPLY, session, 5, ack))
+
+    if invalid or mode in ("rollresidual", "rollvocab", "rollstale", "rollxabsent", "rollxready", "rollxsafe"):
+        if conn.recv(1):
+            (root / "unexpected_dispatch").touch()
+            raise ValueError("sent traffic after invalid evidence")
+        return
+
+    ping = 6 if mode == "rollretry" else 5
+    if receive(conn) != (6, session, ping, b""):
+        raise ValueError("lost connection after rollback")
+    conn.sendall(frame(7, session, ping))
+    if receive(conn) != (SHUTDOWN, session, ping + 1, b""):
+        raise ValueError("unexpected shutdown")
+    conn.sendall(frame(BYE, session, ping + 1))
+
+
 def main():
     """/** 独立子进程只连接继承的模拟控制通道。放行前不产生故障，故障后绝不执行后续批次。 */"""
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
@@ -178,6 +250,8 @@ def main():
     if receive(conn) != (INITIALIZE, session, 2, b"mock"):
         raise ValueError("wrong group identity")
     conn.sendall(frame(READY, session, 2))
+    if mode.startswith("roll"):
+        return partial_begin(conn, root, mode, rank == int(target), session, rank)
     if mode in ("return", "preempt", "overlap", "reserved", "tail", "miss", "badquery"):
         return release_peer(conn, root, mode, rank == int(target), session, rank)
 

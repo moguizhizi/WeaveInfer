@@ -65,6 +65,33 @@ inline void PutKey(std::vector<uint8_t> &out, const RequestKey &key) {
     Put64(out, key.generation);
 }
 
+/**
+ * 禁止把不属于计算行的参数附在批次上，避免本地计划与实际下发内容不一致。
+ * @param cmd 单个计算项。归还指令、初始化数据和协调器选卡条件均不能写入计算行。
+ * @param multi 多请求批次不能回传单请求诊断分数。
+ * @return 仅检查字段归属和必需身份。调用方确认全批身份无歧义后再定位范围错误。
+ */
+inline bool ValidPlanFields(const ExecutorCommand &cmd, bool multi) {
+    return cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.guard && cmd.sampling.IsDefault() &&
+           !cmd.memoryStats && !cmd.mtp && !cmd.prefillLimit && !cmd.prefix && !cmd.restoreLimit &&
+           !cmd.restorePages && !cmd.retryPrefix && cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization &&
+           cmd.modelDir.empty() && cmd.modelType.empty() && cmd.prompt.empty() && !cmd.capacity &&
+           cmd.requestSlots == 1 && cmd.reason == FinishReason::NONE && cmd.expertEligible.empty() &&
+           cmd.key.uuid != RequestId{} && cmd.key.generation && (!cmd.trace || (!multi && cmd.step));
+}
+
+/**
+ * 核对真实计算范围。首个采样结果由末块 Prefill 产生，Decode 必须引用上一生成步。
+ * @param cmd 已恢复可选 MTP 候选数的执行行，普通解码的候选数为零。
+ * @return 可在本代执行的静态范围。当前进度、已接受步数与设备槽另由 Worker 校验。
+ */
+inline bool ValidPlanRange(const ExecutorCommand &cmd) {
+    if (!cmd.count || uint64_t(cmd.start) + cmd.count > 2048) return false;
+    if (cmd.phase == Phase::Prefill) return !cmd.draftCount;
+    return cmd.phase == Phase::Decode && cmd.start && cmd.step >= 2 &&
+           uint64_t(cmd.draftCount) + 1 == cmd.count;
+}
+
 /** 单项和多项批次复用同一字段顺序，不传入 Worker 的本地槽位编号。 */
 inline void PutPlan(std::vector<uint8_t> &out, const ExecutorCommand &cmd) {
     PutKey(out, cmd.key);
@@ -105,6 +132,22 @@ inline constexpr uint32_t kMtpResult = 0x31524d56; // VMR1，前缀恢复后回�
 inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
 /** 加载回执尾部的本卡逻辑页容量，旧版回执没有该段。 */
 inline constexpr uint32_t kKVCapacity = 0x3150564b; // KVP1
+inline constexpr uint32_t kKVLayerPages = 0x314c504b; // KPL1，每层按层号和 K、V 页数排列。
+inline constexpr uint32_t kKVSizedLayers = 0x324c504b; // KPL2，每层另带 K、V 每个物理页的 Token 数。
+inline constexpr size_t kKVLayerBytes = 4 + 8 + 8;
+inline constexpr size_t kKVSizedLayerBytes = kKVLayerBytes + 4 + 4;
+
+/**
+ * 核对物理池可寻址的位置范围。显式页长的合法性和逻辑页换算由整份报告另行检查。
+ * @param pair 本层 K 和 V 的独立物理上限。
+ * @return 两个池的最大位置都能用当前进程的有符号索引表示时为真。
+ */
+inline bool AddressableKVPools(const KVLayerPages &pair) {
+    const auto k = pair.keyPageTokens ? pair.keyPageTokens : 128u;
+    const auto v = pair.valuePageTokens ? pair.valuePageTokens : 128u;
+    return pair.keys <= INT32_MAX / k && pair.values <= INT32_MAX / v;
+}
+
 inline constexpr uint32_t kPrefillRules = 0x31524650; // PFR1
 
 inline constexpr uint32_t kModelFeatures = 0x31504143; // CAP1
@@ -316,6 +359,8 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             }
             break;
         case ExecutorOp::ExecuteBatch:
+            if (!ValidPlanFields(cmd, false)) throw std::invalid_argument("invalid or duplicate batch item");
+            if (!ValidPlanRange(cmd)) throw RequestPlanError(cmd.key);
             Put32(out, 1);
             PutPlan(out, cmd);
             break;
@@ -456,6 +501,7 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
             } else {
                 if (count != 1) throw std::runtime_error("unsupported batch size");
                 cmd = ReadPlan(in);
+                if (!ValidPlanRange(cmd)) throw std::runtime_error("invalid executor plan");
             }
             break;
         }
@@ -607,6 +653,27 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
             Put32(out, kKVCapacity);
             Put64(out, reply.kvPages);
         }
+        if (!reply.rankKVPools.empty()) {
+            const auto &pools = reply.rankKVPools.front();
+            const bool sized = !pools.empty() && pools.front().keyPageTokens;
+            const auto stride = sized ? kKVSizedLayerBytes : kKVLayerBytes;
+            if (reply.rankKVPools.size() != 1 || !ValidKVPoolReport(pools, reply.kvPages) ||
+                out.size() > kMaxPayload - 8 || pools.size() > (kMaxPayload - 8 - out.size()) / stride)
+                throw std::invalid_argument("invalid loaded KV pools");
+            Put32(out, sized ? kKVSizedLayers : kKVLayerPages);
+            Put32(out, uint32_t(pools.size()));
+            for (const auto &pair : pools) {
+                if (!AddressableKVPools(pair))
+                    throw std::invalid_argument("oversized loaded KV pool");
+                Put32(out, pair.layer);
+                Put64(out, pair.keys);
+                Put64(out, pair.values);
+                if (sized) {
+                    Put32(out, pair.keyPageTokens);
+                    Put32(out, pair.valuePageTokens);
+                }
+            }
+        }
         if (reply.prefill) {
             if (!reply.kvPages || !reply.prefill->Valid() || out.size() > kMaxPayload - 16)
                 throw std::invalid_argument("invalid loaded Prefill limits");
@@ -625,7 +692,8 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
             }
             if (out.size() > kMaxPayload) throw std::invalid_argument("oversized feature report");
         }
-    } else if (!reply.weights.empty() || reply.kvPages || reply.prefill || !reply.enabled.empty()) {
+    } else if (!reply.weights.empty() || reply.kvPages || !reply.rankKVPools.empty() ||
+               reply.prefill || !reply.enabled.empty()) {
         throw std::invalid_argument("weight receipt outside model load");
     }
     if (reply.verified) {
@@ -743,6 +811,28 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
             reply.kvPages = in.U64();
             if (reply.kvPages < 16 || reply.kvPages > INT32_MAX / 128)
                 throw std::runtime_error("invalid loaded KV capacity");
+            if (in.HasTag() && (in.NextIs(kKVLayerPages) || in.NextIs(kKVSizedLayers))) {
+                const bool sized = in.U32() == kKVSizedLayers;
+                const auto stride = sized ? kKVSizedLayerBytes : kKVLayerBytes;
+                const auto count = in.U32();
+                if (!count || count > data.size() / stride)
+                    throw std::runtime_error("invalid loaded KV pool count");
+                auto &pools = reply.rankKVPools.emplace_back();
+                for (uint32_t i = 0; i < count; ++i) {
+                    KVLayerPages pair{in.U32(), in.U64(), in.U64()};
+                    if (sized) {
+                        pair.keyPageTokens = in.U32();
+                        pair.valuePageTokens = in.U32();
+                        if (!pair.keyPageTokens || !pair.valuePageTokens)
+                            throw std::runtime_error("missing KV physical page length");
+                    }
+                    if (!AddressableKVPools(pair))
+                        throw std::runtime_error("oversized loaded KV pool");
+                    pools.push_back(pair);
+                }
+                if (!ValidKVPoolReport(pools, reply.kvPages))
+                    throw std::runtime_error("invalid loaded KV pools");
+            }
             if (!in.Empty() && !in.NextIs(kModelFeatures)) {
                 if (in.U32() != kPrefillRules) throw std::runtime_error("unknown load reply extension");
                 reply.prefill = PrefillLimits{in.U32(), in.U32(), in.U32()};
@@ -964,24 +1054,27 @@ ExecutorReply CompletePrefixRestore(const ExecutorCommand &begin, ExecutorReply 
  * 先检查整批身份、指令及诊断模式，再定位请求自身的非法计算参数。
  * 身份有歧义时拒绝整批，不能因首项参数错误而误报可隔离的单请求故障。
  * @param plans 按本轮执行顺序排列的计算指令。多项应答仅回传采样 ID，避免整行词表超过帧上限。
+ * @param received 已经从控制连接收到的计划只能报告协议错误，不得尝试隔离后继续执行。
  */
-inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
+inline void ValidatePlans(const std::vector<ExecutorCommand> &plans, bool received = false) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
         if (it->draftCount && (it->phase != Phase::Decode || it->trace || !it->start || it->step < 2 ||
                                uint64_t(it->draftCount) + 1 != it->count))
             throw std::invalid_argument("invalid mtp verification plan");
-        if (it->op != ExecutorOp::ExecuteBatch || it->release || it->guard || !it->sampling.IsDefault() ||
-            it->memoryStats || it->mtp || it->prefillLimit || it->prefix || it->restoreLimit || it->restorePages || it->retryPrefix ||
-            it->gpuMemoryUtilization != kDefaultGpuMemoryUtilization ||
-            it->key.uuid == RequestId{} || !it->key.generation ||
-            (it->trace && (plans.size() != 1 || !it->step)) ||
+        if (!ValidPlanFields(*it, plans.size() > 1) ||
             std::any_of(plans.begin(), it, [&](const auto &p) { return p.key.uuid == it->key.uuid; }))
             throw std::invalid_argument("invalid or duplicate batch item");
     }
     const ExecutorCommand *invalid = nullptr;
     for (const auto &item : plans) {
-        if (item.phase > Phase::Decode || !item.count || uint64_t(item.start) + item.count > 2048) {
+        if (!ValidPlanRange(item)) {
+            if (received) {
+                // 缺少 MTP 扩展时不能把多位置验证段当成普通 Decode。
+                if (item.phase == Phase::Decode && uint64_t(item.draftCount) + 1 != item.count)
+                    throw std::runtime_error("inconsistent decode verification count");
+                throw std::runtime_error("invalid executor plan");
+            }
             if (invalid) throw std::invalid_argument("multiple invalid request plans");
             invalid = &item;
         }
@@ -1107,7 +1200,7 @@ inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payl
             throw std::runtime_error("invalid decode graph plan");
     }
     in.Finish();
-    ValidatePlans(plans);
+    ValidatePlans(plans, true);
     if (ahead) ValidateAhead(plans, revoked);
     if (graphRows) *graphRows = rows;
     return plans;

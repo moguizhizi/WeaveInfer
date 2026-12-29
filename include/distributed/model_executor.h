@@ -1,5 +1,6 @@
 #pragma once
 
+#include "distributed/kv_page_demand.h"
 #include "distributed/prefill_limits.h"
 #include "distributed/weight_loading.h"
 
@@ -184,6 +185,8 @@ struct ModelInfo {
     StatePoolDemand recurrent{};   ///< 本卡递归状态需求，不可用卷积池余量抵扣。
     PrefillLimits prefill{}; ///< 本次加载的文本分块限制，Worker 随资源上限一起回报。
     uint64_t residentScratch{}; ///< 加载完成时本卡已落实的常驻工作区总字节，含预热前部分，仅供本地预算核对。
+    KVPoolReport kvPools{}; ///< 本卡实际全注意力层的 K/V 上限，按逻辑层号排列。空表示仅提供兼容上限。
+    uint32_t prefixPositions{}; ///< 多卡前缀位置求交的固定标记数，零表示无需协商。仅在本卡加载时交给 Worker。
 };
 using TokenBufferRef = std::shared_ptr<const std::vector<uint32_t>>;
 using ContextRef = uint64_t;

@@ -2,6 +2,7 @@
 #include "distributed/process_sampling.h"
 #include "distributed/batch_invariant.h"
 #include "tp_graph_report.h"
+#include "tp_session_json.h"
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -62,10 +63,9 @@ public:
         if (!Transfer(reinterpret_cast<char*>(&header), 4, false, true)) return false;
         const auto length = ntohl(header);
         if (!length || length > 1024*1024) throw std::runtime_error("invalid MoE request frame size");
-        std::string data(length, '\0'), error;
+        std::string data(length, '\0');
         Transfer(&data[0], length, false);
-        message = Json::parse(data, error);
-        if (!error.empty() || !message.is_object()) throw std::runtime_error("invalid MoE JSON");
+        message = session::ParseSessionObject(data);
         return true;
     }
 

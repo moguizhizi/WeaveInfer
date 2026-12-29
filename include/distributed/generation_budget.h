@@ -12,7 +12,7 @@
 
 namespace weaveinfer::distributed {
 
-/** 无法组批时对单个请求下一输入位置的只读诊断。仅限整个历史常驻且各卡同页长的路径。 */
+/** 无法组批时对单个请求下一输入位置的只读诊断。仅限完整历史常驻且可按统一逻辑页记账的路径。 */
 enum class KVStepAvailability {
     Writable, ///< 本请求有可写尾页或每张卡均能再分配一页，不能把其他调度限制归因于缺页。
     Busy,     ///< 单独执行可容纳，目前至少有一个必需池的余量不足。
@@ -20,13 +20,14 @@ enum class KVStepAvailability {
 };
 
 /**
- * 调度器在模型加载后持有的本副本容量快照。当前各层 K、V 池已在卡内核实同规格，
- * 每张卡保存一个上限。仅当每卡所需页数相同，才可用共同上限折算组批余量。
+ * 调度器在模型加载后持有的本副本容量快照。保存各卡各层物理上限，动态调度使用已验证的共同逻辑页单位。
+ * 旧回执只提供卡内最小值。仅当每卡所需页数相同，才可用共同上限折算组批余量。
  * 普通请求活动不改变快照，模型卸载后整体清空。
  */
 class ResidentKVPools {
     ResidentKVLimit common{};        ///< 各卡需求相同时可用的共同上限及每页 Token 数。
     std::vector<uint64_t> capacities; ///< 按组内编号排列的本卡上限，空表示尚未取得有效容量。
+    std::vector<KVPoolReport> layers; ///< 有逐池证据时与 capacities 一一对应，只在加载和重建时更新。
 
 public:
     ResidentKVPools() = default;
@@ -36,39 +37,86 @@ public:
      * @param ranks 本副本参与计算的卡数。
      * @param limit 加载回执的共同上限及本路径页长。
      * @param pages 逐卡逻辑页数，单卡沿用不带列表的旧帧。
+     * @param reports 每卡的完整逐层回执。可全部沿用旧协议，不允许部分卡缺报。
      */
-    ResidentKVPools(size_t ranks, ResidentKVLimit limit, std::vector<uint64_t> pages)
-        : common(limit), capacities(std::move(pages)) {
+    ResidentKVPools(size_t ranks, ResidentKVLimit limit, std::vector<uint64_t> pages,
+                    std::vector<KVPoolReport> reports = std::vector<KVPoolReport>())
+        : common(limit), capacities(std::move(pages)), layers(std::move(reports)) {
         if (ranks == 1 && capacities.empty()) capacities.push_back(limit.pages);
         if (!ranks || capacities.size() != ranks || !common.pages || !common.pageTokens ||
             *std::min_element(capacities.begin(), capacities.end()) != common.pages)
             throw std::runtime_error("unconfirmed per-rank KV capacity");
+        if (!layers.empty() && layers.size() != ranks)
+            throw std::runtime_error("incomplete per-rank KV pools");
+        for (size_t rank = 0; rank < layers.size(); ++rank) {
+            if (!ValidKVPoolReport(layers[rank], capacities[rank], common.pageTokens))
+                throw std::runtime_error("inconsistent per-rank KV pools");
+        }
     }
 
     /** 返回同等需求的共同上限，不包含当前动态占用。 */
     ResidentKVLimit Common() const { return common; }
 
-    /** 本卡所有同布局必需池的单池上限。编号越界表示缺少容量证据。 */
+    /** 借用加载期确认的每卡上限。仅 EP 组批将它们视为可独立分配的容量。 */
+    const std::vector<uint64_t> &Capacities() const { return capacities; }
+
+    /** 本卡所有必需池可共同覆盖的逻辑页上限。编号越界表示缺少容量证据。 */
     uint64_t Capacity(size_t rank) const { return capacities.at(rank); }
+
+    /**
+     * 按单张卡实际页长核算完整驻留需求，旧协议使用已核实的卡内共同上限。
+     * @param rank 本次加载的组内编号，越界时抛异常。
+     * @param tokens 完整历史位置数，包含命中的前缀。
+     * @return 该卡的每个必需池均能容纳时为真。
+     */
+    bool FitsRank(size_t rank, uint64_t tokens) const {
+        const auto needed = common.Required(tokens);
+        if (layers.empty()) return needed <= Capacity(rank);
+        for (const auto &pool : layers.at(rank)) {
+            if (!pool.keyPageTokens) {
+                // 旧帧在加载时已核实同页长，同卡所有层共用一次取整。
+                if (needed > pool.keys || needed > pool.values) return false;
+            } else if (!pool.Fits(tokens)) return false;
+        }
+        return true;
+    }
+
+    /**
+     * 对照加载快照检查请求能否驻留，不查询 Worker 或扣减动态额度。
+     * @param tokens 完成整个输入需要同时保留的 Token 数量。
+     * @param independent 仅 EP 使用任一归属卡可容纳的规则。普通 TP 要求所有卡均可容纳。
+     * @return 能容纳时为真。尚无有效快照时抛异常，禁止按容量不足拒绝请求。
+     */
+    bool FitsInput(uint64_t tokens, bool independent) const {
+        if (capacities.empty()) throw std::logic_error("missing per-rank KV capacity");
+        for (size_t rank = 0; rank < capacities.size(); ++rank) {
+            const bool fits = FitsRank(rank, tokens);
+            if (independent && fits) return true;
+            if (!independent && !fits) return false;
+        }
+        return !independent;
+    }
 
     /**
      * 抢占试算无解时分别核对下一位置的最低驻留量和实际增量，不扩大首次准入的检查范围。
      * @param computed 当前分配已确认的输入长度，包含已恢复的前缀。
-     * @param occupied 副本内每个等价池的已占用物理页数，已扣除重复引用，不含逻辑预留。
+     * @param occupied 副本内已占用的逻辑页数，已扣除重复引用，不含逻辑预留。
      * @param count 最小可执行的实际输入数，普通 Decode 默认为一步。
+     * @param owner EP 的实际归属卡。普通 TP 留空，要求整个副本都能容纳。
      * @return 单步可执行性。未加载或账目矛盾时抛出异常，不能误报为容量超限。
      */
-    KVStepAvailability CheckNext(uint32_t computed, uint64_t occupied, uint32_t count = 1) const {
+    KVStepAvailability CheckNext(uint32_t computed, uint64_t occupied, uint32_t count = 1,
+                                 std::optional<size_t> owner = std::nullopt) const {
         if (!count) throw std::logic_error("missing minimum KV step");
         const auto held = common.Required(computed);
-        const auto next = common.Required(uint64_t(computed) + count);
-        if (occupied < held || occupied > common.pages)
+        const auto tokens = uint64_t(computed) + count;
+        const auto next = common.Required(tokens);
+        const auto limit = owner ? Capacity(*owner) : common.pages;
+        if (occupied < held || occupied > limit)
             throw std::logic_error("inconsistent KV occupancy");
-        if (FirstExceeded([next](size_t) { return next; })) return KVStepAvailability::Exceeded;
-        const auto additional = next - held;
-        for (const auto pages : capacities)
-            if (pages - occupied < additional) return KVStepAvailability::Busy;
-        return KVStepAvailability::Writable;
+        const bool fits = owner ? FitsRank(*owner, tokens) : FitsInput(tokens, false);
+        if (!fits) return KVStepAvailability::Exceeded;
+        return limit - occupied < next - held ? KVStepAvailability::Busy : KVStepAvailability::Writable;
     }
 
     /**
@@ -80,7 +128,7 @@ public:
     std::optional<size_t> FirstExceeded(Required required) const {
         if (capacities.empty()) throw std::logic_error("missing per-rank KV capacity");
         for (size_t rank = 0; rank < capacities.size(); ++rank)
-            if (required(rank) > capacities[rank]) return rank;
+            if (required(rank) > Capacity(rank)) return rank;
         return std::nullopt;
     }
 };
@@ -117,12 +165,17 @@ class GenerationBudget {
 
     /** TP=1 专家组各卡在一次组批内独立维护页预算，控制线程逐轮从已确认的占用重建。 */
     struct ExpertPool {
+        uint64_t capacity;    ///< 加载回执确认的本卡最小池容量。初次准入和重算独立核对完整输入。
         uint64_t remaining;   ///< 扣除运行项及本轮实际计划的物理余量，不含其他卡。
         uint64_t growth{};    ///< 已核算的下一次最小增长，仅限制新请求预占。
         uint64_t scheduled{}; ///< 仅本轮可撤回的新增页数，不能撤回已提交或原有占用。
+        uint64_t protectedPages{}; ///< 仅本轮受保护请求的首块预留，不能作为在途占用或归还，预算重建后清空。
 
-        /** 返回可分给新请求的页数，增长缺口不向其他卡借用。 */
-        uint64_t Available() const { return remaining - std::min(remaining, growth); }
+        /** 返回可分给新请求的页数，运行项增长优先，等待保护只占剩余部分。 */
+        uint64_t Available() const {
+            const auto spare = remaining - std::min(remaining, growth);
+            return spare - std::min(spare, protectedPages);
+        }
     };
     std::vector<ExpertPool> experts; ///< EP 才有，索引采用本组物理 Rank。并发名额和 Token 仍由 free 统一扣除。
 
@@ -166,19 +219,40 @@ public:
             if (shared || ready || afterReclaim || expertPages.size() < 2 || !pool.pages ||
                 *std::min_element(expertPages.begin(), expertPages.end()) != pool.pages)
                 throw std::logic_error("invalid expert pool capacities");
-            for (auto pages : expertPages) experts.push_back({pages});
+            for (auto pages : expertPages) experts.push_back({pages, pages});
         }
     }
 
     /**
      * 在请求尚未绑定时筛选可容纳首块的卡，选卡仍由持有归属表的通信线程执行。
      * @param minimum 首个合法 Prefill 块需要的完整页数。
+     * @param history 全部输入及已接受历史的驻留页数，仅核对静态上限，不预扣未来分块。
      * @return 按物理 Rank 排列的可选标记，普通 TP 返回空数组。
      */
-    std::vector<bool> Eligible(uint64_t minimum) const {
+    std::vector<bool> Eligible(uint64_t minimum, uint64_t history = 0) const {
         std::vector<bool> mask;
-        for (const auto &local : experts) mask.push_back(local.Available() >= minimum);
+        for (const auto &local : experts)
+            mask.push_back(local.capacity >= history && local.Available() >= minimum);
         return mask;
+    }
+
+    /**
+     * 为本轮唯一受保护的等待请求保留首块页额度。仅影响后续准入，不绑定请求或分配物理页。
+     * EP 选能容纳整段历史且当前余量最多的一卡试算，下一轮根据实际回执重新评估。
+     * @param history 已确认完整输入所需的常驻页数。
+     * @param minimum 首个合法分块需要的页数。
+     * @return 普通 TP 由队列保留共同额度。EP 已在本地扣除，返回零以免重复占用其他卡。
+     */
+    uint64_t ProtectPages(uint64_t history, uint64_t minimum) {
+        if (experts.empty()) return minimum;
+        ExpertPool *best = nullptr;
+        for (auto &local : experts) {
+            if (local.capacity < history) continue;
+            if (!best || local.Available() > best->Available()) best = &local;
+        }
+        if (!best) throw std::logic_error("protected input exceeds all expert capacities");
+        best->protectedPages = std::min(minimum, best->Available());
+        return 0;
     }
 
     /** 按已确认进度登记进入本轮时的物理占用。未被选中续算的活动请求也计入。 */
@@ -254,8 +328,12 @@ public:
         restored = 0;
     }
 
-    /** 返回准入可用量。运行请求仍可使用逻辑预留，普通候选和等待保护均不能重复占用。 */
-    AdmissionRoom Available() const {
+    /**
+     * 计算扣除增长预留后可供新请求使用的额度。
+     * @param history EP 候选的完整输入页数，零表示仅查看本轮总体预算。
+     * @return EP 只在静态可容纳该输入的归属卡之间取最大余量，普通 TP 仍使用共同上限。
+     */
+    AdmissionRoom Available(uint64_t history = 0) const {
         if (overlap) throw std::logic_error("unaccounted shared pages");
         auto room = Spendable();
         if (experts.empty()) {
@@ -263,7 +341,8 @@ public:
         } else {
             // 仅供等待队列试算能否放入一个候选。真正分配前按选中卡再次限幅。
             room.pages = 0;
-            for (const auto &local : experts) room.pages = std::max(room.pages, local.Available());
+            for (const auto &local : experts)
+                if (local.capacity >= history) room.pages = std::max(room.pages, local.Available());
         }
         return room;
     }

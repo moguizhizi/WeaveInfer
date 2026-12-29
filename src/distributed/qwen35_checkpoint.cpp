@@ -569,6 +569,21 @@ void ValidateWeightReports(const ExecutorCommand &cmd, const std::vector<int> &d
             Require(replies[rank]->vocab == config.vocab, "weight report vocabulary mismatch: expected=" +
                     std::to_string(config.vocab) + " actual=" + std::to_string(replies[rank]->vocab));
             CheckSlices(expected, replies[rank]->weights);
+            if (!replies[rank]->rankKVPools.empty()) {
+                const auto &pools = replies[rank]->rankKVPools.front();
+                size_t index = 0;
+                for (size_t layer = 0; layer < config.layers.size(); ++layer) {
+                    if (config.layers[layer] != 'F') continue;
+                    Require(index < pools.size() && pools[index].layer == layer,
+                            "missing KV pools for layer=" + std::to_string(layer));
+                    const auto &pool = pools[index];
+                    Require((!pool.keyPageTokens && !pool.valuePageTokens) ||
+                            (pool.keyPageTokens == 128 && pool.valuePageTokens == 128),
+                            "unexpected dense KV page length at layer=" + std::to_string(layer));
+                    ++index;
+                }
+                Require(index == pools.size(), "unexpected KV pool layer");
+            }
         } catch (const std::exception &e) {
             throw std::runtime_error("rank=" + std::to_string(rank) + " gpu=" +
                                      std::to_string(devices[rank]) + " " + e.what());

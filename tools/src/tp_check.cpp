@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <sstream>
 #include <stdexcept>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
@@ -534,11 +535,23 @@ struct SessionPair {
         close(fds[1]);
     }
 
-    /** 用正式会话的网络序长度头封装测试命令。 */
-    static std::string Frame(const json11::Json &message) {
-        std::string data = message.dump();
+    /**
+     * 仅封装长度，保留嵌套重复字段与不合法编码的原始字节。
+     * @param data 未经过重新序列化的测试正文。
+     * @return 可直接发送的完整测试帧。
+     */
+    static std::string RawFrame(const std::string &data) {
         const auto n = htonl(static_cast<uint32_t>(data.size()));
         return std::string(reinterpret_cast<const char *>(&n), sizeof(n)) + data;
+    }
+
+    /**
+     * 用正式会话的网络序长度头封装测试命令。
+     * @param message 待发送的合法命令。
+     * @return 对照用的完整测试帧。
+     */
+    static std::string Frame(const json11::Json &message) {
+        return RawFrame(message.dump());
     }
 
     /** 发送测试命令或半帧，测试数据不超过本地发送缓冲区。 */
@@ -554,6 +567,98 @@ struct SessionPair {
                 "session response truncated or reordered");
     }
 };
+
+/**
+ * 通过独立流式连接核对协调器和 Worker 复用的正式信封收发路径。
+ * @param name 每例只改变一个字段或一种收发边界，错误路径必须给出对应的协议错误。
+ * @param report 记录收发结果或拒绝原因。该检查不启动 GPU 进程。
+ */
+void CheckWorkerFrame(const std::string &name, json11::Json::object &report) {
+    using namespace weaveinfer::distributed::protocol;
+    SessionPair pair(SOCK_STREAM);
+    const auto limit = Clock::now() + std::chrono::seconds(2);
+    const auto fd = pair.fds[0];
+    constexpr uint64_t sessionId = 0x0807060504030201ULL;
+    constexpr uint64_t serial = 0x1817161514131211ULL;
+    // 小端版本 7 的 ExecutorReply。独立列出字节，避免编解码对称出错仍通过。
+    std::string frame("\x31\x50\x54\x46\x07\0\0\0\x2e\0\0\0\x02\0\0\0"
+                      "\x01\x02\x03\x04\x05\x06\x07\x08\x11\x12\x13\x14\x15\x16\x17\x18", 32);
+    Message message{Kind::ExecutorReply, sessionId, serial, {0x21, 0x22}};
+    if (name == "frame_wire") {
+        Send(fd, message, limit);
+        std::string bytes(34, ' ');
+        Require(recv(pair.fds[1], bytes.data(), bytes.size(), MSG_DONTWAIT) == 34 &&
+                bytes == frame + "!\"", "wrong little-endian wire frame");
+        report["frame"] = "wire";
+        return;
+    }
+    if (name == "frame_partial") {
+        pair.Put(frame.substr(0, 31));
+        Message output{};
+        Require(!TryReceive(fd, output), "short header accepted");
+        pair.Put(frame.substr(31) + "!");
+        Require(!TryReceive(fd, output), "short body accepted");
+        pair.Put("\"");
+        Require(TryReceive(fd, output), "full frame missing");
+        Validate(output, message.kind, sessionId, serial);
+        Require(output.payload == message.payload && !TryReceive(fd, output), "body lost or delivered twice");
+        report["frame"] = "partial";
+        return;
+    }
+    if (name == "frame_startup_error" || name == "frame_hello") {
+        const auto kind = name == "frame_hello" ? Kind::Hello : Kind::Error;
+        Send(fd, {kind, sessionId, 0, message.payload}, limit);
+        const auto got = Receive(pair.fds[1], limit);
+        Require(got.kind == kind && got.session == sessionId && got.sequence == 0 &&
+                got.payload == message.payload, "startup frame lost");
+        report["frame"] = "startup";
+        return;
+    }
+
+    std::string expected = "process TP session/sequence mismatch";
+    if (name == "frame_magic" || name == "frame_version") {
+        frame[name == "frame_magic" ? 0 : 4] ^= 1;
+        expected = "process TP protocol magic/version mismatch";
+    } else if (name == "frame_session") frame.replace(16, 8, 8, '\0');
+    else if (name == "frame_sequence") frame.replace(24, 8, 8, '\0');
+    else if (name == "frame_hello_sequence") frame[8] = char(Kind::Hello);
+    else if (name == "frame_length") {
+        frame[14] = 0x10; // 1 MiB + 2，不能等正文到达才拒绝。
+        expected = "process TP payload exceeds limit";
+    } else if (name == "frame_unload") {
+        frame[8] = char(Kind::ExecutorUnload);
+        expected = "unexpected process TP unload payload";
+    } else {
+        Require(name == "frame_zero" || name == "frame_unknown" || name == "frame_send" ||
+                name == "frame_release", "unknown frame case");
+        frame[8] = name == "frame_zero" ? 0 : 52;
+        expected = "unknown process TP frame kind";
+    }
+
+    if (name != "frame_send") pair.Put(frame);
+    try {
+        if (name == "frame_send") {
+            message.kind = static_cast<Kind>(52);
+            Send(fd, message, limit);
+        } else if (name == "frame_release") {
+            ReceiveDuringRelease(fd, message, [&] {
+                Require(Clock::now() < limit, "release reader waited for invalid body");
+                return false;
+            });
+        } else if (name == "frame_zero") Receive(fd, limit);
+        else TryReceive(fd, message);
+    } catch (const std::runtime_error &error) {
+        Require(error.what() == expected, "unexpected frame error: " + std::string(error.what()));
+        if (name == "frame_send") {
+            char byte;
+            Require(recv(pair.fds[1], &byte, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK),
+                    "invalid sender left a partial frame");
+        }
+        report["frame"] = expected;
+        return;
+    }
+    throw std::logic_error("invalid control header accepted");
+}
 
 /**
  * 不发送任何客户端消息，由进程组故障直接唤醒正式服务读取路径，覆盖迟登记和重复登记。
@@ -1065,7 +1170,7 @@ void CheckWake(const std::string &mode, json11::Json::object &report) {
         queue.RefreshProtection(Clock::now());
         Require(queue.ProtectionDeadline() == Clock::time_point::max(), "repeated expired wait");
         AdmissionRoom room{2, 2, 4, 2};
-        queue.Scan(Clock::now(), [&] { return room; },
+        queue.Scan(Clock::now(), [&](uint64_t) { return room; },
                    [](uint64_t id) { return AdmissionRoom{1, 1, id == 1 ? 8u : 2u, 1}; },
                    [](uint64_t, AdmissionRoom) -> bool { throw std::runtime_error("spent protected budget"); });
         queue.Remove(first, Clock::now());
@@ -1124,7 +1229,36 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
         stream.Put(SessionPair::Frame(a));
         Require(service.Read(command) && command == a, "missing first session command");
         std::string expected;
-        if (mode == "session_duplicate") {
+        if (mode.rfind("session_json_", 0) == 0) {
+            // 所有负例都在首个合法请求仍然活动时发送，不能误取消、登记或推进提交。
+            const std::map<std::string, std::string> malformed{
+                {"id", R"({"op":"generate","id":1,"id":2,"uuid":"B"})"},
+                {"alias", R"({"op":"generate","id":1,"\u0069d":2,"uuid":"B"})"},
+                {"op", R"({"op":"cancel","id":2,"op":"generate","uuid":"B"})"},
+                {"uuid", R"({"op":"generate","id":2,"uuid":"A","uuid":"B"})"},
+                {"cancel", R"({"op":"cancel","id":1,"uuid":"B","uuid":"A"})"},
+                {"child", R"({"op":"generate","id":2,"request":{"n":1,"n":2}})"},
+                {"array", R"({"op":"generate","id":2,"request":[{"k":[],"k":{}}]})"},
+                {"overflow", R"({"op":"generate","id":2,"value":1e999})"},
+                {"surrogate", R"({"op":"generate","id":2,"value":"\ud800"})"},
+                {"badkey", R"({"op":"generate","id":2,"\udc00":"k"})"},
+                {"utf8", "{\"op\":\"generate\",\"id\":2,\"uuid\":\"\xc0\x80\"}"},
+            };
+            const auto name = mode.substr(std::string("session_json_").size());
+            if (name == "valid") {
+                const auto text = R"({"op":"generate","id":2,"uuid":"B","items":[{"k":"中:\"\\:"},{"k":"\ud83d\ude80"}]})";
+                stream.Put(SessionPair::RawFrame(text));
+                Require(service.Read(command) && command["uuid"].string_value() == "B" &&
+                        command["items"][0]["k"].string_value() == "中:\"\\:" &&
+                        command["items"][1]["k"].string_value() == "\xf0\x9f\x9a\x80", "lost escaped text");
+            } else {
+                stream.Put(SessionPair::RawFrame(malformed.at(name)));
+                if (name == "cancel") Require(shutdown(stream.fds[1], SHUT_WR) == 0, "end cancellation stream");
+                expected = name == "overflow" || name == "surrogate" || name == "utf8" ?
+                    "invalid session JSON value" : name == "badkey" ? "invalid session JSON key" :
+                    "duplicate session JSON key";
+            }
+        } else if (mode == "session_duplicate") {
             stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", 2}, {"uuid", "A"}}));
             expected = "duplicate active session UUID";
         } else if (mode == "session_bad_uuid") {
@@ -2399,8 +2533,23 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
     GenerationEvents events;
     std::function<void()> publish;
     std::map<uint32_t, std::pair<size_t, ExecutorCommand>> candidates;
-    int drafted = 0, adopted = 0;
+    int drafted = 0, adopted = 0, received = 0;
+    const bool comparison = mode == "round_serial" || mode == "round_prepare";
     if (preview) {
+        if (comparison) {
+            const auto name = mode.substr(6);
+            events.continuationMode = ParseContinuationMode(name.c_str());
+            events.measureContinuation = true;
+            Require(events.continuationMode == (mode == "round_serial" ? ContinuationMode::Serial :
+                                                ContinuationMode::Prepare), "wrong continuation mode");
+            Require(ParseContinuationMode(nullptr) == ContinuationMode::Submit &&
+                    ParseContinuationMode("submit") == ContinuationMode::Submit, "changed default continuation");
+            report["continuation_mode"] = name;
+            // 保留可用的提前下发入口，确保仅准备与串行两组不会意外使用它。
+            backend.windowAsync = [](const auto &, auto) -> std::future<BatchWindow::Tail> {
+                throw std::logic_error("unexpected advance window");
+            };
+        }
         events.wake = std::make_shared<SchedulerWake>();
         backend.batchAsync = [&, run = backend.batch](const auto &plans, auto receipt) {
             Require(!publish, "submitted a candidate before confirmation");
@@ -2418,6 +2567,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
             publish = {};
             std::unique_lock<std::mutex> lock(events.wake->mutex);
             Require(receipt.Ready(lock), "wrong delayed receipt");
+            ++received;
             return true;
         };
         events.continuation = [&](uint32_t id, const ExecutorCommand &cmd, bool reuse) {
@@ -2513,7 +2663,19 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
     session.Unload();
     if (preview) {
         Require(!publish, "pending work at shutdown");
-        if (mode == "round_trace") Require(!drafted && !adopted, "prepared a partial trace frame");
+        if (comparison) {
+            const auto expected = mode == "round_serial" ? 0 : 4;
+            Require(drafted == expected && adopted == expected && frames.size() == 3 && received == 3,
+                    "unexpected preparation, submission or receipt count");
+            for (const auto &entry : finished) {
+                const auto &data = entry.second.continuation;
+                Require(data.drafted == uint64_t(expected / 2) && data.adopted == data.drafted &&
+                        !data.ahead && data.sharedDecode == 2, "wrong per-request comparison counts");
+            }
+            report["async_receipts"] = received;
+            report["drafted"] = drafted;
+            report["adopted"] = adopted;
+        } else if (mode == "round_trace") Require(!drafted && !adopted, "prepared a partial trace frame");
         else Require(drafted && adopted, "no confirmed continuation used");
         if (cancelled || mode == "round_eos") Require(drafted > adopted, "stale candidate not discarded");
     }
@@ -2581,7 +2743,7 @@ void CheckAdmission(const std::string &mode, json11::Json::object &report) {
         AdmissionRoom room{slots, slots, pages, slots};
         const auto now = epoch + Millis(ms);
         inspected.clear();
-        queue.Scan(now, [&] { return room; }, [&](uint64_t id) {
+        queue.Scan(now, [&](uint64_t) { return room; }, [&](uint64_t id) {
             inspected.push_back(id);
             return needs.at(id);
         }, [&](uint64_t id, AdmissionRoom available) {
@@ -2829,7 +2991,7 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
         if (caseName.rfind("budget_next_", 0) == 0) {
             const auto scenario = caseName.substr(12);
             static const std::set<std::string> allowed = {
-                "rotation", "mix", "join", "cancel", "eos", "bad_position", "recompute", "trace"
+                "rotation", "mix", "join", "cancel", "eos", "bad_position", "recompute", "trace", "serial", "prepare"
             };
             Require(allowed.count(scenario), "unknown candidate scenario");
             RunRoundCase("round_" + scenario, report, true);
@@ -2886,6 +3048,11 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
     if (caseName.rfind("session_", 0) == 0) {
         Require(options.controlOnly, "session checks require control-only");
         RunSessionCase(caseName, report);
+        return;
+    }
+    if (caseName.rfind("frame_", 0) == 0) {
+        Require(options.controlOnly, "frame checks require control-only");
+        CheckWorkerFrame(caseName, report);
         return;
     }
     if (caseName.rfind("io_", 0) == 0) {

@@ -8,8 +8,12 @@
 #include "worker_memory.h"
 #include "weight_transfer.h"
 #include <algorithm>
+#include <charconv>
 #include <climits>
+#include <cstdlib>
+#include <string_view>
 #include <limits>
+#include <new>
 
 namespace weaveinfer::distributed::qwen35_moe {
 namespace {
@@ -29,6 +33,36 @@ struct Request {
     uint32_t capacity;       ///< 当前代次允许写入的位置数上限。
     uint64_t step;           ///< 下一次应交给采样器的生成步，从一开始。
 };
+
+/** 仅在显式生成进度诊断下，对指定卡的第二个并存请求模拟一次主机登记失败。 */
+enum class RegistrationProbe {
+    None,   ///< 默认禁用，触发后立即恢复此值。
+    Before, ///< 已取得缓存槽，尚未登记活动表。
+    After   ///< 已登记活动表，尚未生成可见的成功回执。
+};
+
+/**
+ * 加载时解析登记异常诊断，常规生成不读取环境变量。
+ * @param group 只在指定归属卡启用，其他卡仍校验配置。
+ * @return 本次加载的故障点。未开启跟踪、编号越界或模式错误时拒绝加载。
+ */
+RegistrationProbe RegistrationDiagnostic(const ParallelConfig &group) {
+    const auto *text = std::getenv("WEAVEINFER_QWEN35_MOE_TEST_REGISTER");
+    if (!text) return RegistrationProbe::None;
+    const auto *trace = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+    const std::string_view setting(text);
+    const auto colon = setting.find(':');
+    uint32_t rank = 0;
+    if (!trace || std::string_view(trace) != "1" || !colon || colon == setting.npos)
+        throw std::invalid_argument("invalid MoE registration diagnostic");
+    const auto parsed = std::from_chars(text, text + colon, rank);
+    const auto stage = setting.substr(colon + 1);
+    if (parsed.ec != std::errc{} || parsed.ptr != text + colon || rank >= group.world ||
+        (stage != "before" && stage != "after"))
+        throw std::invalid_argument("invalid MoE registration target");
+    if (rank != group.rank) return RegistrationProbe::None;
+    return stage == "before" ? RegistrationProbe::Before : RegistrationProbe::After;
+}
 
 /** 一次加载的本卡资源。待完成对象和分数视图均保留实例，不能提前销毁其显存。 */
 struct Runtime {
@@ -50,6 +84,25 @@ struct Runtime {
     uint32_t chunk = 0;                     ///< 单请求每次追加的最大输入长度。
     bool pending = false;                   ///< 从进入设备写入期到完成回执消费期间禁止复用。
     bool isolated = false;                  ///< 未能确认设备访问或运算失败时隔离本实例。
+    RegistrationProbe registration = RegistrationProbe::None; ///< 本次加载独有，仅在指定的首次登记失败时消费。
+
+    /**
+     * 逐项核对保留请求的代次和句柄，避免只凭计数相等发布零占用。
+     * @param uuid 本次尚未对外可见的请求标识。
+     * @return 槽表和所有保留请求相符时为真，无法确认时交给调用者隔离本卡。
+     */
+    bool RegistrationCleared(const RequestId &uuid) const {
+        if (active.count(uuid) || !cache->RegistrationCleared(uuid, active.size())) return false;
+        try {
+            for (const auto &[id, req] : active) {
+                if (id != req.key.uuid) return false;
+                cache->Query(req.key, req.context);
+            }
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
 
     Runtime(const LoadParams &p, const Qwen35MoeShardLoader &loader, ncclComm_t group)
         : driver(p.parallel.device), experts(group),
@@ -67,10 +120,16 @@ struct Runtime {
     float *Logits() const { return reinterpret_cast<float *>(workspace + scratch); }
     uint32_t *Failure() const { return reinterpret_cast<uint32_t *>(Logits() + scores); }
 
-    /** 在所有可恢复的主机预检查之后，才允许给本轮请求写入状态。 */
-    void Start(const std::vector<BatchItem> &items, const std::vector<uint32_t> &tokens, uint32_t expertRows) {
+    /**
+     * 本卡各层均通过独占页检查后才进入设备访问阶段。
+     * @param items 本卡需要计算的有效行。
+     * @param tokens 按有效行排列的输入位置，Decode 由设备取值。
+     * @param expertRows 专家通信使用的统一行数，零表示本卡独立执行。
+     * @return 缺页时返回假且未写入请求状态。设备提交异常仍由外层隔离。
+     */
+    bool Start(const std::vector<BatchItem> &items, const std::vector<uint32_t> &tokens, uint32_t expertRows) {
         driver.CheckDevice();
-        cache->Reserve(items);
+        if (!cache->TryReserve(items)) return false;
         pending = true;
         for (const auto &item : items) cache->Start(item, stream);
         index->Prepare(items, stream, &tokens);
@@ -80,6 +139,7 @@ struct Runtime {
                           "read MoE batch status");
         for (const auto &item : items) cache->Record(item);
         RequireWorkerCuda(cudaEventRecord(done, stream), "record MoE batch completion");
+        return true;
     }
 
     /** 由 Worker 轮询一次。未完成不阻塞，设备异常或标记异常均禁止推进请求。 */
@@ -166,7 +226,7 @@ struct Runtime {
         item.count = 1;
         item.sampleStep = 1;
         observe();
-        Start({item}, {0}, experts ? 1 : 0);
+        if (!Start({item}, {0}, experts ? 1 : 0)) throw std::length_error("no MoE warmup pages");
         observe();
         RequireWorkerCuda(cudaEventSynchronize(done), "warm up MoE forward");
         if (!Poll({item})) throw std::logic_error("missing MoE warmup");
@@ -251,8 +311,8 @@ class Executor final : public IModelExecutor {
         scores.stride = scores.vocabCount = r.info.vocabSize;
         BatchReport report;
         const ResidentKVLimit limit{r.info.capacity.pages, pageSize};
-        const bool isolateInput = input.allowInputRejection && !experts && input.items.size() > 1;
-        uint64_t demand = 0;
+        const bool isolateInput = input.allowInputRejection && !input.graphRows && !input.expertRows &&
+                                  !experts && input.items.size() > 1;
         uint32_t offset = 0;
         size_t valid = 0;
         for (auto &item : input.items) {
@@ -274,14 +334,15 @@ class Executor final : public IModelExecutor {
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid MoE append", item.key};
 
             const auto held = r.cache->Query(req.key, req.context);
-            const bool badRange = prefill && (item.count > r.chunk || end > length);
+            const bool badRange = prefill ? item.count > r.chunk || end > length : item.start == req.capacity;
             if (held.busy || held.completed != item.start || (badRange ? !isolateInput : end > req.capacity))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid MoE append", item.key};
 
             // 校验原始偏移时计入被拒绝的项。拒绝项保留此前确认的占用，不申请页或分数行。
             offset += item.count;
             if (badRange) {
-                ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, "invalid prefill input range", item.key};
+                const auto *message = prefill ? "invalid prefill input range" : "decode exceeds request capacity";
+                ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, message, item.key};
                 error.usage = ResourceUsage{held.pages, 1, 0};
                 error.inputRejected = true;
                 report.items.emplace_back(item.key, std::move(error));
@@ -295,7 +356,6 @@ class Executor final : public IModelExecutor {
             progress.start = item.start;
             progress.count = item.count;
             progress.allocated.pages = limit.Additional(item.start, item.count);
-            demand += progress.allocated.pages;
             if (item.sampleStep) {
                 progress.logitsRow = uint32_t(scores.rows.size());
                 scores.rows.push_back({item.key, *item.sampleStep});
@@ -309,8 +369,6 @@ class Executor final : public IModelExecutor {
             return BatchSubmission{std::nullopt, Completion<BatchReport>(std::move(report))};
         if (experts && (tokens.size() > input.expertRows || input.expertRows > slots * r.chunk))
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "invalid MoE communication rows"};
-        if (demand > r.cache->ReadyPages())
-            return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "insufficient MoE pages"};
 
         std::optional<LogitsView> output;
         if (!scores.rows.empty()) {
@@ -318,7 +376,8 @@ class Executor final : public IModelExecutor {
             scores.buffer.bytes = scores.rows.size() * scores.stride * sizeof(float);
             output.emplace(std::move(scores));
         }
-        r.Start(input.items, tokens, input.expertRows);
+        if (!r.Start(input.items, tokens, input.expertRows))
+            return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "insufficient MoE pages"};
         Completion<BatchReport> complete([held = runtime, items = std::move(input.items), report = std::move(report)]()
             mutable -> std::optional<Result<BatchReport>> {
             try {
@@ -355,6 +414,7 @@ public:
                 feature != "preempt_release" && !(experts && feature == "expert_parallel"))
                 return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported MoE feature " + feature};
         try {
+            const auto diagnostic = RegistrationDiagnostic(group);
             std::unique_ptr<Qwen35MoeShardLoader> loader;
             if (prepared && prepared->loader && prepared->directory == p.modelDir &&
                 prepared->loader->Plan().rank == int(group.rank) && prepared->loader->Plan().world == int(group.world))
@@ -362,6 +422,9 @@ public:
             if (!loader) loader = std::make_unique<Qwen35MoeShardLoader>(p.modelDir, group.rank, group.world);
             auto next = std::make_shared<Runtime>(p, *loader, experts);
             next->Warmup(p, *loader);
+            next->registration = diagnostic;
+            // 扩池可能更换整个缓存实例，只公布预热结束时仍在所有者手中的物理页池。
+            next->info.kvPools = next->cache->PoolReport(loader->Plan());
             ModelInfo response = next->info;
             runtime = std::move(next);
             return response;
@@ -391,19 +454,42 @@ public:
             return reject(Code::REQUEST_EXISTS, "duplicate MoE request");
         if (r.active.size() >= r.info.capacity.slots) return reject(Code::BUSY, "no free MoE slot");
 
+        // 分配槽只登记本卡身份，不提交设备访问。保存原始句柄，避免完成句柄构造失败后读取已移动的回执。
+        ContextRef acquired = 0;
         try {
             BeginInfo info{p.key, 0, 0, {0, 1, 0}, false, contextPool};
-            info.context = r.cache->Acquire(p.key, p.capacityTokens);
+            acquired = r.cache->Acquire(p.key, p.capacityTokens);
+            info.context = acquired;
+            bool inserted = false;
+            auto probe = RegistrationProbe::None;
+            if (r.registration != RegistrationProbe::None && p.key.generation == 1 && r.active.size() == 1) {
+                probe = r.registration;
+                r.registration = RegistrationProbe::None;
+            }
             try {
-                r.active.emplace(p.key.uuid, Request{p.key, info.context, std::move(p.input), p.capacityTokens, p.accepted + 1});
+                if (probe == RegistrationProbe::Before) throw std::bad_alloc();
+                inserted = r.active.emplace(p.key.uuid, Request{p.key, acquired, std::move(p.input),
+                                                               p.capacityTokens, p.accepted + 1}).second;
+                if (!inserted) throw std::logic_error("duplicate MoE request registration");
+                if (probe == RegistrationProbe::After) throw std::bad_alloc();
                 return Completion<BeginInfo>(std::move(info));
             } catch (...) {
-                r.active.erase(p.key.uuid);
-                r.cache->Release(p.key, info.context);
+                if (inserted) r.active.erase(p.key.uuid);
+                r.cache->Release(p.key, acquired);
+                acquired = 0;
                 throw;
             }
+        } catch (const std::bad_alloc &) {
+            if (p.key.generation == 1 && !acquired && r.RegistrationCleared(p.key.uuid))
+                return Completion<BeginInfo>(ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Request,
+                    "MoE request registration failed", p.key, std::nullopt, ResourceUsage{}});
+            r.isolated = true;
+            return Completion<BeginInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
+                                                       "unconfirmed MoE slot cleanup", p.key});
         } catch (const std::exception &e) {
-            return Completion<BeginInfo>(ExecutorError{Code::INTERNAL_ERROR, Scope::Worker, e.what(), p.key});
+            r.isolated = true;
+            return Completion<BeginInfo>(ExecutorError{acquired ? Code::RESOURCE_UNKNOWN : Code::INTERNAL_ERROR,
+                                                       Scope::Worker, e.what(), p.key});
         }
     }
 

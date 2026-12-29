@@ -114,6 +114,8 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
     Rejected(model->LoadModel(unsupported), ExecutorCode::UNSUPPORTED);
 
     const auto info = Take(model->LoadModel(params));
+    Check(info.kvPools.size() == 1 && info.kvPools.front().layer == 1 && info.kvPools.front().keys == 32 &&
+          info.kvPools.front().values == 32, "MoE pool report predates KV expansion");
     Check(info.capacity.pages == 32 && info.weightBytes == memory.weights && !info.weights.empty() &&
           info.vocabCount == 16 && info.enabled == params.required, "bad MoE load receipt");
     const RequestKey first{{1}, 1}, second{{2}, 1}, next{{1}, 2};

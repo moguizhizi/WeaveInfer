@@ -8,7 +8,8 @@ from run_qwen35_batch import LAYOUT, fixture, run_suite
 from sampling_evidence import RECORD
 
 HOST = ("slot_order", "slot_resume", "slot_reentry", "slot_alias", "slot_overflow", "slot_storage",
-        "slot_stale", "slot_repeat", "slot_skip", "slot_zero", "slot_unready", "slot_count")
+        "slot_stale", "slot_repeat", "slot_skip", "slot_zero", "slot_unready", "slot_count",
+        "slot_finish_prefill", "slot_finish_alias", "slot_finish_base", "slot_finish_token")
 FIXTURES = {"valid": "", "alternate": "", "missing": "missing mapping", "extra": "unexpected mapping",
             "wrong_step": "missing mapping", "wrong_generation": "missing mapping", "alias": "occupied slot",
             "out_of_range": "invalid slot", "prefill_read": "unexpected source", "cross_read": "unexpected source",

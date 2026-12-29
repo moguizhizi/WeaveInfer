@@ -1,3 +1,4 @@
+#include "continuation_trace.h"
 #include "distributed/mtp.h"
 #include "distributed/process_generation.h"
 #include <algorithm>
@@ -31,6 +32,31 @@ static bool TraceGenerationProgress() {
         return value && value[0] == '1' && !value[1];
     }();
     return enabled;
+}
+
+/**
+ * 抢占后按实际恢复回执确认新代计算边界，保留已接受的输出历史。
+ *
+ * 与独立批次合并的初始化可能已经提交首块，因此只核对不可变的历史和尾段，
+ * 不以计划计数代替已恢复位置。异常时不将新代分配交给下一轮。
+ * @param item 仍由调度线程持有的原请求及已交付的结果。
+ * @param begin 本代初始化指令，包含原输入及已确认输出。
+ * @param restored 经各卡确认的共同恢复位置，单位 Token。
+ */
+void ProcessGeneration::ConfirmReentry(const Waiting &item, const ExecutorCommand &begin, uint32_t restored) const {
+    const auto &request = item.request;
+    const auto end = request.PrefillEnd();
+    if (!(begin.key == request.Key()) || begin.step != request.Counts().generated ||
+        begin.step != item.result.tokenIds.size() || begin.prompt.size() != end ||
+        restored > end || end - restored < prefill.tailMinimum)
+        throw std::runtime_error("invalid generation reentry boundary");
+
+    if (!TraceGenerationProgress()) return;
+    const auto id = RequestIdText(begin.key.uuid);
+    std::fprintf(stderr, "WEAVEINFER_GENERATION_REENTRY %s %llu %u %llu %u %u %u %u\n",
+                 id.data(), static_cast<unsigned long long>(begin.key.generation), end,
+                 static_cast<unsigned long long>(begin.step), begin.restoreLimit, begin.restorePages,
+                 restored, end - restored);
 }
 
 /**
@@ -206,16 +232,14 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     }
     if (backend.expertWorld) {
         const auto &pages = confirmed.rankKVPages;
-        if (backend.expertWorld < 2 || backend.ranks != 1 || pages.size() != backend.expertWorld ||
-            rankFeatures.size() != pages.size() || !confirmed.kvPages ||
-            *std::min_element(pages.begin(), pages.end()) != confirmed.kvPages)
+        if (backend.expertWorld < 2 || backend.ranks != 1 || !backend.residentPageTokens ||
+            pages.size() != backend.expertWorld || rankFeatures.size() != pages.size() || !confirmed.kvPages)
             throw std::runtime_error("incomplete expert capacity");
-        // 静态长度下限不变。组批按归属卡独立扣页，无需让空闲卡保留其他请求的 KV。
-        expertPages.swap(confirmed.rankKVPages);
     }
-    if (backend.residentPageTokens && (confirmed.kvPages || backend.ranks > 1))
-        pools = ResidentKVPools(backend.ranks, {confirmed.kvPages, backend.residentPageTokens},
-                                std::move(confirmed.rankKVPages));
+    // EP 请求仅有一个归属上下文，但加载快照按物理参与卡保存，供选卡和后续单卡核算。
+    if (backend.residentPageTokens && (confirmed.kvPages || Participants() > 1))
+        pools = ResidentKVPools(Participants(), {confirmed.kvPages, backend.residentPageTokens},
+                                std::move(confirmed.rankKVPages), std::move(confirmed.rankKVPools));
     if ((mtp || budget.maxBatch > 1) && ResidentLimit().pages < budget.maxBatch)
         throw std::runtime_error("unconfirmed batch KV capacity");
 }
@@ -305,7 +329,7 @@ std::vector<uint64_t> ProcessGeneration::ContinuationOrder(bool projected) const
     return order;
 }
 
-void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
+void ProcessGeneration::PrepareNext(const GenerationEvents &events, const std::vector<ExecutorCommand> &current) {
     auto trial = NewBudget();
     for (const auto &entry : running) {
         const auto &item = entry.second;
@@ -317,9 +341,10 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
         trial.HoldPlanned(request.Counts().computed, start, item.expertOwner);
     }
 
+    const ContinuationTrace timeline(current);
     nextRound.reserve(running.size());
     for (auto order : ContinuationOrder(true)) {
-        const auto &item = running.at(order);
+        auto &item = running.at(order);
         const auto &request = item.request;
         const auto progress = request.Counts();
         const auto start = progress.planned;
@@ -332,6 +357,7 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
         trial.Debit(start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1,
                     false, request.PrefillEnd(), item.expertOwner);
         nextRound.push_back({order, generated, size, std::move(cmd)});
+        if (size && events.measureContinuation) ++item.result.continuation.drafted;
         if (size && events.continuation) events.continuation(item.sequence, nextRound.back().cmd, false);
     }
 }
@@ -423,7 +449,7 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     } catch (const BeginRejected &rejection) {
         if (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix || !rejection.Confirmed(cmd.key, backend.ranks))
             throw;
-        for (size_t rank = 0; rank < backend.ranks; ++rank) last->AllocationRejected(cmd.key, rank);
+        last->RejectInitialAllocation(rejection);
         uncertain = false;
         throw;
     }
@@ -451,6 +477,9 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
             throw std::runtime_error("obsolete generation response");
         TraceCounts("forward", *last, cmd);
     } else if (cmd.op == ExecutorOp::BeginRequest) {
+        if (backend.expertWorld && (!reply->expertOwner || *reply->expertOwner >= backend.expertWorld ||
+                                    !cmd.expertEligible.at(*reply->expertOwner)))
+            throw std::runtime_error("missing expert request owner");
         if (reply->declinedPrefix || reply->computed > cmd.restoreLimit ||
             reply->computed >= cmd.prompt.size() || cmd.prompt.size() - reply->computed < prefill.tailMinimum)
             throw std::runtime_error("invalid restored prefix");
@@ -507,7 +536,7 @@ void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply, uint64_t r
  */
 uint64_t ProcessGeneration::WorkerPages(size_t rank) const {
     if (!backend.expertWorld) return ActivePages();
-    const auto total = expertPages.at(rank);
+    const auto total = pools.Capacity(rank);
     uint64_t used = 0;
     for (const auto &entry : running) {
         const auto &item = entry.second;
@@ -589,7 +618,6 @@ void ProcessGeneration::Unload() {
     loaded = false;
     features.clear();
     rankFeatures.clear();
-    expertPages.clear();
     mtpLimit = 0;
     pools = {};
     readyPages.reset();
@@ -602,15 +630,15 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
     if (!loaded) throw std::logic_error("no loaded model");
     if (uncertain && !(receiving && enqueue)) throw std::logic_error("unconfirmed worker transaction");
     RequestLifecycle request(RequestUuid(uuid), backend.ranks, prompt.size());
-    if (const auto limit = ResidentLimit(); limit.pages) {
+    if (const auto limit = InputLimit(); limit.pages) {
         // 分层缓存只改变完整页来源。当前执行器仍要在一次 Prefill 结束时持有全部输入页。
         const auto required = limit.Required(prompt.size());
-        const auto exceeded = pools.FirstExceeded([required](size_t) { return required; });
+        const bool exceeded = !pools.FitsInput(prompt.size(), backend.expertWorld != 0);
         if (TraceGenerationProgress()) {
             const auto id = RequestIdText(request.Key().uuid);
             std::fprintf(stderr, "WEAVEINFER_KV_RESIDENCY %s %zu %u %u %llu %llu %d\n", id.data(), prompt.size(),
                          options.maxNewTokens, limit.pageTokens, static_cast<unsigned long long>(required),
-                         static_cast<unsigned long long>(limit.pages), int(bool(exceeded)));
+                         static_cast<unsigned long long>(limit.pages), int(exceeded));
         }
         if (exceeded) {
             request.Finish(FinishReason::ERROR);
@@ -622,9 +650,7 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
 
     // 上下文和生成长度是独立的执行能力约束，不影响输入本身的最低驻留量。
     backend.validate(prompt, options, confirmed.vocab);
-    if (!features.empty() && options.temperature > 0 &&
-        std::find(features.begin(), features.end(), "random_sampling") == features.end())
-        throw std::invalid_argument("unsupported model feature: random_sampling");
+    if (options.temperature > 0) SamplingCapability(features).Require(options.temperature);
     if (!backend.fusedPrefill && prompt.size() < prefill.tailMinimum)
         throw std::invalid_argument("prompt shorter than minimum Prefill tail");
     if (backend.fusedPrefill && prompt.size() > chunkSize)
@@ -711,6 +737,8 @@ void ProcessGeneration::Deliver(Requests &source, uint64_t order, const Generati
     delivery.emplace(source.extract(it));
     auto &item = delivery->mapped();
     item.result.finishReason = ReasonText(item.request.Reason());
+    if (events && events->measureContinuation)
+        item.result.continuation.queuedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(item.ticket.elapsed).count();
     if (events && events->done) events->done(item.sequence, item.result, item.error);
     delivery.reset();
 }
@@ -749,6 +777,7 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
     if (backend.sample) random.emplace(options.seed);
     auto check = [&] { if (cancelled && cancelled()) throw GenerationCancelled(); };
     GenerationResult result;
+    std::optional<size_t> owner;
     std::exception_ptr error;
     auto &request = last.emplace(std::move(prepared));
     const auto key = request.Key();
@@ -762,6 +791,11 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
         const auto capacity = uint32_t(prompt.size()) + options.maxNewTokens - 1;
         if (!backend.fusedPrefill) {
             auto begin = PlanGenerationBegin(request, prompt, result.tokenIds, capacity, options.Sampling());
+            if (backend.expertWorld) {
+                const auto room = NewBudget();
+                begin.expertEligible = room.Eligible(room.Minimum(request.PrefillEnd()).pages,
+                                                     ResidentLimit().Required(request.PrefillEnd()));
+            }
             if (mtpLimit) begin.guard.emplace().eos = options.eosTokenIds;
             if (prefix) {
                 begin.restorePages = uint32_t((prompt.size() - prefill.tailMinimum) / backend.residentPageTokens);
@@ -779,12 +813,15 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
             Run(begin);
             result.restoredTokens = confirmed.computed;
             allocate();
+            if (backend.expertWorld) owner = confirmed.expertOwner;
         }
 
         while (request.Status() == RequestLifecycle::State::Running) {
             // 当前事务已确认。只允许控制线程在下一轮提交前修改等待队列。
             if (collect) collect();
             auto compute = Plan(prompt, capacity, trace);
+            if (owner && ResidentLimit().Required(uint64_t(compute.start) + compute.count) > ResidentCapacity(*owner))
+                throw std::runtime_error("next generation step exceeds resident KV capacity");
             if (mtpLimit && compute.phase == Phase::Decode && !trace && confirmed.nextDraftLimit) {
                 auto room = NewBudget();
                 room.Hold(compute.start);

@@ -2,8 +2,15 @@
 
 #include "distributed/batch_window.h"
 #include "executor_failure.h"
+#include <cstdio>
 
 namespace weaveinfer::distributed::protocol {
+
+/** 多卡压力诊断只暂停指定连接的读事件。由通信线程独占，单个提前窗口结束后丢弃。 */
+struct WindowReadProbe {
+    size_t rank{SIZE_MAX}; ///< 仅已成功发送多行续算时设置，SIZE_MAX 表示未指定受压卡。
+    Deadline resume{};     ///< 首次可读时设置一次，不随其他卡的进度延长，不修改事务截止时间。
+};
 
 /**
  * 在同一次事件循环接收首轮和可选续算，保留每条连接正在接收的半帧。
@@ -11,10 +18,11 @@ namespace weaveinfer::distributed::protocol {
  * @param deadline 首轮通过整组核对后由通信线程更新的绝对时限。
  * @param waiting 逐卡判断该连接是否还有已下发但未完成的应答。
  * @param observe 按连接交接完整帧，调用方按会话及序号归属到对应计划。
+ * @param probe 仅显式多卡压力测试传入，单连接限时停读期间继续处理其他连接和撤销。
  */
 void ReceiveWindowGroup(WaitContext &context, const Deadline &deadline,
                         const std::function<bool(size_t)> &waiting,
-                        const std::function<void(size_t, Message &)> &observe);
+                        const std::function<void(size_t, Message &)> &observe, WindowReadProbe *probe = nullptr);
 
 /**
  * 在首轮结果等待期间接受一次续算。逐卡就绪读取，已就绪的回执不受连接顺序限制。
@@ -36,6 +44,7 @@ inline BatchWindow::Tail ExchangeWindow(WaitContext watch, uint64_t &sequence,
         if (watch.workers[i].rank < 0 || size_t(watch.workers[i].rank) != i)
             throw std::invalid_argument("invalid continuation worker rank");
     if (sequence > UINT64_MAX - 2) throw std::overflow_error("continuation sequence exhausted");
+    const auto pressureRank = ReplyPressureRank(world);
     const auto firstSequence = ++sequence;
     auto deadline = Clock::now() + timeout;
     watch.sequence = firstSequence;
@@ -47,6 +56,7 @@ inline BatchWindow::Tail ExchangeWindow(WaitContext watch, uint64_t &sequence,
 
     std::vector<ExecutorCommand> tail;
     std::vector<Message> current(world), subsequent;
+    WindowReadProbe probe;
     auto context = watch;
     context.cancelFd = window.SignalFd();
     context.onCancel = [&] {
@@ -58,8 +68,10 @@ inline BatchWindow::Tail ExchangeWindow(WaitContext watch, uint64_t &sequence,
             const auto seq = ++sequence;
             // 同一次唤醒携带的撤销位和计划原子交付，避免 Worker 抢先执行已失效的位置。
             send({Kind::ExecutorCommand, session, seq, EncodePlans(tail, true, delta)});
-            if (world == 1 && tail.size() > 1 && TestReplyPressure())
-                HoldReplyReader(watch.workers.front().fd, deadline);
+            if (tail.size() > 1 && pressureRank < world && !current[pressureRank].sequence) {
+                if (world == 1) HoldReplyReader(watch.workers.front().fd, deadline);
+                else probe.rank = pressureRank;
+            }
             return;
         }
         if (delta) {
@@ -106,7 +118,10 @@ inline BatchWindow::Tail ExchangeWindow(WaitContext watch, uint64_t &sequence,
         ValidateExecution(message, session, sequence, source, tail);
         ahead.Observe(rank, message, window.done.get());
         subsequent[rank] = std::move(message);
-    });
+        if (probe.rank < world && rank != probe.rank && !current[probe.rank].sequence)
+            std::fprintf(stderr, "WEAVEINFER_TP_PEER %zu %zu %llu\n", probe.rank, rank,
+                         static_cast<unsigned long long>(sequence));
+    }, world > 1 && pressureRank < world ? &probe : nullptr);
     if (tail.empty()) return {};
     return DecodeGroupAheadReplies(tail, subsequent, world, &ahead);
 }

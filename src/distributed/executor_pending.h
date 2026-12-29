@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <poll.h>
 #include <time.h>
+#include <type_traits>
 
 namespace weaveinfer::distributed::sync_worker {
 
@@ -31,12 +32,23 @@ public:
      * @param operation 模型交出的单消费者句柄。
      * @param finish 持有本次提交快照的终结回调，只有成功结果可以进入。
      * @param prefetch 仅普通批次可借用，一次尝试收取后继帧，禁止保存该回调或执行后继计算。
+     * @param initial 只在首次初始化的同步返回期间借用请求身份，不向延迟完成路径传递。
      * @return 已编码的最终回执。空字节串只表示还需在本卡检查同一句柄。
      */
     template<class T, class Finish>
-    Bytes Start(Completion<T> operation, Finish finish, const std::function<void()> &prefetch = nullptr) {
+    Bytes Start(Completion<T> operation, Finish finish, const std::function<void()> &prefetch = nullptr,
+                const RequestKey *initial = nullptr) {
         if (Pending()) throw std::logic_error("overlapping executor submissions");
         if (auto value = operation.TryTake()) {
+            // 只接受执行器在提交设备操作前立即返回的零占用证明。异步错误仍须隔离。
+            if constexpr (std::is_same_v<T, BeginInfo>) {
+                const auto *error = std::get_if<ExecutorError>(&*value);
+                if (initial && initial->generation == 1 && error && error->key && *error->key == *initial &&
+                    error->scope == ErrorScope::Request && error->code == ExecutorCode::RESOURCE_EXHAUSTED &&
+                    !error->inputRejected && !error->nativeCode && !error->message.empty() &&
+                    BeginRejected::Supported(error->code, error->usage))
+                    throw BeginRejected(*initial, error->code, error->message, 0, error->usage);
+            }
             auto result = Require(std::move(*value));
             if (prefetch) prefetch();
             return finish(std::move(result));

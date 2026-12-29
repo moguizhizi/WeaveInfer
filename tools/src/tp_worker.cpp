@@ -29,6 +29,7 @@
 #include "fastllm.h"
 #include "hicache.h"
 #include "distributed/process_allreduce.h"
+#include "distributed/continuation_trace.h"
 #include "distributed/executor_worker.h"
 #include "distributed/worker_collective.h"
 #include "distributed/worker_cuda.h"
@@ -785,7 +786,7 @@ int main(int argc, char **argv) {
         }
         if (args.size() != 10 + args.count("--page-size") + args.count("--tokens") + args.count("--batch-invariant") +
                            args.count("--report-device-memory") + args.count("--cuda-graph-padding") +
-                           args.count("--executor-ep") ||
+                           args.count("--executor-ep") + args.count("--audit-tp-sampling") ||
             args.at("--control-fd") != uint64_t(kWorkerFd) ||
             (args.count("--cuda-graph-padding") && (!args.at("--cuda-graph") || args.at("--cuda-graph-padding") > 1)) ||
             (args.count("--report-device-memory") && (args.at("--report-device-memory") != 1 || args.at("--control-only"))) ||
@@ -808,6 +809,11 @@ int main(int argc, char **argv) {
             args.at("--control-only") || args.at("--cuda-graph") || args.at("--custom-allreduce") ||
             args.at("--prefix-cache") || args.count("--batch-invariant") || modelType != "qwen3_5_moe"))
             throw std::runtime_error("invalid expert executor configuration");
+        if (args.count("--audit-tp-sampling") && (args.at("--audit-tp-sampling") != 1 ||
+            args.at("--world-size") < 2 || args.at("--control-only") || args.at("--cuda-graph") ||
+            args.at("--custom-allreduce") || args.at("--prefix-cache") || args.count("--batch-invariant") ||
+            args.count("--executor-ep") || modelType != "qwen3_5"))
+            throw std::runtime_error("invalid sampling diagnostic configuration");
         session = args.at("--session");
         rank = static_cast<int>(args.at("--rank"));
         pid_t parentPid = static_cast<pid_t>(args.at("--parent-pid"));
@@ -921,6 +927,15 @@ int main(int argc, char **argv) {
         uint32_t aheadCount = 0, revoked = 0;
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
         const bool traceAhead = diagnostics && std::string(diagnostics) == "1";
+        const bool pressureTarget = traceAhead && ReplyPressureRank(size_t(world)) == size_t(rank);
+        const auto traceReply = [&](const char *stage, uint64_t seq) {
+            if (!traceAhead) return;
+            if (world == 1)
+                std::fprintf(stderr, "WEAVEINFER_REPLY %s %llu\n", stage, static_cast<unsigned long long>(seq));
+            else if (pressureTarget)
+                std::fprintf(stderr, "WEAVEINFER_TP_REPLY %d %s %llu\n", int(rank), stage,
+                             static_cast<unsigned long long>(seq));
+        };
         const auto lateTarget = traceAhead ? std::getenv("WEAVEINFER_TEST_LATE_REPLY_UUID") : nullptr;
         // 归还可与独立批次同时在途。若归还失败，保留首发指令身份供终止路径编码。
         auto advanceRelease = [&] {
@@ -1023,12 +1038,15 @@ int main(int argc, char **argv) {
                                          runtime.comm, runtime.hierarchicalCache.get(), std::move(startup),
                                          runtime.cudaGraph, !args.count("--cuda-graph-padding") ||
                                                             args.at("--cuda-graph-padding") != 0,
-                                         args.count("--executor-ep") != 0);
+                                         args.count("--executor-ep") != 0, args.count("--audit-tp-sampling") != 0);
                     if (retryControl) {
                         payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
                         response = Kind::ExecutorReply;
                         break;
                     }
+                    const weaveinfer::distributed::ContinuationTrace timeline(
+                        execution->op == weaveinfer::distributed::ExecutorOp::ExecuteBatch &&
+                        Get32(message.payload, 4) != 0);
                     auto prefetch = [&] {
                         if (deferred || queued) return;
                         // 普通批次前向提交后、采样前最多取一条完整计划，不等半帧。
@@ -1296,11 +1314,10 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (allowAhead) {
-                const bool probe = world == 1 && queued && Get32(queued->payload, 8) > 1 && TestReplyPressure();
+                const bool probe = pressureTarget && queued && Get32(queued->payload, 8) > 1;
                 const bool blocked = previous.Start(kWorkerFd, {response, session, sequence, std::move(payload)},
                                                     deadline, probe);
-                if (probe && blocked)
-                    std::fprintf(stderr, "WEAVEINFER_REPLY saturated %llu\n", static_cast<unsigned long long>(sequence));
+                if (probe && blocked) traceReply("saturated", sequence);
                 if (previous.Pending() && !queued) {
                     Message next{};
                     if (previous.ReceiveOrDrain(next)) {
@@ -1309,15 +1326,13 @@ int main(int argc, char **argv) {
                         queued = std::move(next);
                     }
                 }
-                if (traceAhead && previous.Pending())
-                    std::fprintf(stderr, "WEAVEINFER_REPLY pending %llu\n", static_cast<unsigned long long>(sequence));
+                if (previous.Pending()) traceReply("pending", sequence);
                 continue;
             }
             if (previous.Pending()) {
                 if (!ahead) throw std::logic_error("lost reply dependency");
                 previous.Drain();
-                if (traceAhead) std::fprintf(stderr, "WEAVEINFER_REPLY drain %llu\n",
-                                             static_cast<unsigned long long>(sequence - 1));
+                traceReply("drain", sequence - 1);
             }
             if (lateTarget && ahead && aheadCount > 1)
                 HoldCompletedReply(lateTarget, message, Get32(payload, 8), revoked, deadline);

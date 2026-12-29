@@ -5,6 +5,7 @@
 #include "json11.hpp"
 #include "tp_graph_report.h"
 #include "tp_generation_queue.h"
+#include "tp_session_json.h"
 
 #include <algorithm>
 #include <charconv>
@@ -436,11 +437,21 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     }
     if (group.State() != ProcessGroupState::Ready)
         throw std::runtime_error("worker group lost before ready: " + group.LastError());
+    // 测量开关只影响连续批处理中的常规续算，不改变控制命令、采样参数或资源回收。
+    const auto *comparison = std::getenv("WEAVEINFER_BENCH_CONTINUATION");
+    const auto continuationMode = ParseContinuationMode(comparison);
+    if (comparison) {
+        if (legacy || !executor.ResidentLimit().pages)
+            throw std::invalid_argument("continuation comparison requires continuous generation");
+        ready["continuation_mode"] = comparison;
+    }
     socket.Write(ready);
     WaitingSubmissions waiting(socket, executor, report, &handoff.frames);
     auto &outputs = handoff.outputs;
     if (!legacy && executor.ResidentLimit().pages) {
         GenerationEvents events;
+        events.continuationMode = continuationMode;
+        events.measureContinuation = comparison != nullptr;
         events.groupFailed = [&] { return group.State() == ProcessGroupState::Failed && socket.Connected(); };
         if (report.count("worker_restart_limit")) {
             events.noOutput = [&](uint32_t id) {
@@ -516,6 +527,14 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 {"execution", report.at("execution")}, {"request", frame["request"]}, {"trace_logits", trace},
                 {"steps", std::move(outputs[id].steps)}, {"reusable", true}, {"admitted", generated.admitted}};
             if (generated.kvRejection) response["kv_rejection"] = KVRejectionEvidence(*generated.kvRejection);
+            if (comparison) {
+                const auto &data = generated.continuation;
+                response["continuation"] = Json::object{
+                    {"queued_ns", std::to_string(data.queuedNs)}, {"drafted", std::to_string(data.drafted)},
+                    {"adopted", std::to_string(data.adopted)}, {"ahead", std::to_string(data.ahead)},
+                    {"shared_decode", std::to_string(data.sharedDecode)}};
+            }
+            if (generated.growthOwner) response["kv_growth_rank"] = static_cast<long long>(*generated.growthOwner);
             if (generated.rejectedGeneration) {
                 response["worker_recovery"] = Json::object{{"worker_epoch", report.at("worker_epoch")},
                     {"generation", std::to_string(generated.rejectedGeneration)}, {"kind", "capacity"}};
@@ -756,11 +775,9 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("generation request exceeds 1 MiB");
             }
             std::ifstream file(path);
-            std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()), error;
-            request = Json::parse(text, error);
-            if (!file || !error.empty() || !request.is_object()) {
-                throw std::runtime_error("invalid generation JSON: " + error);
-            }
+            std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            if (!file) throw std::runtime_error("cannot read generation JSON");
+            request = ParseSessionObject(text);
         }
 
         const auto model = fs::absolute(args.at("--model")).string();
@@ -905,6 +922,14 @@ int main(int argc, char **argv) {
             options.reportDeviceMemory = true;
             options.startupModelType = args.at("--model-type");
             options.startupModelDir = model;
+        }
+        if (const auto *audit = std::getenv("WEAVEINFER_TEST_VERIFY_TP_SAMPLING")) {
+            const auto *traffic = std::getenv("WEAVEINFER_SAMPLING_TRAFFIC");
+            if (std::string(audit) != "1" || !traffic || std::string(traffic) != "1" || !session ||
+                options.startupModelType != "qwen3_5" || options.devices.size() < 2 || options.cudaGraph || prefix || mtp)
+                throw std::invalid_argument("sampling verification requires dense TP Eager diagnostic session");
+            options.auditSampling = true;
+            report["sampling_audit"] = "independent_checked";
         }
         group.Start(options);
         auto describeWorkers = [&] {

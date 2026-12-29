@@ -287,6 +287,7 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
     };
 
     GenerationEvents events;
+    events.measureContinuation = true;
     using Clock = AdmissionTicket::Clock;
     const auto due = Clock::now() + std::chrono::milliseconds(300);
     bool woke = false;
@@ -380,6 +381,10 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
     for (uint32_t id : {1u, 2u}) {
         const bool stopped = eos && (id == 1 || mode == "ahead_all_stop");
         const bool aborted = id == 1 && (cancel || late);
+        const auto &stats = finished.at(id).continuation;
+        const bool skipped = shortRun || stopped || (id == 1 && cancel);
+        Check(stats.drafted == uint64_t(!shortRun) && stats.adopted == stats.drafted &&
+              stats.ahead == uint64_t(!skipped), "incorrect executed continuation count");
         std::vector<uint32_t> expected;
         if (!aborted || late) expected.push_back(id * 10 + 1);
         if (!aborted && !stopped && !shortRun) expected.push_back(id * 10 + 2);

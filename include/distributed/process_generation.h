@@ -8,11 +8,25 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace weaveinfer::distributed {
 
 struct KVCapacityExceeded;
+
+/**
+ * 正式续算路径的可选测量证据。控制线程按请求累计，随最终结果交付，不写入 GPU 指令。
+ * 次数按逻辑请求行统计。试排可能被放弃，只有实际收到有效前向回执的提前行才计入完成数。
+ */
+struct ContinuationEvidence {
+    uint64_t queuedNs{};      ///< 交付时读取累计等待时间，单位纳秒，含抢占后重新排队，不含运行和释放时间。
+    uint64_t drafted{};       ///< 试排出非空后续计算范围的次数。
+    uint64_t adopted{};       ///< 通过复核并复用候选或成功交给提前提交窗口的次数。
+    uint64_t ahead{};         ///< 提前批次已确认执行的行数，跳过的行不计，后续撤销不影响已执行的事实。
+    uint64_t sharedDecode{};  ///< 在多行非拆分批次中确认执行的本请求 Decode 行数。
+};
 
 /** 请求结束且资源归还确认后输出的结果。 */
 struct GenerationResult {
@@ -24,7 +38,28 @@ struct GenerationResult {
     uint64_t cleanupGeneration{}; ///< 非零表示该代进入收尾后组失效，原原因保留，清理另报。
     std::shared_ptr<const KVCapacityExceeded> kvRejection; ///< 仅排队复查超限时保留本次裁决快照，随结果移交。
     uint64_t rejectedGeneration{}; ///< 非零表示曾准入但无输出的请求在重建后被拒绝，记录被终止的等待代次。
+    std::optional<size_t> growthOwner{}; ///< 仅 EP 生成增长超限时保留本代逻辑 Rank，供归还后核实页池上限。
+    ContinuationEvidence continuation{}; ///< 仅显式开启续算测量时有效，普通响应不传递。
 };
+
+/** 调度性能对照只限制常规续算计划的最早准备与提交时间。会话内固定，均保留异步收件和撤销。 */
+enum class ContinuationMode {
+    Serial,  ///< 等本轮回执确认后再构建下轮计划。
+    Prepare, ///< 在途时可试排，按真实进度复核后方可提交。
+    Submit   ///< 默认策略。满足完整依赖检查时最多提前提交一轮，否则沿用普通组批。
+};
+
+/**
+ * 解析服务启动时的续算对照模式。显式空值或拼写错误须中止启动，防止错误标注测量路径。
+ * @param value 由协调进程读取的环境变量，空指针表示没有指定模式。
+ * @return 本次会话使用的策略。
+ */
+inline ContinuationMode ParseContinuationMode(const char *value) {
+    if (!value || std::string_view(value) == "submit") return ContinuationMode::Submit;
+    if (std::string_view(value) == "prepare") return ContinuationMode::Prepare;
+    if (std::string_view(value) == "serial") return ContinuationMode::Serial;
+    throw std::invalid_argument("invalid WEAVEINFER_BENCH_CONTINUATION");
+}
 
 /** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
 struct GenerationEvents {
@@ -53,6 +88,8 @@ struct GenerationEvents {
     std::function<void(const RequestKey &, size_t)> rankDraining;
     /** 仅在控制线程核对早到的逐卡进度时调用，回调不拥有事件，不得提交公共结果。 */
     std::function<void(const RankBatchProgress &)> rankProgress;
+    bool measureContinuation{}; ///< 显式对照会话在所有轮次保持开启，普通生成不收集续算计数。
+    ContinuationMode continuationMode{ContinuationMode::Submit}; ///< 由控制线程在建立会话时设置，不能放宽后端的执行限制。
 };
 
 /** 协调器独占的重建等待快照。只复制控制信息，不持有输入、GPU 资源或交付回调。 */
@@ -258,9 +295,9 @@ public:
     /** 返回加载时确认的静态上限，不能用于计算本轮实际空闲容量。 */
     ResidentKVLimit ResidentLimit() const { return pools.Common(); }
 
-    /** 获取指定参与卡启动时确认的单池容量。只用于负载比例，不合并不同卡或不同层的页数。 */
+    /** 获取指定参与卡启动时确认的单池容量，不合并不同卡或不同层的页数。 */
     uint64_t ResidentCapacity(size_t rank) const {
-        return expertPages.empty() ? pools.Capacity(rank) : expertPages.at(rank);
+        return pools.Capacity(rank);
     }
     /** 当前副本已确认的每个同布局页池的活动占用。共享前缀只计一次，不扣除下一轮增长预算。 */
     uint64_t ActivePages() const;
@@ -340,7 +377,6 @@ private:
     ResidentKVPools pools;         ///< 仅加载成功后建立逐卡上限，卸载成功后失效。计算回执不覆盖。
     PrefillLimits prefill{};      ///< 已确认的分块能力，独立保存，后续控制和计算应答不会覆盖。
     FeatureSet features;                  ///< 仅在加载时写入的组内能力交集，不被后续的计算回执覆盖。
-    std::vector<uint64_t> expertPages; ///< EP 每卡独立的驻留上限，重建后按新组回执更新。
     std::vector<FeatureSet> rankFeatures;  ///< 本次加载的逐卡能力，与进程组顺序一致。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
@@ -369,15 +405,24 @@ private:
     void Isolate(const RequestKey &key);
     /** 在允许更新空闲量的回执边界核对所有卡的本次证据。 */
     void ObserveReadyPages(const ExecutorReply &reply, uint64_t restored = 0);
+    /** 入队前和重建后复查的静态上限。普通 TP 取交集，EP 允许任一可独立容纳完整历史的卡。 */
+    ResidentKVLimit InputLimit() const {
+        auto limit = ResidentLimit();
+        const auto &pages = pools.Capacities();
+        if (backend.expertWorld && !pages.empty()) limit.pages = *std::max_element(pages.begin(), pages.end());
+        return limit;
+    }
+
     /** 加载时各卡已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
+        static const std::vector<uint64_t> noExperts;
         return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize,
-                sharedPages, readyPages, prefill, safePages, expertPages};
+                sharedPages, readyPages, prefill, safePages, backend.expertWorld ? pools.Capacities() : noExperts};
     }
     /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
     std::vector<uint64_t> ContinuationOrder(bool projected) const;
     /** 在当前单帧批次提交后，只用私有预算准备续算项，禁止推进真实生命周期或发出指令。 */
-    void PrepareNext(const GenerationEvents &events);
+    void PrepareNext(const GenerationEvents &events, const std::vector<ExecutorCommand> &current);
     /** 核对候选覆盖的整个运行集合。成员、代次或已确认进度变化时重新排序和规划。 */
     bool MatchesNext() const;
     /** 在已确认的边界选取运行请求和新请求，准入和组批共同更新本轮预算。 */
@@ -387,8 +432,12 @@ private:
     bool CanRebuildHistory(const Waiting &item) const;
     /** 副本内逐卡试算完整名单。没有能继续执行的保留请求时返回空。 */
     std::vector<uint64_t> PreemptionPlan() const;
-    /** 抢占无解后核对单请求真实增长上限，只有确认超过上限才按请求级错误收尾。 */
-    void DiagnoseKVBlockage();
+    /**
+     * 按已确认的常驻上限区分临时缺页和无法继续的单请求增长。
+     * @param peersSelected 已有其他请求可以推进时，仅检查整个副本都无法容纳的增长。
+     *                      全部停滞时，在抢占试算无解后核实各自实际归属池。
+     */
+    void DiagnoseKVBlockage(bool peersSelected);
     /** 在完整方案中执行第一项，归还确认后重建预算并复核是否还需要抢占。 */
     void PreemptOne(uint64_t order, const GenerationEvents &events);
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
@@ -433,6 +482,8 @@ private:
     /** 归还方的页和槽位全程计入预算。只在前批已核实且通信线程开放交接时追加。 */
     bool ReleaseAndAdvance(uint64_t order, const ExecutorCommand &end, const GenerationEvents &events,
                            bool &released);
+    /** 在新代分配转为可用前，核对已交付历史和实际需要重算的尾段。 */
+    void ConfirmReentry(const Waiting &item, const ExecutorCommand &begin, uint32_t restored) const;
     /** 统一记录普通生成和连续批处理的已确认进度。 */
     static void TraceCounts(const char *event, const RequestLifecycle &request, const ExecutorCommand &cmd,
                             int64_t token = -1);

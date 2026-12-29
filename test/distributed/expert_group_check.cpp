@@ -1,6 +1,7 @@
 #include "distributed/process_generation.h"
 #include "distributed/executor_failure.h"
 #include <algorithm>
+#include <chrono>
 #include <iomanip>
 #include <iostream>
 
@@ -40,6 +41,7 @@ void CheckAdmission(bool misroute) {
         if (cmd.op == ExecutorOp::LoadModel) {
             reply.kvPages = 2;
             reply.rankKVPages = {2, 3};
+            reply.rankKVPools = {{{1, 2, 4}}, {{1, 4, 3}}};
             reply.rankFeatures.resize(2);
         } else if (cmd.op == ExecutorOp::BeginRequest) {
             Check(opened < 2 && cmd.expertEligible == std::vector<bool>{opened == 0, true}, "bad EP mask");
@@ -74,6 +76,8 @@ void CheckAdmission(bool misroute) {
     };
 
     ProcessGeneration generation(std::move(backend), "host", "qwen3_5_moe", 512, 0.9, {2, 1024});
+    Check(generation.ResidentCapacity(0) == 2 && generation.ResidentCapacity(1) == 3,
+          "collapsed EP owner capacities");
     GenerationEvents events;
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
         Check(error.empty() && result.tokenIds == std::vector<uint32_t>{id, id} && result.finishReason == "length",
@@ -98,6 +102,309 @@ void CheckAdmission(bool misroute) {
     Check(batches == 2 && delivered == 2 && !generation.WorkerPages(0) && !generation.WorkerPages(1),
           "unreleased expert pages");
     generation.Unload();
+}
+
+/**
+ * 用两卡各 2、3 页的加载回执驱动正式入口。整段输入决定可选卡，本轮只领取实际分块。
+ * @param mode 覆盖单次、排队、短请求绕过、错误归属、超限拒绝和输出跨页耗尽。
+ */
+void CheckInputCapacity(const std::string &mode) {
+    const bool busy = mode == "budget_input_busy";
+    const bool growth = mode == "budget_input_growth";
+    const bool wrong = mode == "budget_input_wrong";
+    const bool single = mode == "budget_input_single";
+    const bool reject = mode == "budget_input_reject";
+    Check(busy || growth || wrong || single || reject || mode == "budget_input_chunk", "unknown input case");
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.expertWorld = 2;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    std::vector<uint32_t> opened, delivered, sizes;
+    size_t closed = 0;
+    auto execute = [&](const ExecutorCommand &cmd) {
+        ExecutorReply reply{16};
+        reply.computed = cmd.start + cmd.count;
+        reply.usage.pages = (reply.computed + 127) / 128;
+        reply.usage.slots = 1;
+        if (cmd.step) reply.token = 7;
+        if (cmd.trace) reply.logits.resize(16);
+        sizes.push_back(cmd.count);
+        return reply;
+    };
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{16};
+        if (cmd.op == ExecutorOp::LoadModel) {
+            reply.kvPages = 2;
+            reply.rankKVPages = {2, 3};
+            reply.rankKVPools = {{{1, 2, 4}}, {{1, 4, 3}}};
+            reply.rankFeatures.resize(2);
+        } else if (cmd.op == ExecutorOp::BeginRequest) {
+            const uint32_t id = cmd.key.uuid[0] >> 4;
+            const bool small = id == 3;
+            Check(cmd.expertEligible == std::vector<bool>{small, !small}, "invalid static or dynamic EP mask");
+            opened.push_back(id);
+            reply.expertOwner = small || wrong ? 0 : 1;
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::ExecuteBatch) {
+            Check(single, "unexpected single batch");
+            return execute(cmd);
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            Check(cmd.reason == (growth ? FinishReason::ERROR : FinishReason::LENGTH), "incorrect release reason");
+            ++closed;
+        } else {
+            Check(cmd.op == ExecutorOp::UnloadModel, "unexpected EP command");
+            reply.rankUsage.resize(2);
+        }
+        return reply;
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        std::vector<ExecutorReply> rows;
+        for (const auto &cmd : plans) rows.push_back(execute(cmd));
+        return rows;
+    };
+
+    ProcessGeneration generation(std::move(backend), "host", "qwen3_5_moe", busy ? 512 : 128, 0.9, {2, 1024});
+    GenerationOptions options;
+    options.maxNewTokens = growth ? 2 : 1;
+    auto uuid = [](uint32_t id) { return std::to_string(id) + "0112233445546778899aabbccddeeff"; };
+    auto enqueue = [&](uint32_t id, uint32_t length) {
+        return generation.Enqueue(id, uuid(id), std::vector<uint32_t>(length, id), options);
+    };
+    if (reject) {
+        try {
+            enqueue(1, 385);
+            throw std::runtime_error("oversized EP input admitted");
+        } catch (const KVCapacityExceeded &error) {
+            Check(error.inputTokens == 385 && error.requiredPages == 4 && error.limit.pages == 3 &&
+                  !generation.NextWaiting() && opened.empty(), "incorrect rejection evidence");
+        }
+    }
+    if (single) {
+        auto result = generation.Generate(std::vector<uint32_t>(257, 1), options, uuid(1), false, {}, {});
+        Check(result.tokenIds == std::vector<uint32_t>{7} && result.finishReason == "length", "bad single result");
+    } else {
+        GenerationEvents events;
+        events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+            Check(result.tokenIds == std::vector<uint32_t>{7}, "invalid EP output prefix");
+            if (growth)
+                Check(result.growthOwner == 1 && result.finishReason == "error" &&
+                      error == "next generation step exceeds resident KV capacity", "wrong growth limit");
+            else
+                Check(!result.growthOwner && result.finishReason == "length" && error.empty(), "bad EP result");
+            delivered.push_back(id);
+        };
+        Check(enqueue(1, busy || growth ? 384 : 257) == 1, "rejection consumed order");
+        if (busy) {
+            enqueue(2, 257);
+            enqueue(3, 128);
+        }
+        if (wrong) {
+            Refused([&] { generation.Advance(events); });
+            Check(opened == std::vector<uint32_t>{1} && sizes.empty() && !closed, "executed wrong owner");
+            return;
+        }
+        for (int i = 0; i < 5 && delivered.size() < (busy ? 3u : 1u); ++i) {
+            generation.Advance(events);
+            if (busy && i == 0)
+                Check(generation.NextWaiting() == 2 && opened == std::vector<uint32_t>{1, 3} &&
+                      delivered.size() == 2, "blocked short input or dispatched busy owner");
+        }
+        Check(delivered == opened, "incomplete delivery");
+    }
+
+    const std::vector<uint32_t> order = busy ? std::vector<uint32_t>{1, 3, 2} : std::vector<uint32_t>{1};
+    const std::vector<uint32_t> expected = busy ? std::vector<uint32_t>{384, 128, 257} :
+        std::vector<uint32_t>{128, 128, growth ? 128u : 1u};
+    Check(opened == order && closed == order.size() && sizes == expected, "wrong chunk, order or release");
+    generation.Unload();
+}
+
+/**
+ * 用并行的短请求验证已耗尽的请求能否独立收尾。归属回执由主机提供，调度与归还沿用正式入口。
+ * @param mode 覆盖整组超限、逆序入队、仍有尾页、仅本卡受限、同卡临时占用、轮间取消和正常结束。
+ */
+void CheckPeerGrowth(const std::string &mode) {
+    const bool busy = mode == "budget_peer_busy";
+    const bool reverse = busy || mode == "budget_peer_reverse";
+    const bool tail = mode == "budget_peer_tail";
+    const bool bound = mode == "budget_peer_bound";
+    const bool cancel = mode == "budget_peer_cancel";
+    const bool length = mode == "budget_peer_length";
+    Check(reverse || tail || bound || cancel || length || mode == "budget_peer_full", "unknown peer growth case");
+    const size_t owner = bound ? 0 : 1;
+    const size_t peer = busy ? owner : 1 - owner;
+    const uint32_t positions = bound || busy ? 256 : (tail ? 383 : 384);
+    const auto reason = cancel ? FinishReason::CANCELLED :
+                        (tail || length || busy ? FinishReason::LENGTH : FinishReason::ERROR);
+    unsigned batches = 0;
+    bool closed[3]{}, done[3]{};
+    std::vector<uint32_t> outputs[3];
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.expertWorld = 2;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{16};
+        const uint32_t id = cmd.key.uuid[0] >> 4;
+        if (cmd.op == ExecutorOp::LoadModel) {
+            reply.kvPages = 2;
+            reply.rankKVPages = {2, 3};
+            reply.rankFeatures.resize(2);
+        } else if (cmd.op == ExecutorOp::BeginRequest) {
+            Check(id == 1 || id == 2, "invalid admission id");
+            reply.expertOwner = id == 1 ? owner : peer;
+            Check(cmd.expertEligible.at(*reply.expertOwner), "wrong candidate mask");
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            Check((id == 1 || id == 2) && !closed[id] && !cmd.release &&
+                  cmd.reason == (id == 1 ? reason : FinishReason::LENGTH), "premature or wrong release");
+            closed[id] = true;
+        } else {
+            Check(cmd.op == ExecutorOp::UnloadModel && closed[1] && closed[2], "unexpected control");
+            reply.rankUsage.resize(2);
+        }
+        return reply;
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        ++batches;
+        std::vector<ExecutorReply> replies;
+        for (const auto &cmd : plans) {
+            const uint32_t id = cmd.key.uuid[0] >> 4;
+            Check((id == 1 || id == 2) && !closed[id] && cmd.step == outputs[id].size() + 1, "wrong peer step");
+            Check(id != 1 || batches == 1 || (tail && batches == 2) || (busy && done[2] && batches == 5),
+                  "executed exhausted request");
+            ExecutorReply reply{16};
+            reply.computed = cmd.start + cmd.count;
+            reply.usage = {(reply.computed + 127) / 128, 1, 0};
+            reply.token = id;
+            replies.push_back(reply);
+        }
+        return replies;
+    };
+
+    ProcessGeneration session(std::move(backend), "host", "qwen3_5_moe", 512, 0.9, {2, 1024});
+    auto enqueue = [&](uint32_t id) {
+        GenerationOptions options;
+        options.maxNewTokens = id == 2 ? 4 : (length ? 1 : 2);
+        session.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                        std::vector<uint32_t>(id == 1 ? positions : 17u, id), options);
+    };
+    enqueue(reverse ? 2 : 1);
+    enqueue(reverse ? 1 : 2);
+    bool cancelled = false;
+    GenerationEvents events;
+    events.cancelled = [&](uint32_t id) { return cancelled && id == 1; };
+    events.token = [&](uint32_t id, uint32_t token, const auto &) { outputs[id].push_back(token); };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Check(closed[id] && !done[id] && outputs[id] == result.tokenIds && result.admitted, "incorrect delivery");
+        if (id == 1 && reason == FinishReason::ERROR) {
+            Check(result.finishReason == "error" && result.growthOwner == owner &&
+                  error == "next generation step exceeds resident KV capacity", "wrong exhausted owner");
+        } else if (id == 1 && cancel) {
+            Check(result.finishReason == "cancelled" && !result.growthOwner &&
+                  error == "generation cancelled", "cancellation overwritten");
+        } else {
+            Check(result.finishReason == "length" && !result.growthOwner && error.empty(), "peer failed");
+        }
+        done[id] = true;
+    };
+    session.Advance(events);
+    Check(done[1] == length && !done[2] && outputs[1].size() == 1 && outputs[2].size() == 1,
+          "wrong initial mixed batch");
+    cancelled = cancel;
+    session.Advance(events);
+    Check(done[1] == !(bound || busy) && !done[2] && outputs[2].size() == 2 &&
+          session.WorkerPages(1 - owner) == (busy ? 0u : 1u) &&
+          session.WorkerPages(owner) == (busy ? 3u : bound ? 2u : 0u),
+          "delayed failure, early release or blocked peer");
+    for (int i = 0; i < 3 && session.RunningCount(); ++i) session.Advance(events);
+    Check(done[1] && done[2] && !session.RunningCount() && batches == (busy ? 5u : 4u) &&
+          outputs[1] == std::vector<uint32_t>(tail || busy ? 2 : 1, 1) && outputs[2] == std::vector<uint32_t>(4, 2),
+          "incorrect outputs after growth boundary");
+    session.Unload();
+}
+
+/**
+ * 以固定单调时钟驱动真实等待队列，核对受保护请求和同轮短请求分别可用的额度。
+ * @param mode 区分保护阈值、资源竞争、归还、取消及不同卡容量。全程不分配显存。
+ */
+void CheckProtection(const std::string &mode) {
+    using Clock = AdmissionTicket::Clock;
+    using namespace std::chrono_literals;
+    const auto origin = Clock::time_point{} + 10s;
+    const bool early = mode == "budget_guard_before";
+    const bool cancel = mode == "budget_guard_cancel";
+    const bool retry = mode == "budget_guard_retry";
+    const bool tp = mode == "budget_guard_tp";
+    const bool full = mode == "budget_guard_full";
+    const bool best = mode == "budget_guard_best";
+    const bool conflict = cancel || retry || mode == "budget_guard_conflict";
+    const bool peer = mode == "budget_guard_peer";
+    Check(early || tp || full || best || conflict || peer || mode == "budget_guard_boundary", "unknown guard case");
+
+    AdmissionQueue queue;
+    AdmissionTicket first{RequestPriority{}, 1};
+    AdmissionTicket second{RequestPriority{}, 2};
+    queue.Insert(first, origin);
+    queue.Insert(second, origin + 1s);
+    const auto now = origin + (early ? 4999ms : 5000ms);
+    const uint32_t minimum = best ? 257 : 129;
+    const std::vector<uint64_t> pools = tp ? std::vector<uint64_t>{} :
+        std::vector<uint64_t>{best || peer ? 4u : 2u, 4};
+    std::vector<uint64_t> admitted;
+    size_t reservations = 0;
+    auto scan = [&](bool again) {
+        GenerationBudget budget({tp ? 4u : pools.front(), 128}, 6, 1024, 6, 512, 0, std::nullopt,
+                                {minimum, 1, 1}, std::nullopt, pools);
+        if (tp) budget.Hold(384);
+        else {
+            budget.Hold(conflict ? 256 : best || peer ? 384 : 128, 0);
+            budget.Hold(full ? 512 : best || (again && retry) ? 256 : 384, 1);
+        }
+
+        auto remaining = [&](uint64_t order) { return budget.Available(order == 1 ? 4 : 1); };
+        auto need = [&](uint64_t order) { return budget.Minimum(order == 1 ? 385 : 1); };
+        queue.Scan(now, remaining, need, [&](uint64_t order, AdmissionRoom available) {
+            Check(!tp && available.Fits(need(order)), "admission exceeded protected room");
+            admitted.push_back(order);
+            if (order == 1) {
+                Check(again && retry && queue.Remove(first, now), "wrong protected admission");
+                return false;
+            }
+
+            const auto mask = budget.Eligible(1, 1);
+            if (peer) Check(std::count(mask.begin(), mask.end(), true) == 1, "duplicate EP reservation");
+            else Check(mask == std::vector<bool>{!again, early || again}, "incorrect protected EP mask");
+            const auto retained = early || again ? 0u : minimum;
+            Check(available.tokens == 1024 - retained && available.slots == (retained ? 3u : 4u) &&
+                  available.stateSlots == available.slots, "incorrect shared hold");
+            Check(!queue.Remove(second, now), "short request claimed protection");
+            return true;
+        }, 2, [&](uint64_t order, uint64_t pages) {
+            Check(order == 1 && pages == (best ? 3u : 2u), "wrong protected request");
+            ++reservations;
+            return budget.ProtectPages(4, pages);
+        });
+
+        // 运行请求可以继续使用被保护的新请求尚未分配的页。
+        if (!tp && !full && !again)
+            Check(budget.Continuation(best ? 256 : 384, 0, 0, 1) > 0, "protected pages stalled running request");
+    };
+
+    scan(false);
+    Check(reservations == (early ? 0u : 1u), "wrong protection threshold");
+    if (conflict || tp) Check(admitted.empty(), "protected pool stolen");
+    else Check(admitted == std::vector<uint64_t>{2}, "independent worker blocked");
+    if (cancel) Check(queue.Remove(first, now), "cancel did not clear protection");
+    if (cancel || retry) {
+        scan(true);
+        Check(admitted == std::vector<uint64_t>{cancel ? 2u : 1u} && reservations == 1,
+              "stale reservation after cancellation or page return");
+    }
 }
 
 /**
@@ -146,6 +453,13 @@ void BudgetCase(const std::string &mode) {
         room.Withdraw(0, 128, 400, 400, 0, 0);
         Check(room.Eligible(1) == std::vector<bool>{true, true} && room.Available().slots == 2,
               "withdrawal returned held slot");
+    } else if (mode == "budget_owner" || mode == "budget_owner_full" || mode == "budget_owner_busy") {
+        ResidentKVPools limits(2, {2, 128}, {2, 3}, {{{1, 2, 4}}, {{1, 4, 3}}});
+        const size_t owner = mode == "budget_owner_full" ? 0 : 1;
+        const auto occupied = mode == "budget_owner_busy" ? 3u : 2u;
+        const auto expected = !owner ? KVStepAvailability::Exceeded :
+            occupied == 3 ? KVStepAvailability::Busy : KVStepAvailability::Writable;
+        Check(limits.CheckNext(256, occupied, 1, owner) == expected, "wrong owner KV status");
     } else if (mode == "budget_generation" || mode == "budget_misroute") {
         CheckAdmission(mode == "budget_misroute");
     } else {
@@ -156,7 +470,10 @@ void BudgetCase(const std::string &mode) {
 /** 不访问 GPU，使用正式编解码器检查本卡与空闲卡的独立身份。 */
 void Host(const std::string &mode) {
     if (mode.rfind("budget_", 0) == 0) {
-        BudgetCase(mode);
+        if (mode.rfind("budget_input_", 0) == 0) CheckInputCapacity(mode);
+        else if (mode.rfind("budget_guard_", 0) == 0) CheckProtection(mode);
+        else if (mode.rfind("budget_peer_", 0) == 0) CheckPeerGrowth(mode);
+        else BudgetCase(mode);
         std::cout << "HOST " << mode << " OK\n";
         return;
     }
@@ -219,34 +536,8 @@ void Host(const std::string &mode) {
     std::cout << "HOST " << mode << " OK\n";
 }
 
-/**
- * 通过协调进程的公共入口启动 EP，各卡独立生成两个 Token，第二步按奇偶交错。
- * @param worker 已构建的进程后端可执行文件。
- * @param model 当前用例创建的极小权重目录。
- * @param world 使用前两个或四个可见设备。
- */
-void Device(const std::string &worker, const std::string &model, uint32_t world) {
-    Check(world == 2 || world == 4, "invalid EP group size");
-    ProcessGroupOptions options;
-    options.workerPath = worker;
-    options.expertParallel = true;
-    options.expertRoundRobin = world == 4;
-    options.startupModelType = "qwen3_5_moe";
-    options.startupModelDir = model;
-    options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
-    options.releaseRetry = {10000, 2};
-    for (uint32_t i = 0; i < world; ++i) options.devices.push_back(int(i));
-    ProcessGroup group;
-    group.Start(options);
-    ExecutorCommand load{ExecutorOp::LoadModel};
-    load.modelDir = model;
-    load.modelType = options.startupModelType;
-    load.prefillLimit = 4;
-    load.requestSlots = 2;
-    const auto info = group.ExecuteModel(load);
-    Check(info.vocab == 16 && info.rankKVPages.size() == world && info.rankFeatures.size() == world &&
-          std::find(info.enabled.begin(), info.enabled.end(), "expert_parallel") != info.enabled.end(), "bad EP load");
-
+/** 在常规专家组回归中验证自动选卡及候选范围，故障用例另行构造本卡占用。 */
+void Routing(ProcessGroup &group, uint32_t world, bool roundRobin) {
     // 显式把请求固定在卡 0，不影响轮转起点。自动准入按负载避开卡 0，纯轮转仍选卡 0。
     Check(group.ExpertParallel(), "missing expert topology");
     for (uint8_t id : {20, 21}) {
@@ -255,7 +546,7 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
         begin.prompt = {2, 5, 7};
         const auto target = id == 20 ? std::optional<size_t>{0} : std::nullopt;
         const auto reply = group.ExecuteExpertControlAsync(target, begin).get();
-        Check(reply.expertOwner == (id == 20 || options.expertRoundRobin ? 0u : 1u), "wrong automatic owner");
+        Check(reply.expertOwner == (id == 20 || roundRobin ? 0u : 1u), "wrong automatic owner");
     }
     for (uint8_t id : {20, 21}) {
         ExecutorCommand end{ExecutorOp::EndRequest, {{id}, 1}};
@@ -275,6 +566,105 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
     ExecutorCommand release{ExecutorOp::EndRequest, masked.key};
     release.reason = FinishReason::CANCELLED;
     Check(!group.ExecuteExpertControlAsync(std::nullopt, release).get().usage.slots, "masked owner leaked");
+}
+
+/**
+ * 在已有一条完成 Prefill 的请求时，让同卡第二个请求登记失败并立刻复用槽位。
+ * @param group 已有完整模型及其原始进程组。
+ * @param rank 注入登记失败的唯一归属卡，单卡时固定为零。
+ * @param keys 各卡保持活动的原请求，须保留进度和已分配页。
+ */
+void Registration(ProcessGroup &group, uint32_t rank, const std::vector<RequestKey> &keys) {
+    const auto before = group.Workers();
+    const bool ep = keys.size() > 1;
+    const auto control = [&](const ExecutorCommand &cmd) {
+        return ep ? group.ExecuteExpertControlAsync(rank, cmd).get() : group.ExecuteModel(cmd);
+    };
+    ExecutorCommand begin{ExecutorOp::BeginRequest, {{90}, 1}};
+    begin.capacity = 8;
+    begin.prompt = {2, 5};
+    try {
+        control(begin);
+        Check(false, "missing MoE allocation failure");
+    } catch (const BeginRejected &e) {
+        Check(e.Confirmed(begin.key, 1) && e.code == ExecutorCode::RESOURCE_EXHAUSTED &&
+              e.released.empty() && std::string(e.what()) == "MoE request registration failed",
+              "missing clean MoE rejection");
+    }
+
+    try {
+        group.QueryWorker(rank, {ExecutorOp::QueryState, begin.key});
+        Check(false, "retained failed registration");
+    } catch (const RequestQueryError &e) {
+        Check(e.key == begin.key && e.code == ExecutorCode::REQUEST_NOT_FOUND, "wrong missing request");
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto local = group.QueryWorker(i, {ExecutorOp::QueryState});
+        const auto old = group.QueryWorker(i, {ExecutorOp::QueryState, keys[i]});
+        Check(local.usage.slots == 1 && local.usage.pages == 1 && old.computed == 3 - i % 2 &&
+              old.usage.slots == 1 && old.usage.pages == 1 && group.Workers().at(i).pid == before.at(i).pid,
+              "wrong previous owner");
+        std::cout << "RETAINED " << i << " " << old.computed << " " << local.usage.slots
+                  << " " << local.usage.pages << " " << before.at(i).pid << "\n";
+    }
+
+    begin.key.uuid.front() = 91;
+    const auto next = control(begin);
+    const auto both = group.QueryWorker(rank, {ExecutorOp::QueryState});
+    Check((!ep || next.expertOwner == rank) && !next.computed && next.usage.slots == 1 &&
+          !next.usage.pages && both.usage.slots == 2 && both.usage.pages == 1, "registration slot lost");
+    ExecutorCommand end{ExecutorOp::EndRequest, begin.key};
+    end.reason = FinishReason::CANCELLED;
+    const auto done = control(end);
+    const auto old = group.QueryWorker(rank, {ExecutorOp::QueryState});
+    Check(!done.usage.pages && !done.usage.slots && old.usage.pages == 1 && old.usage.slots == 1,
+          "registration changed retained resources");
+    std::cout << "REUSED " << rank << " " << both.usage.slots << " " << old.usage.slots << "\n";
+}
+
+/**
+ * 通过协调进程的公共入口启动 EP，各卡独立生成两个 Token，第二步按奇偶交错。
+ * @param worker 已构建的进程后端可执行文件。
+ * @param model 当前用例创建的极小权重目录。
+ * @param world 使用前两个或四个可见设备，登记故障还覆盖单卡。
+ * @param fault 指定故障测试的归属卡。空值执行常规专家组回归。
+ */
+void Device(const std::string &worker, const std::string &model, uint32_t world,
+            std::optional<uint32_t> fault = std::nullopt) {
+    Check(((fault && world == 1) || world == 2 || world == 4) && (!fault || *fault < world),
+          "invalid EP group size");
+    ProcessGroupOptions options;
+    options.workerPath = worker;
+    options.expertParallel = world > 1;
+    options.expertRoundRobin = world == 4;
+    options.startupModelType = "qwen3_5_moe";
+    options.startupModelDir = model;
+    options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
+    options.releaseRetry = {10000, 2};
+    for (uint32_t i = 0; i < world; ++i) options.devices.push_back(int(i));
+    ProcessGroup group;
+    group.Start(options);
+    ExecutorCommand load{ExecutorOp::LoadModel};
+    load.modelDir = model;
+    load.modelType = options.startupModelType;
+    load.prefillLimit = 4;
+    load.requestSlots = 2;
+    const auto info = group.ExecuteModel(load);
+    if (world == 1) {
+        Check(info.vocab == 16 && info.kvPages >= 16, "bad MoE load");
+    } else {
+        Check(info.vocab == 16 && info.rankKVPages.size() == world && info.rankFeatures.size() == world &&
+              std::find(info.enabled.begin(), info.enabled.end(), "expert_parallel") != info.enabled.end(), "bad EP load");
+
+        Check(info.rankKVPools.size() == world, "missing EP KV pools");
+        for (size_t rank = 0; rank < info.rankKVPools.size(); ++rank) {
+            const auto &pools = info.rankKVPools[rank];
+            Check(pools.size() == 1 && pools.front().layer == 1 && pools.front().keys == info.rankKVPages[rank] &&
+                  pools.front().values == info.rankKVPages[rank], "wrong EP KV owner");
+        }
+    }
+
+    if (!fault) Routing(group, world, options.expertRoundRobin);
 
     std::vector<RequestKey> keys(world);
     for (uint32_t i = 0; i < world; ++i) {
@@ -283,13 +673,14 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
         begin.capacity = 8;
         begin.prompt = {2 + i, 5, 7};
         if (i % 2) begin.prompt.pop_back();
-        const auto result = group.ExecuteExpertControlAsync(i, begin).get();
+        const auto result = world == 1 ? group.ExecuteModel(begin) : group.ExecuteExpertControlAsync(i, begin).get();
         Check(result.usage.slots == 1 && !result.usage.pages && !result.computed, "bad EP begin");
-        Refused([&] { group.ExecuteExpertControlAsync((i + 1) % world, begin).get(); });
+        if (world > 1) Refused([&] { group.ExecuteExpertControlAsync((i + 1) % world, begin).get(); });
     }
 
     std::cout << std::setprecision(9);
-    for (uint32_t round = 0; round < 3; ++round) {
+    const uint32_t rounds = world == 1 ? 2 : 3;
+    for (uint32_t round = 0; round < rounds; ++round) {
         std::vector<std::vector<ExecutorCommand>> plans(world);
         for (uint32_t i = 0; i < world; ++i) {
             if (round && round != 1 + i % 2) continue;
@@ -301,13 +692,15 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
             cmd.trace = true;
             plans[i].push_back(cmd);
         }
-        if (!round) {
+        if (!round && world > 1) {
             auto wrong = plans;
             std::swap(wrong[0], wrong[1]);
             Refused([&] { group.ExecuteExpertBatchAsync(wrong).get(); });
         }
         std::vector<std::vector<ExecutorReply>> replies(world);
-        if (round == 1) {
+        if (world == 1) {
+            replies.push_back(group.ExecuteModelBatch(plans.front()));
+        } else if (round == 1) {
             replies = group.ExecuteExpertBatchAsync(plans).get();
         } else {
             // 倒序提交，空闲卡没有实际行。用不同提示长度与独立输出确认逆映射。
@@ -338,12 +731,13 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
             for (float score : item.logits) std::cout << " " << score;
             std::cout << "\n";
         }
+        if (fault && !round) Registration(group, *fault, keys);
     }
 
     for (uint32_t i = 0; i < world; ++i) {
         ExecutorCommand end{ExecutorOp::EndRequest, keys[i]};
         end.reason = FinishReason::LENGTH;
-        const auto released = group.ExecuteExpertControlAsync(i, end).get();
+        const auto released = world == 1 ? group.ExecuteModel(end) : group.ExecuteExpertControlAsync(i, end).get();
         const auto free = group.QueryWorker(i, {ExecutorOp::QueryState});
         Check(!released.usage.pages && !released.usage.slots && !free.usage.pages && !free.usage.slots, "EP leak");
     }
@@ -351,7 +745,7 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
     group.Stop();
     Check(group.State() == ProcessGroupState::Stopped && group.LastError().empty() && group.Workers().empty(),
           "EP shutdown failed");
-    std::cout << "EP_DONE " << world << " 3 0 0\n";
+    std::cout << "EP_DONE " << world << " " << rounds << " 0 0\n";
 }
 } // namespace
 
@@ -359,6 +753,7 @@ int main(int argc, char **argv) {
     try {
         if (argc == 2) Host(argv[1]);
         else if (argc == 4) Device(argv[1], argv[2], std::stoul(argv[3]));
+        else if (argc == 5) Device(argv[1], argv[2], std::stoul(argv[3]), std::stoul(argv[4]));
         else throw std::invalid_argument("expected mode or worker model world");
         return 0;
     } catch (const std::exception &error) {

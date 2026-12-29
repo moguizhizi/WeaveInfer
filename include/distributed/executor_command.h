@@ -86,31 +86,43 @@ public:
 };
 
 /**
- * 首次初始化在调用模型分配接口前被拒绝。只证明本条指令没有新增占用，
- * 不代表同名的既有请求已归还。单卡给出本地理由，协调器收到全组一致证据后再交给调度器。
+ * 首次初始化被预检拒绝，或申请私有元数据失败且本次增量已清零。只证明本条指令没有遗留占用，
+ * 不代表同名的既有请求已归还。单卡只报告本地拒绝，按卡归还证据由协调器保留。
  */
 class BeginRejected final : public std::runtime_error {
 public:
     const RequestKey key;           ///< 本次初始化的 UUID 和第一代资源标识。
-    const ExecutorCode code;        ///< 预检失败原因，不能由普通执行异常或超时推断。
-    const size_t confirmedRanks;    ///< 协调器核验的连接数，本地预检时为零。
+    const ExecutorCode code;        ///< 初始化失败原因，不能由普通执行异常或超时推断。
+    const size_t confirmedRanks;    ///< 协调器核验的连接数，本地拒绝时为零。
+    const std::optional<ResourceUsage> usage; ///< 仅私有分配失败携带本次增量的显式零值，预检拒绝不填。
+    const std::vector<uint8_t> released; ///< 仅部分成功时按 Rank 保存最终归还凭据，1 为已归还，0 为明确未分配。
 
-    BeginRejected(RequestKey request, ExecutorCode status, const std::string &message, size_t ranks = 0)
-        : std::runtime_error(message), key(request), code(status), confirmedRanks(ranks) {}
+    BeginRejected(RequestKey request, ExecutorCode status, const std::string &message, size_t ranks = 0,
+                  std::optional<ResourceUsage> residual = std::nullopt,
+                  std::vector<uint8_t> rollback = std::vector<uint8_t>())
+        : std::runtime_error(message), key(request), code(status), confirmedRanks(ranks), usage(residual),
+          released(std::move(rollback)) {}
 
-    /** 只有首次预检的槽位忙碌可以暂缓。模型内资源不足和提交后的失败不在此列。 */
-    static bool Supported(ExecutorCode status) {
-        return status == ExecutorCode::INVALID_ARGUMENT || status == ExecutorCode::REQUEST_EXISTS ||
-               status == ExecutorCode::GENERATION_MISMATCH || status == ExecutorCode::BUSY;
+    /** 申请失败必须逐项证明无遗留资源。预检错误不能捎带占用信息。 */
+    static bool Supported(ExecutorCode status, const std::optional<ResourceUsage> &residual) {
+        if (status == ExecutorCode::RESOURCE_EXHAUSTED)
+            return residual && !residual->pages && !residual->slots && !residual->bytes;
+        return !residual && (status == ExecutorCode::INVALID_ARGUMENT || status == ExecutorCode::REQUEST_EXISTS ||
+                             status == ExecutorCode::GENERATION_MISMATCH || status == ExecutorCode::BUSY);
     }
 
     /** 仅在全组证据通过后判断是否等待已有请求归还槽位。 */
     bool SlotsBusy() const { return code == ExecutorCode::BUSY; }
 
-    /** 不能把重算、部分分配、来源不全或错代的失败解释为未启动。 */
+    /** 只接受首次申请。部分成功必须既有拒绝卡又有已归还卡，不能将未核实的分配解释为零占用。 */
     bool Confirmed(const RequestKey &request, size_t ranks) const {
-        return ranks && confirmedRanks == ranks && key == request && key.generation == 1 &&
-               key.uuid != RequestId{} && Supported(code);
+        if (!ranks || confirmedRanks != ranks || !(key == request) || key.generation != 1 ||
+            key.uuid == RequestId{} || !Supported(code, usage)) return false;
+        if (released.empty()) return true;
+        return code == ExecutorCode::RESOURCE_EXHAUSTED && released.size() == ranks &&
+               std::all_of(released.begin(), released.end(), [](uint8_t flag) { return flag <= 1; }) &&
+               std::find(released.begin(), released.end(), 1) != released.end() &&
+               std::find(released.begin(), released.end(), 0) != released.end();
     }
 };
 
@@ -147,7 +159,44 @@ struct ExecutorCommand {
     uint32_t retryPrefix{}; ///< 仅协调器内部缩短恢复时携带，单位 Token。非零表示撤销本代上次选中的位置。
     uint32_t mtp{}; ///< 本次加载要求的每请求候选上限。零关闭，非零须确认执行器支持，不代表实际验证数。
     uint32_t draftCount{}; ///< 本次 Decode 计划验证的候选数 K，正数时 count 必须为 K+1。与加载上限及最终接受数独立。
-    std::vector<bool> expertEligible{}; ///< 仅协调器内部首块试算的可选卡，传给通信线程后失效，不写入 Worker 消息。
+    std::vector<bool> expertEligible{}; ///< 本次完整历史能常驻且首块可调度的候选卡，仅传给协调器通信线程，不写入 Worker 消息。
+};
+
+/**
+ * 协调器按本次加载的整组能力交集检查请求。仅保存判定结果，卸载后不再引用旧模型报告。
+ * 旧适配器没有能力报告时仍由原后端验证参数。公共执行器在确认加载时已拒绝空报告。
+ */
+class SamplingCapability final {
+public:
+    SamplingCapability() = default;
+
+    /**
+     * 从本次模型加载结果提取采样能力，不保留原列表的引用。
+     * @param features 已确认的公共能力，任一卡缺少随机采样支持都会从交集中移除。
+     */
+    explicit SamplingCapability(const FeatureSet &features)
+        : unavailable(!features.empty() &&
+                      std::find(features.begin(), features.end(), "random_sampling") == features.end()) {}
+
+    /**
+     * 在占用排队序号或提交设备指令前拒绝不支持的正温度请求，保留贪心路径。
+     * @param temperature 已由请求入口检查取值的采样温度。
+     */
+    void Require(double temperature) const {
+        if (unavailable && temperature > 0)
+            throw std::invalid_argument("unsupported model feature: random_sampling");
+    }
+
+    /**
+     * 检查直接下发和抢占后重新准入的固定参数。后续计算与归还沿用已创建的上下文。
+     * @param command 尚未分配通信序号的指令。
+     */
+    void CheckBegin(const ExecutorCommand &command) const {
+        if (command.op == ExecutorOp::BeginRequest) Require(command.sampling.temperature);
+    }
+
+private:
+    bool unavailable{}; ///< 仅在已确认的报告明确缺少随机采样时置位。
 };
 
 /**
@@ -262,6 +311,7 @@ struct ExecutorReply {
     std::optional<MtpOutput> verified{}; ///< 仅验证行携带。computed 已扣除未接受的输入位置。
     uint32_t nextDraftLimit{}; ///< 本代本次交付后可验证的候选上限。跨卡汇总取最小值，零表示尚未就绪。
     std::optional<size_t> expertOwner{}; ///< 仅协调进程核实 EP 初始化后记录的本代归属卡，不写入线协议。
+    std::vector<KVPoolReport> rankKVPools{}; ///< 仅加载时有效。单卡帧只有本卡，协调器按卡号汇总。旧帧为空。
 
     /**
      * 核实验证结果、生成数量和实际保留的主模型前缀相符。停止词由持有请求参数的控制器另行检查。
@@ -299,7 +349,7 @@ struct ExecutorReply {
                vocab && vocab <= 250000 && usage.slots == 1 && usage.pages == (computed + 127) / 128 &&
                HasUsageFrom(ranks) && !token && logits.empty() && rejectedInput.empty() &&
                !sharedPages && sharedWith.empty() && !readyPages && !safePages && rankReadyPages.empty() &&
-               rankSafePages.empty() && weights.empty() && !memory && !kvPages && rankKVPages.empty() &&
+               rankSafePages.empty() && weights.empty() && !memory && !kvPages && rankKVPages.empty() && rankKVPools.empty() &&
                !prefill && enabled.empty() && rankFeatures.empty();
     }
 
@@ -310,17 +360,19 @@ struct ExecutorReply {
     }
 
     /**
-     * 核对单项拒绝是否只描述未执行的 Prefill 与原有占用。旧页数还须由收发双方各自核对。
+     * 核对单项拒绝是否只描述未执行的 Prefill 或普通 Decode 与原有占用。旧页数由收发双方各自核对。
      * @param cmd 本卡已解码或协调器已提交的对应计划。
      * @return 真表示可以作为单卡普通批次的一项拒绝证据，不代表资源已归还。
      */
     bool ValidInputRejection(const ExecutorCommand &cmd) const {
-        return !nextDraftLimit && !verified && !cmd.draftCount && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && cmd.phase == Phase::Prefill &&
-               !cmd.trace && cmd.count && computed == cmd.start && vocab && vocab <= 250000 &&
+        const bool decode = cmd.phase == Phase::Decode && cmd.start && cmd.step >= 2 && cmd.count == 1;
+        return !nextDraftLimit && !verified && !cmd.draftCount && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release &&
+               (cmd.phase == Phase::Prefill || decode) && !cmd.trace && cmd.count &&
+               uint64_t(cmd.start) + cmd.count <= 2048 && computed == cmd.start && vocab && vocab <= 250000 &&
                !token && logits.empty() && usage.slots == 1 && usage.pages <= 16 && !declinedPrefix && !sharedPages &&
                sharedWith.empty() && rankUsage.empty() && rankReadyPages.empty() &&
                rankSafePages.empty() && ValidPageRoom() && weights.empty() && !memory && !kvPages &&
-               rankKVPages.empty() && !prefill && enabled.empty() && rankFeatures.empty() &&
+               rankKVPages.empty() && rankKVPools.empty() && !prefill && enabled.empty() && rankFeatures.empty() &&
                !failedSample && !rejectedInput.empty() && rejectedInput.size() <= 4096 && rejectedInput.find('\0') == std::string::npos;
     }
 

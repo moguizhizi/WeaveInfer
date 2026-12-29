@@ -2,6 +2,7 @@
 
 #include "fastllm.h"
 #include "prefix_positions.h"
+#include "worker_page_room.h"
 #include <algorithm>
 #include <cstdint>
 #include <list>
@@ -38,11 +39,7 @@ inline bool WorkerFreePages(const std::vector<PagedCacheManager *> &pools, size_
         } else if (!std::equal(order.begin(), order.end(), first)) {
             throw std::runtime_error("inconsistent worker free page order");
         }
-        for (int page : order) {
-            if (page < 0 || page >= pool->maxPages || pool->pageRefCount.at(page) ||
-                !pool->freePagesSet.count(page) || pool->triePagesSet.count(page) || pool->pageToTrieNode.count(page))
-                throw std::runtime_error("unsafe worker free page");
-        }
+        for (int page : order) CheckWorkerFreePage(*pool, page);
     }
     return true;
 }
@@ -129,6 +126,22 @@ public:
         for (size_t i = 0; i < pools.size(); ++i) pools[i]->ConfirmWorkerAppend(plans[i]);
         Prune();
         return true;
+    }
+
+    /**
+     * 驻留页已加引用后，按池复核回载和恢复后第一段输入能否共同放下。
+     * 回载起点与终点都是完整页边界。只为本次缺失页实施淘汰，追加页由实际前向再领取。
+     * @param reload 本卡缺少的完整 KV 页数，单独恢复模型状态时为零。
+     * @param minimumTokens 自恢复位置起的最小合法后续输入长度，单位 Token。
+     * @param capacity 各同规格池的物理页上限，含已由固定缓冲区持有的保留页。
+     * @return 任一池无法保障两段需求时不淘汰，返回 false 由调用方解除引用并缩短恢复位置。
+     */
+    bool PrepareReload(size_t reload, uint32_t minimumTokens, uint64_t capacity) {
+        if (!minimumTokens) throw std::logic_error("missing post-restore input");
+        const auto additional = 1 + (minimumTokens - 1) / pageSize;
+        const auto safe = PageRoom(capacity).second;
+        if (additional > safe || reload > safe - additional) return false;
+        return PrepareAppend(reload);
     }
 
     /** 在新页分配或重登记后撤销已失效的快照，防止相同页号后续复用造成误命中。 */

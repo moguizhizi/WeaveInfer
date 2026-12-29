@@ -1680,8 +1680,8 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | 模块和技术 | 职责 |
 | --- | --- |
 | [调度器](../../src/distributed/generation_round.cpp)与[进程后端](../../src/distributed/process_generation.cpp)，C++ | 常驻多卡服务在第二代及后续代次尝试恢复前缀时，提交已核算的独立请求。诊断拆帧、已撤销的候选、没有独立任务时沿用原流程。独立行只提交、扣账一次，交接期间取消的行丢弃结果，按原规则归还资源 |
-| [通信线程](../../src/distributed/process_group.cpp)与[协议](../../src/distributed/executor_protocol.h)，C++ | 两帧都编码成功后再发初始化，按每条连接的有效初始化回执发送相同的独立批次。批次排除恢复中的 UUID。两帧占用连续的不同序号，期间不插入其他指令。两组回执均通过校验后才交付。序号、位置、用量或进度异常时隔离整组，不补发 |
-| [主机检查器](../../tools/src/tp_check.cpp)，C++ | 通过四对本地套接字调用正式收发流程。按 2、0、1、3 顺序确认初始化，每张卡先收到独立任务才允许下一张卡确认。分别验证正常返回、取消恢复请求、取消独立请求、末卡位置不一致、末卡批次序号过期 |
+| [通信线程](../../src/distributed/process_group.cpp)与[协议](../../src/distributed/executor_protocol.h)，C++ | 两帧都编码成功后再发初始化，按每条连接的有效初始化回执发送相同的独立批次。使用同一接收循环立即核对先到的计算回执，将本卡行进度交给原凭据。初始化仍在途时沿用初始化时限，收齐后切换到首次下发独立批次时确定的时限。共同位置冲突立即按原卡号报错。批次排除依赖前缀恢复的 UUID。两帧占用连续的不同序号，期间不插入其他指令。两组回执均通过校验后才交付。序号、位置、用量或进度异常时隔离整组，不补发 |
+| [主机检查器](../../tools/src/tp_check.cpp)，C++ | 通过四对本地套接字调用正式收发流程。按 2、0、1、3 顺序确认初始化，每张卡先收到独立任务并交回可验证的进度，才允许下一张卡确认。分别验证正常返回、取消恢复请求、取消独立请求、末卡位置不一致、末卡批次序号过期 |
 | [报告检查](../../test/distributed/run_request_deadline.py)，Python，及[后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | 用 `--deadline-only --build <已有产物目录>` 运行本节五项和前节十五项主机检查。核对提前收到任务的三张卡、两个请求的结束原因或故障归属。`--fixtures-only` 不执行 C++ 套接字检查 |
 
 主机检查只证明下发顺序和回执处理。设备验收还需在 TP4 延迟一张卡，核对其他卡实际推进了独立计算，恢复请求在全组确认前没有读取共同状态。性能收益需另行实测。
@@ -1699,7 +1699,7 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | 恢复到 256 时已取消，暂未归还 | 0 | 1 | 2047 | 13 |
 | 复用独立请求新发布的两页 | 257 | 256 | 1535 | 11 |
 
-[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--tp-retry-batch-only`。[Python 判定器](../../test/distributed/run_tp_retry_batch.py)通过 `--fixtures-only` 检查合成记录，见 [TP-04W2d](../../project/TODO.md#tp-04w2d)。改用 `--build <已有产物目录>` 运行 [TP-04W2e](../../project/TODO.md#tp-04w2e)。另覆盖独立请求取消、恢复位置冲突和两个阶段的旧序号回执。该组不执行 GPU 计算。
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--tp-retry-batch-only`。[Python 判定器](../../test/distributed/run_tp_retry_batch.py)通过 `--fixtures-only` 检查 32 项合成记录，逐项核实下发与进度交接顺序，见 [TP-04W2d](../../project/TODO.md#tp-04w2d)。改用 `--build <已有产物目录>` 运行 [TP-04W2e](../../project/TODO.md#tp-04w2e)。另覆盖独立请求取消、恢复位置冲突和两个阶段的旧序号回执。该组不执行 GPU 计算。
 
 <a id="tp-recompute-first"></a>
 
@@ -1713,7 +1713,7 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [调度器](../../src/distributed/generation_round.cpp)，C++ | 沿用候选实际可用的 Token 和 KV 页，以及原分块上限。已发出的首块即使在等待中取消也保留本轮扣账，确认实际占用后归还，迟到的结果不交付。诊断需要完整词表时保留原逐帧路径 |
 | [通信线程](../../src/distributed/process_group.cpp)和[本卡执行入口](../../src/distributed/executor_worker.cpp)，C++ | 发送前再次检查首块。各卡初始化成功后按连接发送同一批次，沿用本卡执行器、设备采样和原有集合通信。协调器核对两帧回执后才提交结果，未启用新的 GPU 算子 |
 | [主机检查器](../../tools/src/tp_check.cpp)，C++ | 两个请求各输入 1023 个 Token，第二轮写满 16 页。下一轮抢占后准入的请求。再次准入时按 0、3、1、2 的顺序确认，前三卡须在末卡确认前收到首块。另检查非法首块与部分确认 |
-| [报告检查](../../test/distributed/run_tp_recompute.py)，Python，及[后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | 用 `--tp-recompute-only --fixtures-only` 核对 28 个合成报告。用 `--tp-recompute-only --build <已有产物目录>` 执行六项收发和五项保护检查 |
+| [报告检查](../../test/distributed/run_tp_recompute.py)，Python，及[后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | 用 `--tp-recompute-only --fixtures-only` 核对 32 个合成报告，包含首块交接顺序和进度缺失。用 `--tp-recompute-only --build <已有产物目录>` 执行六项收发和五项保护检查 |
 
 抢占时已有两个输出，重算的历史共 1025 个位置。完整首块只采样第 3 步。若上限为 1023，首块不采样，后续 2 个位置处理完才采样第 3 步。取消后只保留已交付的两步。主机检查使用合成 Token，设备仍需按 [TP-04W1](../../project/TODO.md#tp-04w1) 验证实际本地计算与必要的跨卡等待。
 

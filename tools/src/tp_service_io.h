@@ -2,6 +2,7 @@
 
 #include "distributed/scheduler_wake.h"
 #include "json11.hpp"
+#include "tp_session_json.h"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -213,10 +214,8 @@ class ServiceIO {
             body.resize(length);
             return;
         }
-        std::string error;
-        auto json = Json::parse(body, error);
+        auto json = session::ParseSessionObject(body);
         body.clear();
-        if (!error.empty() || !json.is_object()) throw std::runtime_error("invalid session JSON");
         Route(std::move(json));
     }
 

@@ -5,6 +5,7 @@
 #include "json11.hpp"
 #include "tp_graph_report.h"
 #include "tp_generation_queue.h"
+#include "tp_session_json.h"
 
 #include <algorithm>
 #include <charconv>
@@ -757,11 +758,9 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("generation request exceeds 1 MiB");
             }
             std::ifstream file(path);
-            std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>()), error;
-            request = Json::parse(text, error);
-            if (!file || !error.empty() || !request.is_object()) {
-                throw std::runtime_error("invalid generation JSON: " + error);
-            }
+            std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+            if (!file) throw std::runtime_error("cannot read generation JSON");
+            request = ParseSessionObject(text);
         }
 
         const auto model = fs::absolute(args.at("--model")).string();

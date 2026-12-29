@@ -1454,7 +1454,9 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 | [通信线程](../../src/distributed/process_group.cpp)及[结果](../../include/distributed/executor_command.h)，C++ | 按就绪顺序接收，按连接确定组内编号。单项和批量均检查完整性和各卡逻辑进度，失败时隔离组。逻辑页和槽位按请求计一次，各卡工作区字节数分别保留。不额外查询 Worker 或下发采样结果 |
 | [Python 帧构造](../../test/distributed/run_group_replies.py)及[C++ 主机检查器](../../test/distributed/group_replies_check.cpp) | 独立构造逐卡小端帧，检查器通过正式解码和汇总入口验证，合法帧逐字节对照编码结果，异常帧核对具体拒绝原因 |
 
-[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 使用 `--group-replies-only`。加 `--fixtures-only` 检查[合成帧](../../project/TODO.md#tp-04o2a6)，加 `--build <已有构建目录>` 运行[主机协议检查](../../project/TODO.md#tp-04o2a7)。本项仅覆盖普通执行回执。启动容量与请求控制回执仍需跨卡协调，保留正式多卡入口限制；提前续算只允许单卡，避免组内各卡根据独立时钟产生不一致的撤销掩码。
+公共批次按每页 128 个位置核算逻辑页。C++ 协调器解码每卡的普通执行回执时，先核对实际位置等于计划起点加本轮长度，再按实际位置向上取整核对持有页数。即使四张卡都声称第 129 个位置只占一页，也要拒绝该批结果。该检查独立于前缀缓存开关，适用于[提前续算](#tp-ahead-window)中实际执行的行。MTP 按最终保留位置核对，兼容协议使用自身页长。
+
+[Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 使用 `--group-replies-only`。加 `--fixtures-only` 检查[合成帧](../../project/TODO.md#tp-04o2a6)，加 `--build <已有构建目录>` 运行[主机协议检查](../../project/TODO.md#tp-04o2a7)。[单请求主机检查](../../test/distributed/kv_prefill_check.cpp)通过 `--kv-safe-only` 在组内汇总后注入错误，单独检验生成入口的页数复核。
 
 <a id="tp-load-capacity"></a>
 
@@ -2562,6 +2564,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.75 普通多请求批次的采样故障隔离
 
+- [C++ 批次完成逻辑](../../src/distributed/executor_batch.h)在第一行采样前核对整批。每个成功追加的请求必须持有一个状态槽，原有页数须匹配起点，共享前缀只能覆盖完整页。新增页数等于追加后所需页数减去原有页数。追加不得改变状态槽、额外字节或归还资源。任一行不符即停止交付并隔离故障 Worker，禁止消耗本卡本批采样随机数或回填活动表。[候选验证](../../include/distributed/executor_command.h)还须在接受判定后核对最终保留的页数。
 - [CUDA C++ 采样](../../src/distributed/executor_sampling.cu)沿用贪心及随机采样的非法分数标记。只有设备回读和流同步成功，且多卡已通过同一广播取得标记时，才允许在当前行停止后续采样。CUDA 或集合通信报错沿用进程组故障处理。
 - [C++ 参考采样](../../src/distributed/process_sampling.cpp)在应用重复惩罚后检查有效分数。原始分数有限时，负分乘以大于 1 的系数、正分除以小于 1 的系数仍可能溢出。根卡仅捕获分数非有限的专用异常，将 -1 写入设备槽并参加原广播。各卡同步并回读标记后，才能按同一行处理采样失败。参数、历史、显存和通信故障不转成分数错误。
 - [C++ Worker](../../src/distributed/executor_worker.cpp)与[批次完成逻辑](../../src/distributed/executor_batch.h)仅在独立多请求批次中保留真实前向占用，废弃所有行的输出。提前续算、共享缓存、诊断拆帧、归还窗口和未能确认的资源变化不适用。已写入的请求禁止重试和抢占，仍可按原代次归还。

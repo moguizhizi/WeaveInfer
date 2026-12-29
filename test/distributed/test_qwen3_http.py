@@ -96,6 +96,14 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(body["choices"][0]["finish_reason"], "stop")
         self.assertEqual(body["usage"]["completion_tokens"], 1)
 
+    def test_repeat_penalty_validation(self):
+        for bad in (-1, True, "1.1", None):
+            self.assertEqual(self.call(payload=dict(self.payload, repeat_penalty=bad))[0], 400)
+        self.assertFalse(list(self.session.output.glob("request-*.response.json")))
+        self.assertEqual(self.call(payload=dict(self.payload, repeat_penalty=1.125))[0], 200)
+        report = json.loads((self.session.output / "request-000001.response.json").read_text())
+        self.assertEqual(report["request"]["repeat_penalty"], 1.125)
+
     def test_user_stop_invalid_id(self):
         self.assertEqual(self.call(payload=dict(self.payload, stop_token_ids=[False]))[0], 400)
         self.assertEqual(self.call(payload=dict(self.payload, stop_token_ids=[17]))[0], 400)

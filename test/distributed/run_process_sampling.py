@@ -11,6 +11,8 @@ GOLDEN = {
     "uniform_below_boundary": 0, "uniform_right": 3, "top_p_boundary": 1, "top_p_above_boundary": 2,
     "top_p_below_boundary": 1, "top_k": 2, "top_k_then_p": 1, "top_k_larger_than_vocab": 1,
     "tiny_temperature": 1,
+    "penalty_positive": 1, "penalty_negative": 1, "penalty_topk": 1, "penalty_window": 0,
+    "penalty_zero": "invalid sampling parameters",
     **dict.fromkeys(("empty", "draw_one", "draw_negative", "draw_nan"), "invalid sampling input"),
     **dict.fromkeys(("nan_logits", "inf_logits"), "nonfinite logits"),
     **dict.fromkeys(("negative_temperature", "infinite_temperature", "zero_top_p", "large_top_p", "nan_top_p"),

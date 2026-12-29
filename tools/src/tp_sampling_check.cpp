@@ -127,12 +127,12 @@ int main(int argc, char **argv) {
     Json::array cases;
     bool passed = true;
     auto check = [&](const std::string &name, const std::vector<float> &logits,
-                     GenerationOptions options, double draw, int expected) {
+                     GenerationOptions options, double draw, int expected, const RepeatHistory &history = RepeatHistory{}) {
         if (argc == 3 && name != argv[2]) return;
         Json::object row{{"case", name}, {"expected", expected}, {"backend", "coordinator_cpu_sampler"}};
         bool correct = false;
         try {
-            auto token = SampleCpuReference(logits, options, draw);
+            auto token = SampleCpuReference(logits, options, draw, history);
             row["actual"] = static_cast<long long>(token);
             correct = expected >= 0 && token == uint32_t(expected);
         } catch (const std::exception &error) {
@@ -148,6 +148,23 @@ int main(int argc, char **argv) {
         passed = passed && correct;
     };
     GenerationOptions options;
+    if (argc == 3) {
+        RepeatHistory history;
+        history.Push(0);
+        history.Push(0);
+        GenerationOptions penalized;
+        penalized.repeatPenalty = 2;
+        check("penalty_positive", {8, 3}, penalized, 0, 1, history);
+        check("penalty_negative", {-1, -3}, penalized, 0, 1, history);
+        penalized.temperature = 1;
+        penalized.topK = 1;
+        check("penalty_topk", {8, 3}, penalized, 0, 1, history);
+        for (uint32_t i = 0; i < RepeatHistory::window; ++i) history.Push(1);
+        check("penalty_window", {1, 2}, penalized, 0, 0, history);
+        penalized.repeatPenalty = 0;
+        check("penalty_zero", {1, 2}, penalized, 0, -1, history);
+    }
+
     check("greedy_tie", {1, 3, 3, -2}, options, 0.9, 1);
     check("greedy_negative", {-5, -2, -4}, options, 0, 1);
     options.temperature = 1;

@@ -80,6 +80,9 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     if getattr(args, 'dp', 1) > 1 and not allow_dp:
         raise ValueError('DP>1 requires the model factory or ProcessDPModel, not ProcessTPModel')
 
+    if getattr(args, 'dp_restart_limit', None) is not None and not allow_dp:
+        raise ValueError('coordinator restart requires the supervised model factory')
+
     parser = make_normal_parser('process validation')
     add_server_args(parser)
     from .pd.cli import add_service_args

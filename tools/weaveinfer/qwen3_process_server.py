@@ -950,6 +950,31 @@ def serve_model(session, tokenizer, model_path, model_name, output, *, host, por
             signal.signal(signum, handler)
 
 
+def _supervised_model(args, output):
+    """/**
+     * 将独立 HTTP 入口适配至公共副本监督流程。模型、执行参数和逻辑卡顺序在首次启动前固定。
+     * @param args 本次命令行解析结果，重建次数及间隔由副本池统一校验。
+     * @param output 本次服务的日志目录，每个协调进程会话使用独立子目录。
+     * @return 已完成就绪握手的单副本池，由服务在退出时关闭。
+     */"""
+    from .process_dp import ProcessDPModel
+    from .util import make_normal_parser
+
+    devices = [int(value) for value in args.devices.split(",")]
+    options = make_normal_parser("HTTP").parse_args([str(args.model), "--tp-backend", "process",
+                                                     "--tp", str(len(devices))])
+    options.command = "serve"
+    options.tp_binary, options.tp_worker = str(args.binary), str(args.worker)
+    options.tp_output, options.tp_timeout = str(output), args.session_timeout
+    options.tp_queue_size, options.tp_request_timeout = args.queue_size, args.request_timeout
+    options.gpu_mem_ratio = args.gpu_memory_utilization
+    options.dp_restart_limit, options.dp_restart_interval_ms = args.dp_restart_limit, args.dp_restart_interval_ms
+    options.cuda_graph, options.cuda_graph_padding, options.mtp = args.cuda_graph, args.cuda_graph_padding, args.mtp
+    options.max_batch, options.max_batched_tokens = args.max_batch, args.max_batched_tokens
+    vars(options).update(process_admission.options(args))
+    return ProcessDPModel(options, _single_devices=devices)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
@@ -971,6 +996,8 @@ def main():
     parser.add_argument("--max-inflight-requests", type=int, help="服务进程未结束请求总数上限，省略时不限")
     parser.add_argument("--request-timeout", type=float, default=120)
     parser.add_argument("--session-timeout", type=float, default=180)
+    parser.add_argument("--dp-restart-limit", type=int, help="本次服务中协调器重建次数上限，须与间隔同时指定")
+    parser.add_argument("--dp-restart-interval-ms", type=int, help="旧组回收确认至下一次重建的等待毫秒数")
     parser.add_argument("--output", type=Path, default=ROOT / "test/distributed/results/http-server")
     args = parser.parse_args()
     if args.devices is None:
@@ -987,6 +1014,12 @@ def main():
     (output / "command.txt").write_text(shlex.join([sys.executable, *sys.argv]) + "\n")
     try:
         os.environ["USE_TORCH"] = "0"
+        if args.dp_restart_limit is not None or args.dp_restart_interval_ms is not None:
+            with _supervised_model(args, output) as model:
+                return serve_model(model, model.hf_tokenizer, model.model_path, args.model_name, output,
+                                   host=args.host, port=args.port, queue_size=args.queue_size,
+                                   request_timeout=args.request_timeout, max_inflight_requests=args.max_inflight_requests)
+
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
         with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",

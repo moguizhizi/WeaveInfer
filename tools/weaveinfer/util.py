@@ -524,9 +524,9 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('--worker-restart-interval-ms', type=int, default=None,
                         help='确认旧 Worker 全部退出至重建前的等待毫秒数，0 表示立即尝试')
     parser.add_argument('--dp-restart-limit', type=_positive_int, default=None,
-                        help='普通进程 DP 每个副本在本次服务内的协调器重建次数上限，与间隔一起指定')
+                        help='普通进程 DP 或单副本 HTTP 在本次服务内每副本的协调器重建次数上限，与间隔一起指定')
     parser.add_argument('--dp-restart-interval-ms', type=int, default=None,
-                        help='普通进程 DP 清理完成到下一次重建前的等待毫秒数，0 表示立即尝试')
+                        help='普通进程 DP 或单副本 HTTP 清理完成到下一次重建前的等待毫秒数，0 表示立即尝试')
     parser.add_argument('--parallel-plan', action='store_true',
                         help='仅输出DP/TP或Attention DP/EP的CUDA设备分配JSON，不加载模型或启动worker')
     parser.add_argument('--tp', type = str, default = "", help = '张量并行设备；裸数字X表示使用前X张卡，0表示0号卡，也可写 0,1 或 auto')
@@ -698,7 +698,7 @@ def make_normal_llm_model(args, startup_progress = None):
                 return ProcessTPModel(args)
             from .process_moe import ProcessMoeModel
             return ProcessMoeModel(args)
-        if getattr(args, 'dp', 1) > 1:
+        if getattr(args, 'dp', 1) > 1 or getattr(args, 'dp_restart_limit', None) is not None:
             from .process_dp import ProcessDPModel
             return ProcessDPModel(args)
         from .process_tp import ProcessTPModel

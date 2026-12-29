@@ -28,6 +28,7 @@ class ReplicaUnavailable(RuntimeError):
 class ProcessDPModel:
     """/**
      * 管理互斥 GPU 上的完整模型副本；每个副本有独立协调器、TP worker 和 KV。
+     * 单副本 HTTP 显式配置重建时也复用本池，只有一个路由目标。
      * 全部副本就绪后才接受请求；三种策略都固定请求归属并在健康副本上排队。
      * 启动失败回收已启动副本。运行中隔离失联副本，已交付执行的请求不自动重试。
      * 调用者须使用上下文管理器或 close；Token 回调不得重入生成或关闭模型。
@@ -37,15 +38,15 @@ class ProcessDPModel:
     backend = BACKEND
     accepts_submission_uuid = True  # 仅供入口向本地副本池交接服务端 UUID，原生透传能力由各副本握手决定。
 
-    def __init__(self, args):
+    def __init__(self, args, *, _single_devices=None):
         from .util import load_model_args
 
         load_model_args(args)
         self.enable_metrics = getattr(args, "enable_metrics", False)
         validate_options(args, allow_dp=True)
-        if getattr(args, 'dp', 1) <= 1:
+        if getattr(args, 'dp', 1) <= 1 and getattr(args, 'dp_restart_limit', None) is None:
             raise ValueError('ProcessDPModel requires DP>1; use the model factory for DP=1')
-        self.plan = build_parallel_plan(args)
+        self.plan = build_parallel_plan(args, single_devices=_single_devices)
         self.dp_size = self.concurrency = self.plan['dp_size']
         self.tp_size = self.plan['tp_size']
         self.routing = self.plan['dp_routing']

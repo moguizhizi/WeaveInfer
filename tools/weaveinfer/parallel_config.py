@@ -148,8 +148,9 @@ def validate_parallel_options(args, *, planning=False):
     attempts = getattr(args, 'dp_restart_limit', None)
     interval = getattr(args, 'dp_restart_interval_ms', None)
     if attempts is not None or interval is not None:
-        if backend != 'process' or dp <= 1 or attention_ep:
-            raise ValueError('coordinator restart requires ordinary DP>1 with process backend')
+        if (backend != 'process' or attention_ep or
+                (dp == 1 and getattr(args, 'command', None) not in ('serve', 'server'))):
+            raise ValueError('coordinator restart requires ordinary process DP or a single-replica HTTP service')
         if (type(attempts) is not int or attempts <= 0 or type(interval) is not int or
                 not 0 <= interval <= 2147483647):
             raise ValueError('set positive --dp-restart-limit and nonnegative int32 --dp-restart-interval-ms together')
@@ -222,14 +223,19 @@ def _single_replica_ids(args, available):
     raise ValueError('--parallel-plan supports unweighted --tp counts, lists or auto; normal DP=1 execution is unchanged')
 
 
-def build_parallel_plan(args):
+def build_parallel_plan(args, *, single_devices=None):
     """/**
      * 按 CUDA 可见顺序生成副本设备分配，仅返回计划，不加载或执行模型。
      * @param args 已展开配置文件的参数；DP>1 时每副本卡数相同且设备互斥。
+     * @param single_devices 独立 HTTP 命令已解析的逻辑卡号列表。单个值也表示设备号，不能按卡数展开。
      * @return 包含 DP/TP 大小、逻辑编号、UUID、驱动信息的 JSON 可序列化字典。
      *         卡数不足、重复身份或不支持的配置直接报错，不静默裁剪或回退。
      */"""
     dp = validate_parallel_options(args, planning=True)
+    if single_devices is not None and (dp != 1 or is_attention_ep(args) or
+                                       not 1 <= len(single_devices) <= 64 or
+                                       any(type(i) is not int for i in single_devices)):
+        raise ValueError('explicit device IDs require one ordinary replica')
     visible = os.environ.get('CUDA_VISIBLE_DEVICES')
     if visible is not None:
         entries = [item.strip() for item in visible.split(',')]
@@ -273,7 +279,7 @@ def build_parallel_plan(args):
             raise ValueError(f'not enough visible CUDA devices: DP={dp} * TP={tp} needs {needed}, found {available}')
         assignments = [list(range(rank * tp, (rank + 1) * tp)) for rank in range(dp)]
     else:
-        selected = _single_replica_ids(args, available)
+        selected = _single_replica_ids(args, available) if single_devices is None else list(single_devices)
         if not selected or len(set(selected)) != len(selected):
             raise ValueError('TP devices must be nonempty and distinct')
         if any(device < 0 or device >= available for device in selected):

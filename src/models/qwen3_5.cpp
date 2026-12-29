@@ -12311,36 +12311,20 @@ namespace weaveinfer {
         }
 
         const int count = int(length);
-        std::vector<float> positions(count);
-        for (int i = 0; i < count; ++i) positions[i] = float(start + i);
+        std::vector<float> positions;
+        if (!verify) {
+            positions.resize(count);
+            for (int i = 0; i < count; ++i) positions[i] = float(start + i);
+        }
         Data localIds = deviceToken ? Data(DataType::FLOAT32) :
             Data(DataType::FLOAT32, {1, count}, std::vector<float>(tokens.begin(), tokens.end()));
         Data &ids = verify ? verify->ids : localIds;
         if (verify) {
 #ifdef USE_CUDA
-            if (ids.dims != std::vector<int>{1, count} || ids.dataType != DataType::FLOAT32 ||
-                ids.dataDevice != DataDevice::CUDA || !ids.cudaData || ids.expansionBytes < count * sizeof(float))
-                throw std::invalid_argument("invalid Qwen3.5 verification storage");
-
-            // 整次验证只准备一次页表。页数和末页长度包含候选，接受后再缩短逻辑历史。
-            const auto &pages = verify->pages.cpuIntDatas;
-            const int total = verify->pageSizes.cpuIntDatas.at(1);
-            const int tail = verify->tail.cpuIntDatas.at(0);
-            if (total <= 0 || size_t(total) != pages.size() || verify->pages.expansionSize < pages.size() ||
-                !FastllmCudaPreparePagedBatchParamsSingle(
-                    static_cast<int32_t *>(verify->queries.cudaData), static_cast<int32_t *>(verify->pageSizes.cudaData),
-                    static_cast<int32_t *>(verify->pages.cudaData), static_cast<int32_t *>(verify->tail.cudaData),
-                    pages.data(), total, total, count, tail))
-                throw std::runtime_error("invalid Qwen3.5 verification page metadata");
-            distributed::RequireWorkerCuda(cudaGetLastError(), "prepare Qwen3.5 verification table");
-
-            // 第零行直接取本卡采样值。候选上传源和目标均由本次租约保留到流完成。
-            std::copy(tokens.begin(), tokens.end(), verify->candidates.begin());
-            distributed::RequireWorkerCuda(cudaMemcpyAsync(static_cast<float *>(ids.cudaData) + 1,
-                verify->candidates.data(), tokens.size() * sizeof(float), cudaMemcpyHostToDevice,
-                cudaStreamPerThread), "upload Qwen3.5 verification candidates");
-            distributed::RequireWorkerCuda(cudaMemcpyAsync(ids.cudaData, deviceToken, sizeof(float),
-                cudaMemcpyDeviceToDevice, cudaStreamPerThread), "gather Qwen3.5 verification input");
+            // 捕获范围以外准备输入。首项始终由本卡采样槽提供，候选和页号通过内核参数传递。
+            if (!FastllmCudaPreparePagedVerification(ids, verify->positions, verify->queries,
+                    verify->pageSizes, verify->pages, verify->tail, start, deviceToken, tokens))
+                throw std::runtime_error("invalid Qwen3.5 verification inputs");
 #else
             throw std::logic_error("process verification requires CUDA");
 #endif
@@ -12360,7 +12344,8 @@ namespace weaveinfer {
             throw std::logic_error("process decode requires CUDA");
 #endif
         }
-        Data positionIds(DataType::FLOAT32, {1, count}, positions);
+        Data localPositions = verify ? Data() : Data(DataType::FLOAT32, {1, count}, positions);
+        Data &positionIds = verify ? verify->positions : localPositions;
         std::vector<std::pair<Data*, Data*>> caches;
         caches.reserve(block_cnt);
         for (auto &kv : layers) caches.emplace_back(&kv.first, &kv.second);
@@ -12633,11 +12618,19 @@ namespace weaveinfer {
         bool gpuTokenHandoffLaunch =
             qwen35GpuTokenHandoffControl != nullptr &&
             qwen35GpuTokenHandoffControl->launchActive;
-        Data allPositionIds = gpuTokenHandoffLaunch ?
+        const bool verify = processLogits && trace && trace->verification && batch == 1 && seqLens.size() == 1;
+        Data allPositionIds = (gpuTokenHandoffLaunch || verify) ?
             Data() : BuildFlattenedPositionIds(positionIds, seqLens, all1);
         Data gpuInputIds;
+        if (verify) {
+            const auto &pos = trace->verification->positions;
+            if (positionIds[0] != &pos || pos.dataDeviceIds != devices || pos.dataType != DataType::FLOAT32 ||
+                pos.dims != inputIds.dims || &inputIds != &trace->verification->ids ||
+                inputIds.dataDevice != DataDevice::CUDA || pos.cudaData == inputIds.cudaData)
+                throw std::logic_error("invalid Qwen3.5 verification positions");
+            Qwen35BorrowLocalCudaTensor(allPositionIds, pos);
+        }
         if (processLogits && inputIds.dataDevice == DataDevice::CUDA) {
-            const bool verify = trace && trace->verification && batch == 1 && seqLens.size() == 1;
             if (gpuTokenHandoffLaunch || (!all1 && !verify) || useCpuEmbedding || inputIds.dataDeviceIds != devices ||
                 inputIds.dataType != DataType::FLOAT32 || inputIds.Count(0) != (verify ? seqLens[0] : 1) ||
                 !inputIds.cudaData)

@@ -171,15 +171,15 @@ namespace weaveinfer {
             uint64_t uses{}; ///< 通过本轮完整性检查的次数，仅供核对跨轮复用。
             Data ids; ///< FP32 [1,K+1] 输入，首项取自设备采样槽，容量为加载时核准的最大宽度。
             Data hidden; ///< FP16 [1,K+1,H] 归一化结果，保留至预测层按真实前缀校准完毕。
+            Data positions; ///< FP32 [1,K+1] 本次主模型的绝对位置，回退后从已确认进度重新生成。
             Data queries; ///< INT32 [0,K+1]，单请求验证的查询区间。
             Data pageSizes; ///< INT32 [0,N]，N 含暂时保留、尚未确认的后缀页。
             Data pages; ///< INT32 [N]，本卡全部全注意力层共用的物理页号。只借用页，实际引用归请求。
             Data tail; ///< INT32 [1]，本次追加后的最后一页有效长度，整页为页长。
             bool hiddenWritten{}; ///< 领取时清除，当前前向提交全部隐状态复制后设置，流完成后才能消费。
-            std::array<float, maxDrafts> candidates{}; ///< 本轮 K 个候选的上传源，设备复制完成前不得覆盖。
             std::vector<std::vector<std::pair<Data, Data>>> states; ///< [层][有效输入长度减一] 的卷积历史与递归矩阵。
             std::vector<std::vector<int>> written; ///< 每次领取清零，仅本次 K 项有效。位 0 为卷积，位 1 为递归。
-            std::vector<const void *> addresses; ///< 只记录本次实际借用的地址，按输入、隐状态、分页参数、逐层各对快照顺序核验。
+            std::vector<const void *> addresses; ///< 只记录本次实际借用的地址，按输入、隐状态、绝对位置、分页参数、逐层各对快照顺序核验。
         };
 
         /** 本卡执行器为单次前向提供的写入记录和可选诊断。模型不持有记录或跨轮保存张量。 */

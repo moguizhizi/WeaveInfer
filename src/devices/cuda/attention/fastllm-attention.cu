@@ -10,6 +10,8 @@
 #define WEAVEINFER_ENABLE_FLASHINFER
 #endif
 
+#include <iterator>
+
 // FlashInfer includes
 #ifdef WEAVEINFER_ENABLE_FLASHINFER
 #include "attention_impl.cuh"
@@ -2198,6 +2200,87 @@ bool FastllmCudaPreparePagedBatchParamsSingle(
         pageIndexCount, totalPages, qSize, lastPageLen);
     DeviceSync();
     return true;
+}
+
+/**
+ * 同一线程块生成验证所需的设备页表、输入和位置。每个线程各写一个页号和一个输入位置。
+ * @param ids 验证输入 FP32 [1,L]，L 包含首个真实位置。
+ * @param positions 本请求的 FP32 [1,L] 绝对位置。
+ * @param queries 查询范围 [0,L]。
+ * @param sizes 页区间 [0,N]。
+ * @param pages 长度 N 的物理页号表。
+ * @param tail 本次末页有效长度。
+ * @param start 主模型已确认的输入个数。
+ * @param token 只读设备采样槽。
+ * @param list 前 N 项是页号，接下来的 L-1 项是候选 ID。
+ * @param n 逻辑页数 N。
+ * @param length 本次验证宽度 L。
+ * @param last 包含验证后缀的尾页长度。
+ */
+static __global__ void FastllmPreparePagedVerificationKernel(
+        float *ids, float *positions, int32_t *queries, int32_t *sizes, int32_t *pages, int32_t *tail,
+        uint32_t start, const float *token, FastllmPagedCacheCopyPageList list, int n, int length, int last) {
+    const int i = threadIdx.x;
+    if (i < n) pages[i] = list.pageIdx[i];
+    if (i < length) {
+        ids[i] = i ? float(list.pageIdx[n + i - 1]) : token[0];
+        positions[i] = float(start + i);
+    }
+    if (!i) {
+        queries[0] = sizes[0] = 0;
+        queries[1] = length;
+        sizes[1] = n;
+        tail[0] = last;
+    }
+}
+
+bool FastllmCudaPreparePagedVerification(
+        weaveinfer::Data &ids, weaveinfer::Data &positions, weaveinfer::Data &queries, weaveinfer::Data &sizes,
+        weaveinfer::Data &pages, weaveinfer::Data &tail, uint32_t start, const float *token,
+        const std::vector<uint32_t> &candidates) {
+    using namespace weaveinfer;
+    const auto count = pages.cpuIntDatas.size();
+    if (!token || !count || count >= WEAVEINFER_PAGED_CACHE_COPY_MULTI_MAX_PAGES || candidates.empty() ||
+        candidates.size() > WEAVEINFER_PAGED_CACHE_COPY_MULTI_MAX_PAGES - count ||
+        start > (1u << 24) - candidates.size() || tail.cpuIntDatas.size() != 1 || tail.cpuIntDatas[0] <= 0)
+        return false;
+
+    const int n = int(count), length = int(candidates.size()) + 1;
+    auto range = [](const Data &data, int end) {
+        return data.dims.size() == 1 && data.dims[0] == 2 && data.cpuIntDatas.size() == 2 &&
+               data.cpuIntDatas[0] == 0 && data.cpuIntDatas[1] == end;
+    };
+    if (!range(queries, length) || !range(sizes, n) || ids.dims.size() != 2 || ids.dims[0] != 1 ||
+        ids.dims[1] != length || positions.dims != ids.dims || tail.dims.size() != 1 || tail.dims[0] != 1 ||
+        pages.dims.size() != 1 || pages.dims[0] != n || ids.dataDeviceIds.size() != 1)
+        return false;
+    const Data *outputs[] = {&ids, &positions, &queries, &sizes, &pages, &tail};
+    for (auto ptr = outputs; ptr != std::end(outputs); ++ptr) {
+        const auto *dst = *ptr;
+        const auto type = dst == &ids || dst == &positions ? DataType::FLOAT32 : DataType::INT32;
+        if (!dst->cudaData || dst->cudaData == token || dst->dataDevice != DataDevice::CUDA || dst->dataType != type ||
+            dst->strides.size() != dst->dims.size() || dst->strides.back() != 1 ||
+            dst->dataDeviceIds != ids.dataDeviceIds || dst->expansionBytes < dst->dims.back() * sizeof(int32_t))
+            return false;
+        for (auto prev = outputs; prev != ptr; ++prev)
+            if ((*prev)->cudaData == dst->cudaData) return false;
+    }
+
+    FastllmPagedCacheCopyPageList list = {};
+    for (int i = 0; i < n; ++i) {
+        if (pages.cpuIntDatas[i] < 0) return false;
+        list.pageIdx[i] = pages.cpuIntDatas[i];
+    }
+    for (int i = 0; i < length - 1; ++i) {
+        if (candidates[i] > (1u << 24)) return false;
+        list.pageIdx[n + i] = int(candidates[i]);
+    }
+    FastllmPreparePagedVerificationKernel<<<1, WEAVEINFER_PAGED_CACHE_COPY_MULTI_MAX_PAGES, 0, cudaStreamPerThread>>>(
+        static_cast<float *>(ids.cudaData), static_cast<float *>(positions.cudaData),
+        static_cast<int32_t *>(queries.cudaData), static_cast<int32_t *>(sizes.cudaData),
+        static_cast<int32_t *>(pages.cudaData), static_cast<int32_t *>(tail.cudaData),
+        start, token, list, n, length, tail.cpuIntDatas[0]);
+    return cudaGetLastError() == cudaSuccess;
 }
 
 /**

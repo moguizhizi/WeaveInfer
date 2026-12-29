@@ -1158,7 +1158,7 @@ public:
                 reserve(CacheBytes(CacheBytes(config.hidden, sizeof(uint16_t)),
                                    kServicePositions + info.capacity.slots + scoreRows));
                 reserve(CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), 1 + draftLimit));
-                reserve(CacheBytes(scoreRows, sizeof(float)));  // 各验证槽的 FP32 真实输入和候选 ID。
+                reserve(CacheBytes(scoreRows, 2 * sizeof(float)));  // 各验证槽的 FP32 输入与绝对位置。
                 reserve(CacheBytes(info.capacity.slots, (5 + minimum.pages) * sizeof(int32_t)));
             }
             const auto slotFailure = [&](uint32_t first) {
@@ -1663,6 +1663,45 @@ private:
                std::to_string(item.count) + (item.phase == Phase::Prefill ? "_prefill.bin" : "_decode.bin");
     }
 
+    /**
+     * 显式诊断中回读主模型实际消费的验证输入。采样覆盖第一个输入的来源之前，
+     * 同时核对采样槽、验证槽和完整候选。启用进度记录时另存连续的 FP32 输入行和位置行。
+     * @param req 本卡活动请求，提供本次诊断的上下文编号。
+     * @param item 本次验证的起点、完整宽度和已确认的真实输入。
+     * @param state 前向已完成且尚未退还的独占验证区。
+     * @param ids 预测器实际返回的 K 个候选，含稍后可能拒绝的后缀。
+     */
+    void TraceVerificationInput(const Request &req, const BatchItem &item, const Verification &state,
+                                const std::vector<uint32_t> &ids) const {
+        if (indexTraceDir.empty() && progressTraceDir.empty() && !std::getenv("WEAVEINFER_QWEN35_MTP_TRACE"))
+            return;
+        if (!item.decodeToken || !item.decodeId || item.count != ids.size() + 1 ||
+            state.ids.Count(0) != item.count || state.positions.Count(0) != item.count)
+            throw std::runtime_error("invalid Qwen3.5 verification input length");
+
+        float x = -1;
+        std::vector<float> input(2 * item.count);
+        const auto bytes = item.count * sizeof(float);
+        RequireWorkerCuda(cudaMemcpy(&x, item.decodeToken, sizeof(x), cudaMemcpyDeviceToHost), "read verified token");
+        RequireWorkerCuda(cudaMemcpy(input.data(), state.ids.cudaData, bytes, cudaMemcpyDeviceToHost),
+                          "read Qwen3.5 verification IDs");
+        RequireWorkerCuda(cudaMemcpy(input.data() + item.count, state.positions.cudaData, bytes, cudaMemcpyDeviceToHost),
+                          "read Qwen3.5 verification positions");
+        if (!progressTraceDir.empty()) {
+            auto path = ItemPath(req, item, progressTraceDir, "verify_input");
+            std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wbx"), std::fclose);
+            if (!file || std::fwrite(input.data(), sizeof(float), input.size(), file.get()) != input.size() ||
+                std::fclose(file.release()) != 0)
+                throw std::runtime_error("cannot record Qwen3.5 verification input");
+        }
+
+        if (x != float(*item.decodeId) || input[0] != x)
+            throw std::runtime_error("wrong Qwen3.5 verification token");
+        for (uint32_t i = 0; i < item.count; ++i)
+            if ((i && input[i] != float(ids[i - 1])) || input[item.count + i] != float(item.start + i))
+                throw std::runtime_error("wrong Qwen3.5 verification candidate or position");
+    }
+
     /** 在确认位置前记录本行实际输入和追加后的页表，仅在指定诊断目录时回读设备。 */
     void TraceItem(const Request &req, const BatchItem &item, std::vector<uint32_t> &ids) const {
         const bool prefill = item.phase == Phase::Prefill;
@@ -1804,6 +1843,8 @@ private:
         };
         bind(state.ids, DataType::FLOAT32, {1, int(draftLimit + 1)}, false);
         bind(state.hidden, DataType::FLOAT16, {1, int(draftLimit + 1), model->embed_dim}, false);
+        bind(state.positions, DataType::FLOAT32, {1, int(draftLimit + 1)}, false);
+        state.positions.Resize({1, int(count + 1)});
         state.ids.Resize({1, int(count + 1)});
         state.hidden.Resize({1, int(count + 1), model->embed_dim});
         bind(state.queries, DataType::INT32, {2}, false);
@@ -1888,7 +1929,7 @@ private:
 
         size_t cursor = 2;
         std::unordered_set<const void *> addresses{state.ids.cudaData, state.hidden.cudaData};
-        for (auto *data : {&state.queries, &state.pageSizes, &state.pages, &state.tail}) {
+        for (auto *data : {&state.positions, &state.queries, &state.pageSizes, &state.pages, &state.tail}) {
             if (state.addresses.at(cursor++) != data->cudaData || !addresses.insert(data->cudaData).second)
                 throw std::runtime_error("moved or aliased Qwen3.5 verification page table");
         }
@@ -2201,12 +2242,7 @@ private:
                     throw std::runtime_error("cannot close Qwen3.5 convolution trace");
                 if (verification) {
                     CheckVerification(req, *verification, item.draftCount);
-                    if (!indexTraceDir.empty() || !progressTraceDir.empty() || std::getenv("WEAVEINFER_QWEN35_MTP_TRACE")) {
-                        float id = -1;
-                        if (cudaMemcpy(&id, item.decodeToken, sizeof(id), cudaMemcpyDeviceToHost) != cudaSuccess ||
-                            id != float(item.decodeId.value()))
-                            throw std::runtime_error("wrong Qwen3.5 verification token");
-                    }
+                    TraceVerificationInput(req, item, *verification, ids);
                 } else TraceItem(req, item, ids);
                 if (!releaseTraceDir.empty() && !item.start)
                     TraceProgress(ItemPath(req, item, releaseTraceDir, "initial"), req, ids);

@@ -415,6 +415,25 @@ bool FastllmCudaAppendPagedKVPairFP16(const weaveinfer::Data &key, const weavein
                                       weaveinfer::Data &keys, weaveinfer::Data &values,
                                       const weaveinfer::Data &pages, const weaveinfer::Data &sizes,
                                       const weaveinfer::Data &tail);
+/**
+ * 在本线程 CUDA 流上准备单条多位置验证的固定输入。按值传递短页表和候选，不借用主机指针。
+ * 调用方负责确认目标均由当前卡独占。设备结果在流内可直接被后续前向使用。
+ * @param ids FP32 [1,K+1]，依次写入已采样的真实输入和 K 个候选。
+ * @param positions FP32 [1,K+1]，写入从 start 开始的连续文本位置。
+ * @param queries INT32 [2]，写入查询范围。
+ * @param sizes INT32 [2]，写入本请求持有的页数前缀和。
+ * @param pages INT32 [N]，主机镜像提供按逻辑顺序排列的 N 个物理页号。
+ * @param tail INT32 [1]，主机镜像提供验证段结束后的末页长度。
+ * @param start 本轮主模型起点，所有位置须能由 FP32 精确表示。
+ * @param token 本卡 FP32 [1] 上一轮真实采样结果，流内读取结束前不可覆盖。
+ * @param candidates K 个有效词表编号，必须与页号一起容纳于单次短参数列表。
+ * @return 元数据、存储或提交无效时返回 false，调用方不得继续前向。
+ */
+bool FastllmCudaPreparePagedVerification(
+    weaveinfer::Data &ids, weaveinfer::Data &positions, weaveinfer::Data &queries, weaveinfer::Data &sizes,
+    weaveinfer::Data &pages, weaveinfer::Data &tail, uint32_t start, const float *token,
+    const std::vector<uint32_t> &candidates);
+
 bool FastllmCudaPreparePagedBatchParamsSingle(
     int32_t *qSizes, int32_t *pageSizes, int32_t *pageIndexs,
     int32_t *lastPageLens, const int *pageIdxHost, int pageIndexCount,

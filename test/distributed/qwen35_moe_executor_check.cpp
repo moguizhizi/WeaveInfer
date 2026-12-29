@@ -294,6 +294,8 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm, boo
               Receipt(*report.release, first) == one.context, "wrong preemption receipt");
     };
     replay();
+    auto retired = model->BeginRequest(a);
+    Rejected(Await(retired), ExecutorCode::GENERATION_MISMATCH);
     BeginParams again{next, prompt({2, 5, 7, 3}), 0, 16, {}};
     again.accepted = 1;
     auto three = Finish(model->BeginRequest(again));
@@ -303,6 +305,18 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm, boo
     BatchInput restored;
     restored.items = {{next, three.context, Phase::Prefill, 0, 4, 0, 2}};
     restored.expertRows = comm ? 4 : 0;
+    auto stale = restored;
+    stale.items.front().key = first;
+    const auto refused = model->ExecuteBatch(stale);
+    Rejected(refused, ExecutorCode::GENERATION_MISMATCH);
+    const auto &failure = std::get<ExecutorError>(refused);
+    Check(failure.scope == ErrorScope::Request && failure.key && *failure.key == first && !failure.usage,
+          "stale MoE batch attributed to current allocation");
+    auto late = model->BeginRequest(a);
+    Rejected(Await(late), ExecutorCode::GENERATION_MISMATCH);
+    const auto live = Take(model->QueryState({QueryScope::Request, next.uuid, next.generation}));
+    Check(live.request && live.request->key == next && !live.request->tokens &&
+          live.usage && live.usage->slots == 1 && !live.usage->pages, "stale command changed new MoE state");
     Execute(*model, restored, output);
 
     if (graph) {

@@ -34,10 +34,12 @@ int Verify(const std::string &name) {
         {"single_control", "requires batch submission"}, {"repeat", "unexpected executor message suffix"},
         {"truncated", "truncated process TP integer"}, {"swapped", "inconsistent decode verification count"},
         {"strip", "inconsistent decode verification count"}, {"graph", "unexpected executor message suffix"},
-        {"over_limit", "mtp prediction limit exceeded"}, {"disabled", "mtp prediction limit exceeded"},
-        {"worker_limit", "unsupported worker mtp plan"}, {"random", "unsupported worker mtp plan"},
-        {"lost_sample", "missing per-request decode token"}, {"generation", "invalid worker execution key"},
-        {"wrong_step", "unexpected worker sample step"}
+        {"over_limit", "mtp prediction limit exceeded"}, {"disabled", "mtp prediction limit exceeded"}
+    };
+    const std::map<std::string, ExecutorCode> preflight{
+        {"worker_limit", ExecutorCode::UNSUPPORTED}, {"random", ExecutorCode::UNSUPPORTED},
+        {"lost_sample", ExecutorCode::INVALID_STATE}, {"generation", ExecutorCode::GENERATION_MISMATCH},
+        {"wrong_step", ExecutorCode::INVALID_STATE}
     };
     const auto error = errors.find(name);
     try {
@@ -98,7 +100,7 @@ int Verify(const std::string &name) {
         }
 
         auto batch = PrepareBatch(decoded, active, results, 3, name == "worker_limit" ? 2 : 4);
-        if (error != errors.end() || batch.items.size() != plans.size())
+        if (error != errors.end() || preflight.count(name) || batch.items.size() != plans.size())
             throw std::logic_error("expected rejection or missing batch row");
         uint32_t offset = 0;
         for (size_t i = 0; i < plans.size(); ++i) {
@@ -114,6 +116,12 @@ int Verify(const std::string &name) {
             offset += item.count;
         }
         return int(offset);
+    } catch (const ExecutorFailure &e) {
+        const auto expected = preflight.find(name);
+        const auto &detail = e.detail;
+        if (expected == preflight.end() || detail.code != expected->second || detail.scope != ErrorScope::Request ||
+            !detail.key || !(*detail.key == Row(3, 4).key) || detail.usage || detail.nativeCode) throw;
+        return -1;
     } catch (const std::exception &e) {
         if (error == errors.end() || std::string(e.what()).find(error->second) == std::string::npos) throw;
         return -1;

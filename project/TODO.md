@@ -741,7 +741,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L24](#tp-04l24) | [8.7.3 拒绝检查时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 已接首次入队和重建后复查，同组在线变化待接 | 待验证 | 未验收 | 由目标副本的 C++ 公共调度器使用已上报的有效上限检查，主状态仍由生命周期管理模块更新 |
 | [TP-04L24a](#tp-04l24a) | [8.7.3 入队前超限处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-rejection-timing) | 单卡超限时由生命周期模块按错误收尾，待验证 | 待验证 | 未验收 | 确认超限时直接从 CREATED 进入 FINISHING，不入队、不占用运行名额 |
 | [TP-04L24b](#tp-04l24b) | [8.7.3 正常排队期间的检查次数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡入队时检查，取出队首不重复检查 | 待验证 | 未验收 | 上限不变时仅在首次入队前检查一次 |
-| [TP-04L24c](#tp-04l24c) | [8.7.3 排队期间容量变化复查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-rejection-timing) | 已接重建后等待复查和原序保留 | 待主机验证 | 未验收 | 上限变化时复查，仍满足则保留原排队位置，确认超限则移出队列收尾 |
+| [TP-04L24c](#tp-04l24c) | [8.7.3 排队期间容量变化复查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-rejection-timing) | 已接重建后停止检查、等待复查和原序保留 | 待编译及主机验证 | 未验收 | 上限变化时复查，仍满足则保留原排队位置，确认超限则移出队列收尾 |
 | [TP-04L24c1](#tp-04l24c1) | 进程组重建后容量和拒绝证据 | 已接 Python 会话与模拟协调器 | 模拟 15/15 | 验收成功 | 只验协议、负载、历史应答和错误内容 |
 | [TP-04L24c2](#tp-04l24c2) | 新组加载后的实际容量交接 | 已接逐卡数据和负载复核 | 待设备验证 | 未验收 | 同一连接核实新容量及正常恢复生成 |
 | [TP-04L24d](#tp-04l24d) | [8.7.3 逐轮资源检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡按确认进度逐轮核算，无额外全组查询 | 待验证 | 未验收 | 每轮核对实际可用资源和预算，无需重复向全部 Worker 查询上限 |
@@ -4045,7 +4045,9 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 **TP-04L24c｜排队期间容量变化复查**　最低需求为 960 页，初始上限为 980 页。排队期间上限改为 960 页时应保留原排队位置，降至 950 页时应移出队列并从 WAITING 进入 FINISHING。核对未进入运行集合。
 
-[C++ 主机调度检查](../test/distributed/capacity_recheck.cpp)共 10 项。核对两张卡中限制较小的一张变化、等于上限、重复超限、恢复重算、取消、超时和优先级。原提交在等待时超限，不向新组发出初始化或归还。
+[C++ 主机调度检查](../test/distributed/capacity_recheck.cpp)共 15 项，由 [Python 入口](../test/distributed/run_capacity_recheck.py)逐项调用。核对两张卡中限制较小的一张变化、等于上限、重复超限、恢复重算、取消、超时和优先级。交接窗口新增首次等待和无输出重算在缩容时分别取消或到期，以及取消与到期同时发生。核对原准入事实、唯一终态、无错误容量证据和其他请求正常推进。原提交在等待时超限，不向新组发出初始化或归还。
+
+交接改动的静态复审 `20261229T121010Z_recovery_stop_m1_review_static_d1ba0cd9` 通过 6 项，补齐主机场景名校验。Python 模拟回归 `20261229T120947Z_worker_recovery_41c51e51` 与 `20261229T120947Z_capacity_recheck_a9272ad3` 分别通过 37、15 项，均未执行原生交接。
 
 <a id="tp-04l24c1"></a>
 

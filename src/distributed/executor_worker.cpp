@@ -50,6 +50,8 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
         if (!host && !graph && parallel.world == 1)
             qwen35_moe::Register(registry, startup ? std::move(startup->moe) : nullptr);
     }
+    if (const auto *slots = std::getenv("WEAVEINFER_TRACE_DECODE_SLOTS"))
+        traceDecodeSlots = slots[0] == '1' && !slots[1];
     if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"); dir && *dir) {
         // 独立采样核对时每卡都有真实采样输入。本卡上下文编号可能重合，按 Rank 隔离诊断证据。
         if (auditSampling) sampleTraceDir = std::string(dir) + "/rank" + std::to_string(parallel.rank);
@@ -340,6 +342,19 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
                 const uint64_t draw = request.random ? uint64_t(uniform * 9007199254740992.0) : UINT64_MAX;
                 CheckSamplingAgreement(comm, parallel, memory.Address(gathered), vocabulary->Bytes(),
                                        item.key, *item.sampleStep, draw, token);
+            }
+            if (traceDecodeSlots && !item.draftCount) {
+                // 前向实际消费的 ID 由执行器在覆盖设备槽前另行取证。这里记录已校验的源槽和预期 ID。
+                const auto id = RequestIdText(item.key.uuid);
+                std::fprintf(stderr, "WORKER_DECODE_SLOT %u %u %s %llu %llu %llu %zu %zu %u %u %u %d %u %d %u %llu\n",
+                             parallel.rank, parallel.world, id.data(),
+                             static_cast<unsigned long long>(item.key.generation),
+                             static_cast<unsigned long long>(item.context),
+                             static_cast<unsigned long long>(view.rows[row].step), index, submitted.items.size(),
+                             item.start, item.count, item.offset, item.decodeToken ? int(item.decodeToken - results) : -1,
+                             slot, item.decodeId ? int(*item.decodeId) : -1, token,
+                             static_cast<unsigned long long>(request.random ? uint64_t(uniform * 9007199254740992.0)
+                                                                            : UINT64_MAX));
             }
             if (!vocabularyTraceDir.empty())
                 TraceVocabulary(vocabularyTraceDir, parallel.rank, item, view, shard, view.rows[row].step, token);

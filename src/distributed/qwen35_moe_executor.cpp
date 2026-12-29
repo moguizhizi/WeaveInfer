@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <climits>
 #include <limits>
+#include <new>
 
 namespace weaveinfer::distributed::qwen35_moe {
 namespace {
@@ -393,17 +394,31 @@ public:
             return reject(Code::REQUEST_EXISTS, "duplicate MoE request");
         if (r.active.size() >= r.info.capacity.slots) return reject(Code::BUSY, "no free MoE slot");
 
+        // 分配槽只登记本卡身份，不提交设备访问。保存原始句柄，避免完成句柄构造失败后读取已移动的回执。
+        ContextRef acquired = 0;
         try {
             BeginInfo info{p.key, 0, 0, {0, 1, 0}, false, contextPool};
-            info.context = r.cache->Acquire(p.key, p.capacityTokens);
+            acquired = r.cache->Acquire(p.key, p.capacityTokens);
+            info.context = acquired;
+            bool inserted = false;
             try {
-                r.active.emplace(p.key.uuid, Request{p.key, info.context, std::move(p.input), p.capacityTokens, p.accepted + 1});
+                inserted = r.active.emplace(p.key.uuid, Request{p.key, acquired, std::move(p.input),
+                                                               p.capacityTokens, p.accepted + 1}).second;
+                if (!inserted) throw std::logic_error("duplicate MoE request registration");
                 return Completion<BeginInfo>(std::move(info));
             } catch (...) {
-                r.active.erase(p.key.uuid);
-                r.cache->Release(p.key, info.context);
+                if (inserted) r.active.erase(p.key.uuid);
+                r.cache->Release(p.key, acquired);
+                acquired = 0;
                 throw;
             }
+        } catch (const std::bad_alloc &) {
+            if (p.key.generation == 1 && !acquired && !r.active.count(p.key.uuid))
+                return Completion<BeginInfo>(ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Request,
+                    "MoE request registration failed", p.key, std::nullopt, ResourceUsage{}});
+            r.isolated = true;
+            return Completion<BeginInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
+                                                       "unconfirmed MoE slot cleanup", p.key});
         } catch (const std::exception &e) {
             return Completion<BeginInfo>(ExecutorError{Code::INTERNAL_ERROR, Scope::Worker, e.what(), p.key});
         }

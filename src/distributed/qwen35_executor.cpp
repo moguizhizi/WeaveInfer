@@ -42,6 +42,7 @@
 #include <cstdlib>
 #include <cuda_runtime_api.h>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <sstream>
 #include <thread>
@@ -619,6 +620,7 @@ class DenseExecutor final : public IModelExecutor {
     RecurrentLayout recurrentLayout;      ///< 来自本卡模型配置，卸载后清空。
     std::string recurrentTraceDir;        ///< 加载时读取，空目录表示不采集递归矩阵。
     std::optional<uint32_t> faultStart;   ///< 仅索引验收时指定故障段起点，默认关闭，卸载时清除。
+    uint32_t failDescriptor{};            ///< 仅索引诊断指定一次失败的本卡上下文序号，命中或卸载后清零。
     uint32_t failRestoreState{};          ///< 仅逐卡诊断，在指定前缀首次领取卷积历史后拒绝递归分配，回滚或卸载后清零。
     uint32_t expireClaim{};               ///< 仅索引诊断使用，首次选中该位置后模拟快照被淘汰，零表示禁用或已执行。
     uint32_t evictSnapshot{};             ///< 索引诊断中只淘汰一次本卡指定位置的新快照。零表示禁用或已完成。
@@ -1622,6 +1624,10 @@ public:
                                  p.parallel.device, size_t(info.capacity.pages), paddingPage);
                 }
             }
+            if (const auto *fault = std::getenv("WEAVEINFER_QWEN35_TEST_DESCRIPTOR")) {
+                if (indexTraceDir.empty()) throw std::invalid_argument("descriptor probe requires index tracing");
+                failDescriptor = RankDiagnostic(fault, p.parallel, [](uint32_t n) { return n <= kMaxLocalRequests; });
+            }
             // 故障注入只在显式索引诊断下启用，在全注意力之后的线性层中断写入。
             if (const auto *fault = std::getenv("WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV")) {
                 const std::string_view text(fault);
@@ -1714,6 +1720,7 @@ public:
         };
         if (!model || isolated) return reject(Code::NOT_READY, "model unavailable");
         if (tail) return reject(Code::BUSY, "batch in flight");
+        const bool initial = !p.retryPrefix && p.key.generation == 1;
         if (p.retryPrefix) {
             const auto it = active.find(p.key.uuid);
             if (it == active.end() || !(it->second->params.key == p.key) || !prefixes ||
@@ -1736,15 +1743,16 @@ public:
             const auto status = cudaDeviceSynchronize();
             if (status != cudaSuccess || !CheckOwnership(true)) {
                 isolated = true;
-                return sync_worker::IsolatedError({Code::RESOURCE_UNKNOWN, Scope::Worker,
-                    "unconfirmed prefix ownership before rollback", p.key}, int(status));
+                return Completion<BeginInfo>(sync_worker::IsolatedError({Code::RESOURCE_UNKNOWN, Scope::Worker,
+                    "unconfirmed prefix ownership before rollback", p.key}, int(status)));
             }
             const auto retired = old.handle;
             if (end) old.cache->resident = true;
             active.erase(it);
             if (stateSlots->Used() != active.size() || !CheckOwnership(true)) {
                 isolated = true;
-                return ExecutorError{Code::RELEASE_FAILED, Scope::Worker, "unconfirmed prefix rollback", p.key};
+                return Completion<BeginInfo>(ExecutorError{Code::RELEASE_FAILED, Scope::Worker,
+                                                            "unconfirmed prefix rollback", p.key});
             }
             if (!indexTraceDir.empty()) {
                 std::ostringstream record;
@@ -1770,15 +1778,32 @@ public:
             return reject(Code::GENERATION_MISMATCH, "already released generation");
         if (serial == UINT64_MAX) return reject(Code::RESOURCE_EXHAUSTED, "context serial exhausted");
 
-        auto next = std::make_unique<Request>();
-        next->nextStep = p.accepted + 1;
-        next->params = std::move(p);
-        next->handle = ++serial;
-        if (host) next->hostAccess = host->Begin();
-        next->cache = stateSlots->Acquire(next->params.key, next->handle, plan.layerPlanId.size());
+        // 仅处理私有主机描述符分配。注册主机缓存或恢复设备状态之后不再推断零占用。
+        const auto key = p.key;
+        std::unique_ptr<Request> next;
+        try {
+            next = std::make_unique<Request>();
+            next->nextStep = p.accepted + 1;
+            next->params = std::move(p);
+            next->handle = ++serial;
+            next->cache = stateSlots->Acquire(key, next->handle, plan.layerPlanId.size());
+            if (failDescriptor && next->handle == failDescriptor && next->cache && initial) {
+                failDescriptor = 0;
+                throw std::bad_alloc();
+            }
+        } catch (const std::bad_alloc &) {
+            next.reset();
+            if (initial && stateSlots->Used() == active.size() && !active.count(key.uuid) && CheckOwnership(true))
+                return Completion<BeginInfo>(ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Request,
+                    "request descriptor allocation failed", key, std::nullopt, ResourceUsage{}});
+            isolated = true;
+            return Completion<BeginInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
+                                                        "unconfirmed descriptor cleanup", key});
+        }
         if (!next->cache) {
             isolated = true;
-            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "inconsistent Qwen3.5 state slots", next->params.key};
+            return Completion<BeginInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
+                                                        "inconsistent Qwen3.5 state slots", key});
         }
         if (!indexTraceDir.empty()) {
             for (size_t i = 0; i < next->cache->layers.size(); ++i) {
@@ -1791,7 +1816,7 @@ public:
                 next->traceSlots.emplace(&kv.second, 2 * i + 1);
             }
         }
-        const auto key = next->params.key;
+        if (host) next->hostAccess = host->Begin();
         if (next->params.restore) {
             try {
                 RestorePrefix(*next, next->params.restore->tokens);
@@ -1802,7 +1827,7 @@ public:
                 const auto status = cudaDeviceSynchronize();
                 if (uncertain || status != cudaSuccess) next.release();
                 auto error = sync_worker::DeviceError(e, {Code::RESOURCE_UNKNOWN, Scope::Worker, e.what(), key});
-                return sync_worker::IsolatedError(std::move(error), int(status));
+                return Completion<BeginInfo>(sync_worker::IsolatedError(std::move(error), int(status)));
             }
         }
         BeginInfo info{next->params.key, next->handle, next->position.Confirmed(),
@@ -3755,6 +3780,7 @@ public:
         recurrentLayout = {};
         recurrentTraceDir.clear();
         faultStart.reset();
+        failDescriptor = 0;
         evictSnapshot = 0;
         expireClaim = 0;
         failRestoreState = 0;

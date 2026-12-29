@@ -9,6 +9,7 @@
 #include <cuda_runtime_api.h>
 #include <cstdio>
 #include <cstdlib>
+#include <new>
 
 namespace weaveinfer::distributed {
 using sync_worker::Require;
@@ -520,9 +521,18 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 }
             }
 
-            BeginParams params{cmd.key, {}, 0, cmd.capacity, std::nullopt};
-            if (!cmd.retryPrefix)
-                params.input = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
+            const auto key = cmd.key;
+            const bool initial = !cmd.retryPrefix && key.generation == 1;
+            BeginParams params{key, {}, 0, cmd.capacity, std::nullopt};
+            if (!cmd.retryPrefix) {
+                try {
+                    params.input = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
+                } catch (const std::bad_alloc &) {
+                    if (!initial) throw;
+                    throw BeginRejected(key, ExecutorCode::RESOURCE_EXHAUSTED, "request input allocation failed",
+                                        0, ResourceUsage{});
+                }
+            }
             params.retryPrefix = cmd.retryPrefix;
             params.accepted = cmd.step;
             if (cmd.restoreLimit) params.restore = RestorePlan{cmd.restoreLimit, {}, cmd.restorePages};
@@ -531,7 +541,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 auto response = sync_worker::FinishBegin(active, model, cmd, slot, std::move(info),
                                                           group.NeedsDraw(cmd.sampling));
                 return protocol::EncodeReply(cmd, response);
-            });
+            }, nullptr, initial ? &key : nullptr);
         }
         case ExecutorOp::ExecuteBatch: {
             if (!cmd.release || std::find(model.enabled.begin(), model.enabled.end(),

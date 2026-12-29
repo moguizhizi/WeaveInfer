@@ -86,22 +86,26 @@ public:
 };
 
 /**
- * 首次初始化在调用模型分配接口前被拒绝。只证明本条指令没有新增占用，
+ * 首次初始化被预检拒绝，或申请私有元数据失败且已核实零占用。只证明本条指令没有新增占用，
  * 不代表同名的既有请求已归还。单卡给出本地理由，协调器收到全组一致证据后再交给调度器。
  */
 class BeginRejected final : public std::runtime_error {
 public:
     const RequestKey key;           ///< 本次初始化的 UUID 和第一代资源标识。
-    const ExecutorCode code;        ///< 预检失败原因，不能由普通执行异常或超时推断。
-    const size_t confirmedRanks;    ///< 协调器核验的连接数，本地预检时为零。
+    const ExecutorCode code;        ///< 初始化失败原因，不能由普通执行异常或超时推断。
+    const size_t confirmedRanks;    ///< 协调器核验的连接数，本地拒绝时为零。
+    const std::optional<ResourceUsage> usage; ///< 仅私有分配失败携带本次增量的显式零值，预检拒绝不填。
 
-    BeginRejected(RequestKey request, ExecutorCode status, const std::string &message, size_t ranks = 0)
-        : std::runtime_error(message), key(request), code(status), confirmedRanks(ranks) {}
+    BeginRejected(RequestKey request, ExecutorCode status, const std::string &message, size_t ranks = 0,
+                  std::optional<ResourceUsage> residual = std::nullopt)
+        : std::runtime_error(message), key(request), code(status), confirmedRanks(ranks), usage(residual) {}
 
-    /** 只有首次预检的槽位忙碌可以暂缓。模型内资源不足和提交后的失败不在此列。 */
-    static bool Supported(ExecutorCode status) {
-        return status == ExecutorCode::INVALID_ARGUMENT || status == ExecutorCode::REQUEST_EXISTS ||
-               status == ExecutorCode::GENERATION_MISMATCH || status == ExecutorCode::BUSY;
+    /** 申请失败必须逐项证明无遗留资源。预检错误不能捎带占用信息。 */
+    static bool Supported(ExecutorCode status, const std::optional<ResourceUsage> &residual) {
+        if (status == ExecutorCode::RESOURCE_EXHAUSTED)
+            return residual && !residual->pages && !residual->slots && !residual->bytes;
+        return !residual && (status == ExecutorCode::INVALID_ARGUMENT || status == ExecutorCode::REQUEST_EXISTS ||
+                             status == ExecutorCode::GENERATION_MISMATCH || status == ExecutorCode::BUSY);
     }
 
     /** 仅在全组证据通过后判断是否等待已有请求归还槽位。 */
@@ -110,7 +114,7 @@ public:
     /** 不能把重算、部分分配、来源不全或错代的失败解释为未启动。 */
     bool Confirmed(const RequestKey &request, size_t ranks) const {
         return ranks && confirmedRanks == ranks && key == request && key.generation == 1 &&
-               key.uuid != RequestId{} && Supported(code);
+               key.uuid != RequestId{} && Supported(code, usage);
     }
 };
 

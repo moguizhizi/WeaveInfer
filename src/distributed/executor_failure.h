@@ -142,12 +142,13 @@ inline ModelBusy ConfirmModelBusy(ExecutorOp op, const std::vector<Message> &rep
     return ModelBusy(std::move(reason), ExecutorOrigin{session, sequence, 0, op}, ranks);
 }
 
-/** 将工作进程确认未分配的预检错误编码为独立帧，终止错误与请求拒绝不可混用。 */
+/** 将工作进程确认无新增占用的初始化失败编码为独立帧，终止错误与请求拒绝不可混用。 */
 inline Message EncodeBeginRejection(const BeginRejected &rejection, ExecutorOrigin origin) {
     if (origin.op != ExecutorOp::BeginRequest || rejection.confirmedRanks ||
-        rejection.key.generation != 1 || !BeginRejected::Supported(rejection.code))
+        rejection.key.generation != 1 || !BeginRejected::Supported(rejection.code, rejection.usage))
         throw std::invalid_argument("invalid initial request rejection");
-    auto frame = EncodeExecutorFailure({rejection.code, ErrorScope::Request, rejection.what(), rejection.key}, origin);
+    auto frame = EncodeExecutorFailure({rejection.code, ErrorScope::Request, rejection.what(), rejection.key,
+                                        std::nullopt, rejection.usage}, origin);
     frame.kind = Kind::ExecutorRejected;
     return frame;
 }
@@ -173,12 +174,12 @@ inline BeginRejected ConfirmBeginRejection(const ExecutorCommand &cmd, const std
         const auto failure = DecodeExecutorFailure(replies[i], session, sequence, firstRank + uint32_t(i), Kind::ExecutorRejected);
         const auto &detail = failure.detail;
         if (failure.origin->op != cmd.op || !detail.key || !(*detail.key == cmd.key) ||
-            detail.scope != ErrorScope::Request || detail.usage || detail.nativeCode || detail.message.empty() ||
-            !BeginRejected::Supported(detail.code) || (first && first->code != detail.code))
+            detail.scope != ErrorScope::Request || detail.nativeCode || detail.message.empty() ||
+            !BeginRejected::Supported(detail.code, detail.usage) || (first && first->code != detail.code))
             throw std::runtime_error("inconsistent initial request rejection");
         if (!first) first = detail;
     }
-    return BeginRejected(cmd.key, first->code, first->message, ranks);
+    return BeginRejected(cmd.key, first->code, first->message, ranks, first->usage);
 }
 
 /** 指令关联只比较提交时的身份，查询未指定代次时允许返回该 UUID 的实际代次。 */

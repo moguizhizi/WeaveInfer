@@ -691,7 +691,7 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 
 [C++ 设备接口](../../src/distributed/worker_memory.h)核对 CUDA 设备号并调用 CUDA Runtime。检查和分配之间其他进程仍可能占用显存，只有底层申请成功才登记用量。按分配编号归还，确认释放成功后恢复额度。释放结果不明时禁止继续使用这个实例，也不再重试该地址。
 
-当前由[单卡 Worker](../../src/distributed/executor_worker.cpp)在加载时申请采样存储，在卸载时归还。专用池保留自己的分配和回收方式。启动时如何核算这些资源见[启动规划](QWEN35_PROCESS_MIGRATION.md#startup-memory-plan)。
+各卡的 [C++ Worker](../../src/distributed/executor_worker.cpp)在加载时申请采样及通信存储，在卸载时归还。逐笔申请还要满足[本卡启动预留](#worker-tp-reservation)。专用池保留自己的分配和回收方式。启动时如何核算这些资源见[启动规划](QWEN35_PROCESS_MIGRATION.md#startup-memory-plan)。
 
 [Python 显存检查入口](../../test/distributed/run_qwen35_memory.py)按名称调用 [C++ 主机检查器](../../test/distributed/qwen35_index_check.cpp)。检查器只替换设备接口，逐项验证生产管理器的分配、拒绝、计费、归还和隔离。真实设备上的托管申请、采样和卸载另行验证。
 
@@ -2969,3 +2969,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)在本卡请求、在途任务和借出槽清空并同步设备后，登记各层 KV 池、常驻状态槽、前缀和 MTP 验证快照的独占分配。先销毁图并解除引用，按既有顺序销毁持有者，最后逐地址核对。异常时隔离本卡，不发布卸载成功。普通推理不新增设备查询或跨卡等待。
 - [C++ 归还记录](../../include/devices/cuda/worker_cache_release.h)只在本次卸载中借用。每块缓存都必须按登记的途径成功归还一次。[CUDA C++ 分配器](../../src/devices/cuda/fastllm-cuda.cu)在调用线程内报告直接释放结果，或在本卡池锁内确认占用转为空闲、容量足够且没有图固定引用及待完成事件。只统计缓存描述符占用的字节，池块余量不计入。池内归还不代表驱动释放。
 - [C++ 原进程重载检查器](../../test/distributed/model_lifetime_check.cpp)与 [Python 检查入口](../../test/distributed/run_cache_release.py)通过 `--cache-release-only` 分开核对合成记录、主机逻辑和单卡、双卡实际重载。每轮预期每个全注意力层各有一对 K、V 分配，每个线性层各有一对窗口、矩阵分配。[Python MTP 检查](../../test/distributed/run_mtp_memory.py)分别按 Eager、Graph 额外保留的快照数核对卸载。
+
+<a id="worker-tp-reservation"></a>
+
+### 7.156 多卡启动期间的显存预留与托管分配
+
+- [C++ 显存管理器](../../src/distributed/worker_budget.h)在每笔启动申请前检查设备总量及本卡空闲量。空闲量至少要覆盖尚未申请的托管存储、批次工作区及专用池缺口，已申请部分不重扣。最后一次分配后复查托管总量及剩余预留，读数异常或容量不足时停止发布。
+- [C++ Worker](../../src/distributed/executor_worker.cpp)各自申请结果槽、采样工作区和词表汇总区。普通 TP 仅根卡需要排序区，各卡都按词表分片准备汇总区。通过 [CUDA Runtime 接口](../../src/distributed/worker_memory.h)操作绑定设备，不增加卡间等待。核对只覆盖读数时点，不能阻止外部进程后续申请显存。
+- [Python 检查器](../../test/distributed/run_qwen35_tp_budget.py)通过 `--tp-budget-only` 选择合成、主机或设备检查。[C++ 主机用例](../../test/distributed/qwen35_index_check.cpp)控制分配之间的余量变化。[C++ 进程组](../../test/distributed/qwen35_group_check.cpp)复用双请求混排的逐卡查询。Python 按头数、词表、预热峰值及各卡实际页数复算，核对 TP2 与 TP4 普通 Eager 启动和运行中读数。

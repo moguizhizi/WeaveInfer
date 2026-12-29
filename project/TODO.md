@@ -992,11 +992,14 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AD2i](#tp-04ad2i) | [模型卸载记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#dense-cache-unload) | Python 逐卡合成证据 | 21/21 通过 | 验收成功 | 仅核对两轮卸载的记录完整性、卡号、分配数和分类字节 |
 | [TP-04AD2j](#tp-04ad2j) | [设备缓存归还登记](../docs/tp/IMPLEMENTATION_PLAN.md#dense-cache-unload) | 已接 C++ 主机检查器 | 待编译和运行 0/15 | 未验收 | 逐地址核对重复、遗漏、设备与途径不符、释放失败或容量不足 |
 | [TP-04AD2k](#tp-04ad2k) | [稠密模型实际缓存卸载与重载](../docs/tp/IMPLEMENTATION_PLAN.md#dense-cache-unload) | 已接 C++ 执行器、CUDA C++ 释放通知及 TP1、TP2 回归 | 待编译和 GPU 运行 0/2 | 未验收 | 两次加载、生成、卸载时逐卡核对归还明细和原进程身份 |
-| [TP-04AD3](#tp-04ad3) | [本卡显存预算管理接口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已接[单卡托管申请双重检查](../docs/tp/IMPLEMENTATION_PLAN.md#worker-allocation-budget)，多卡实测待补 | 待编译及 GPU 验证 | 未验收 | 按本卡给定预算核对用量与余量，启动时自动计算资源上限见 [TP-04AE](#tp-04ae) |
+| [TP-04AD3](#tp-04ad3) | [本卡显存预算管理接口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已接[单卡托管申请双重检查](../docs/tp/IMPLEMENTATION_PLAN.md#worker-allocation-budget)与[多卡启动预留](../docs/tp/IMPLEMENTATION_PLAN.md#worker-tp-reservation) | 待编译及 GPU 验证 | 未验收 | 按本卡给定预算核对用量与余量，启动时自动计算资源上限见 [TP-04AE](#tp-04ae) |
 | [TP-04AD3a](#tp-04ad3a) | 本卡托管显存的预算与释放规则 | 已接 C++ 管理器和 11 项主机用例 | 待编译及验证 | 未验收 | 核对每卡独立预算、驱动余量变化、分配失败及释放结果不明时的处理 |
+| [TP-04AD3b](#tp-04ad3b) | [多卡启动预算记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#worker-tp-reservation) | Python 逐卡合成和错配检查 | 34/34 通过 | 验收成功 | 仅验证非均分头数与词表、预热记录、余额和运行中快照的核对 |
+| [TP-04AD3c](#tp-04ad3c) | [逐笔托管分配的预留保护](../docs/tp/IMPLEMENTATION_PLAN.md#worker-tp-reservation) | 已接 C++ 管理器和主机检查器 | 待编译和运行 0/9 | 未验收 | 覆盖申请前、中途和发布前的一字节不足，另验精确边界与本卡隔离 |
+| [TP-04AD3d](#tp-04ad3d) | [双请求多卡托管显存与状态预留](../docs/tp/IMPLEMENTATION_PLAN.md#worker-tp-reservation) | 已接稠密 TP2、TP4 实际进程组用例 | 待编译和 GPU 运行 0/2 | 未验收 | 按卡核对 FP16 Eager 双槽启动、混排中的分配量、实际输出及退出 |
 | [TP-04AD4](#tp-04ad4) | [混合注意力统一缓存池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-pool) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 评估全注意力 KV 页与线性注意力状态动态共享容量的收益、隔离和回收安全性 |
 | [TP-04AE](#tp-04ae) | [启动时联合规划副本资源上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-plan) | 已接单卡加载前后核算，联合规划待补 | 待验证 | 未验收 | 核对 C++ 公共框架在启动时联合评估[并发上限](#tp-04l10a)、[每轮 Token 上限](#tp-04l11)及缓存容量，运行时只在已验证的上限内调度 |
-| [TP-04AE1](#tp-04ae1) | [各卡启动显存核算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已接[单卡加载前后核算](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-memory)，工作区与多卡核验待补 | 待编译及 GPU 验证 | 未验收 | 逐卡核对引擎剩余预算和实际空闲显存，常驻资源和预算外安全余量均只扣一次 |
+| [TP-04AE1](#tp-04ae1) | [各卡启动显存核算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已接[单卡加载前后核算](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-memory)及[稠密 TP 预留核对](#tp-04ad3d)，其他工作区待验证 | 待编译及 GPU 验证 | 未验收 | 逐卡核对引擎剩余预算和实际空闲显存，常驻资源和预算外安全余量均只扣一次 |
 | [TP-04AE1a](#tp-04ae1a) | 启动显存记录判定 | Python 合成记录交叉核对 | 3/3 通过 | 验收成功 | 只验收外部占用、重复扣减及启动记录与首次快照不符的判定 |
 | [TP-04AE1b](#tp-04ae1b) | 本卡启动预算核算 | 已接 C++ 管理器与 6 项主机用例 | 待编译及验证 | 未验收 | 核对默认比例、外部占用、下限、异常数据、预热超额和重新加载 |
 | [TP-04AE1c](#tp-04ae1c) | 单卡加载与预热后实测显存 | 已接 Qwen3.5 稠密执行器与设备检查 | 待编译及 GPU 验证 | 未验收 | 对照目标权重回读、启动统计与首个托管显存快照 |
@@ -1020,11 +1023,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE5a1](#tp-04ae5a1) | 启动页池与末页记录判定 | Python 合成日志及索引 | 16/16 通过 | 验收成功 | 只验收逐池下限、缺失或重复记录、K/V 及层间页序和末次 Decode 输入的判定 |
 | [TP-04AE5a2](#tp-04ae5a2) | 完整历史 KV 池下限计算 | 已接 C++ 计算和 13 项主机用例 | 待编译及验证 | 未验收 | 核对整页与尾页、单池不足、不可用页、字节容量和溢出 |
 | [TP-04AE5a3](#tp-04ae5a3) | 单卡最长请求实际占页 | 已接正式 Worker 和设备用例 | 待编译及 GPU 验证 | 未验收 | 核对启动逐池容量、首次快照和第 2048 个前向位置的真实页表 |
-| [TP-04AE5b](#tp-04ae5b) | [启动时的模型状态池容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 状态预算](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-state)，常驻池、MTP 与多卡待补 | 待编译及 GPU 验证 | 未验收 | 核对执行器上报的单请求需求、候选并发上限和必要临时状态，分别验证卷积历史和递归状态池 |
+| [TP-04AE5b](#tp-04ae5b) | [启动时的模型状态池容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 状态预算](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-state)、[常驻池](#tp-04ad2h)、[MTP 快照](#tp-04ad2f)及[普通 TP 核对](#tp-04ad3d)，组合预算待验证 | 待编译及 GPU 验证 | 未验收 | 核对执行器上报的单请求需求、候选并发上限和必要临时状态，分别验证卷积历史和递归状态池 |
 | [TP-04AE5b1](#tp-04ae5b1) | 模型状态启动记录判定 | Python 合成日志 | 9/9 通过 | 验收成功 | 只核对槽数、单槽需求、池间隔离、临时量及剩余额度的判定 |
 | [TP-04AE5b2](#tp-04ae5b2) | 各池状态容量与预留计算 | 已接 C++ 预算及 11 项主机用例 | 待编译及验证 | 未验收 | 核对临时量只计一次、已建池抵扣、各池独立缺口、溢出与双重预算 |
 | [TP-04AE5b3](#tp-04ae5b3) | 稠密 TP1 实际状态需求 | 已接单槽与双槽设备核对 | 待编译及 GPU 验证 | 未验收 | 从配置推导各层 FP16 存储，对照 Worker 槽数、预留量、活动请求实际占用及收尾 |
-| [TP-04AE5c](#tp-04ae5c) | [剩余显存分配给 KV 页池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 整页规划](../docs/tp/IMPLEMENTATION_PLAN.md#worker-kv-budget)，多卡待接 | 待编译及 GPU 验证 | 未验收 | 按预算及实际空闲量取整，超过下限的整页仍用于 KV，不再乘 80% |
+| [TP-04AE5c](#tp-04ae5c) | [剩余显存分配给 KV 页池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 整页规划](../docs/tp/IMPLEMENTATION_PLAN.md#worker-kv-budget)与[多卡 Eager 逐卡页数核对](#tp-04ad3d)，实机验证待做 | 待编译及 GPU 验证 | 未验收 | 按预算及实际空闲量取整，超过下限的整页仍用于 KV，不再乘 80% |
 | [TP-04AE5c1](#tp-04ae5c1) | 共享池扩容记录判定 | Python 合成日志与回执 | 17/17 通过 | 验收成功 | 仅验收整页取整、设备和页规格、校准顺序、回执与物理存储核对 |
 | [TP-04AE5c2](#tp-04ae5c2) | 预算余量及页数回执 | 已接 20 项 C++ 主机用例 | 待编译及验证 | 未验收 | 核对显存上下限、重复记账、整页边界、旧回执、损坏帧和多槽合计 |
 | [TP-04AE5c3](#tp-04ae5c3) | 双请求共用扩容后的 KV 池 | 已接稠密 TP1 正式进程组设备用例 | 待编译及 GPU 验证 | 未验收 | 核对从 16 页增加到 18 页、逐请求归还及两步贪心结果 |
@@ -4950,6 +4953,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ad3a"></a>
 
 **TP-04AD3a｜本卡托管显存的预算与释放规则**　[主机用例](../test/distributed/qwen35_index_check.cpp)使用可控设备读数，复用正式显存管理器。验证恰好用完额度、驱动空闲量变化、两卡隔离、修改上限、零值、地址复用、申请失败、释放失败隔离、设备切换、异常读数和整数上界。模拟设备调用不能替代多卡实际分配验证。
+
+<a id="tp-04ad3b"></a>
+
+**TP-04AD3b｜多卡启动预算记录判读**　后台执行[多卡预算判读](../test/distributed/run_qwen35_tp_budget.py) `--tp-budget-only --fixtures-only`，证据 `20261229T035019Z_qwen35_tp_budget_a2b979c5`。含不同显存容量、逆序设备、各卡不同页数、词表余行、采样卡职责及错误字节数。设备执行单列。
+
+<a id="tp-04ad3c"></a>
+
+**TP-04AD3c｜逐笔托管分配的预留保护**　[C++ 主机用例](../test/distributed/qwen35_index_check.cpp)以可变设备读数驱动正式管理器。逐项核对保护额度、未完成申请、超计划、超界、设备总量改变、本卡失败不干扰另一卡，以及撤销后的额度。不得用合成日志替代。
+
+<a id="tp-04ad3d"></a>
+
+**TP-04AD3d｜双请求多卡托管显存与状态预留**　[正式进程组](../test/distributed/qwen35_group_check.cpp)以逆序可见设备号运行两请求，复用混排后的逐卡资源查询。将卡号与序号分别对照，核对托管余额、实际 K/V 分片与两份线性状态。最终同时核对采样、归还与进程退出。该项只验证默认比例下的稠密 Eager 路径。
 
 <a id="tp-04ad4"></a>
 

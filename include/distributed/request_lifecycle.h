@@ -64,7 +64,7 @@ public:
     }
     /** 返回输入与输出进度副本。重新分配时输入进度从头恢复，输出步号保留。 */
     Progress Counts() const { return progress; }
-    /** 本次准入需要作为输入的历史长度。重算时包含抢占前所有已接受输出。 */
+    /** 本次 Prefill 的右端。完整恢复时，最后一个已接受输出单独作为 Decode 输入。 */
     uint32_t PrefillEnd() const { return static_cast<uint32_t>(prefillEnd); }
     /** 已提交范围尚未确认完毕时，即使前向已完成，也不能把等待采样当作安全暂停点。 */
     bool HasPendingStep() const { return current.has_value() || ahead.has_value(); }
@@ -218,6 +218,11 @@ public:
         CheckKey(ack);
         if (progress.planned || !prefix || prefix >= prefillEnd)
             throw std::logic_error("invalid initial prefix");
+        // 只在首次恢复时缩短重算区间。分块重算到只剩一个位置仍要完成原 Prefill。
+        if (CanResumeDecode(key, progress.generated, prefillEnd, prefix)) {
+            if (phase || !AllInUse()) throw std::logic_error("unconfirmed decode restoration");
+            prefillEnd = prefix;
+        }
         progress.planned = progress.computed = prefix;
     }
 
@@ -586,7 +591,7 @@ private:
         uint32_t remaining{1}; ///< 前向回执确认后待接收的输出数。逐个消费，最后一项才移除当前区间。
     };
     const size_t promptLength;           ///< 原始提示词长度，不随前缀命中、切块或后续生成改变。
-    size_t prefillEnd;                   ///< 整代重新分配时更新为历史右端，不随重算分块推进。
+    size_t prefillEnd;                   ///< 本代重算右端。完整恢复时排除末个解码输入，不随重算分块推进。
     Progress progress;                   ///< 独立于本卡资源状态，按请求计一次。
     std::optional<Range> current;         ///< 等待汇总前向结果或有效采样的当前段。
     std::optional<Range> ahead;           ///< 可选的下一段，仅在当前段完成后转为当前段。

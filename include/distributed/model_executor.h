@@ -62,6 +62,18 @@ struct RequestKey {
     }
 };
 
+/**
+ * 判断重新分配后是否只剩最后一次已接受的输出需要作为解码输入。
+ * @param key 保留原 UUID 的新代次。首次准入即使仅剩一个输入也走 Prefill。
+ * @param accepted 已交付的输出数，不含待采样位置。
+ * @param history 原始提示词与已接受输出拼接后的长度。
+ * @param restored 初始化时实际恢复的连续位置数，不能传入后来分块重算的进度。
+ * @return 已恢复前次前向的全部状态且有真实输出可用时返回 true。
+ */
+inline bool CanResumeDecode(const RequestKey &key, uint64_t accepted, size_t history, uint32_t restored) {
+    return key.generation > 1 && accepted && accepted < history && restored && uint64_t(restored) + 1 == history;
+}
+
 /** 生命周期模块选定的结束原因，进入收尾后保持不变。 */
 enum class FinishReason : uint32_t { NONE, EOS, STOP, LENGTH, CANCELLED, TIMEOUT, ERROR };
 /** 仅对实际提交的计算项指定阶段。 */
@@ -255,7 +267,7 @@ struct BatchItem {
     std::optional<uint64_t> sampleStep;   ///< 从 1 起的生成步。预测时对应首个待验证输出，普通批次仅末位置采样。
     std::vector<ResourceRef> pageMap{};   ///< 本卡外部页映射，内部管理时为空。
     const float *decodeToken{};           ///< 可选本卡只读 FP32[1] 整数 ID。Worker 保留至前向完成，不跨进程传递。
-    std::optional<uint32_t> decodeId{};   ///< 同槽上次采样回执的 ID，仅供本卡登记已计算前缀，前向仍读设备槽。
+    std::optional<uint32_t> decodeId{};   ///< 本卡槽内的已接受 ID，来自上次采样或重入历史。前向仍读设备槽。
     uint32_t draftCount{}; ///< 本卡须生成并验证的候选数。正数时 offset 和 count 按主模型验证位置计，仅首个位置来自结果槽。
     bool prepareDraft{}; ///< Worker 在有停止条件和贪心采样的代次中允许维护预测历史，包含尚无采样的 Prefill 段。
 

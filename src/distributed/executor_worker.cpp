@@ -509,11 +509,22 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
     params.retryPrefix = cmd.retryPrefix;
     params.accepted = cmd.step;
     if (cmd.restoreLimit) params.restore = RestorePlan{cmd.restoreLimit, {}, cmd.restorePages};
+    const auto replay = cmd.step && cmd.restoreLimit ? params.input : TokenBufferRef{};
     auto begin = executor->BeginRequest(std::move(params));
-    return pending.Start(std::move(begin), [this, cmd = std::move(cmd), slot, history](BeginInfo info) mutable {
+    return pending.Start(std::move(begin), [this, cmd = std::move(cmd), slot, history, replay](BeginInfo info) mutable {
         prefixVote.Confirm();
         auto response = sync_worker::FinishBegin(active, model, cmd, slot, std::move(info),
-                                                  group.NeedsDraw(cmd.sampling), history);
+                                                  group.NeedsDraw(cmd.sampling), history, replay);
+        if (const auto token = active.at(cmd.key.uuid).restoredToken) {
+            // 只为完整恢复写入新代次的独占槽。先确认本卡拷贝完成，再允许任意模型流读取。
+            auto *results = static_cast<float *>(memory.Address(output));
+            if (!results) throw std::runtime_error("missing restored sample storage");
+            const float value = static_cast<float>(*token);
+            const auto stream = cudaStreamPerThread;
+            RequireWorkerCuda(cudaMemcpyAsync(results + slot, &value, sizeof(value), cudaMemcpyHostToDevice, stream),
+                              "restore accepted decode input");
+            RequireWorkerCuda(cudaStreamSynchronize(stream), "confirm restored decode input");
+        }
         return protocol::EncodeReply(cmd, response);
     }, nullptr, initial ? &key : nullptr);
 }

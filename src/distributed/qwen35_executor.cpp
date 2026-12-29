@@ -3473,9 +3473,12 @@ public:
             if (auto *error = std::get_if<ExecutorError>(&found)) return *error;
             auto &req = *std::get<Request *>(found);
             const auto length = req.params.input->size();
-            const bool prefill = req.position.Confirmed() < length;
+            const bool resume = item.start == req.selectedPrefix &&
+                                CanResumeDecode(req.params.key, req.params.accepted, length, req.selectedPrefix);
+            const bool prefill = !resume && req.position.Confirmed() < length;
             const uint64_t end = uint64_t(item.start) + item.count;
             if (req.missingState || (req.selectedPrefix && !req.position.Confirmed()) ||
+                (resume && (item.decodeId != req.params.input->back() || item.draftCount)) ||
                 item.offset != offset || !item.count || !req.position.UsableAt(item.start) || item.context != req.handle ||
                 std::find(requests.begin(), requests.end(), &req) != requests.end() ||
                 !item.pageMap.empty() || item.count > UINT32_MAX - offset ||

@@ -25,6 +25,10 @@ struct ActiveRequest {
     uint32_t nextDraftLimit{}; ///< 本卡上次确认的本代预测能力。缺失、未对齐或未启用时为零。
     uint32_t capacityTokens{}; ///< 初始化时确认的本代最大前向位置数。恢复前缀不重置，零表示缺少上限证据。
     RepeatHistory history{}; ///< 本代启用惩罚时独占，重入取已接受输出的末段，只在整批核对后追加。
+    std::optional<uint32_t> restoredToken{}; ///< 完整恢复时借用的上一代末个已接受 ID，缩短前缀或完成首次前向后清除。
+
+    /** 恢复输入只用于首次解码，不能当成本代新采样或阻止执行前重新协商。 */
+    std::optional<uint32_t> DecodeInput() const { return sample ? sample : restoredToken; }
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
@@ -55,10 +59,12 @@ inline uint32_t FirstFreeSlot(const ActiveRequests &active, uint32_t capacity) {
  * @param info 执行器完成后返回的实际占用及进度。
  * @param draw 仅本卡负责非贪心抽样时建立请求的随机流。
  * @param history 移交模型输入前从已接受输出恢复。前缀重试保留原来的历史。
+ * @param replay 重新准入时交给执行器的只读输入，仅用于核实完整恢复后的首个解码位置。
  * @return 本卡完整回执。身份、活动记录或资源不一致时隔离。
  */
 inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model, ExecutorCommand &cmd,
-                                 uint32_t slot, BeginInfo info, bool draw, const RepeatHistory &history = RepeatHistory{}) {
+                                 uint32_t slot, BeginInfo info, bool draw, const RepeatHistory &history = RepeatHistory{},
+                                 const TokenBufferRef &replay = TokenBufferRef{}) {
     ExecutorReply reply{model.vocabSize};
     if (!(info.key == cmd.key) || !info.context || info.contextPool.empty() ||
         info.restoredTokens > cmd.restoreLimit || info.restoredTokens % 128 ||
@@ -114,11 +120,19 @@ inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model,
                                    "stale prefix completion", cmd.key});
         current->second.begin = std::move(info);
         current->second.computed = reply.computed;
+        current->second.restoredToken.reset();
         return reply;
     }
     ActiveRequest request{info, info.restoredTokens, std::nullopt, cmd.step, slot,
                                        std::move(cmd.guard), cmd.sampling};
     request.capacityTokens = cmd.capacity;
+    if (cmd.step && info.restoredTokens) {
+        if (!replay || cmd.step >= replay->size() || info.restoredTokens >= replay->size() ||
+            replay->back() >= model.vocabSize)
+            throw std::runtime_error("invalid restored generation history");
+        if (CanResumeDecode(cmd.key, cmd.step, replay->size(), info.restoredTokens))
+            request.restoredToken = replay->back();
+    }
     if (cmd.sampling.Penalizes()) {
         if (history.count != std::min<uint64_t>(cmd.step, RepeatHistory::window))
             throw std::runtime_error("missing replay sampling history");
@@ -315,7 +329,7 @@ struct SampleBindings {
                 throw std::runtime_error("changed worker sample binding");
 
             if (item.phase == Phase::Decode) {
-                if (item.decodeToken != base + slots[i] || !item.decodeId || item.decodeId != found->second.sample)
+                if (item.decodeToken != base + slots[i] || !item.decodeId || item.decodeId != found->second.DecodeInput())
                     throw std::runtime_error("changed worker decode source");
             } else if (item.decodeToken || item.decodeId) {
                 throw std::runtime_error("unexpected prefill sample source");
@@ -365,11 +379,13 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
                 throw std::runtime_error("unsupported worker mtp plan");
             item.draftCount = cmd.draftCount;
         }
+        if (req.restoredToken && (cmd.phase != Phase::Decode || cmd.draftCount))
+            throw std::runtime_error("expected ordinary decode after full restoration");
         if (cmd.phase == Phase::Decode) {
-            if (!req.sample || !req.accepted || !cmd.step || uint64_t(cmd.draftCount) + 1 != cmd.count)
+            if (!req.DecodeInput() || !req.accepted || !cmd.step || uint64_t(cmd.draftCount) + 1 != cmd.count)
                 throw std::runtime_error("missing per-request decode token");
             item.decodeToken = results + req.resultSlot;
-            item.decodeId = req.sample;
+            item.decodeId = req.DecodeInput();
         }
         if (bindings) bindings->slots[batch.items.size()] = req.resultSlot;
         batch.items.push_back(std::move(item));
@@ -394,8 +410,8 @@ inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const Act
         if (!req.guard || cmd.trace) throw std::runtime_error("unguarded continuation");
         const auto &guard = *req.guard;
         if ((guard.deadlineNs && guard.deadlineNs <= nowNs) ||
-            (cmd.phase == Phase::Decode && req.sample &&
-             std::find(guard.eos.begin(), guard.eos.end(), *req.sample) != guard.eos.end()))
+            (cmd.phase == Phase::Decode && req.DecodeInput() &&
+             std::find(guard.eos.begin(), guard.eos.end(), *req.DecodeInput()) != guard.eos.end()))
             skipped |= 1u << i;
     }
     return skipped;
@@ -528,7 +544,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             if (item.phase == Phase::Decode &&
                 (!item.start || item.start >= 2048 || (!missing && item.start != req.capacityTokens) ||
                  item.count != 1 || item.draftCount || item.prepareDraft || !item.sampleStep || *item.sampleStep < 2 ||
-                 !req.sample || item.decodeId != req.sample ||
+                 !req.DecodeInput() || item.decodeId != req.DecodeInput() ||
                  !item.decodeToken || req.begin.usage.pages != (uint64_t(item.start) + 127) / 128))
                 throw std::runtime_error("unconfirmed decode capacity rejection");
             const auto &usage = req.begin.usage;
@@ -662,6 +678,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             if (replies[i].missingState) req.outputInvalid = true;
             continue;
         }
+        req.restoredToken.reset();
         req.nextDraftLimit = replies[i].nextDraftLimit;
         req.computed = replies[i].computed;
         req.begin.usage = replies[i].usage;

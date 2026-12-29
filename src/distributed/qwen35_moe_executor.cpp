@@ -37,7 +37,7 @@ struct Request {
     TokenBufferRef prompt;   ///< 含抢占前已接受的历史，重算期仍按 Prefill 输入。
     uint32_t capacity;       ///< 当前代次允许写入的位置数上限。
     uint64_t step;           ///< 下一次应交给采样器的生成步，从一开始。
-    bool restored = false;    ///< 本代实际恢复了主模型前缀，快照不含预测 KV，保持普通解码至本代结束。
+    uint32_t restored{};     ///< 本代实际恢复的主模型位置数。非零时缺少预测 KV，保持普通解码至本代结束。
     std::optional<uint32_t> draftLength{}; ///< 本代预测 KV 有效长度，空表示未维护，零表示仅保留首个隐藏行。
     uint32_t tail{};         ///< 槽内最后一个已保留的主模型隐藏行，下一轮与真实输入配对。
 };
@@ -659,7 +659,9 @@ class Executor final : public IModelExecutor {
             const auto &req = it->second;
             const uint64_t end = uint64_t(item.start) + item.count;
             const auto length = req.prompt->size();
-            const bool prefill = item.start < length;
+            const bool resume = item.start == req.restored &&
+                                CanResumeDecode(req.key, req.step - 1, length, req.restored);
+            const bool prefill = !resume && item.start < length;
             // 公共 Worker 仅声明采样条件允许预测。本卡命中快照时不具备预测层历史，
             // 本代不回报下一轮预测额度，已下发的非法候选仍由下方检查拒绝。
             if (req.restored) item.prepareDraft = false;
@@ -669,6 +671,7 @@ class Executor final : public IModelExecutor {
                 (req.draftLength && *req.draftLength + 1 != item.start) ||
                 item.draftCount > r.model.Config().draftLimit || (item.draftCount && !item.prepareDraft) ||
                 item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
+                (resume && item.decodeId != req.prompt->back()) ||
                 (prefill && (item.decodeToken || item.decodeId || item.draftCount)) ||
                 (!prefill && (item.count != 1u + item.draftCount || !item.decodeToken || (r.prefix && !item.decodeId) ||
                               (item.decodeId && *item.decodeId >= r.info.vocabSize))) ||
@@ -855,7 +858,7 @@ public:
                 if (p.restore) {
                     auto &req = r.active.at(p.key.uuid);
                     r.cache->Restore(info, *p.restore, *req.prompt, r.stream);
-                    req.restored = info.restoredTokens != 0;
+                    req.restored = info.restoredTokens;
                 }
                 return Completion<BeginInfo>(std::move(info));
             } catch (...) {

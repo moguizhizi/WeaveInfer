@@ -48,7 +48,8 @@ void ProcessGeneration::ConfirmReentry(const Waiting &item, const ExecutorComman
     const auto end = request.PrefillEnd();
     if (!(begin.key == request.Key()) || begin.step != request.Counts().generated ||
         begin.step != item.result.tokenIds.size() || begin.prompt.size() != end ||
-        restored > end || end - restored < prefill.tailMinimum)
+        restored > end || end - restored < prefill.tailMinimum ||
+        (begin.step && begin.prompt.back() != item.result.tokenIds.back()))
         throw std::runtime_error("invalid generation reentry boundary");
 
     if (!TraceGenerationProgress()) return;

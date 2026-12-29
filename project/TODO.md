@@ -289,7 +289,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 [逐章核对与开发顺序](../docs/tp/IMPLEMENTATION_CHECKLIST.md#migration-audit) · [模型、格式、平台及入口依赖](../docs/tp/IMPLEMENTATION_CHECKLIST.md#process-entry-inventory) · [TP 功能实现清单](../docs/tp/IMPLEMENTATION_CHECKLIST.md)
 
-**当前阶段**　按[两阶段交付范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#delivery-scope)开发和验收公共进程框架、Qwen3.5 稠密与 MoE、Qwen3 和 Qwen2 MoE 现有兼容路径。先补齐[逐卡能力上报](#tp-04q11)，再处理[指定停止条件](#tp-04aa3)和[重复惩罚](#tp-04ob7)。[单副本协调进程重建](#tp-04at3b)与[Worker 组重建](#tp-04ar1)仍属当前范围。
+**当前阶段**　按[两阶段交付范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#delivery-scope)开发和验收公共进程框架、Qwen3.5 稠密与 MoE、Qwen3 和 Qwen2 MoE 现有兼容路径。[逐卡能力上报](#tp-04q11)、[指定停止条件](#tp-04aa3)和[重复惩罚](#tp-04ob7)已接入，仍待编译和实机验证。继续推进[单副本协调进程重建](#tp-04at3b)与[Worker 组重建](#tp-04ar1)。
 
 **后续阶段暂不开发**　其他模型、平台及其余存量能力迁移、[默认入口切换](#tp-04j)和[旧后端移除](#tp-04)保留原验收要求，不计入当前交付缺口。当前阶段结束或等待外部验证时，不自动启动后续阶段。本节是当前状态的唯一入口，任务依赖见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#rollout-inventory)。
 
@@ -795,7 +795,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Ob4](#tp-04ob4) | [各卡独立采样的核对证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-agreement) | 已接独立诊断判读 | 离线 23/23 通过 | 验收成功 | 仅验收请求、步号、各卡独立角色、抽样值、ID 一致与核对先于回执 |
 | [TP-04Ob5](#tp-04ob5) | [一致性核对记录主机校验](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-agreement) | 已接公共 C++ 采样检查器 | 待编译及执行 0/10 | 未验收 | 完整记录与损坏的 UUID、代次、步号、抽样值、采样角色、Token 或缺卡分开校验 |
 | [TP-04Ob6](#tp-04ob6) | [稠密多卡独立采样的逐步诊断](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-agreement) | 已接常驻服务和进程组 | 待编译及设备执行 0/4 | 未验收 | TP2、TP4 贪心和随机逐步核对。诊断额外通信单列，不作为取消部署广播的依据 |
-| [TP-04Ob7](#tp-04ob7) | 普通生成的非默认重复惩罚 | 当前进程文本入口仅接受 1.0，公共采样参数尚未携带该值 | 待验证 | 未验收 | 对照请求独有历史，核对默认值、非默认值、批次换序与抢占重入结果 |
+| [TP-04Ob7](#tp-04ob7) | 普通生成的非默认重复惩罚 | 已接请求参数、代次历史恢复和主机与设备采样，见[实际范围](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-request-stream) | 待编译和设备验证 | 未验收 | 对照请求独有历史，核对默认值、非默认值、批次换序与抢占重入结果 |
 | [TP-04Oc](#tp-04oc) | [采样通信与性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-payload) | 已接[单卡](#tp-04oc2)与[多卡广播](#tp-04oc3)回传取证及[部署基线](#tp-04oc6)，三路对照待补 | 待测量 | 未验收 | 对照各卡一致性采样、Rank 0 广播和 CPU 参考路径，分别记录回传量、跨卡通信、逐 Token 延迟和吞吐量 |
 | [TP-04Oc1](#tp-04oc1) | [单行采样回执与集合通信计量判读](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-traffic) | 已接逐卡证据核对 | 离线 35/35 通过 | 验收成功 | 仅核对非均分词表、逐卡结果、采样角色、随机流、普通和提前帧、诊断分数和字节统计 |
 | [TP-04Oc2](#tp-04oc2) | [单卡采样回传量对照](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-traffic) | 已接正式稠密 TP1 单行采样 | 待编译及设备执行 0/3 | 未验收 | 单卡无 AllGather、无广播，贪心、随机和 Top5 三组分别核对回执与实际输出 |
@@ -4238,7 +4238,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04ob7"></a>
 
-**TP-04Ob7｜普通生成的非默认重复惩罚**　按[采样规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#tp-sampling)对齐已有生成语义。核对入口、初始化消息、CPU 参考和 GPU 采样。不同请求不能共用历史，未接受的候选和无效的提前提交不进入历史。
+**TP-04Ob7｜普通生成的非默认重复惩罚**　按[采样规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#tp-sampling)对齐已有生成语义。核对入口、初始化消息、CPU 参考和 GPU 采样。不同请求不能共用历史，未接受的候选和无效的提前提交不进入历史。静态检查及模拟入口仅验证参数传递和隔离。原生采样检查覆盖正负分、重复出现、窗口淘汰及非法系数。设备采样用例 penalty 从原始 FP32 逐步复算，还需实测混排、抢占和候选验证。
 
 <a id="tp-04oc"></a>
 

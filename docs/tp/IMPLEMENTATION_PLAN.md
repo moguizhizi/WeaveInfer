@@ -2912,3 +2912,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 稠密模型](../../src/models/qwen3_5.cpp)在向本卡提交输入和页表后，通过[公共后端选择器](../../include/devices/cuda/attention/fastllm-attention-backend.h)声明验证段四份主机表与设备表同源，复用本卡预留的注意力输出。只在验证行持有映射期间有效，普通解码默认关闭。
 - [C++ 派发](../../src/devices/cuda/cudadevice.cpp)将声明传入[原生 CUDA C++ 分页后端](../../src/devices/cuda/attention/paged/fastllm-paged-attention-native.cu)。单请求多位置路径核对主机镜像与本层 K、V 页号、长度和尾页，免去逐层四次元数据回读。实际收集仍读取同流设备页号，保留分块 cuBLAS 计算。仅设备更新的元数据仍从设备读取。FlashInfer 沿用已有选型和计划机制。
 - [C++ 公共检查器](../../tools/src/tp_paged_cache_check.cpp)经真实页池追加与后端选择，对照跨页输出和四类错误输入。[Python 专项](../../test/distributed/run_ft_paged_cache.py)启用 `--cuda` 后总计 16 例，保存原始张量、误差和拒绝记录。此项不代表已捕获验证图或完成 GPU 性能验收。
+
+<a id="mtp-verification-page-graph"></a>
+
+### 7.149 多位置验证图的设备分页计划
+
+- [CUDA 后端分派](../../src/devices/cuda/cudadevice.cpp)使用 C++ 传递图预热条件。[原生分页内核](../../src/devices/cuda/attention/paged/fastllm-paged-attention-native.cu)使用 CUDA C++，同源页表验证图在预热与捕获时都由设备读取历史长度和页号。普通多位置 Eager 仍使用已有分块路径。
+- [FlashInfer 分页适配](../../src/devices/cuda/attention/fastllm-attention.cu)使用 CUDA C++，对有独立图所有者的单请求固定宽度查询，复用设备规划内核动态更新分块及合并边界。计划归属由固定元数据地址区分，图销毁后按所有者释放。预热建表或提交失败向调用方返回错误。
+- [C++ 检查器](../../tools/src/tp_paged_cache_check.cpp)用公共 Worker 图和正式分页入口，固定四个查询位置，切换 256、128、136 个可见历史位置并改变页序。[Python 用例](../../test/distributed/run_ft_paged_cache.py)独立复算每个位置的均值，保存原始输出和误差，数值超限记录 WARNING。启用 CUDA 共 17 例，额外启用 FlashInfer 共 18 例。此项仅覆盖分页算子，整模型验证图单独验收。

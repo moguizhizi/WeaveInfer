@@ -1176,6 +1176,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ4p](#tp-04aq4p) | [稠密验证逐位置递归复用](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-recurrent-rows) | 已接入备用路径与快照回退 | 待编译和 GPU 运行 0/2 | 未验收 | 单卡关闭融合后核对短段、跨页及生成结果 |
 | [TP-04AQ4q](#tp-04aq4q) | [原生分页验证段镜像与设备读取](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-attention-mirror) | 已接入同源主机表复用 | 待编译和 GPU 运行 0/2 | 未验收 | 核对跨页因果结果和设备尾长 |
 | [TP-04AQ4r](#tp-04aq4r) | [原生分页验证段过期镜像拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-attention-mirror) | 已增加四类镜像核对 | 待编译和 GPU 运行 0/4 | 未验收 | 逐一拒绝错误查询区间、页数、页号及尾长 |
+| [TP-04AQ4s](#tp-04aq4s) | [原生分页多位置图跨页回放](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-page-graph) | 已接入固定查询和设备页表预热 | 待编译和 GPU 运行 0/1 | 未验收 | 两页、单页及逆序双页因果输出 |
+| [TP-04AQ4t](#tp-04aq4t) | [FlashInfer 多位置图跨页回放](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-page-graph) | 已扩展私有动态计划 | 待编译和 GPU 运行 0/1 | 未验收 | 严格命中 FlashInfer 并复核三次输出 |
 | [TP-04AQ5](#tp-04aq5) | [18.5 MTP 验证图的匹配与回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已接公共选图与计划，待模型捕获及回放 | 待验证 | 未验收 | 按请求数与等长验证输入匹配全组共同规格，核对实际回放路径 |
 | [TP-04AQ5a](#tp-04aq5a) | [验证图逐卡能力与共同规格判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 Python 正式入口 | 模拟 21/21 | 验收成功 | 仅检查启动报告、候选上限及交集 |
 | [TP-04AQ5b](#tp-04aq5b) | [验证图选图与进程组计划](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 C++ 选图、编解码和本卡复核 | 待编译，主机 0/27 | 未验收 | 等长精确匹配、Eager 回退、拒绝错误帧 |
@@ -5665,6 +5667,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aq4r"></a>
 
 **TP-04AQ4r｜原生分页验证段过期镜像拒绝**　[Python 报告](../test/distributed/run_ft_paged_cache.py)要求所有四个拒绝用例恰好出现一次。显式保证同源时，只要主机表与本层请求记录不符就拒绝。未声明同源时仍使用设备表。
+
+<a id="tp-04aq4s"></a>
+
+**TP-04AQ4s｜原生分页多位置图跨页回放**　[分页检查](../tools/src/tp_paged_cache_check.cpp)对原生后端单次捕获，逐次改写物理页序、页数与尾长。三次回放保留 1536 个元素并核对因果均值。
+
+<a id="tp-04aq4t"></a>
+
+**TP-04AQ4t｜FlashInfer 多位置图跨页回放**　使用 [分页检查报告](../test/distributed/run_ft_paged_cache.py) 的 `--cuda --flashinfer` 路径。设备须支持 FlashInfer，单独记录真实路径与误差，不能以原生后端代替。
 
 <a id="tp-04aq5"></a>
 

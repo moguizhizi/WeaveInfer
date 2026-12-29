@@ -181,6 +181,11 @@ void Exercise(const std::string &worker, const std::string &directory, size_t wo
     for (int cycle = 0; cycle < 2; ++cycle) {
         const auto config = group.ExecuteModel(load);
         Check(config.vocab > 1002, "missing vocabulary");
+        Check(config.rankKVPools.size() == world, "missing per-layer capacity");
+        for (size_t rank = 0; rank < world; ++rank) {
+            const auto common = world == 1 ? config.kvPages : config.rankKVPages.at(rank);
+            Check(ValidKVPoolReport(config.rankKVPools.at(rank), common), "inconsistent reloaded KV pools");
+        }
         if (!cycle) ExpectBusy(group, load, world);
         for (size_t rank = 0; rank < world; ++rank) {
             const auto idle = group.QueryWorker(rank, {ExecutorOp::QueryState});

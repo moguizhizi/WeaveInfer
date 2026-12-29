@@ -176,7 +176,8 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
      */"""
     backend = f"qwen35_process_tp{world}_" + ("decode_graph" if graph else "eager")
     if moe:
-        backend = f"qwen35_moe_process_ep{world}_eager" if expert else "qwen35_moe_process_tp1_eager"
+        backend = f"qwen35_moe_process_ep{world}_eager" if expert else (
+            "qwen35_moe_process_tp1_decode_graph" if graph else "qwen35_moe_process_tp1_eager")
     devices = ",".join(map(str, range(world)))
     execution = "decode_cuda_graph" if graph else "eager"
     ratio = RATIOS.get(name, (None, None, 0.9))[2]

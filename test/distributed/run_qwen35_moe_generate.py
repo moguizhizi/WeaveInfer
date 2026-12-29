@@ -49,7 +49,7 @@ def intervals(directory):
     return sorted(result)
 
 
-def reference(directory, name):
+def reference(directory, name, *, shape=None):
     """/** 从原始权重逐步自由生成，词表为 16 项的测试模型用十进制 ID 字符串表示符号。 */"""
     model = weights(directory, name)
     state = ([], [])
@@ -57,6 +57,9 @@ def reference(directory, name):
     if name in MTP:
         length, count, _ = MTP[name]
         request.update(token_ids=[2] * length, max_new_tokens=count)
+    if shape is not None:
+        length, count = shape
+        request.update(token_ids=[i % 11 for i in range(length)], max_new_tokens=count)
     for token in request["token_ids"]:
         scores = forward(token, state, model)
     steps = []
@@ -72,16 +75,18 @@ def reference(directory, name):
     return expected
 
 
-def audit(directory, result, row):
+def audit(directory, result, row, *, graph=False):
     """/** 先检查执行路径、设备组、词表行、回收与关停，再按正式三级规则判读。 */"""
     expected = json.loads((directory / "reference.json").read_text())
     workers = result.get("workers", [])
-    if (result.get("backend") != BACKEND or result.get("model_type") != "qwen3_5_moe" or
-            result.get("execution") != "eager" or result.get("chunked_prefill_size") != 2 or
+    backend = "qwen35_moe_process_tp1_decode_graph" if graph else BACKEND
+    if (result.get("backend") != backend or result.get("model_type") != "qwen3_5_moe" or
+            result.get("execution") != ("decode_cuda_graph" if graph else "eager") or
+            result.get("chunked_prefill_size") != 2 or
             len(workers) != 1 or workers[0]["rank"] != 0 or workers[0]["device"] != 0):
         raise ValueError("invalid MoE execution path")
     caps = result["model_features"]
-    if (len(caps["ranks"]) != 1 or set(caps["common"]) != set(caps["ranks"][0]) or
+    if (("decode_graph_1" in caps["common"]) != graph or len(caps["ranks"]) != 1 or set(caps["common"]) != set(caps["ranks"][0]) or
             not FEATURES.issubset(caps["common"]) or result.get("shutdown_complete") is not True or
             result.get("cache_after_generate") != EMPTY or result.get("cache_after_unload") != EMPTY):
         raise ValueError("invalid MoE capability, cleanup or shutdown")

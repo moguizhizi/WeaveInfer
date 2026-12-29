@@ -1058,7 +1058,8 @@ def main():
             if model.name == "resident_moe_budget" and os.getenv("WEAVEINFER_WORKER_WEIGHT_READERS") != "3":
                 raise ValueError("incorrect worker reader count")
             expert = model.name.startswith("resident_load_moe_ep_")
-            if ((not expert and len(devices) != 1) or args.get("--cuda-graph") == "1" or
+            graph = args.get("--cuda-graph") == "1"
+            if ((not expert and len(devices) != 1) or (expert and graph) or
                     (args.get("--prefix-cache") == "1" and (expert or "--mtp" in args))):
                 raise ValueError("unexpected MoE options")
             names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "preempt_release"]
@@ -1074,6 +1075,10 @@ def main():
                 names.extend(["mtp", "mtp_max_4"])
                 report.update(mtp=7, mtp_limit=3 if model.name == "resident_moe_bad_mtp" else 4)
             backend = "qwen35_moe_process_tp1_eager"
+            if graph:
+                backend = "qwen35_moe_process_tp1_decode_graph"
+                if model.name != "resident_moe_missing_graph":
+                    names.append("decode_graph_1")
             if expert:
                 size = len(devices)
                 if any(args[k] != str(size) for k in ("--attention-dp", "--ep")):

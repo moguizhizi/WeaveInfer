@@ -7,25 +7,31 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 from run_qwen35_moe_forward import forward, weights
 
-VALID = ("single", "packed", "mixed", "split")
+VALID = ("single", "packed", "mixed", "split", "graph")
 BAD = ("samples", "capacity", "pages", "slots", "duplicate", "missing", "nan", "extra")
 RECORD = struct.Struct("<64f")
+GRAPH_RECORD = struct.Struct("<144f")
 
 
 def build(directory, name):
     """/** 独立重算 B 首步、B 续步和 A 首步换序、A 抢占后新代次的下一步。 */"""
     model = weights(directory, name)
     expected = []
-    for prompt in ((4,), (4, 9), (2, 5, 7), (2, 5, 7, 3)):
+    prompts = [(4,), (4, 9), (2, 5, 7), (2, 5, 7, 3)]
+    if name == "graph":
+        a, b = prompts[3], prompts[1]
+        prompts.extend([b + (9,), a + (9,), a + (9, 6), b + (9, 6), a + (9, 6, 6)])
+    for prompt in prompts:
         history = ([], [])
         for token in prompt:
             scores = forward(token, history, model)
         expected.extend(scores)
-    (directory / "executor.expected").write_bytes(RECORD.pack(*expected))
+    layout = GRAPH_RECORD if name == "graph" else RECORD
+    (directory / "executor.expected").write_bytes(layout.pack(*expected))
 
 
 def audit(directory, name, row):
-    """/** 检查最终回执及四行 FP32 全词表张量，数值偏差仅计 WARNING。 */"""
+    """/** 检查最终回执及普通四行或图九行的 FP32 全词表张量，数值偏差仅计 WARNING。 */"""
     lines = [line.split() for line in (directory / f"{name}.stdout.log").read_text().splitlines()
              if line.startswith("MOE_EXECUTOR_OK ")]
     if len(lines) != 1 or len(lines[0]) != 5:
@@ -34,10 +40,11 @@ def audit(directory, name, row):
     if samples < 3 or (capacity, pages, slots) != (32, 0, 0):
         raise ValueError("invalid warmup, page budget or remaining ownership")
     data = (directory / "executor.logits").read_bytes()
-    if len(data) != RECORD.size:
-        raise ValueError("invalid score shape, expected [4,16]")
-    actual = RECORD.unpack(data)
-    expected = RECORD.unpack((directory / "executor.expected").read_bytes())
+    layout = GRAPH_RECORD if name == "graph" else RECORD
+    if len(data) != layout.size:
+        raise ValueError(f"invalid score shape, expected [{layout.size // 64},16]")
+    actual = layout.unpack(data)
+    expected = layout.unpack((directory / "executor.expected").read_bytes())
     errors = [abs(x - y) for x, y in zip(actual, expected)]
     if not all(map(math.isfinite, errors)):
         raise ValueError("nonfinite MoE scores")
@@ -80,13 +87,21 @@ def probe(args, directory, row, *, peer=False):
     name = row["case"]
     build(directory, name)
     command = [str(args.build.resolve() / "weaveinfer_qwen35_moe_executor_check"), str(directory)]
+    if name == "graph":
+        command.append("--graph")
     native = row["native"] = run_case(name, command, directory, 120, parse_json=False)
     if native["status"] != "PASS":
         raise ValueError(f"{name} MoE executor failed: {native}")
+    if name == "graph":
+        logs = (directory / f"{name}.stderr.log").read_text().splitlines()
+        events = row["graph_events"] = [line for line in logs if line.startswith("QWEN35_MOE_GRAPH ")]
+        if events != ["QWEN35_MOE_GRAPH ready rows=1", "QWEN35_MOE_GRAPH ready rows=2",
+                      "QWEN35_MOE_GRAPH unloaded rows=1 replays=1", "QWEN35_MOE_GRAPH unloaded rows=2 replays=2"]:
+            raise ValueError("missing or unexpected MoE Decode graph replay")
     return (name,)
 
 
 if __name__ == "__main__":
     raise SystemExit(run_suite("Qwen3.5 MoE 单卡执行器生命周期", (*VALID, *BAD, "warning"), (), VALID,
                                fixture, audit, probe=probe, model_free=True, device_warmup=1,
-                               device_backend="C++ 统一执行器 / CUDA C++ FP16 Eager"))
+                               device_backend="C++ 统一执行器 / CUDA C++ FP16 Eager 与 Decode Graph"))

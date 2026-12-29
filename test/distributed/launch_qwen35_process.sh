@@ -745,6 +745,10 @@ elif [[ ${1:-} == --qwen35-moe-entry-only ]]; then
     shift
     name=qwen35_moe_entry
     runner=run_qwen35_moe_entry.py
+elif [[ ${1:-} == --qwen35-moe-graph-only ]]; then
+    shift
+    name=qwen35_moe_graph
+    runner=run_qwen35_moe_graph.py
 elif [[ ${1:-} == --qwen35-moe-generate-only ]]; then
     shift
     name=qwen35_moe_generate

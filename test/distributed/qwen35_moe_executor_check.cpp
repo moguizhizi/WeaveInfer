@@ -85,8 +85,9 @@ uint64_t Receipt(const ReleaseInfo &receipt, RequestKey key) {
  * @param rank 当前逻辑卡编号，也是测试进程可见的设备号。
  * @param world 测试进程数，单卡只执行三轮。
  * @param comm 多卡时借用的专家组，单卡传空。
+ * @param graph 仅在单卡扩池后额外检查换序回放、单行回放与失配拒绝。
  */
-void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
+void Run(const std::string &directory, int rank, int world, ncclComm_t comm, bool graph = false) {
     Check(cudaSetDevice(rank) == cudaSuccess, "GPU unavailable");
     const auto file = comm ? std::to_string(rank) : std::string("executor");
     std::ofstream output(directory + "/" + file + ".logits", std::ios::binary);
@@ -95,6 +96,7 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
                       {"text", "greedy", "chunked_prefill", "preempt_release"}};
     if (comm) params.required.push_back("expert_parallel");
     params.options.prefillLimit = 4;
+    params.options.graph = graph;
     WarmupMemory memory{};
     params.options.recordWarmup = [&](const WarmupMemory &sample) {
         Check(!memory.samples && sample.samples >= 3 && sample.states && sample.activeState == sample.states &&
@@ -110,14 +112,20 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
     Rejected(registry.Create("qwen3_5"), ExecutorCode::MODEL_NOT_REGISTERED);
     auto model = Take(registry.Create(params.modelType));
     auto unsupported = params;
-    unsupported.options.graph = true;
+    if (comm) unsupported.options.graph = true;
+    else unsupported.options.precision = "int8";
     Rejected(model->LoadModel(unsupported), ExecutorCode::UNSUPPORTED);
 
     const auto info = Take(model->LoadModel(params));
+    auto expected = params.required;
+    if (graph) {
+        expected.push_back("decode_graph_1");
+        expected.push_back("decode_graph_2");
+    }
     Check(info.kvPools.size() == 1 && info.kvPools.front().layer == 1 && info.kvPools.front().keys == 32 &&
           info.kvPools.front().values == 32, "MoE pool report predates KV expansion");
     Check(info.capacity.pages == 32 && info.weightBytes == memory.weights && !info.weights.empty() &&
-          info.vocabCount == 16 && info.enabled == params.required, "bad MoE load receipt");
+          info.vocabCount == 16 && info.enabled == expected, "bad MoE load receipt");
     const RequestKey first{{1}, 1}, second{{2}, 1}, next{{1}, 2};
     auto prompt = [](std::initializer_list<uint32_t> tokens) {
         return std::make_shared<const std::vector<uint32_t>>(tokens);
@@ -181,7 +189,7 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
         resumed.items.front().decodeToken = device;
         Execute(*model, resumed, output);
     }
-    Check(cudaFree(device) == cudaSuccess, "free decode input");
+    if (!graph) Check(cudaFree(device) == cudaSuccess, "free decode input");
 
     BatchInput release;
     release.release = AllocationRelease{first, {3, 0}};
@@ -208,6 +216,33 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
     restored.expertRows = comm ? 4 : 0;
     Execute(*model, restored, output);
 
+    if (graph) {
+        // 混排和重算都走普通前向。图只运行已经填好本代映射的 Decode。
+        BatchInput decode;
+        decode.items = {{second, two.context, Phase::Decode, 0, 1, 2, 3},
+                        {next, three.context, Phase::Decode, 1, 1, 4, 3}};
+        for (auto &item : decode.items) item.decodeToken = device;
+        decode.graphRows = 1;
+        Rejected(model->ExecuteBatch(decode), ExecutorCode::INVALID_ARGUMENT);
+        decode.graphRows = 2;
+        Execute(*model, decode, output);
+        std::swap(decode.items[0], decode.items[1]);
+        for (uint32_t i = 0; i < 2; ++i) {
+            decode.items[i].offset = i;
+            ++decode.items[i].start;
+            ++*decode.items[i].sampleStep;
+        }
+        const float updated = 6.f;
+        Check(cudaMemcpy(device, &updated, sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "graph input");
+        Execute(*model, decode, output);
+        decode.graphRows = 1;
+        decode.items.resize(1);
+        ++decode.items[0].start;
+        ++*decode.items[0].sampleStep;
+        Execute(*model, decode, output);
+        Check(cudaFree(device) == cudaSuccess, "free graph input");
+    }
+
     for (const auto &req : {two, three, two}) {
         auto info = Finish(model->EndRequest({req.key, FinishReason::LENGTH}));
         Check(Receipt(info, req.key) == req.context, "wrong end receipt");
@@ -227,8 +262,8 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
 int main(int argc, char **argv) {
     ncclComm_t comm = nullptr;
     try {
-        if (argc == 2) {
-            Run(argv[1], 0, 1, nullptr);
+        if (argc == 2 || (argc == 3 && std::string(argv[2]) == "--graph")) {
+            Run(argv[1], 0, 1, nullptr, argc == 3);
             return 0;
         }
         Check(argc == 4, "expect case directory or rank, world, rounds");

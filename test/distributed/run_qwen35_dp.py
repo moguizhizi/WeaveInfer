@@ -120,7 +120,7 @@ def fixture(directory, name, row):
     moe = kind.startswith("moe_")
     if moe:
         kind = kind.removeprefix("moe_")
-    errors = ERRORS if not moe else dict(ERRORS, tp2="single GPU Eager",
+    errors = ERRORS if not moe else dict(ERRORS, tp2="single GPU",
                                          missing="incomplete Qwen3.5 MoE resident capabilities")
     dp = 1 if kind == "single_restart" else 4 if kind == "four" else 2
     if dp == 1:

@@ -13,7 +13,7 @@ import uuid
 
 from .qwen3_limits import MAX_CONTEXT_TOKENS, MAX_PROMPT_TOKENS
 from .tp_process_utils import isolated_process, wait_case
-from .tp_session_io import decode_session_object
+from .tp_session_io import decode_session_object, token_finish
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = "qwen3_process_generate_cublas_nccl"
@@ -588,15 +588,6 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
         request["stop_token_ids"] = list(stop_token_ids)
     validate_request(request, config["vocab_size"], coordinator_length_check=coordinator_length_check)
     return request
-
-
-def token_finish(request, token):
-    """/** 按协调器的优先级核对单个已接受 ID，EOS 与指定停止 ID 可重叠。 */"""
-    if token in request.get("eos_token_ids", ()):
-        return "eos"
-    if token in request.get("stop_token_ids", ()):
-        return "stop"
-    return None
 
 
 def check_generation_stop(request, report):

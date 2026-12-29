@@ -78,6 +78,20 @@ def encode_session_frame(message):
     return struct.pack("!I", len(data)) + data
 
 
+def token_finish(request, token):
+    """/**
+     * 按协调器的优先级判定输出是否终止，正常结果与重建故障使用相同规则。
+     * @param request 本次提交的停止条件，EOS 和指定停止 ID 可重叠。
+     * @param token 已接受的词表 ID。
+     * @return 命中时返回 eos 或 stop，未命中返回 None。
+     */"""
+    if token in request.get("eos_token_ids", ()):
+        return "eos"
+    if token in request.get("stop_token_ids", ()):
+        return "stop"
+    return None
+
+
 class _Pending:
     """/** 调用者持有的单次提交。接收线程投递消息，调用者独立消费至最终应答或断连。 */"""
 
@@ -90,8 +104,37 @@ class _Pending:
         self.streaming = message.get("stream_tokens") is True  # 只对显式流式提交核对已转交的步数。
         payload = message.get("request")
         self.limit = payload.get("max_new_tokens", 32) if isinstance(payload, dict) else 0  # 故障凭据的输出上限。
+        # 仅借用本地请求副本的两项停止条件，保留到故障帧核对结束，不复制提示词或输出序列。
+        self.stops = {k: payload[k] for k in ("eos_token_ids", "stop_token_ids")
+                      if isinstance(payload, dict) and k in payload}
         self.steps = 0  # 唯一读者已按线序转交的 Token 事件数，不代表调用者已消费。
+        self.last_token = None  # 读者转交前更新，未收到 Token 或未启用流式输出时没有末步证据。
         self.cancel_sent = False  # 仅调用线程置位，回调异常和外部取消共用一次通知。
+
+    def matches_finish(self, kind, count, reason):
+        """/**
+         * 在向任何调用者交付故障记录前核实原结束原因。取消、超时或异常可先于停止条件裁定。
+         * @param kind 原请求在故障时所处的阶段。
+         * @param count 协调器已确认的输出步数，流式请求已经核对过事件数量。
+         * @param reason 协调器保留的原结束原因。
+         * @return 已知证据与原因相符时为真。非流式请求仅检查该原因能否发生。
+         */"""
+        if not count:
+            return reason not in ("eos", "stop", "length")
+        if not self.streaming:
+            if reason == "eos":
+                return bool(self.stops.get("eos_token_ids"))
+            if reason == "stop":
+                # EOS 优先。若所有指定停止 ID 同时属于 EOS，就不可能以 STOP 结束。
+                return bool(set(self.stops.get("stop_token_ids", ())).difference(self.stops.get("eos_token_ids", ())))
+            return True
+
+        if type(self.last_token) is not int or not 0 <= self.last_token <= 4294967295:
+            return False
+        hit = token_finish(self.stops, self.last_token)
+        if kind == "interrupted":
+            return hit is None
+        return reason not in ("eos", "stop", "length") or reason == (hit or "length")
 
 
 class SessionResponses:
@@ -231,6 +274,7 @@ class SessionResponses:
                 self._observe(result)
                 if event == "token":
                     ticket.steps += 1
+                    ticket.last_token = result.get("token_id")
                 if event not in ("token", "load"):
                     with self._lock:
                         del self._pending[ticket.sequence]

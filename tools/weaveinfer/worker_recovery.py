@@ -171,7 +171,8 @@ def failures(error, pending):
                 (reason == "length" and count != ticket.limit) or
                 (ticket.streaming and count != ticket.steps) or (count and kind in ("waiting", "prefill")) or
                 (kind != "cleanup" and reason != "error") or
-                reason not in ("eos", "length", "stop", "cancelled", "timeout", "error")):
+                reason not in ("eos", "length", "stop", "cancelled", "timeout", "error") or
+                not ticket.matches_finish(kind, count, reason)):
             raise RuntimeError("invalid worker failure progress")
         matched[row["id"]] = row
 

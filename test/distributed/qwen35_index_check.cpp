@@ -1068,6 +1068,69 @@ void StateCapacity(const std::string &name) {
 }
 
 /**
+ * 在预热、逐笔托管分配和发布之间改变设备余量，用正式管理器检查每张卡的独立预留。
+ * @param name 只运行指定情形，每卡 8 字节托管、6 字节工作区、12 字节专用池缺口。
+ */
+void StartupReservation(const std::string &name) {
+    using Manager = WorkerMemoryManager<BudgetDriver>;
+    auto prepare = [](BudgetDevice &device, Manager &memory) {
+        device.reading = {120, 128};
+        auto plan = memory.BeginLoad(4);
+        WarmupMemory sample{3, 128, 96, 12, 8, 4, 12};
+        sample.batchScratch = 6;
+        plan.RecordWarmup(sample, 4);
+        device.reading.free = 96;
+        memory.PlanRemaining(plan, 12, {8, 0, 0}, {4, 8});
+        device.reading.free = 26;
+        return plan;
+    };
+
+    BudgetDevice device;
+    Manager memory{BudgetDriver{device}};
+    const auto plan = prepare(device, memory);
+    const auto before = memory.RemainingBytes();
+    if (name == "reserve_first" || name == "reserve_overflow" || name == "reserve_overplan") {
+        if (name == "reserve_first") --device.reading.free;
+        Reject([&] { memory.AllocateForLoad(plan, name == "reserve_overflow" ? UINT64_MAX : 12,
+                                            name == "reserve_overplan" ? 9 : 4); });
+        Check(!device.allocations && memory.RemainingBytes() == before, "unauthorized first allocation");
+        return;
+    }
+
+    const auto a = memory.AllocateForLoad(plan, 12, 4);
+    if (name == "reserve_between" || name == "reserve_device" || name == "reserve_cards") {
+        if (name == "reserve_device") --device.reading.total;
+        else --device.reading.free;
+        Reject([&] { memory.AllocateForLoad(plan, 12, 4); });
+        Check(device.allocations == 1 && memory.AllocatedBytes() == 4, "second allocation changed balance");
+        if (name == "reserve_cards") {
+            BudgetDevice other;
+            Manager peer{BudgetDriver{other}};
+            auto second = prepare(other, peer);
+            peer.AllocateForLoad(second, 12, 8);
+            Check(peer.ConfirmLoad(second, 12).free == 18 && memory.AllocatedBytes() == 4,
+                  "other device affected by local shortage");
+        }
+    } else if (name == "reserve_incomplete") {
+        Reject([&] { memory.ConfirmLoad(plan, 12); });
+    } else {
+        const auto b = memory.AllocateForLoad(plan, 12, 4);
+        if (name == "reserve_after") {
+            --device.reading.free;
+            Reject([&] { memory.ConfirmLoad(plan, 12); });
+        } else if (name == "reserve_exact") {
+            Check(memory.ConfirmLoad(plan, 12).free == 18 && memory.RemainingBytes() == before - 8,
+                  "incorrect final reserve");
+        } else {
+            throw std::invalid_argument("unknown startup reservation check");
+        }
+        memory.Release(b);
+    }
+    memory.Release(a);
+    Check(memory.RemainingBytes() == before && device.allocations == device.releases, "startup balance leak");
+}
+
+/**
  * 用可变设备余量验证按卡计费，分别检查预算拒绝和驱动拒绝。
  * @param name 单个主机用例名称。失败时抛出异常交给检查器记录。
  */
@@ -2066,6 +2129,7 @@ int main(int argc, char **argv) {
         }
         if (argc == 3 && std::string(argv[1]) == "--memory-protocol") {
             if (std::string(argv[2]).find("memory_limit_") == 0) MemoryBudget(argv[2]);
+            else if (std::string(argv[2]).find("reserve_") == 0) StartupReservation(argv[2]);
             else MemoryProtocol(argv[2]);
             std::cout << "QWEN35_MEMORY_PASS " << argv[2] << '\n';
             return 0;

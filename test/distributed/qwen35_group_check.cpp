@@ -116,7 +116,7 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
     Check(mixed.size() == 2, "invalid mixed batch");
     const int a2 = sample(mixed[0], 3, false), b1 = sample(mixed[1], 3, false);
 
-    Json::array states;
+    Json::array states, budgets;
     for (size_t rank = 0; rank < world; ++rank) {
         auto progressResult = group.QueryWorkerAsync(rank, {ExecutorOp::QueryState, b});
         ExecutorCommand usage{ExecutorOp::QueryState};
@@ -127,10 +127,16 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
         Check(progress.computed == 3 && progress.usage.pages == 1 && progress.usage.slots == 1 &&
               resources.usage.slots == 2 && resources.usage.pages == 2 && resources.memory &&
               resources.memory->storage.kvPool, "wrong per-worker progress or usage");
+        // 复用已有逐卡查询，用十进制字符串保留完整 64 位字节数。
+        const auto &stats = *resources.memory;
+        budgets.push_back(Json::array{int(rank), std::to_string(stats.deviceTotal), std::to_string(stats.managed),
+                                      std::to_string(stats.remaining), std::to_string(stats.storage.kvPool),
+                                      std::to_string(stats.storage.convolution), std::to_string(stats.storage.recurrent)});
         states.push_back(Json::array{int(rank), int(progress.computed), int(resources.usage.pages),
                                     int(resources.usage.slots)});
     }
     report["states"] = states;
+    report["worker_budgets"] = std::move(budgets);
     end(a);
     Miss(group, 0, a, ExecutorCode::REQUEST_NOT_FOUND);
     const int b2 = sample(group.ExecuteModel(plan(b, 3, 1, true)), 4, true);

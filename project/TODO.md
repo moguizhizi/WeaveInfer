@@ -1216,6 +1216,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE4d](#tp-04ae4d) | 预热显存记录判定 | Python 合成显存、扩容与发布记录 | 26/26 通过 | 验收成功 | 只覆盖记录顺序、边界、重复扣减、错误扩容与余额判定 |
 | [TP-04AE4e](#tp-04ae4e) | 本卡预热显存上限与托管预算 | 已接 C++ 预算与 17 项主机用例 | 待编译及验证 | 未验收 | 验证容量恰好满足、少一字节、已有缓存与额外槽位、重复采样和最终余额 |
 | [TP-04AE4f](#tp-04ae4f) | 稠密 TP1 Eager 预热显存观测 | 已接正式单卡入口与 3 项设备用例 | 待编译及 GPU 验证 | 未验收 | 核对受检分配和前向采样、页池容量、托管余额及实际生成 |
+| [TP-04AE4g](#tp-04ae4g) | [协调器拒绝加载配置后的清理](../docs/tp/IMPLEMENTATION_PLAN.md#tp-load-capacity) | 已接 C++ 卸载和重试保护 | 待编译及主机运行 0/7 | 未验收 | 核对加载失败无重复卸载、成功后校验失败只卸载一次，归还未确认时禁止预算重试 |
 | [TP-04AE5](#tp-04ae5) | [多个可行组合的选择规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-parameter-selection) | 已接[副本首个可行组合](#tp-04ae2)，多槽与多卡实测待做 | 待编译及 GPU 验证 | 未验收 | 分别核对初始组合直接通过和调整后通过两种情况。通过后停止尝试，不再预热或评分其他组合 |
 | [TP-04AE5a](#tp-04ae5a) | [启动时的缓存容量保障标准](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 逐池下限](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-kv)和[稠密多卡逐池复核](../docs/tp/IMPLEMENTATION_PLAN.md#tp-startup-capacity) | 待编译及 GPU 验证 | 未验收 | 逐卡逐池核对单个请求达到部署承诺长度的驻留需求，覆盖恰好满足和单池少一页，不按并发数倍增 KV 下限 |
 | [TP-04AE5a1](#tp-04ae5a1) | 启动页池与末页记录判定 | Python 合成日志及索引 | 16/16 通过 | 验收成功 | 只验收逐池下限、缺失或重复记录、K/V 及层间页序和末次 Decode 输入的判定 |
@@ -6082,6 +6083,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ae4f"></a>
 
 **TP-04AE4f｜稠密 TP1 Eager 预热显存观测**　[设备检查](../test/distributed/run_qwen35_peak.py)通过正式 CLI 在完整预热、最小块及小分块下读取 Worker 采样记录，根据[模型布局](../test/distributed/run_qwen35_memory.py)复算上限、扩容和实际余额，并核对真实输出。仅覆盖指定采样点，无法据此证明捕获所有库内瞬时分配。
+
+<a id="tp-04ae4g"></a>
+
+**TP-04AE4g｜加载后清理与重试边界**　[主机检查器](../test/distributed/mtp_budget_check.cpp)由[预算入口](../test/distributed/run_mtp_budget.py)驱动。加载未确认时不得补发卸载。单卡批次页数缺失、TP 逐卡页数不全、EP 归属容量不全和 MTP 能力缺失时，各核对一次卸载和原始失败原因。预算不足后再遇卸载缺卡或超时，必须同时保留两处错误且不得抛出可重试的启动异常。成功卸载后保留预算下限的原有用例归 [TP-04AP1a](#tp-04ap1a)。
 
 <a id="tp-04ae5"></a>
 

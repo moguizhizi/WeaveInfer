@@ -48,6 +48,8 @@ public:
     static CacheStorage Storage(const Qwen35MoeText &config, uint32_t pageTokens, uint32_t pages, uint32_t slots);
     /** 领取一个新槽，返回实例内不会重复分配的非零句柄。首次写入前清理旧线性状态。 */
     ContextRef Acquire(const RequestKey &key, uint32_t capacity);
+    /** 按各池的独立页号预检。缺页或目标页受传输保护时返回假，所有槽和页表保持原样。 */
+    bool TryReserve(const std::vector<BatchItem> &items);
     /** 整个批次先检查再领页，未提交前允许撤销。每个请求只出现一次。 */
     void Reserve(const std::vector<BatchItem> &items);
     /** 仅撤销本轮尚未提交的增量，不改变已完成位置和原有页。 */

@@ -5,6 +5,7 @@
 #include "weight_transfer.h"
 #include "worker_cuda.h"
 #include "worker_memory.h"
+#include "worker_page_room.h"
 #include <algorithm>
 #include <climits>
 #include <new>
@@ -189,6 +190,15 @@ uint32_t Cache::ReadyPages() const {
 }
 
 void Cache::Reserve(const std::vector<BatchItem> &items) {
+    if (!TryReserve(items)) throw std::length_error("no MoE KV pages");
+}
+
+/**
+ * 单卡正式组批和预热均按本卡各层独立页表领取本次增量。
+ * @param items 已筛除被拒绝输入的本地行。纯专家参与卡允许没有本地请求。
+ * @return 确认全批可领取并完成预留时返回真。领页中途发生异常则撤销本次所有增量后上抛。
+ */
+bool Cache::TryReserve(const std::vector<BatchItem> &items) {
     if (items.size() > impl->slots.size()) throw std::invalid_argument("too many MoE cache writers");
     uint64_t demand = 0;
     std::set<ContextRef> writers;
@@ -202,7 +212,7 @@ void Cache::Reserve(const std::vector<BatchItem> &items) {
                 throw std::logic_error("incomplete MoE KV map");
         demand += impl->limit.Additional(slot.completed, item.count);
     }
-    if (demand > ReadyPages()) throw std::length_error("no MoE KV pages");
+    if (!WorkerIndependentPages(impl->pools, impl->limit.pageTokens, demand)) return false;
 
     try {
         for (const auto &item : items) {
@@ -223,6 +233,7 @@ void Cache::Reserve(const std::vector<BatchItem> &items) {
         }
         throw;
     }
+    return true;
 }
 
 void Cache::Rollback(const BatchItem &item) {

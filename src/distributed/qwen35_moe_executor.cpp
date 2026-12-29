@@ -120,10 +120,16 @@ struct Runtime {
     float *Logits() const { return reinterpret_cast<float *>(workspace + scratch); }
     uint32_t *Failure() const { return reinterpret_cast<uint32_t *>(Logits() + scores); }
 
-    /** 在所有可恢复的主机预检查之后，才允许给本轮请求写入状态。 */
-    void Start(const std::vector<BatchItem> &items, const std::vector<uint32_t> &tokens, uint32_t expertRows) {
+    /**
+     * 本卡各层均通过独占页检查后才进入设备访问阶段。
+     * @param items 本卡需要计算的有效行。
+     * @param tokens 按有效行排列的输入位置，Decode 由设备取值。
+     * @param expertRows 专家通信使用的统一行数，零表示本卡独立执行。
+     * @return 缺页时返回假且未写入请求状态。设备提交异常仍由外层隔离。
+     */
+    bool Start(const std::vector<BatchItem> &items, const std::vector<uint32_t> &tokens, uint32_t expertRows) {
         driver.CheckDevice();
-        cache->Reserve(items);
+        if (!cache->TryReserve(items)) return false;
         pending = true;
         for (const auto &item : items) cache->Start(item, stream);
         index->Prepare(items, stream, &tokens);
@@ -133,6 +139,7 @@ struct Runtime {
                           "read MoE batch status");
         for (const auto &item : items) cache->Record(item);
         RequireWorkerCuda(cudaEventRecord(done, stream), "record MoE batch completion");
+        return true;
     }
 
     /** 由 Worker 轮询一次。未完成不阻塞，设备异常或标记异常均禁止推进请求。 */
@@ -219,7 +226,7 @@ struct Runtime {
         item.count = 1;
         item.sampleStep = 1;
         observe();
-        Start({item}, {0}, experts ? 1 : 0);
+        if (!Start({item}, {0}, experts ? 1 : 0)) throw std::length_error("no MoE warmup pages");
         observe();
         RequireWorkerCuda(cudaEventSynchronize(done), "warm up MoE forward");
         if (!Poll({item})) throw std::logic_error("missing MoE warmup");
@@ -305,7 +312,6 @@ class Executor final : public IModelExecutor {
         BatchReport report;
         const ResidentKVLimit limit{r.info.capacity.pages, pageSize};
         const bool isolateInput = input.allowInputRejection && !experts && input.items.size() > 1;
-        uint64_t demand = 0;
         uint32_t offset = 0;
         size_t valid = 0;
         for (auto &item : input.items) {
@@ -348,7 +354,6 @@ class Executor final : public IModelExecutor {
             progress.start = item.start;
             progress.count = item.count;
             progress.allocated.pages = limit.Additional(item.start, item.count);
-            demand += progress.allocated.pages;
             if (item.sampleStep) {
                 progress.logitsRow = uint32_t(scores.rows.size());
                 scores.rows.push_back({item.key, *item.sampleStep});
@@ -362,8 +367,6 @@ class Executor final : public IModelExecutor {
             return BatchSubmission{std::nullopt, Completion<BatchReport>(std::move(report))};
         if (experts && (tokens.size() > input.expertRows || input.expertRows > slots * r.chunk))
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "invalid MoE communication rows"};
-        if (demand > r.cache->ReadyPages())
-            return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "insufficient MoE pages"};
 
         std::optional<LogitsView> output;
         if (!scores.rows.empty()) {
@@ -371,7 +374,8 @@ class Executor final : public IModelExecutor {
             scores.buffer.bytes = scores.rows.size() * scores.stride * sizeof(float);
             output.emplace(std::move(scores));
         }
-        r.Start(input.items, tokens, input.expertRows);
+        if (!r.Start(input.items, tokens, input.expertRows))
+            return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "insufficient MoE pages"};
         Completion<BatchReport> complete([held = runtime, items = std::move(input.items), report = std::move(report)]()
             mutable -> std::optional<Result<BatchReport>> {
             try {

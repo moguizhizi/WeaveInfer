@@ -2,6 +2,7 @@
 
 #include "fastllm.h"
 #include "prefix_positions.h"
+#include "worker_page_room.h"
 #include <algorithm>
 #include <cstdint>
 #include <list>
@@ -38,11 +39,7 @@ inline bool WorkerFreePages(const std::vector<PagedCacheManager *> &pools, size_
         } else if (!std::equal(order.begin(), order.end(), first)) {
             throw std::runtime_error("inconsistent worker free page order");
         }
-        for (int page : order) {
-            if (page < 0 || page >= pool->maxPages || pool->pageRefCount.at(page) ||
-                !pool->freePagesSet.count(page) || pool->triePagesSet.count(page) || pool->pageToTrieNode.count(page))
-                throw std::runtime_error("unsafe worker free page");
-        }
+        for (int page : order) CheckWorkerFreePage(*pool, page);
     }
     return true;
 }

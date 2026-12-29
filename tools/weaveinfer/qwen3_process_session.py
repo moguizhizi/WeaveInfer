@@ -21,7 +21,7 @@ from .tp_graph import validate_graph, validate_allreduce, validate_prefix, valid
 from .tp_load import validate_load
 from .tp_session_io import SessionResponses, decode_session_object, encode_session_frame
 from . import worker_recovery
-from .qwen3_process_chat import (BACKEND, QWEN35_EXECUTORS, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
+from .qwen3_process_chat import (BACKEND, SESSION_EXECUTORS, QWEN3_BATCH_BACKEND, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
                                  check_qwen35_process, gpu_memory_utilization, model_identity, qwen35_backend,
                                  check_compat_features, check_generation_stop, token_finish,
                                  check_model_features, graph_arguments, mtp_arguments, schedule_arguments)
@@ -220,7 +220,7 @@ class Qwen3ProcessSession:
                  max_batch=-1, max_batched_tokens=-1, scheduling_policy="fcfs", admission_lookahead=8,
                  waiting_protection_ms=5000, snapshot_tokens=None, snapshot_pages=-1,
                  worker_restart_limit=None, worker_restart_interval_ms=None, cuda_graph_padding=True, mtp=0,
-                 expert_routing=None):
+                 expert_routing=None, qwen3_batch=False):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -229,8 +229,14 @@ class Qwen3ProcessSession:
         self.binary, self.worker, self.model = (Path(value).resolve() for value in (binary, worker, model))
         self.devices = device_ids
         family, self._model_type = model_identity(self.model)  # 启动前固定兼容模型身份，供加载与卸载核对。
-        self._family = family  # 从模型配置固定，启动、重建和关停都要核对。
-        self._uses_executor = family in QWEN35_EXECUTORS  # 只决定公共消息格式，不选择模型内部计算。
+        if type(qwen3_batch) is not bool or (qwen3_batch and self._model_type != "qwen3"):
+            raise ValueError("qwen3_batch requires a dense Qwen3 model and a boolean switch")
+        if qwen3_batch:
+            if prefix_cache or cuda_graph or custom_allreduce or mtp:
+                raise ValueError("scheduled Qwen3 requires Eager without prefix cache, custom allreduce or MTP")
+            family = QWEN3_BATCH_BACKEND
+        self._family = family  # 从模型配置及显式入口固定，启动、重建和关停都要核对。
+        self._uses_executor = family in SESSION_EXECUTORS  # 只决定公共消息格式，不选择模型内部计算。
         self._expert_routing = expert_routing  # 本次进程组的固定路由，None 表示普通单卡或 TP。
         if expert_routing is not None and family != QWEN35_MOE_BACKEND:
             raise ValueError("expert routing requires the Qwen3.5 MoE executor")
@@ -639,7 +645,7 @@ class Qwen3ProcessSession:
                            "--devices", ",".join(map(str, self.devices)), "--session-fd", str(child.fileno()),
                            "--trace-logits", "1" if self.trace else "0", "--cancel-fd", str(cancel_child.fileno())]
                 if self._uses_executor:
-                    command += ["--model-type", QWEN35_EXECUTORS[self._family]]
+                    command += ["--model-type", SESSION_EXECUTORS[self._family]]
                     if self._expert_routing is not None:
                         count = str(len(self.devices))
                         command += ["--attention-dp", count, "--ep", count, "--dp-routing", self._expert_routing]
@@ -675,6 +681,9 @@ class Qwen3ProcessSession:
                 if self._uses_executor:
                     from .hicache import WORKER_CONFIG
                     native_config = json.loads(environment.get(WORKER_CONFIG, "{}"))
+                    if self._family == QWEN3_BATCH_BACKEND and (native_config or
+                            "WEAVEINFER_WORKER_WEIGHT_OFFLOAD" in environment):
+                        raise ValueError("scheduled Qwen3 requires resident weights without HiCache")
                     if self._family == QWEN35_MOE_BACKEND and native_config:
                         raise ValueError("Qwen3.5 MoE does not support HiCache")
                     self._disk_prefix = "hicache_disk_dir" in native_config
@@ -706,6 +715,9 @@ class Qwen3ProcessSession:
                     raise RuntimeError("invalid session startup response")
                 if self._expert_routing is not None and self.ready.get("load_stats") != 2:
                     raise RuntimeError("expert group requires resident load telemetry")
+                if self._family == QWEN3_BATCH_BACKEND and (not self.ready.get("continuous_batching") or
+                        "kv_capacity" not in self.ready or not self.ready.get("session_multiplex")):
+                    raise RuntimeError("incomplete scheduled Qwen3 session")
                 if self._family == QWEN35_MOE_BACKEND and (
                         not self.ready.get("continuous_batching") or "kv_capacity" not in self.ready or
                         not self.ready.get("session_multiplex")):

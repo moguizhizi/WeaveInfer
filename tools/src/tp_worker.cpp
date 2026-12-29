@@ -1215,7 +1215,8 @@ int main(int argc, char **argv) {
                                          runtime.comm, runtime.hierarchicalCache.get(), std::move(startup),
                                          runtime.cudaGraph, !args.count("--cuda-graph-padding") ||
                                                             args.at("--cuda-graph-padding") != 0,
-                                         args.count("--executor-ep") != 0, args.count("--audit-tp-sampling") != 0);
+                                         args.count("--executor-ep") != 0, args.count("--audit-tp-sampling") != 0,
+                                         runtime.allReduce.get());
                     if (retryControl) {
                         payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
                         response = Kind::ExecutorReply;

@@ -42,12 +42,20 @@ class ProcessPagedKV {
         Data qs{DataType::INT32}, ps{DataType::INT32}, pi{DataType::INT32}, last{DataType::INT32}; // 查询及页偏移、页号和尾页长度。
         Data insert{DataType::INT32}, offset{DataType::INT32}; // 追加页号及页内位置，页号 -1 禁写。
     };
+    /** 常驻调度中一个上下文在一层的页引用。描述符不持有物理池，销毁顺序必须早于 Layer。 */
+    struct Row {
+        Data k{DataType::FLOAT16}; ///< 本请求已提交的 K 页和当前尾页长度。
+        Data v{DataType::FLOAT16}; ///< 与 K 同步追加、同步解除的 V 页。
+    };
+    using RowSet = std::vector<std::unique_ptr<Row>>;
     struct Scratch {
         Data q{DataType::FLOAT16}, k{DataType::FLOAT16}, v{DataType::FLOAT16};
         int capacity = 0;
     };
     int device, qHeads, kvHeads, dim;
     std::vector<std::unique_ptr<Layer>> layers;
+    std::map<uint64_t, RowSet> contexts; // 由本卡执行器签发的上下文编号，跨轮保持各层描述符。
+    RowSet *selected = nullptr; // 仅在一次同步 Eager 前向期间指向当前行，禁止跨行保留。
     Scratch eager, graph;
     CudaAppendPagedCacheOp append;
     CudaAppendPagedCacheBatchOp appendBatch;
@@ -89,8 +97,8 @@ class ProcessPagedKV {
     }
 
     /** 上传页表；K/V使用相同分配顺序，必须保持物理页编号配对。 */
-    void Metadata(Layer &layer, int tokens, bool active = true) {
-        if (layer.k.pageIndex != layer.v.pageIndex || layer.k.lastPageLen != layer.v.lastPageLen)
+    void Metadata(Layer &layer, int tokens, bool active, Data &keys, Data &valuesCache) {
+        if (keys.pageIndex != valuesCache.pageIndex || keys.lastPageLen != valuesCache.lastPageLen)
             throw std::runtime_error("FT paged K/V allocation diverged");
         auto copy = [](Data &to, const std::vector<int> &values) {
             to.cpuIntDatas = values;
@@ -106,12 +114,12 @@ class ProcessPagedKV {
             copy(layer.offset, {0});
             return;
         }
-        if (layer.k.pageIndex.empty()) throw std::runtime_error("missing active KV page");
-        copy(layer.ps, {0, int(layer.k.pageIndex.size())});
-        copy(layer.pi, layer.k.pageIndex);
-        copy(layer.last, {layer.k.lastPageLen});
-        copy(layer.insert, {layer.k.pageIndex.back()});
-        copy(layer.offset, {layer.k.lastPageLen - 1});
+        if (keys.pageIndex.empty()) throw std::runtime_error("missing active KV page");
+        copy(layer.ps, {0, int(keys.pageIndex.size())});
+        copy(layer.pi, keys.pageIndex);
+        copy(layer.last, {keys.lastPageLen});
+        copy(layer.insert, {keys.pageIndex.back()});
+        copy(layer.offset, {keys.lastPageLen - 1});
     }
 
     /** 构造正式批量追加算子的单请求参数；准备阶段和执行阶段共享同一参数约束。 */
@@ -127,6 +135,46 @@ public:
         CheckPagedCuda(cudaGetDevice(&device));
         RegisterBuiltinCudaAttentionBackends();
         for (int i = 0; i < count; ++i) layers.push_back(NewLayer(maxPages));
+    }
+
+    /** 注册空上下文。所有层初始化成功后才发布，未拿到计算额度前不占用物理页。 */
+    void AddContext(uint64_t id) {
+        if (!id || selected || contexts.count(id)) throw std::logic_error("invalid scheduled KV context");
+        RowSet rows;
+        for (auto &layer : layers) {
+            auto row = std::make_unique<Row>();
+            RestorePagedCachePages(row->k, *layer->km, {}, 0);
+            RestorePagedCachePages(row->v, *layer->vm, {}, 0);
+            rows.push_back(std::move(row));
+        }
+        contexts.emplace(id, std::move(rows));
+    }
+
+    /** 追加前核对整组层的有效位置。只有上一行已完成时才能复用页表工作区。 */
+    void SelectContext(uint64_t id, uint32_t start) {
+        auto &rows = contexts.at(id);
+        if (selected || pdPrepared) throw std::logic_error("scheduled KV already bound");
+        for (const auto &row : rows) {
+            const auto &k = row->k;
+            const size_t length = k.pageIndex.empty() ? 0 : (k.pageIndex.size() - 1) * PageLen() + k.lastPageLen;
+            if (length != start || k.pageIndex != row->v.pageIndex || k.lastPageLen != row->v.lastPageLen)
+                throw std::logic_error("inconsistent scheduled KV cursor");
+        }
+        selected = &rows;
+    }
+
+    /** 解除本次前向借用，保留请求页引用，供下轮调度使用。 */
+    void DeselectContext() { selected = nullptr; }
+
+    /** 仅在设备访问结束后归还指定上下文的全部页，不修改其他请求或兼容路径的引用。 */
+    void RemoveContext(uint64_t id) {
+        if (selected) throw std::logic_error("scheduled KV in use");
+        auto &rows = contexts.at(id);
+        for (auto &row : rows) {
+            ReleasePagedCacheReferences(row->k, true);
+            ReleasePagedCacheReferences(row->v, true);
+        }
+        contexts.erase(id);
     }
 
     int PageLen() const { return layers.front()->km->pageLen; }
@@ -342,7 +390,7 @@ public:
             throw std::runtime_error("paged Decode requires a free KV page");
         for (auto &layer : layers) {
             if (!active) {
-                Metadata(*layer, 1, false);
+                Metadata(*layer, 1, false, layer->k, layer->v);
                 continue;
             }
             for (bool key : {true, false}) {
@@ -352,7 +400,7 @@ public:
                 appendBatch.Reshape("AppendPagedCacheBatch", args, {}, {});
                 cache->Resize({kvHeads, past + 1, dim});
             }
-            Metadata(*layer, 1);
+            Metadata(*layer, 1, true, layer->k, layer->v);
         }
     }
 
@@ -372,10 +420,13 @@ public:
         std::unique_ptr<Layer> temporary;
         if (!cached) temporary = NewLayer((tokens + PageLen() - 1) / PageLen());
         Layer &layer = cached ? *layers.at(index) : *temporary;
+        if (selected && (!cached || prepared || pdPrepared)) throw std::logic_error("invalid scheduled KV mode");
+        Data &keys = selected ? selected->at(index)->k : layer.k;
+        Data &values = selected ? selected->at(index)->v : layer.v;
         Scratch &scratch = prepared ? graph : eager;
         if (!prepared) PrepareScratch(scratch, tokens);
         if (!prepared && !pdPrepared && cached) {
-            const int available = layer.k.pageIndex.empty() ? 0 : PageLen() - layer.k.lastPageLen;
+            const int available = keys.pageIndex.empty() ? 0 : PageLen() - keys.lastPageLen;
             const int needed = tokens > available ? 1 + (tokens - available - 1) / PageLen() : 0;
             if (needed > layer.km->FreePageCount() || needed > layer.vm->FreePageCount())
                 throw std::runtime_error("paged append exceeds available KV pages");
@@ -388,7 +439,7 @@ public:
             Data input(DataType::FLOAT16, prepared ? std::vector<int>{1, kvHeads, dim} : std::vector<int>{kvHeads, tokens, dim},
                        DataDevice::CUDA, key ? scratch.k.cudaData : scratch.v.cudaData);
             input.dataDeviceIds = {device};
-            Data *cache = key ? &layer.k : &layer.v;
+            Data *cache = key ? &keys : &values;
             if (pdPrepared) {
                 if (!cached || prepared || cache->dims.size() != 3 || cache->dims[1] < tokens)
                     throw std::runtime_error("invalid PD prepared Prefill append");
@@ -417,7 +468,7 @@ public:
                 append.Run("AppendPagedCache", args, {}, {});
             }
         }
-        if (!prepared) Metadata(layer, tokens);
+        if (!prepared) Metadata(layer, tokens, true, keys, values);
         Data query(DataType::FLOAT16, {qHeads, tokens, dim}, DataDevice::CUDA, scratch.q.cudaData);
         Data result(DataType::FLOAT16, {tokens, qHeads, dim}, DataDevice::CUDA, output);
         query.dataDeviceIds = result.dataDeviceIds = {device};
@@ -428,7 +479,7 @@ public:
         call.group = qHeads / kvHeads; call.headDim = dim; call.scale = 1.0f / sqrtf(float(dim));
         call.attentionType = 1; call.sync = false; call.enableCudaGraph = prepared;
         call.graphResourceOwner = this;
-        call.q = &query; call.kCaches = &layer.k; call.vCaches = &layer.v;
+        call.q = &query; call.kCaches = &keys; call.vCaches = &values;
         call.qSizes = &layer.qs; call.pageSizes = &layer.ps; call.pageIndexs = &layer.pi;
         call.lastPageLens = &layer.last; call.output = &result;
         std::string error;

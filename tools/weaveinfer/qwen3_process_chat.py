@@ -21,6 +21,9 @@ QWEN35_BACKEND = "qwen35_process_tp1_eager"
 QWEN35_MOE_BACKEND = "qwen35_moe_process_tp1_eager"
 # 仅表示公共进程协议和原生工厂键。前向、加载、缓存布局由各自的执行器负责。
 QWEN35_EXECUTORS = {QWEN35_BACKEND: "qwen3_5", QWEN35_MOE_BACKEND: "qwen3_5_moe"}
+# 稠密 Qwen3 的常驻组批仅供显式选择。模型自动识别和单次兼容入口仍使用 BACKEND。
+QWEN3_BATCH_BACKEND = "qwen3_batch_process_tp1_eager"
+SESSION_EXECUTORS = {**QWEN35_EXECUTORS, QWEN3_BATCH_BACKEND: "qwen3"}
 MOE_TYPES = ("qwen3_5_moe", "qwen3_5_moe_text")
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
 
@@ -69,6 +72,10 @@ def qwen35_backend(devices, *, cuda_graph=False, family=QWEN35_BACKEND, expert_r
         if len(devices) != 1 or cuda_graph:
             raise ValueError("Qwen3.5 MoE requires single GPU Eager")
         return QWEN35_MOE_BACKEND
+    if family == QWEN3_BATCH_BACKEND:
+        if cuda_graph:
+            raise ValueError("scheduled Qwen3 requires Eager")
+        return f"qwen3_batch_process_tp{len(devices)}_eager"
     if family != QWEN35_BACKEND:
         raise ValueError("unsupported Qwen3.5 executor")
     return f"qwen35_process_tp{len(devices)}_" + ("decode_graph" if cuda_graph else "eager")
@@ -170,7 +177,7 @@ def gpu_memory_utilization(backend, value):
     """/** 校验本次加载的显存比例。尚未接入本卡预算的旧协议拒绝非默认配置。 */"""
     if type(value) not in (float, int) or not 0 < value <= 1:
         raise ValueError("--gpu-memory-utilization must be in (0, 1]")
-    if backend not in QWEN35_EXECUTORS and value != DEFAULT_GPU_MEMORY_UTILIZATION:
+    if backend not in SESSION_EXECUTORS and value != DEFAULT_GPU_MEMORY_UTILIZATION:
         raise ValueError("custom --gpu-memory-utilization requires the Qwen3.5 process backend")
     return float(value)
 
@@ -192,7 +199,7 @@ def schedule_arguments(backend, max_batch, max_batched_tokens, *, session=False)
             flags.extend(["--" + key.replace("_", "-"), str(value)])
     if not session and max_batch > 1:
         raise ValueError("single-request generation requires --max_batch=1 or -1")
-    if flags and backend not in QWEN35_EXECUTORS:
+    if flags and backend not in SESSION_EXECUTORS:
         raise ValueError("schedule limits require the Qwen3.5 process backend")
     if max_batch > 16:
         raise ValueError("--max_batch exceeds replica request slot capacity (16)")
@@ -361,7 +368,9 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
     expected = "decode_cuda_graph" if cuda_graph else "eager"
     if (report.get("backend") != qwen35_backend(devices, cuda_graph=cuda_graph, family=family,
                                                   expert_routing=expert_routing)
-            or report.get("model_type") != QWEN35_EXECUTORS[family] or report.get("execution") != expected):
+            or report.get("model_type") != SESSION_EXECUTORS[family] or report.get("execution") != expected):
+        if family == QWEN3_BATCH_BACKEND:
+            raise RuntimeError("unexpected scheduled Qwen3 executor or execution mode")
         raise RuntimeError("unexpected Qwen3.5 executor or execution mode")
     if cuda_graph:
         if report.get("cuda_graph_padding", True) is not cuda_graph_padding:
@@ -432,6 +441,9 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
             startup = report if initial_workers is None else dict(report, workers=initial_workers)
             check_startup_attempts(startup, chunked_prefill_size, max_batched_tokens, max_batch)
 
+    if family == QWEN3_BATCH_BACKEND and (continuous != 1 or "startup_attempts" not in report or
+            "model_features" not in report or "prefix_cache" in report or mtp):
+        raise RuntimeError("incomplete scheduled Qwen3 startup report")
     if family == QWEN35_MOE_BACKEND and ("startup_attempts" not in report or "model_features" not in report or
                                        "prefix_cache" in report or mtp):
         raise RuntimeError("incomplete or unsupported Qwen3.5 MoE startup report")
@@ -456,6 +468,9 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
             host = "host_prefix" in names
             disk = "disk_prefix" in names
             missing_release = slots > 1 and "preempt_release" not in names
+            if family == QWEN3_BATCH_BACKEND and (prefix or host or disk or "preempt_release" not in names or
+                    "random_sampling" not in names or "single_request" in names or "host_logits" in names):
+                raise RuntimeError(f"invalid scheduled Qwen3 capability report at rank {rank}")
             if moe and (prefix or host or disk or missing_release):
                 raise RuntimeError(f"invalid Qwen3.5 MoE capability report at rank {rank}")
             if (missing_release or (host and not prefix) or (disk and not host) or

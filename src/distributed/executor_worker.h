@@ -11,6 +11,7 @@
 
 namespace weaveinfer::hicache { struct Runtime; }
 namespace weaveinfer::distributed {
+class ProcessAllReduce;
 
 /** 单卡 Worker 持有的公共执行服务。模型计算不接触控制连接、会话或请求主状态。 */
 class ExecutorWorker {
@@ -35,10 +36,11 @@ public:
      * @param padding 是否允许为非精确规格预留本地隔离资源。
      * @param expertParallel 显式选择 Attention TP=1 的专家组，采样仅使用本地词表。
      * @param auditSampling 普通 TP 诊断组逐卡计算、逐步核对，不能用该模式测量部署性能。
+     * @param reduce 兼容模型借用的本卡层内归约服务，寿命覆盖本次模型加载与卸载。
      */
     ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host = nullptr,
                    std::shared_ptr<Startup> startup = nullptr, bool graph = false, bool padding = true,
-                   bool expertParallel = false, bool auditSampling = false);
+                   bool expertParallel = false, bool auditSampling = false, ProcessAllReduce *reduce = nullptr);
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 

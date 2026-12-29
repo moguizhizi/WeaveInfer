@@ -30,4 +30,9 @@ struct Qwen3Binding {
 void RegisterQwen3Dense(ExecutorRegistry &registry, Qwen3Binding binding, const std::string &directory,
                         std::shared_ptr<const Qwen3ShardLoader> loader);
 
+/** 按本卡稠密分片注册常驻执行器。只用于显式公共批次入口，通信组由 Worker 持有。 */
+void RegisterQwen3Batch(ExecutorRegistry &registry, ncclComm_t comm, ProcessAllReduce &reduce,
+                       const std::string &directory,
+                       std::shared_ptr<const Qwen3ShardLoader> loader);
+
 } // namespace weaveinfer::distributed

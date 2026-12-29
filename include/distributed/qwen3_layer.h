@@ -4,6 +4,7 @@
 #include "distributed/process_group.h"
 #include "distributed/process_allreduce.h"
 #include "distributed/qwen3_device_weights.h"
+#include <functional>
 #include <nccl.h>
 #include "hicache_store.h"
 
@@ -23,8 +24,9 @@ public:
      * @param prefixCache 是否保留跨请求Prompt前缀；TP 和 EP 复用 FT 完整页，EP 按副本独立查询。
      * @param batchInvariant 固定 SM70 专家 GEMM；加载时验证支持条件，失败不回退。
      * @param cache 本进程的分层缓存配置，执行器不接管启动上下文。
+     * @param pages 公共批次执行器核定的每层 K/V 池页数，负数沿用兼容路径配置。
      */
-    Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm, ProcessAllReduce &allReduce, bool cudaGraph = false, bool prefixCache = false, bool batchInvariant = false, const hicache::Runtime *cache = nullptr);
+    Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm, ProcessAllReduce &allReduce, bool cudaGraph = false, bool prefixCache = false, bool batchInvariant = false, const hicache::Runtime *cache = nullptr, int pages = -1);
     /** 返回本 Rank 的分层缓存统计，未开启指标时为空。 */
     std::map<std::string, uint64_t> CacheStats() const;
     ~Qwen3LayerExecutor();
@@ -122,6 +124,22 @@ public:
     std::vector<float> Decode(uint32_t tokenId, std::shared_ptr<const void> *scores = nullptr,
                               const float *decodeToken = nullptr);
 
+    /** 为本卡常驻批次登记独立的空页表。编号仅在当前模型实例内解释。 */
+    void AddContext(uint64_t context);
+    /**
+     * 追加常驻批次的一行。复用本卡算子与工作区，同步完成后才允许下一行覆盖临时数据。
+     * @param context 本次代次持有的页表标识。
+     * @param start 本请求已经完成的位置数，须与所有层的页表一致。
+     * @param ids 本行连续输入，Decode 时为上次采样的本卡回执。
+     * @param token 非空时直接从本卡 FP32[1] 结果槽读取 Decode 输入。
+     * @param scores 设备端 FP32[local_vocab] 目标行，中间 Prefill 分块传空。
+     * @param observe 仅启动预热时采集工作区尚未释放的显存占用。
+     */
+    void AppendContext(uint64_t context, uint32_t start, const std::vector<uint32_t> &ids, const float *token,
+                       float *scores, const std::function<void()> &observe = nullptr);
+    /** 同步前向已结束后解除指定上下文的页引用。 */
+    void RemoveContext(uint64_t context);
+
     /** 同步解除请求页引用，普通 TP 销毁请求图，EP 保留跨请求图和工作区。 */
     void EndRequest();
 
@@ -154,11 +172,15 @@ private:
      * @param scores 非空时接管设备分数，临时工作区释放后仍可读取。
      * @param deviceOnly 为真时不回读分数。
      * @param decodeToken 可选本卡 FP32[1]，仅单步 Decode 使用，执行完成前不得改写。
+     * @param context 非零时按常驻批次的本卡上下文访问 KV。
+     * @param row 批次借用的分数行，非采样位置为空。
+     * @param observe 预热时的显存采样函数，调用结束即解绑。
      * @return 本 rank 的 FP32 词表分片，设备路径为空，出现异常后必须终止 worker。
      */
     std::vector<float> RunTokens(const std::vector<uint32_t> &tokenIds, uint32_t positionBegin, bool cached,
                                  std::shared_ptr<const void> *scores = nullptr, bool deviceOnly = false,
-                                 const float *decodeToken = nullptr);
+                                 const float *decodeToken = nullptr, uint64_t context = 0, float *row = nullptr,
+                                 const std::function<void()> &observe = nullptr);
     /**
      * 使用请求内固定地址重放单 token Decode，成功后才提交 KV 长度。
      * @param tokenId 已验证范围的输入 ID；首次调用先预热同一位置，再捕获和重放。

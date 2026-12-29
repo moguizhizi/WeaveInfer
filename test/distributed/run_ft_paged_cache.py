@@ -28,21 +28,56 @@ def check_mirror_results(rows):
             raise ValueError(f"invalid paged mirror evidence: {row['case']}")
 
 
+def check_graph_results(rows, flash):
+    """/** 按三次回放的物理页序复算因果均值，拒绝重复、缺失或路径错误的记录。 */"""
+    backends = ["native_paged"] + (["flashinfer_paged"] if flash else [])
+    results = [r for r in rows if r["case"].startswith("ft_verification_graph_")]
+    if len(results) != len(backends):
+        raise ValueError("unexpected verification graph records")
+    for backend in backends:
+        row = next(r for r in results if r["case"] == "ft_verification_graph_" + backend)
+        values = row["values"]
+        if (row["backend"] != "FT/public/strict-" + backend or len(values) != 1536 or
+                row["compared_elements"] != len(values) or row["status"] != "PASS" or
+                row["atol"] != 0.008 or row["rtol"] != 0.008):
+            raise ValueError(f"incomplete verification graph evidence: {backend}")
+        errors = []
+        failures = 0
+        for index, value in enumerate(values):
+            run, token = divmod(index // 128, 4)
+            history = ([0] * 128 + [32] * 128, [32] * 128, [32] * 128 + [0] * 8)[run]
+            prefix = history[:len(history) - 3 + token]
+            expected = sum(prefix) / len(prefix)
+            if not math.isfinite(value):
+                raise ValueError("nonfinite verification graph output")
+            errors.append(abs(value - expected))
+            failures += errors[-1] > 0.008 + 0.008 * expected
+        if (row["numeric_status"] != ("WARNING" if failures else "PASS") or
+                row["failed_elements"] != failures or not math.isclose(row["max_abs_error"], max(errors)) or
+                not math.isclose(row["mean_abs_error"], sum(errors) / len(errors))):
+            raise ValueError(f"inconsistent verification graph errors: {backend}")
+
+
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument('--cuda', action='store_true', help='同时运行原FT公开分页追加和Attention数值回归')
+    parser.add_argument('--flashinfer', action='store_true', help='在支持的 GPU 上额外核对 FlashInfer 验证图')
     parser.add_argument('--check', type=Path, required=True)
     parser.add_argument('--build-cache', type=Path, required=True)
     parser.add_argument('--output', type=Path, default=Path(__file__).resolve().parent / 'results')
     args = parser.parse_args()
+    if args.flashinfer and not args.cuda:
+        parser.error("--flashinfer requires --cuda")
     output = args.output.resolve() / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_ft_pages_' + uuid.uuid4().hex[:8])
     output.mkdir(parents=True)
     command = [str(args.check.resolve())] + (['--cuda'] if args.cuda else [])
+    if args.flashinfer:
+        command.append('--flashinfer')
     metadata = dict(command=shlex.join([sys.executable, *sys.argv]), native_command=shlex.join(command),
                     git=capture(['git', 'rev-parse', 'HEAD']), seed=0, warmup=0, iterations=1, repeats=1,
                     gpu=capture(['nvidia-smi', '--query-gpu=name,driver_version', '--format=csv,noheader']),
                     cuda=capture(['nvcc', '--version']), build_cache=None, compile_architecture=None,
-                    expected_case_count=16 if args.cuda else 8, report_title='FT shared paged cache manager correctness')
+                    expected_case_count=17 + int(args.flashinfer) if args.cuda else 8, report_title='FT shared paged cache manager correctness')
     rows = []
     try:
         cache = args.build_cache.read_text()
@@ -57,6 +92,7 @@ def main():
             raise RuntimeError(f'native page checks failed: exit={result.returncode}')
         if args.cuda:
             check_mirror_results(rows)
+            check_graph_results(rows, args.flashinfer)
     except Exception as error:
         rows.append(dict(case='native_execution', backend='FT/PagedCacheManager', status='FAIL', reason=str(error)))
     save_report(output, rows, metadata)

@@ -1134,6 +1134,12 @@ if (BUILD_PROCESS_TP AND USE_CUDA)
     target_link_libraries(weaveinfer_tp_paged_cache_check PRIVATE weaveinfer)
 endif()
 
+if (TARGET weaveinfer_tp_paged_cache_check)
+    target_include_directories(weaveinfer_tp_paged_cache_check PRIVATE
+        ${PROJECT_SOURCE_DIR}/src ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(weaveinfer_tp_paged_cache_check PRIVATE ${WEAVEINFER_PROCESS_CUDART})
+endif()
+
 add_executable(main main.cpp)
 target_link_libraries(main weaveinfer)
 

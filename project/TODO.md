@@ -289,8 +289,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 [逐章核对与开发顺序](../docs/tp/IMPLEMENTATION_CHECKLIST.md#migration-audit) · [模型、格式、平台及入口依赖](../docs/tp/IMPLEMENTATION_CHECKLIST.md#process-entry-inventory) · [TP 功能实现清单](../docs/tp/IMPLEMENTATION_CHECKLIST.md)
 
-优先核对影响生成结果的[指定停止条件](#tp-04aa3)和[重复惩罚](#tp-04ob7)，并补齐[兼容模型的能力上报](#tp-04q11)。[单副本协调进程重建](#tp-04at3b)与[Worker 组重建](#tp-04ar1)分开跟踪。
-本节是当前状态的唯一入口。交付范围覆盖[设计文档](../docs/tp/QWEN35_PROCESS_MIGRATION.md#design-overview)全部已确认功能，单卡首轮只验收其对应范围。全项目迁移顺序与首轮开发分工见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md)。
+**当前阶段**　按[两阶段交付范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#delivery-scope)开发和验收公共进程框架、Qwen3.5 稠密与 MoE、Qwen3 和 Qwen2 MoE 现有兼容路径。先补齐[逐卡能力上报](#tp-04q11)，再处理[指定停止条件](#tp-04aa3)和[重复惩罚](#tp-04ob7)。[单副本协调进程重建](#tp-04at3b)与[Worker 组重建](#tp-04ar1)仍属当前范围。
+
+**后续阶段暂不开发**　其他模型、平台及其余存量能力迁移、[默认入口切换](#tp-04j)和[旧后端移除](#tp-04)保留原验收要求，不计入当前交付缺口。当前阶段结束或等待外部验证时，不自动启动后续阶段。本节是当前状态的唯一入口，任务依赖见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#rollout-inventory)。
 
 | 编号 | 事项 | 实现状态 | 验证状态 | 验收状态 | 下一步 |
 | --- | --- | --- | --- | --- | --- |
@@ -301,8 +302,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-01d](#tp-01d) | TP4 查表与原地 SUM | 已接 NCCL 检查 | 待编译及四卡验证 | 未验收 | 核对 1001 行紧凑和对齐布局、多个余数与单行分片 |
 | <a id="tp-02"></a>[TP-02](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-02) | 分片 Embedding 正式生成与 Graph 兼容 | 稠密 Qwen3.5 的普通前向及 Decode Graph 已绑定分片查表，待单卡、多卡输出对照 | 待验证 | 未验收 | TP-01 接入后，按后端对照完整词表路径验证生成与生命周期 |
 | <a id="tp-03"></a>[TP-03](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-03) | 分片 Embedding 显存与性能 | 待测量 | 待验证 | 未验收 | 功能通过后，对比显存、查表加通信及端到端性能 |
-| [TP-04](#tp-04) | [20.6 全项目移除旧线程推理后端](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 迁移开发中，默认入口未切换 | 待验证 | 未验收 | 从 Qwen3.5 开始迁移。全部保留能力验证通过并完成[默认切换](#tp-04j)后，保留[回滚版本](#tp-04au1)再移除。验收见 [TP-04AU1](#tp-04au1)～[TP-04AU14](#tp-04au14) |
-| [TP-04A](#tp-04a) | 线程后端依赖清单 | [已清点工厂显式分支及公开入口](../docs/tp/IMPLEMENTATION_CHECKLIST.md#process-entry-inventory)，动态模型与保留能力逐项适配待核对 | 待核对 | 未验收 | 按模型、格式、平台、设备与入口登记进程替代路径，保留范围待确认 |
+| [TP-04](#tp-04) | [20.6 全项目移除旧线程推理后端](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段暂不开发，保留旧后端对照 | 待验证 | 未验收 | 全部保留能力验证通过并完成[默认切换](#tp-04j)后，保留[回滚版本](#tp-04au1)再移除。验收见 [TP-04AU1](#tp-04au1)～[TP-04AU14](#tp-04au14) |
+| [TP-04A](#tp-04a) | 线程后端依赖清单 | [已清点工厂显式分支及公开入口](../docs/tp/IMPLEMENTATION_CHECKLIST.md#process-entry-inventory)，其余模型和平台暂不开发 | 待核对 | 未验收 | 当前只核对交付范围内的依赖。保留其余模型、格式、平台、设备与入口的迁移清单 |
 | [TP-04A1](#tp-04a1) | 进程迁移主机侧构建 | 已接构建目标 | 未编译 | 未验收 | 构建控制工具与执行器契约检查程序 |
 | [TP-04A2](#tp-04a2) | 稠密 Qwen3.5 单卡 CUDA 构建 | 已接构建目标 | 未编译 | 未验收 | 核对协调器、Worker 和独立对照程序链接 |
 | [TP-04B](#tp-04b) | 普通进程 TP 的统一模型执行接口 | 已接 Qwen3 普通 TP 兼容路径与 Qwen3.5 稠密 TP 公共执行路径，后者支持多请求批次。包括[七个接口的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles)、[执行器的创建、注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection)、[批次输入输出及异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io)和[11.4 接口参数、返回值与错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-signatures) | 待回归 | 未验收 | 用现有 Qwen3 核对七项操作及异常处理，回归期间可继续接入 Qwen3.5 |
@@ -505,10 +506,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Ib](#tp-04ib) | 多卡离散候选与回执判定 | 已补 C++ 主机检查器 | 待编译及主机执行 | 未验收 | 核对逐位置求交集、空集合、通信异常传播及不完整或矛盾的恢复回执 |
 | [TP-04Ic](#tp-04ic) | TP2 缓存冷热生成对照 | 已接常驻设备入口 | 待编译及 GPU 验证 | 未验收 | 真实命中、部分命中、清空、淘汰及 Decode 保存后，对照同组冷请求生成 |
 | [TP-04Id](#tp-04id) | 两卡独立淘汰后的恢复记录判定 | 已补 Python 合成逐卡记录 | 22/22 模拟通过 | 验收成功 | 仅验证淘汰回执、候选交集、续算位置和逐层索引的判定，设备执行归 TP-04I |
-| [TP-04J](#tp-04j) | [20.5 全项目默认入口切换至进程后端](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 按[依赖清单](#tp-04a)逐入口核对全部保留组合的实际默认路径，移除旧线程后端由 [TP-04](#tp-04) 单独验收 |
-| [TP-04J1](#tp-04j1) | [20.5 默认后端分批切换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-default-backend) | 已确认，待实现 | 待验证 | 未验收 | 仅切换已验证的模型、设备及功能组合，未切换组合沿用原选择规则 |
-| [TP-04J2](#tp-04j2) | [20.5 单卡默认进程路径](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 省略后端配置时，TP1 由 C++ 协调进程和一个 GPU Worker 完成推理 |
-| [TP-04J3](#tp-04j3) | [20.5 多卡默认进程路径](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 省略后端配置时，普通多卡 TP 由副本内的协调进程管理每卡一个 GPU Worker |
+| [TP-04J](#tp-04j) | [20.5 全项目默认入口切换至进程后端](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 后续阶段暂不开发 | 待验证 | 未验收 | 按[依赖清单](#tp-04a)逐入口核对全部保留组合的实际默认路径，移除旧线程后端由 [TP-04](#tp-04) 单独验收 |
+| [TP-04J1](#tp-04j1) | [20.5 默认后端分批切换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-default-backend) | 后续阶段暂不开发 | 待验证 | 未验收 | 仅切换已验证的模型、设备及功能组合，未切换组合沿用原选择规则 |
+| [TP-04J2](#tp-04j2) | [20.5 单卡默认进程路径](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 后续阶段暂不开发 | 待验证 | 未验收 | 省略后端配置时，TP1 由 C++ 协调进程和一个 GPU Worker 完成推理 |
+| [TP-04J3](#tp-04j3) | [20.5 多卡默认进程路径](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 后续阶段暂不开发 | 待验证 | 未验收 | 省略后端配置时，普通多卡 TP 由副本内的协调进程管理每卡一个 GPU Worker |
 | [TP-04J4](#tp-04j4) | [20.5 进程后端失败时禁止自动回退到线程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-default-backend) | 已确认，待实现 | 待验证 | 未验收 | 显式选择不支持的进程组合时说明原因，进程启动或运行故障时明确上报，均不自动改用线程后端 |
 | [TP-04J5](#tp-04j5) | [20.5 迁移期间保留线程后端对照](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-backend) | 已确认，待实现 | 待验证 | 未验收 | 旧线程后端可独立对照，不影响已切换组合的默认选择 |
 | [TP-04K](#tp-04k) | 全项目共用一套请求调度框架 | 已接 Qwen3.5 常驻调度，Qwen3 和 Qwen2 MoE 兼容入口未统一组批 | 待验证 | 未验收 | 核对各模型是否复用公共调度流程，以及每个副本内两个模块的进程身份 |
@@ -1355,20 +1356,20 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AT8](#tp-04at8) | [19.3 已完成响应的保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已验证模拟服务终态只交付一次 | [模拟通过](#tp-04at3a) | 未验收 | 保留客户端已收到的最终结果，不重复响应或追加错误 |
 | [TP-04AT9](#tp-04at9) | [19.3 请求状态持久化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 评估协调进程退出后能否可靠恢复请求进度 |
 | [TP-04AT10](#tp-04at10) | [19.3 协调进程热备](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 评估备用协调进程接管故障副本的条件 |
-| [TP-04AU1](#tp-04au1) | [20.6 删除前保留可回滚的 Git 版本](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 已确认，待落实 | 待验证 | 未验收 | 保留删除前的提交及匹配的构建和部署配置 |
-| [TP-04AU2](#tp-04au2) | [20.6 旧线程调度与线程级 TP 移除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 已确认，待落实 | 待验证 | 未验收 | 删除旧后端专属实现和调用路径 |
-| [TP-04AU3](#tp-04au3) | [20.6 后端选择参数与旧配置退出](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 已确认，待落实 | 待验证 | 未验收 | 取消后端选择参数，显式指定旧线程后端时明确报错 |
-| [TP-04AU4](#tp-04au4) | [20.6 旧后端专属构建和打包项移除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 已确认，待落实 | 待验证 | 未验收 | 移除专属构建选项、源文件引用及打包项 |
-| [TP-04AU5](#tp-04au5) | [20.6 共用组件与进程内部线程保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 已确认，待落实 | 待验证 | 未验收 | 保留公共算子、基础组件和协调进程内部必要的线程 |
-| [TP-04AU6](#tp-04au6) | [20.6 移除后的干净构建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 在空构建目录中重新构建，不依赖旧后端产物 |
-| [TP-04AU7](#tp-04au7) | [20.6 移除后的发行包安装](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 安装新构建生成的发行包，核对实际加载的组件 |
-| [TP-04AU8](#tp-04au8) | [20.6 移除后的正式入口验证](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 核对保留入口实际走进程路径并返回有效结果 |
-| [TP-04AU9](#tp-04au9) | [20.6 移除后的 Qwen3.5 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测已迁移的 Qwen3.5 模型及保留功能 |
-| [TP-04AU10](#tp-04au10) | [20.6 移除后的 Qwen3 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测既有 Qwen3 进程推理路径 |
-| [TP-04AU11](#tp-04au11) | [20.6 移除后的 Qwen2 MoE 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测既有 Qwen2 MoE 进程推理路径 |
-| [TP-04AU12](#tp-04au12) | [20.6 移除后的普通 DP 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测保留的多副本路由和生成 |
-| [TP-04AU13](#tp-04au13) | [20.6 移除后的 Attention DP/EP 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测注意力副本与专家并行路径 |
-| [TP-04AU14](#tp-04au14) | [20.6 移除后的 PD 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 待移除后验证 | 待验证 | 未验收 | 复测保留的 Prefill 与 Decode 分离路径 |
+| [TP-04AU1](#tp-04au1) | [20.6 删除前保留可回滚的 Git 版本](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 后续阶段暂不开发 | 待验证 | 未验收 | 保留删除前的提交及匹配的构建和部署配置 |
+| [TP-04AU2](#tp-04au2) | [20.6 旧线程调度与线程级 TP 移除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段暂不开发 | 待验证 | 未验收 | 删除旧后端专属实现和调用路径 |
+| [TP-04AU3](#tp-04au3) | [20.6 后端选择参数与旧配置退出](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段暂不开发 | 待验证 | 未验收 | 取消后端选择参数，显式指定旧线程后端时明确报错 |
+| [TP-04AU4](#tp-04au4) | [20.6 旧后端专属构建和打包项移除](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段暂不开发 | 待验证 | 未验收 | 移除专属构建选项、源文件引用及打包项 |
+| [TP-04AU5](#tp-04au5) | [20.6 共用组件与进程内部线程保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段暂不开发 | 待验证 | 未验收 | 保留公共算子、基础组件和协调进程内部必要的线程 |
+| [TP-04AU6](#tp-04au6) | [20.6 移除后的干净构建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 后续阶段，待移除后验证 | 待验证 | 未验收 | 在空构建目录中重新构建，不依赖旧后端产物 |
+| [TP-04AU7](#tp-04au7) | [20.6 移除后的发行包安装](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 后续阶段，待移除后验证 | 待验证 | 未验收 | 安装新构建生成的发行包，核对实际加载的组件 |
+| [TP-04AU8](#tp-04au8) | [20.6 移除后的正式入口验证](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement) | 后续阶段，待移除后验证 | 待验证 | 未验收 | 核对保留入口实际走进程路径并返回有效结果 |
+| [TP-04AU9](#tp-04au9) | [20.6 移除后的 Qwen3.5 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段，待移除后验证 | 待验证 | 未验收 | 复测已迁移的 Qwen3.5 模型及保留功能 |
+| [TP-04AU10](#tp-04au10) | [20.6 移除后的 Qwen3 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段，待移除后验证 | 待验证 | 未验收 | 复测既有 Qwen3 进程推理路径 |
+| [TP-04AU11](#tp-04au11) | [20.6 移除后的 Qwen2 MoE 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段，待移除后验证 | 待验证 | 未验收 | 复测既有 Qwen2 MoE 进程推理路径 |
+| [TP-04AU12](#tp-04au12) | [20.6 移除后的普通 DP 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段，待移除后验证 | 待验证 | 未验收 | 复测保留的多副本路由和生成 |
+| [TP-04AU13](#tp-04au13) | [20.6 移除后的 Attention DP/EP 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段，待移除后验证 | 待验证 | 未验收 | 复测注意力副本与专家并行路径 |
+| [TP-04AU14](#tp-04au14) | [20.6 移除后的 PD 回归](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段，待移除后验证 | 待验证 | 未验收 | 复测保留的 Prefill 与 Decode 分离路径 |
 
 ### Attention DP/EP
 
@@ -2177,7 +2178,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 2026-12-25 用户确认按[原四部分讨论安排](../docs/tp/QWEN35_PROCESS_MIGRATION.md#decision-history)组织讨论，保留原有编号与结论。架构共同讨论，关键策略提供完整建议供决策，接口细节集中审阅。
 2026-12-26 用户确认[第 20.6 节设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement)，[原 12 项架构设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#topic-map)讨论完成。[图 125](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-backend-retirement)说明移除条件和验证顺序。先按[依赖清单](#tp-04a)确认保留能力全部迁移并通过验证，完成[各入口默认切换](#tp-04j)。删除前保留可回滚的 Git 版本，删除后分别核对干净构建、发行包安装、各入口和全项目回归证据。
 
-按[十阶段实施计划](../docs/tp/IMPLEMENTATION_PLAN.md)连续开发，首轮为 Qwen3.5-4B 文本单卡。旧版[整模重访](#kv-20e6)、
+2026-12-29 用户确认[分两阶段交付](../docs/tp/QWEN35_PROCESS_MIGRATION.md#delivery-scope)。[十阶段实施计划](../docs/tp/IMPLEMENTATION_PLAN.md)保留原编号，仅在当前范围内连续开发，首轮为 Qwen3.5-4B 文本单卡。旧版[整模重访](#kv-20e6)、
 [独立停算](#kv-20e8)及 [MTP 记录](#kv-20e11)保留原适用范围。进程版独立验收。
 
 <a id="tp-04a"></a>

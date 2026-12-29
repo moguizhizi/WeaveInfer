@@ -3559,6 +3559,17 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - 每组固定 16 个提示 Token、8 个生成 Token、单并发、Eager、关闭前缀缓存和 MTP。分别测试贪心和固定种子的随机采样。预热一次后独立调用五次，保存原始单调时钟，按完整请求计算中位耗时、最近秩 P95、总体 CV 和生成吞吐量。首 Token 从公开调用开始计算，后续按相邻流式回调的时间差统计。单列取证组单次请求的通信量。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--sampling-perf-only`，离线附加 `--fixtures-only`，实测提供 `--build`、`--model` 与 `--architecture`，可按 `--world` 选择 1、2 或 4。此基线不将带额外通信的逐卡核对和 Worker 内 CPU 复算计作三路性能对照。
 
+<a id="sampling-comparison"></a>
+
+#### 固定负载的三路采样对照
+
+沿用 7.190 的输入、采样参数、预热和正式五轮。在相同设备上分别启动 Qwen3.5 稠密 TP2、TP4 常驻会话。每个规模和采样配置先测部署广播，再测根卡 CPU 参考和各卡独立 GPU 采样。三条路径都执行模型前向、词表汇总、实际采样、设备端续算与流式交付。
+
+- C++ [协调器](../../tools/src/tp_generate.cpp)只在显式对照会话中接受 `WEAVEINFER_BENCH_TP_SAMPLING`。[进程组](../../src/distributed/process_group.cpp)在创建前统一选路，[Worker 入口](../../tools/src/tp_worker.cpp)拒绝与逐步诊断、Graph、前缀缓存及专家并行组合。部署配置不变。
+- `cpu` 由 Rank 0 Worker 在 [CUDA C++ 采样流程](../../src/distributed/executor_sampling.cu)中回读 FP32 有效词表，调用 [C++ 参考算法](../../src/distributed/process_sampling.cpp)，再将实际选中的 ID 写回设备槽，通过原 NCCL 广播交给其他卡。每步新增本卡读回量为词表大小乘 4 字节、写回量为 4 字节。协调器仍只收 ID。该路径不测把完整分数经进程通信发回协调器的成本。
+- `independent` 仅用于单并发重复生成。[C++ Worker](../../src/distributed/executor_worker.cpp)在计时组预热时逐步核对全组身份、步号、随机数和结果。[本卡基准](../../src/distributed/sampling_agreement.h)仅保存固定输入、参数和核对通过的 ID。后续每次仍在每张卡上重新计算，续算前逐步比对，越界或分歧中止该组。正式样本包含本卡校验开销，无采样结果广播或逐步核对通信。独立取证会话仍执行 7.188 的完整核对。此对照不能授权切换部署默认值。
+- Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--sampling-comparison-only`，参数沿用 7.190，可限定 `--world 2` 或 `--world 4`。Python [对照脚本](../../test/distributed/run_sampling_perf.py)和[逐卡判读](../../test/distributed/run_sampling_agreement.py)核对诊断、预热及计时的身份、输出和角色。预热证明的逻辑通信量单列。设备、NCCL、模型配置、容量或输出不匹配时不计算比值。加速比为同组广播基线中位耗时除以被测路径中位耗时。附加 `--fixtures-only` 只验合成数据。另用 `--sampling-agreement-only --host-only` 和已有构建目录核对 [C++ 预热保护](../../tools/src/tp_sampling_check.cpp)。
+
 <a id="tp-decode-mapping"></a>
 
 ### 7.191 普通 TP 换序和暂缓后的设备输入

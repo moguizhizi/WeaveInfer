@@ -711,10 +711,6 @@ bool ProcessGeneration::PlanDuringRelease(uint64_t order, const GenerationEvents
         room.Hold(item.residentTokens);
     }
 
-    // 等待项至少需要一个新槽和一页可写空间。只有具备这两个条件才让出窗口给普通组批。
-    // 空闲栈为空时仍可能安全淘汰缓存。未收到归还确认时，只按各卡原有的共同余量判断。
-    if (!waiting.empty() && !slotsBlocked && room.Available().Fits({1, 1, 1, 1})) return false;
-
     orders.clear();
     plans.clear();
     std::vector<AdmissionRoom> snapshots;
@@ -740,6 +736,25 @@ bool ProcessGeneration::PlanDuringRelease(uint64_t order, const GenerationEvents
         snapshots.push_back(room.Available());
     }
     if (plans.empty()) return false;
+
+    // 和普通组批使用相同顺序，先保障运行项的本轮计算及下一步增长，再判断能否准入。
+    // 归还中的额度仍不可用。只试算第一个可选请求，不移出队列、不触发初始化或扣账。
+    if (!waiting.empty() && !slotsBlocked) {
+        const auto available = room.Available();
+        if (available.Fits({1, 1, 1, 1})) {
+            bool eligible = false;
+            queue.Scan(AdmissionTicket::Clock::now(), [&](uint64_t) { return available; },
+                [&](uint64_t id) {
+                    const auto &item = waiting.at(id);
+                    return room.Minimum(uint32_t(item.prompt.size() + item.result.tokenIds.size()));
+                },
+                [&](uint64_t, AdmissionRoom) {
+                    eligible = true;
+                    return false;
+                });
+            if (eligible) return false;
+        }
+    }
     for (auto candidate : orders)
         if (Stopped(running.at(candidate), events)) return false;
 

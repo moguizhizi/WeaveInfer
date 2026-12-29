@@ -1081,9 +1081,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04X](#tp-04x) | [8.6.4 请求抢占](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption) | 已接[普通 TP 常驻页抢占试算与执行](../docs/tp/IMPLEMENTATION_PLAN.md#tp-preemption-plan)，异构池待补 | 待编译及主机与设备验证 | 未验收 | 区分进入评估和正式抢占，主状态转换见 [TP-04W](#tp-04w) |
 | [TP-04X1](#tp-04x1) | [抢占后默认重算（Recompute）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-resume) | 已接独占、共享前缀及[分层重入核对](#tp-04x1b)，磁盘层待验证 | 待编译及主机与设备验证 | 未验收 | 对照最长共同有效前缀核对实际计算范围。无可用前缀时从头计算，不重新采样或重复发送已有输出 |
 | [TP-04X1a](#tp-04x1a) | [抢占时整请求换出换入（Swap）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-swap) | 后续独立扩展，待讨论 | 待确定验证方案 | 未验收 | 评估完整推理状态的备份与回载成本、适用场景和失败回退，首版重算不依赖此能力 |
-| [TP-04X1b](#tp-04x1b) | [抢占重入的历史和恢复边界](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry) | 已接两种初始化路径和 TP2 合成回执 | 待编译及主机运行 0/4 | 未验收 | 从 0、128、896、1024 四个位置恢复，精确核对重算区间和第二个输出 |
-| [TP-04X1c](#tp-04x1c) | [稠密 TP2 抢占后逐卡回载](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry) | 已补双卡正式检查入口 | 待设备验证 0/3 | 未验收 | 无主机备份、双卡各回载一页、仅一张卡回载一页分别核对旧代归还与新代交付 |
-| [TP-04X1d](#tp-04x1d) | [抢占重入报告判定器](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry) | 已补正常及损坏证据模拟 | Python 模拟 31/31 | 验收成功 | 仅覆盖报告校验，拒绝错误代次、历史、占用、回载来源和重复交付 |
+| [TP-04X1b](#tp-04x1b) | [抢占重入的历史和恢复边界](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry) | 已接两种初始化路径、TP2 合成回执和 Worker 恢复输入检查 | 待编译及主机运行 0/4 | 未验收 | 恢复 0、128、896、1024，核对缩短恢复、直接解码、重算区间和第二个输出 |
+| [TP-04X1c](#tp-04x1c) | [稠密 TP2 抢占后逐卡回载](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry) | 已补双卡正式检查入口 | 待设备验证 0/3 | 未验收 | 无备份、双卡或单卡回载时分别核对归还、首步阶段、各卡实际输入及交付 |
+| [TP-04X1d](#tp-04x1d) | [抢占重入报告判定器](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry) | 已补完整与部分恢复的阶段和解码输入核对 | Python 模拟 34/34 | 验收成功 | 仅覆盖报告校验，拒绝阶段错误、跨请求取错 ID、错误代次、回载来源和重复交付 |
 | [TP-04X2](#tp-04x2) | [8.6.4 正式抢占的触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-trigger) | 已接同一保留请求逐卡需求复核 | 待编译及主机与设备验证 | 未验收 | 各副本独立判断，全部运行中请求缺页且常规手段无效时，抢占必须能让至少一个其他运行中请求继续执行 |
 | [TP-04X2a](#tp-04x2a) | [8.6.4 抢占前的安全暂停与恢复条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-trigger) | 已接各卡在用、在途计划、代次与历史校验 | 待编译及主机与设备验证 | 未验收 | 不抢占无法安全暂停或恢复的请求，预计回收量不能提前用于分配 |
 | [TP-04X2b](#tp-04x2b) | [8.2.3 新请求到达时的抢占限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority) | 已接运行集合优先，等待请求不触发抢占 | 待编译及主机与设备验证 | 未验收 | FCFS 和优先级模式下，新请求到达均不触发抢占，包括高优先级请求 |
@@ -1097,7 +1097,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04X4c](#tp-04x4c) | [8.6.4 放弃无效抢占方案](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-count) | 已接无解保留原分配，实际事务失败仍隔离 | 待编译及主机与设备验证 | 未验收 | 不得抢占全部运行中请求，无可行方案时不改变请求状态或释放资源 |
 | [TP-04X4d](#tp-04x4d) | [8.6.4 抢占后的页复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-count) | 已接每次整组确认后重建预算并重新评估 | 待编译及主机与设备验证 | 未验收 | 评估时不提前释放资源，执行后按确认归还的实际页数重新调度 |
 | [TP-04Y](#tp-04y) | [请求主状态转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-transitions) | 已接主状态转换、调度抢占与异步归还，待核对各路径状态顺序 | 待编译及验证 | 未验收 | 核对七种转换及其触发条件，验证无法跳过收尾、从收尾恢复执行或重新激活已结束的请求 |
-| [TP-04Z](#tp-04z) | [执行阶段转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#execution-phase-transitions) | 已接[普通生成阶段检查](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-phase)及[抢占重入与前缀恢复](../docs/tp/IMPLEMENTATION_PLAN.md#tp-restore-handoff)，保留必要尾块重算，完整恢复后直接解码未覆盖 | 待编译及验证 | 未验收 | 核对首次执行、重新准入后重算或直接解码的阶段顺序，禁止 `DECODE` 直接转到 `PREFILL` |
+| [TP-04Z](#tp-04z) | [执行阶段转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#execution-phase-transitions) | 已接[普通生成阶段检查](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-phase)及[抢占重入与前缀恢复](../docs/tp/IMPLEMENTATION_PLAN.md#tp-restore-handoff)，[完整恢复后直接解码](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry)已接入，部分恢复仍重算 | 待编译及验证 | 未验收 | 核对首次执行、重新准入后重算或直接解码的阶段顺序，禁止 `DECODE` 直接转到 `PREFILL` |
 | [TP-04Z1](#tp-04z1) | [主状态与执行阶段的约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-validity) | 已接准入、分块、提前计划与抢占及收尾阶段失效 | 待编译及验证 | 未验收 | 核对排队、抢占和收尾时阶段不适用，取消后仍按卡跟踪在途访问，禁止提前复用资源 |
 | [TP-04Z2](#tp-04z2) | [主状态与结束原因的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-consistency) | 已接 C++ [状态与原因原子快照](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-finish)和独立清理错误 | 待编译及验证 | 未验收 | 核对各主状态下结束原因的取值。进入 `FINISHING` 时其他模块只能读到更新前或更新后的完整组合。清理故障单独记录，原结束原因不变 |
 | [TP-04Z3](#tp-04z3) | [主状态与资源回收状态的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#state-resource-consistency) | 已接分配待确认、暂停与再准入检查、未知状态隔离及结束条件 | 待编译及验证 | 未验收 | 逐卡核对组合和准入条件。任一卡为 `UNKNOWN` 时请求进入或保持 `FINISHING` 并隔离相关资源。所有参与卡均未分配或已归还资源，且其他清理完成后才可结束 |
@@ -5467,7 +5467,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04x1d"></a>
 
-**TP-04X1d｜抢占重入报告判定器**　本地后台记录 `20261229T054922Z_tier_reentry_c77f7bd6` 的退出码为 0。四组主机、三组设备模拟证据和 24 个破坏记录的反例通过。未执行 C++ 检查器或 GPU 推理。
+**TP-04X1d｜抢占重入报告判定器**　2026-12-29 本地后台记录 `20261229T143549Z_tier_reentry_04c41cc0` 退出码 0，34/34。新增误走 Prefill、提前 Decode 和单卡读入其他请求 ID 三个反例。仅验证 Python 报告判定。此前版本的本地后台记录 `20261229T054922Z_tier_reentry_c77f7bd6` 的退出码为 0。四组主机、三组设备模拟证据和 24 个破坏记录的反例通过。未执行 C++ 检查器或 GPU 推理。
 
 <a id="tp-04x2"></a>
 

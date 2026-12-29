@@ -3339,8 +3339,10 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 两个请求分别输入 1024 个不同序列的 Token，每个请求生成两个 Token。128 个位置为一页，每轮为每个请求安排 128 个位置。副本的 16 页用尽后，两者下一步都需要新页。调度器抢占后准入的请求，保留请求继续一步。重新准入时输入长度为 1025，生成进度仍为 1。完整命中 1024 个位置时只需计算最后一个已生成的 Token，随后交付第二个输出。
 
 - C++ [调度器](../../src/distributed/generation_round.cpp)在单独初始化和随批次初始化共用的分配确认处调用[重入校验](../../src/distributed/process_generation.cpp)。核对原请求的新代次、已接受步数、输入边界和最短尾段。沿用初始化回执，无额外全组查询。显式开启 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1` 时记录恢复上限、页预算、实际位置与剩余量。
-- C++ [主机与设备检查入口](../../test/distributed/prefix_budget_check.cpp)复用正式会话、调度、归还和交付流程。主机通过逐卡协议回执验证四个恢复起点。设备通过稠密 [Qwen3.5 执行器](../../src/distributed/qwen35_executor.cpp)及原有 CUDA 计算路径验证两卡均为 16 页时的无备份与主机写穿，以及第二张卡有 17 页时的局部回载。
-- Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)增加 `--tier-reentry-only`。Python [报告端](../../test/distributed/run_tier_reentry.py)独立核对每代提交、前向、采样、归还与回载凭据。`--fixtures-only` 只验证判定器。主机使用 `--build` 指向已编译产物，双卡另需 `--model` 和 `--architecture`。磁盘层与更长历史的验证另计。
+- C++ [请求生命周期](../../include/distributed/request_lifecycle.h)在收到共同恢复结果且各卡确认分配后确定首步。新代次已接受至少一个输出，且覆盖了最后一次前向的全部位置时，从 `NONE` 直接进入 `DECODE`。最后一个已交付 ID 仍占一个输入位置、扣一个 Token 的预算，只采样下一步。首次准入、抢占前尚无输出或仍缺历史时保留 `PREFILL`，即使重算到最后仅剩一个位置也不提前切换。
+- C++ [Worker](../../src/distributed/executor_worker.cpp)从重新准入的输入末尾取已接受 ID，经 CUDA Runtime 写入本代独占的 FP32 采样槽，确认本地拷贝完成再回执。该输入不重放采样，不推进随机流和惩罚历史。[批次映射](../../src/distributed/executor_batch.h)在缩短恢复范围或首步前向完成后清除恢复标记。[稠密](../../src/distributed/qwen35_executor.cpp)与 [MoE](../../src/distributed/qwen35_moe_executor.cpp) 的 C++ 执行器各自核对实际恢复位置和 ID，沿用 CUDA C++ 普通解码，不用旧代的候选预测。
+- C++ [主机与设备检查入口](../../test/distributed/prefix_budget_check.cpp)复用正式会话、调度、归还和交付流程。主机通过逐卡协议回执验证四个恢复起点，检查本卡先恢复 1024 再协商至 896 时撤销解码输入。设备通过稠密 [Qwen3.5 执行器](../../src/distributed/qwen35_executor.cpp)及原有 CUDA 计算路径验证两卡均为 16 页时的无备份与主机写穿，以及第二张卡有 17 页时的局部回载。
+- Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)增加 `--tier-reentry-only`。Python [报告端](../../test/distributed/run_tier_reentry.py)独立核对每代提交、前向、采样、归还与回载凭据，并对照上一代的最后一次交付检查每卡实际解码输入。`--fixtures-only` 只验证判定器。主机使用 `--build` 指向已编译产物，双卡另需 `--model` 和 `--architecture`。磁盘层与更长历史的验证另计。
 
 <a id="prefix-reentry-failure"></a>
 

@@ -40,6 +40,7 @@ void CheckAdmission(bool misroute) {
         if (cmd.op == ExecutorOp::LoadModel) {
             reply.kvPages = 2;
             reply.rankKVPages = {2, 3};
+            reply.rankKVPools = {{{1, 2, 4}}, {{1, 4, 3}}};
             reply.rankFeatures.resize(2);
         } else if (cmd.op == ExecutorOp::BeginRequest) {
             Check(opened < 2 && cmd.expertEligible == std::vector<bool>{opened == 0, true}, "bad EP mask");
@@ -74,6 +75,8 @@ void CheckAdmission(bool misroute) {
     };
 
     ProcessGeneration generation(std::move(backend), "host", "qwen3_5_moe", 512, 0.9, {2, 1024});
+    Check(generation.ResidentCapacity(0) == 2 && generation.ResidentCapacity(1) == 3,
+          "collapsed EP owner capacities");
     GenerationEvents events;
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
         Check(error.empty() && result.tokenIds == std::vector<uint32_t>{id, id} && result.finishReason == "length",
@@ -146,6 +149,13 @@ void BudgetCase(const std::string &mode) {
         room.Withdraw(0, 128, 400, 400, 0, 0);
         Check(room.Eligible(1) == std::vector<bool>{true, true} && room.Available().slots == 2,
               "withdrawal returned held slot");
+    } else if (mode == "budget_owner" || mode == "budget_owner_full" || mode == "budget_owner_busy") {
+        ResidentKVPools limits(2, {2, 128}, {2, 3}, {{{1, 2, 4}}, {{1, 4, 3}}});
+        const size_t owner = mode == "budget_owner_full" ? 0 : 1;
+        const auto occupied = mode == "budget_owner_busy" ? 3u : 2u;
+        const auto expected = !owner ? KVStepAvailability::Exceeded :
+            occupied == 3 ? KVStepAvailability::Busy : KVStepAvailability::Writable;
+        Check(limits.CheckNext(256, occupied, 1, owner) == expected, "wrong owner KV status");
     } else if (mode == "budget_generation" || mode == "budget_misroute") {
         CheckAdmission(mode == "budget_misroute");
     } else {
@@ -246,6 +256,13 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
     const auto info = group.ExecuteModel(load);
     Check(info.vocab == 16 && info.rankKVPages.size() == world && info.rankFeatures.size() == world &&
           std::find(info.enabled.begin(), info.enabled.end(), "expert_parallel") != info.enabled.end(), "bad EP load");
+
+    Check(info.rankKVPools.size() == world, "missing EP KV pools");
+    for (size_t rank = 0; rank < info.rankKVPools.size(); ++rank) {
+        const auto &pools = info.rankKVPools[rank];
+        Check(pools.size() == 1 && pools.front().layer == 1 && pools.front().keys == info.rankKVPages[rank] &&
+              pools.front().values == info.rankKVPages[rank], "wrong EP KV owner");
+    }
 
     // 显式把请求固定在卡 0，不影响轮转起点。自动准入按负载避开卡 0，纯轮转仍选卡 0。
     Check(group.ExpertParallel(), "missing expert topology");

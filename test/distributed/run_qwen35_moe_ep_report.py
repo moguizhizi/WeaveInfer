@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """将压缩 EP 回执展开到每个专家矩阵，独立对照合成模型的实际文件索引。"""
+import json
 import re
+import struct
+
+from run_kv_pool_report import LAYER, inspect
 
 from run_process_tp import run_case
 from run_qwen35_batch import run_suite
@@ -11,6 +15,8 @@ VALID = {"packed": ("packed_ep4_rank0", 4), "split": ("split_ep4_rank0", 4),
          "mixed": ("mixed", 2), "empty": ("empty_rank", 8), "uneven": ("single", 3)}
 BAD = ("stride", "foreign", "count", "copy", "missing", "duplicate", "extra", "column", "rank", "end")
 FAULTS = ("capability", "foreign", "copy", "missing", "expert", "shortage", "both")
+POOL_ERRORS = {"pool_linear": "layout", "pool_absent": "mixed", "pool_k": "capacity",
+               "pool_v": "capacity", "pool_extra": "layout", "pool_partial": "layout"}
 MARK = ".mlp.experts."
 
 
@@ -56,8 +62,47 @@ def audit(directory, world, lines, row):
     row["verified_tensors"] = len(wanted)
 
 
+def pool_fixture(directory, name, row):
+    """/** 用小型 MoE 权重的真实层号核对模拟页池回执，保留逐卡二进制证据和未装载的卡号。 */"""
+    setup(directory, "packed_ep4_rank0")
+    text = json.loads((directory / "model" / "config.json").read_text())["text_config"]
+    layers = [i for i, kind in enumerate(text["layer_types"]) if kind == "full_attention"]
+    frames = {}
+    row["shortage"] = [0] if name == "pool_partial" else []
+    for rank in range(4):
+        if rank in row["shortage"]:
+            continue
+        limit = 20 - rank
+        mode = name if rank == 3 else ""
+        layer = 0 if mode in ("pool_partial", "pool_linear") else 1
+        pairs = [(layer, 33 if mode == "pool_k" else limit, 33 if mode == "pool_v" else limit)]
+        if mode == "pool_extra":
+            pairs.append((2, 20, 20))
+        frame = struct.pack("<4sQ", b"KVP1", limit)
+        if mode != "pool_absent":
+            frame += struct.pack("<4sI", b"KPL1", len(pairs)) + b"".join(LAYER.pack(*pair) for pair in pairs)
+        frames[rank] = frame
+        (directory / f"rank{rank}.bin").write_bytes(frame)
+
+    for rank, frame in frames.items():
+        try:
+            pairs = inspect(frame, layers)
+            if pairs is None:
+                raise ValueError("mixed")
+            if any(max(k, v) > 16 * 2 for _, k, v in pairs):
+                raise ValueError("capacity")
+        except ValueError as error:
+            if rank != 3 or POOL_ERRORS[name] != str(error):
+                raise
+            row.update(detected=str(error), rank=rank)
+            return
+    raise ValueError("bad EP capacity accepted")
+
+
 def fixture(directory, name, row):
     """/** 仅测试区间判读。非法记录必须被拒绝，不将模拟生成的数据当作 C++ 回执。 */"""
+    if name in POOL_ERRORS:
+        return pool_fixture(directory, name, row)
     layout, world = VALID.get(name, VALID["packed"])
     setup(directory, layout)
     lines = []
@@ -122,11 +167,14 @@ def probe(args, directory, row, *, peer=False):
     lines = (directory / f"{name}.stdout.log").read_text().splitlines()
     if mode == "valid":
         audit(directory, world, lines, row)
-    elif lines != (["CAPACITY 0"] if mode == "shortage" else [f"REJECTED {mode} {int(mode != 'both')}"]):
-        raise ValueError("unexpected EP error or rollback")
+    else:
+        unloads = int(mode not in ("both", "pool_partial"))
+        if lines != (["CAPACITY 0"] if mode == "shortage" else [f"REJECTED {mode} {unloads}"]):
+            raise ValueError("unexpected EP error or rollback")
     return ()
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("Qwen3.5 MoE 专家并行加载回执", (*VALID, *BAD), (*VALID, *FAULTS), (),
+    raise SystemExit(run_suite("Qwen3.5 MoE 专家并行加载回执", (*VALID, *BAD, *POOL_ERRORS),
+                               (*VALID, *FAULTS, *POOL_ERRORS), (),
                                fixture, None, probe=probe))

@@ -14,7 +14,7 @@ HOST = ("mixed", "idle", "all_idle", "duplicate", "small", "wrong_rank", "wrong_
         "idle_tail", "ordinary", "stale", "remote_reject",
         "budget_independent", "budget_growth", "budget_withdraw", "budget_tail", "budget_depleted",
         "budget_planned", "budget_missing", "budget_rank", "budget_capacity", "budget_ready", "budget_shrink",
-        "budget_generation", "budget_misroute")
+        "budget_generation", "budget_misroute", "budget_owner", "budget_owner_full", "budget_owner_busy")
 BAD = ("missing", "duplicate", "misroute", "position", "round", "shape", "token", "nan", "wrong",
        "leak", "missing_done", "double_done")
 

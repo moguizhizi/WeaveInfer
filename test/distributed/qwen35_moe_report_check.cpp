@@ -19,6 +19,7 @@ void Check(const std::string &directory, const std::string &mode) {
     ExecutorReply reply{loader.Plan().vocab};
     reply.enabled = {"text", "greedy", "chunked_prefill", "preempt_release", "gpu_sampling"};
     reply.kvPages = 16;
+    if (mode == "valid") reply.rankKVPools = {{{1, 16, 16}}};
     reply.prefill = PrefillLimits{};
     reply.weights = loader.WeightReport();
     const auto first = std::find_if(reply.weights.begin(), reply.weights.end(), [](const auto &slice) {
@@ -58,7 +59,8 @@ void Check(const std::string &directory, const std::string &mode) {
     try {
         auto result = ConfirmWeightLoad(cmd, {3}, messages, [&] { ++unloads; });
         if (!expected.empty() || unloads || result.vocab != reply.vocab || result.kvPages != 16 ||
-            result.rankFeatures.size() != 1 || result.weights.size() != reply.weights.size())
+            result.rankFeatures.size() != 1 || result.weights.size() != reply.weights.size() ||
+            result.rankKVPools.size() != 1 || !ValidKVPoolReport(result.rankKVPools.front(), 16))
             throw std::logic_error("unexpected successful MoE confirmation");
         for (const auto &s : result.weights)
             std::cout << s.source << " " << s.rowBegin << " " << s.rowEnd << " "
@@ -85,7 +87,8 @@ void CheckExpertGroup(const std::string &directory, const std::string &mode, int
     cmd.modelDir = directory;
     cmd.prefillLimit = 2;
     cmd.requestSlots = 2;
-    const bool shortage = mode == "shortage" || mode == "both";
+    const bool shortage = mode == "shortage" || mode == "both" || mode == "pool_partial";
+    const bool detailed = mode == "valid" || mode.rfind("pool_", 0) == 0;
     std::vector<int> devices;
     std::vector<protocol::Message> messages;
     std::vector<uint64_t> pages;
@@ -99,9 +102,24 @@ void CheckExpertGroup(const std::string &directory, const std::string &mode, int
         reply.weights = loader.WeightReport();
         devices.push_back(world - rank);
         pages.push_back(reply.kvPages);
+        if (detailed) reply.rankKVPools = {{{1, reply.kvPages, reply.kvPages + 1}}};
         if (rank + 1 == world && mode != "valid" && mode != "shortage") {
             expected = "MoE weight expected=";
-            if (mode == "capability") {
+            if (mode == "pool_absent") {
+                reply.rankKVPools.clear();
+                expected = "incomplete TP KV pool reports";
+            } else if (mode == "pool_linear" || mode == "pool_partial") {
+                reply.rankKVPools.front().front().layer = 0;
+                expected = "invalid MoE KV layer=0";
+            } else if (mode == "pool_extra") {
+                reply.rankKVPools.front().push_back({2, 20, 20});
+                expected = "unexpected MoE KV pool count";
+            } else if (mode == "pool_k" || mode == "pool_v") {
+                auto &pair = reply.rankKVPools.front().front();
+                pair.keys = mode == "pool_k" ? 33 : reply.kvPages;
+                pair.values = mode == "pool_v" ? 33 : reply.kvPages;
+                expected = "oversized MoE KV pool";
+            } else if (mode == "capability") {
                 reply.enabled.pop_back();
                 expected = "inconsistent MoE expert parallel capability";
             } else if (mode == "foreign" || mode == "both") {
@@ -128,9 +146,13 @@ void CheckExpertGroup(const std::string &directory, const std::string &mode, int
     try {
         const auto result = ConfirmWeightLoad(cmd, devices, messages, [&] { ++unloads; });
         if (mode != "valid" || unloads || result.rankKVPages != pages || result.kvPages != 17 ||
-            result.rankFeatures.size() != devices.size())
+            result.rankFeatures.size() != devices.size() || result.rankKVPools.size() != devices.size())
             throw std::logic_error("unexpected EP result");
         for (int rank = 0; rank < world; ++rank) {
+            const auto &local = result.rankKVPools.at(rank);
+            if (local.size() != 1 || local.front().layer != 1 || local.front().keys != pages[rank] ||
+                local.front().values != pages[rank] + 1)
+                throw std::logic_error("wrong per-owner KV limits");
             const auto reply = protocol::DecodeReply(cmd, messages[rank].payload);
             for (const auto &s : reply.weights)
                 std::cout << rank << " " << s.source << " " << s.rowBegin << " " << s.rowEnd << " "

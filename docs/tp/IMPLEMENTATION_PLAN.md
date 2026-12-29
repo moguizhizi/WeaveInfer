@@ -1938,6 +1938,14 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 
 Worker 进度检查允许处理其他活动请求的普通计算、只读查询和心跳。常驻调度器可在[轮末下发独立计算](#tp-release-batch)并在[确认后逐批追加](#release-stream)，最终归还保留设备同步。端到端交错执行及其收益尚未验证。无新数据时，事件循环在归还进行中以 1 毫秒的轮询超时检查进度。原归还完成后不再轮询。
 
+<a id="ep-release-owner"></a>
+
+#### Attention DP/EP 的定向归还
+
+每个请求只在一张 Attention 卡上保有上下文。即使归属卡是 Rank 1，该请求的生命周期仍只有一个资源记录。[进程组通信线程](../../src/distributed/process_group.cpp)用 C++ 在原连接上跟踪本代归还，首次补发前和收到在途回执时都交接真实 Rank。[调度线程](../../src/distributed/generation_round.cpp)用 C++ 核对本代归属、请求 UUID 和资源代次，按唯一参与槽更新状态，诊断仍报告真实 Rank。重取和在途都不增加可用页，最后一份零占用回执随原事务交付。其他卡无需回应。抢占释放、只读查询与旧组退出核实仍沿用原规则。
+
+[主机连接检查](../../test/distributed/release_progress_check.cpp)和[调度检查](../../test/distributed/expert_group_check.cpp)使用 C++ 覆盖直接归还、首次补发与迟到进度交错、非零 Rank、错卡、代次不符、重复和过早归还。[Python 入口](../../test/distributed/run_expert_capacity.py)通过 `--expert-capacity-only --build <已有产物目录>` 分别调用两种检查器，`--fixtures-only` 只检查模拟报告。见[协议](../../project/TODO.md#tp-04ab1a)、[调度](../../project/TODO.md#tp-04ab1b)和[判定](../../project/TODO.md#tp-04ab1c)。
+
 <a id="tp-release-inbox"></a>
 
 ### 7.29 回收期间接收独立指令

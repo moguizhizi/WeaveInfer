@@ -162,6 +162,22 @@ def fixture(directory, case, row):
         raise ValueError("incorrect MoE report verdict")
 
 
+def verify_history(name, logs, request, native, context, row):
+    """/** 独立核对每轮预测、实际保留位置及跨页回退，供普通和图模式共用。 */"""
+    from run_mtp_process import history
+    limit = MTP[name][2]
+    if native["mtp_limit"] != min(limit, 4):
+        raise ValueError("unexpected prediction capability")
+    history(logs, request, native["token_ids"], min(limit, 4), 16, row, expected_context=context)
+    kept = row["retention"]
+    if name == "mtp_page" and (not kept or kept[0]["end"] != 128 or kept[0]["main_pages"] != 1):
+        raise ValueError("page rollback not exercised")
+    if name == "mtp_accept" and (not kept or any(r["accepted"] != len(r["candidates"]) for r in kept)):
+        raise ValueError("complete acceptance not exercised")
+    if name == "mtp_short" and kept:
+        raise ValueError("unexpected prediction without budget")
+
+
 def probe(args, directory, row, *, peer=False):
     """/** 主机核对真实二进制加载回执，设备调用正式进程生成入口。 */"""
     name = row["case"]
@@ -179,7 +195,6 @@ def probe(args, directory, row, *, peer=False):
             raise ValueError(f"bad host receipt or rollback for {name}")
         return ()
     if name in MTP:
-        from run_mtp_process import history
         from run_qwen35_graph import sample_output
         from weaveinfer.qwen3_process_chat import check_mtp_report
 
@@ -198,16 +213,7 @@ def probe(args, directory, row, *, peer=False):
             context = int(sample_output(path, native, 16, lambda ids: " ".join(map(str, ids))))
             logs = (path / f"{label}.stderr.log").read_text()
             if limit:
-                if native["mtp_limit"] != min(limit, 4):
-                    raise ValueError("unexpected prediction capability")
-                history(logs, request, native["token_ids"], min(limit, 4), 16, row, expected_context=context)
-                kept = row["retention"]
-                if name == "mtp_page" and (not kept or kept[0]["end"] != 128 or kept[0]["main_pages"] != 1):
-                    raise ValueError("page rollback not exercised")
-                if name == "mtp_accept" and (not kept or any(r["accepted"] != len(r["candidates"]) for r in kept)):
-                    raise ValueError("complete acceptance not exercised")
-                if name == "mtp_short" and kept:
-                    raise ValueError("unexpected prediction without budget")
+                verify_history(name, logs, request, native, context, row)
             elif "QWEN35_MTP " in logs:
                 raise ValueError("prediction while disabled")
         audit(directory, row["plain"], row)

@@ -1079,6 +1079,8 @@ def main():
                 backend = "qwen35_moe_process_tp1_decode_graph"
                 if model.name != "resident_moe_missing_graph":
                     names.append("decode_graph_1")
+                if "--mtp" in args:
+                    names.append("mtp_graph_1_6" if model.name == "resident_moe_bad_graph_width" else "mtp_graph_1_5")
             if expert:
                 size = len(devices)
                 if any(args[k] != str(size) for k in ("--attention-dp", "--ep")):

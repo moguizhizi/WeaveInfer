@@ -16,7 +16,7 @@ from weaveinfer.qwen3_process_session import Qwen3ProcessSession
 
 PREFIX = ("prefix", "prefix_pages")
 DEVICE_PREFIX = (*PREFIX, "decode_prefix", "changed_prefix", "cross_intervals", "shorter_match")
-GRAPH = ("graph", "graph_exact", "graph_service")
+GRAPH = ("graph", "graph_exact", "graph_service", "graph_mtp")
 VALID = (*PREFIX, *GRAPH, "single", "run", "chat", "serve", "server", "flat", "bare", "budget", "mtp")
 BAD_CONFIG = ("dense_text", "quant", "topk", "zero", "bool", "conflict", "vocab")
 BAD_OPTIONS = {"ep_graph": ({"cuda_graph": True, "expert_routing": "load"}, "Eager EP2/EP4"),
@@ -26,7 +26,7 @@ BAD_OPTIONS = {"ep_graph": ({"cuda_graph": True, "expert_routing": "load"}, "Eag
                "negative_mtp": ({"mtp": -1}, "--mtp"),
                "ep_mtp": ({"expert_routing": "load", "mtp": 1}, "MTP requires a single GPU"),
                "snapshot": ({"snapshot_pages": 1}, "snapshot interval")}
-BAD_REPORT = {"missing_graph": "Decode Graph capability", "missing_prefix": "MoE capability report", "bad_mtp": "inconsistent mtp limit", "identity": "executor or execution mode", "features": "MoE startup report"}
+BAD_REPORT = {"bad_graph_width": "MTP Graph exceeds prediction limit", "missing_graph": "Decode Graph capability", "missing_prefix": "MoE capability report", "bad_mtp": "inconsistent mtp limit", "identity": "executor or execution mode", "features": "MoE startup report"}
 
 
 def config(name):
@@ -146,13 +146,13 @@ def run_entry(directory, name, row, model, binary, worker, simulated):
     transform = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **k: tokenizer))
     command = name if name in ("run", "chat", "serve", "server") else "single"
     options = {}
-    graph = name in GRAPH or name == "missing_graph"
+    graph = name in GRAPH or name in ("missing_graph", "bad_graph_width")
     if graph:
         command = "serve" if name == "graph_service" else "single"
         options = dict(graph=True, padding=name != "graph_exact")
-    if name in ("mtp", "bad_mtp"):
+    if name in ("mtp", "bad_mtp", "graph_mtp", "bad_graph_width"):
         command = "run"
-        options = dict(extra=("--mtp", "7"))
+        options["extra"] = ("--mtp", "7")
     if name == "budget":
         command = "run"
         options = dict(batch=2, tokens=8, extra=("--max-batch", "2", "--max-batched-tokens", "8",
@@ -179,7 +179,7 @@ def run_entry(directory, name, row, model, binary, worker, simulated):
     if graph and (args.count("--cuda-graph") != 1 or args[args.index("--cuda-graph") + 1] != "1" or
                   ("--cuda-graph-padding" in args) != (name == "graph_exact")):
         raise ValueError("missing MoE graph option")
-    if name == "mtp" and (args.count("--mtp") != 1 or args[args.index("--mtp") + 1] != "7"):
+    if name in ("mtp", "graph_mtp") and (args.count("--mtp") != 1 or args[args.index("--mtp") + 1] != "7"):
         raise ValueError("missing MoE prediction limit")
     if name == "budget" and args[args.index("--chunked-prefill-size") + 1] != "3":
         raise ValueError("missing chunk size")

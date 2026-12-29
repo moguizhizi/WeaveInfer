@@ -2533,8 +2533,22 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
     GenerationEvents events;
     std::function<void()> publish;
     std::map<uint32_t, std::pair<size_t, ExecutorCommand>> candidates;
-    int drafted = 0, adopted = 0;
+    int drafted = 0, adopted = 0, received = 0;
+    const bool comparison = mode == "round_serial" || mode == "round_prepare";
     if (preview) {
+        if (comparison) {
+            const auto name = mode.substr(6);
+            events.continuationMode = ParseContinuationMode(name.c_str());
+            Require(events.continuationMode == (mode == "round_serial" ? ContinuationMode::Serial :
+                                                ContinuationMode::Prepare), "wrong continuation mode");
+            Require(ParseContinuationMode(nullptr) == ContinuationMode::Submit &&
+                    ParseContinuationMode("submit") == ContinuationMode::Submit, "changed default continuation");
+            report["continuation_mode"] = name;
+            // 保留可用的提前下发入口，确保仅准备与串行两组不会意外使用它。
+            backend.windowAsync = [](const auto &, auto) -> std::future<BatchWindow::Tail> {
+                throw std::logic_error("unexpected advance window");
+            };
+        }
         events.wake = std::make_shared<SchedulerWake>();
         backend.batchAsync = [&, run = backend.batch](const auto &plans, auto receipt) {
             Require(!publish, "submitted a candidate before confirmation");
@@ -2552,6 +2566,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
             publish = {};
             std::unique_lock<std::mutex> lock(events.wake->mutex);
             Require(receipt.Ready(lock), "wrong delayed receipt");
+            ++received;
             return true;
         };
         events.continuation = [&](uint32_t id, const ExecutorCommand &cmd, bool reuse) {
@@ -2647,7 +2662,14 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
     session.Unload();
     if (preview) {
         Require(!publish, "pending work at shutdown");
-        if (mode == "round_trace") Require(!drafted && !adopted, "prepared a partial trace frame");
+        if (comparison) {
+            const auto expected = mode == "round_serial" ? 0 : 4;
+            Require(drafted == expected && adopted == expected && frames.size() == 3 && received == 3,
+                    "unexpected preparation, submission or receipt count");
+            report["async_receipts"] = received;
+            report["drafted"] = drafted;
+            report["adopted"] = adopted;
+        } else if (mode == "round_trace") Require(!drafted && !adopted, "prepared a partial trace frame");
         else Require(drafted && adopted, "no confirmed continuation used");
         if (cancelled || mode == "round_eos") Require(drafted > adopted, "stale candidate not discarded");
     }
@@ -2963,7 +2985,7 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
         if (caseName.rfind("budget_next_", 0) == 0) {
             const auto scenario = caseName.substr(12);
             static const std::set<std::string> allowed = {
-                "rotation", "mix", "join", "cancel", "eos", "bad_position", "recompute", "trace"
+                "rotation", "mix", "join", "cancel", "eos", "bad_position", "recompute", "trace", "serial", "prepare"
             };
             Require(allowed.count(scenario), "unknown candidate scenario");
             RunRoundCase("round_" + scenario, report, true);

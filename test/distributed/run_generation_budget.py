@@ -9,7 +9,8 @@ NEXT = "WEAVEINFER_CONTINUATION"
 HOST = ("budget_shared", "budget_cancel", "budget_slots", "budget_tokens", "budget_pages", "budget_states",
         "budget_growth", "budget_retract", "budget_tail", "budget_last",
         "budget_next_rotation", "budget_next_mix", "budget_next_join", "budget_next_cancel", "budget_next_eos",
-        "budget_next_bad_position", "budget_next_recompute", "budget_next_trace")
+        "budget_next_bad_position", "budget_next_recompute", "budget_next_trace",
+        "budget_next_serial", "budget_next_prepare")
 FIXTURES = ("same_remaining", "withdraw", "missing_submit", "extra_debit", "extra_slot", "extra_page",
             "extra_state", "stale_candidate", "early_release", "duplicate_row", "id_mismatch", "out_of_range",
             "bad_stage", "empty_log", "missing_plan", "missing_first", "stale_submit", "wrong_withdrawal",
@@ -243,7 +244,13 @@ def probe(args, directory, row, *, peer=False):
     if name.startswith("budget_next_"):
         check(result.get("continuation_verified") is True, "missing candidate verdict")
         drafted, adopted = result.get("drafted", 0), result.get("adopted", 0)
-        if name == "budget_next_trace":
+        if name in ("budget_next_serial", "budget_next_prepare"):
+            mode = name.removeprefix("budget_next_")
+            count = 4 if mode == "prepare" else 0
+            check(result.get("continuation_mode") == mode and result.get("drafted") == count and
+                  result.get("adopted") == count and result.get("submissions") == result.get("async_receipts") == 3,
+                  "incorrect continuation schedule")
+        elif name == "budget_next_trace":
             check(not drafted and not adopted, "split batch used a draft")
         elif name == "budget_next_bad_position":
             check(drafted == 2 and not adopted, "broken response used a draft")

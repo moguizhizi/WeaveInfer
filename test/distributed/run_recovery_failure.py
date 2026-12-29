@@ -21,11 +21,16 @@ BROKEN = dict(duplicate="invalid worker failure identity", bad_uuid="invalid wor
               wrong_id="invalid worker failure identity", bad_count="invalid worker failure progress",
               bad_reason="invalid worker failure progress", bad_generation="invalid interrupted resource generation",
               bad_list="invalid worker failure list", bad_attempt="invalid worker failure transition")
+BROKEN.update(dict.fromkeys(("bad_no_eos", "bad_no_stop", "bad_tail", "bad_stop", "bad_overlap", "bad_length",
+                             "bad_silent", "bad_interrupted", "bad_group", "bad_eos_silent", "bad_overlap_silent"),
+                            "invalid worker failure progress"))
+FINISHED = {"end_eos": ("eos", [15]), "end_stop": ("stop", [3, 4]), "end_overlap": ("eos", [15]),
+            "end_silent": ("stop", []), "end_eos_silent": ("eos", [])}
 BAD_STOPS = dict(early="invalid request deadline receipt", wrong_deadline="invalid request deadline receipt",
                  unsent="invalid request cancellation receipt", output="invalid stop during worker recovery",
                  epoch="invalid stop during worker recovery", unreaped="invalid stop during worker recovery")
 STOPS = ("waiting_cancel", "prefill_cancel", "waiting_timeout", "prefill_timeout", *BAD_STOPS)
-CASES = ("mixed", "dp", "reap", "unconfirmed", *BROKEN, *("stop_" + x for x in STOPS))
+CASES = ("mixed", "dp", "reap", "unconfirmed", *FINISHED, *BROKEN, *("stop_" + x for x in STOPS))
 HOST = {"handoff_stop_cancel": ([2, 3], "cancelled", "length"),
         "handoff_stop_deadline": ([1, 3], "length", "timeout"),
         "handoff_stop_race": ([2, 3], "cancelled", "length")}
@@ -37,8 +42,16 @@ def submit(model, name, index):
     identity = str(index) + "0112233445546778899aabbccddeeff"
     assert uuid.UUID(identity).version == 4
     tokens = []
+    payload = dict(request(), max_new_tokens=2)
+    if name in ("end_stop", "end_silent", "bad_stop", "bad_length"):
+        payload["stop_token_ids"] = [4]
+    if name in ("end_overlap", "bad_overlap", "bad_overlap_silent"):
+        payload["stop_token_ids"] = [15]
+    if name == "bad_eos_silent":
+        payload["eos_token_ids"] = []
+    stream = not name.endswith("_silent")
     try:
-        model.generate(dict(request(), max_new_tokens=2), on_token=tokens.append, _uuid=identity)
+        model.generate(payload, on_token=tokens.append if stream else None, _uuid=identity)
     except RequestRecoveryFailed as error:
         detail = error.report
         require(name not in BROKEN and detail["uuid"] == identity and detail["status"] == "FAIL" and
@@ -46,13 +59,17 @@ def submit(model, name, index):
                 detail["worker_attempts"] == (0 if name == "reap" else 2) and
                 detail["streamed_token_ids"] == tokens and "token_ids" not in detail and
                 "cache_after_error" not in detail, "bad terminal identity or fabricated release")
-        require(tokens == {"interrupted": [3], "cleanup": [3, 4]}.get(detail["kind"], []), "lost or repeated output")
-        require(detail["finish_reason"] == ("length" if detail["kind"] == "cleanup" else "error"),
-                "overwrote original reason")
+        if name in FINISHED:
+            require(detail["kind"] == "cleanup" and (detail["finish_reason"], tokens) == FINISHED[name],
+                    "wrong terminal token or reason")
+        else:
+            require(tokens == {"interrupted": [3], "cleanup": [3, 4]}.get(detail["kind"], []), "lost or repeated output")
+            require(detail["finish_reason"] == ("length" if detail["kind"] == "cleanup" else "error"),
+                    "overwrote original reason")
         if name == "unconfirmed":
             require(detail["kind"] == "unconfirmed" and "admitted" not in detail, "inferred admission")
         else:
-            require(detail["step_count"] == len(tokens) and detail["generation"] == "1" and
+            require(detail["step_count"] == (len(tokens) if stream else 1) and detail["generation"] == "1" and
                     detail["admitted"] == (detail["kind"] != "waiting"), "wrong retained status")
         return detail
     except RuntimeError as error:
@@ -126,7 +143,7 @@ def fixture(directory, name, row):
     root = directory / ("resident_load_dp_final_" + name)
     root.mkdir()
     dp = 2 if name == "dp" else 1
-    count = 4 if name in ("mixed", "duplicate") else 1
+    count = 4 if name in ("mixed", "duplicate", "bad_group") else 1
     with environment():
         config = factory(root, 1, "--dp", str(dp), "--worker-restart-limit", "2", "--worker-restart-interval-ms", "0")
         with make_normal_llm_model(config) as model:

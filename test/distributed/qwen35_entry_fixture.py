@@ -544,16 +544,28 @@ def stop_in_rebuild(channel, reader, root, report, ready, children, stack, cache
 def fail_group(channel, reader, mode):
     """/** 收齐指定提交后模拟单次组失败，覆盖准备、生成、收尾并保留错序回执。 */"""
     rows = []
-    kinds = ("waiting", "prefill", "interrupted", "cleanup") if mode in ("mixed", "duplicate") else ("waiting",)
+    kinds = ("waiting", "prefill", "interrupted", "cleanup") if mode in ("mixed", "duplicate", "bad_group") else ("waiting",)
+    # 故障帧只有步数和原因。流式调用另从故障前的实际 Token 事件取得末步证据。
+    finished = {
+        "end_eos": ("eos", [15]), "end_stop": ("stop", [3, 4]), "end_overlap": ("eos", [15]),
+        "end_silent": ("stop", [4]), "bad_no_eos": ("eos", []), "bad_no_stop": ("stop", []),
+        "bad_tail": ("eos", [3]), "bad_stop": ("stop", [3]), "bad_overlap": ("stop", [15]),
+        "bad_length": ("length", [3, 4]), "bad_silent": ("stop", [3]),
+        "bad_interrupted": ("error", [15]),
+        "end_eos_silent": ("eos", [15]), "bad_eos_silent": ("eos", [15]), "bad_overlap_silent": ("stop", [15]),
+    }
+    if mode in finished:
+        kinds = ("interrupted" if mode == "bad_interrupted" else "cleanup",)
     for kind in kinds:
         data = json.loads(reader.read(struct.unpack("!I", reader.read(4))[0]))
         key = dict(id=data["id"], uuid=data["uuid"])
         count = int(kind == "interrupted") + 2 * int(kind == "cleanup")
+        reason, ids = finished.get(mode, ("length" if kind == "cleanup" else "error", list(range(3, 3 + count))))
         if data.get("stream_tokens"):
-            for step in range(count):
-                send(channel, dict(key, event="token", index=step, token_id=3 + step))
-        rows.append(dict(key, generation="1", kind=kind, admitted=kind != "waiting", step_count=count,
-                         finish_reason="length" if kind == "cleanup" else "error"))
+            for step, token in enumerate(ids):
+                send(channel, dict(key, event="token", index=step, token_id=token))
+        rows.append(dict(key, generation="1", kind=kind, admitted=kind != "waiting", step_count=len(ids),
+                         finish_reason=reason))
     pid = os.getpid()
     send(channel, dict(event="worker_group_unavailable", coordinator_pid=pid, worker_epoch=0, reason="lost"))
     failed = dict(event="worker_group_failed", coordinator_pid=pid, worker_attempts=2, requests=rows,
@@ -564,6 +576,8 @@ def fail_group(channel, reader, mode):
         rows.reverse()
     if mode == "duplicate":
         rows[-1] = rows[0]
+    if mode == "bad_group":
+        rows[-1]["finish_reason"] = "eos"
     if mode == "unconfirmed":
         rows.clear()
     if mode == "bad_uuid":

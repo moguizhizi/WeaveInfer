@@ -161,6 +161,34 @@ namespace weaveinfer {
                                const std::vector<uint32_t> &shifted, bool pending);
 
         /**
+         * 稠密进程验证前向的 FP16 中间张量。每卡执行器按最大验证宽度预留一份，
+         * 同一流上逐行、逐层复用。归一化后的隐藏状态和快照必须由各请求独占。
+         * 普通前向只在调用期间构造此组局部变量，不借用进程验证工作区。
+         */
+        struct ProcessVerificationWork {
+            Data attenInput; ///< 归一化的隐藏状态，各层和 MLP 依次复用。
+            Data merged; ///< 本卡拼接的 Q、门控、K 和 V 投影。
+            Data qgate; ///< 全注意力非融合路径拆出的 Q 和门控。
+            Data gate; ///< 全注意力逐通道门控。
+            Data q; ///< 旋转后的本卡查询。
+            Data k; ///< 本卡写入页池前的键。
+            Data v; ///< 本卡写入页池前的值。
+            Data attenOutput; ///< 全注意力的门控输出。
+            Data attenLastOutput; ///< 注意力分支的残差投影。
+            Data gateupResult; ///< 本卡 Gate 和 Up 合并结果。
+            Data swigluResult; ///< 门控后的本卡 MLP 激活。
+            Data mlpPart; ///< Down 投影及本卡残差部分和。
+            Data gdnMerged; ///< 线性注意力 QKV、Z、B、A 合并结果。
+            Data baMerged; ///< 每个 V 头的 B、A 参数。
+            Data qkvConvInput; ///< 卷积输入，按位置连续。
+            Data qkvConvInputPermuted; ///< 卷积输入，按通道连续。
+            Data z; ///< 线性注意力输出门控。
+            Data convOutput; ///< 逐通道卷积和激活结果。
+            Data convOutputPermuted; ///< 按位置排列的递归输入。
+            Data coreAttnOut; ///< 递归层验证段输出。
+        };
+
+        /**
          * 稠密进程单个验证行的设备存储。Worker 在前向前独占领取，确认及回退完成、
          * 最后一个使用者解除引用后才能再次领取。按首次使用的位置分配，卸载前地址不变。
          * 本卡按并发槽数限制总量，槽号和写入掩码不参与跨卡协商或前缀复用。
@@ -170,14 +198,14 @@ namespace weaveinfer {
             uint32_t slot{}; ///< 当前模型实例、本卡内从零分配的存储编号，不用作请求或代次标识。
             uint64_t uses{}; ///< 通过本轮完整性检查的次数，仅供核对跨轮复用。
             Data ids; ///< FP32 [1,K+1] 输入，首项取自设备采样槽，容量为加载时核准的最大宽度。
-            Data hidden; ///< FP16 [1,K+1,H] 归一化结果，保留至预测层按真实前缀校准完毕。
+            Data hidden; ///< FP16 [1,K+1,H] 直接承接词嵌入、逐层残差与最终归一化，保留至预测层校准完毕。
             Data projection; ///< FP16 [1,K+1,V] 本卡词表投影，独占到验证结束。转换后的 FP32 分数另归批次持有。
             Data positions; ///< FP32 [1,K+1] 本次主模型的绝对位置，回退后从已确认进度重新生成。
             Data queries; ///< INT32 [0,K+1]，单请求验证的查询区间。
             Data pageSizes; ///< INT32 [0,N]，N 含暂时保留、尚未确认的后缀页。
             Data pages; ///< INT32 [N]，本卡全部全注意力层共用的物理页号。只借用页，实际引用归请求。
             Data tail; ///< INT32 [1]，本次追加后的最后一页有效长度，整页为页长。
-            bool hiddenWritten{}; ///< 领取时清除，当前前向提交全部隐状态复制后设置，流完成后才能消费。
+            bool hiddenWritten{}; ///< 领取时清除，当前前向提交最终归一化后设置，流完成后才能消费。
             std::vector<std::vector<std::pair<Data, Data>>> states; ///< [层][有效输入长度减一] 的卷积历史与递归矩阵。
             std::vector<std::vector<int>> written; ///< 每次领取清零，仅本次 K 项有效。位 0 为卷积，位 1 为递归。
             std::vector<const void *> addresses; ///< 只记录本次实际借用的地址，按输入、隐状态、投影、绝对位置、分页参数、逐层各对快照顺序核验。
@@ -202,6 +230,7 @@ namespace weaveinfer {
             std::function<void(int, const char *, const Data &)> heads;
             Data *hidden = nullptr; ///< 开启预测时借用本请求的 FP16 [1,T,H] 目标，保存归一化后的实际输入隐状态。
             ProcessVerification *verification = nullptr; ///< 只在一次 K+1 行的主模型验证中借用，普通前向为空。
+            ProcessVerificationWork *work = nullptr; ///< 仅在当前验证前向借用，按流顺序覆盖，不延长至保留回调。
         };
 
         /**

@@ -16,6 +16,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -9880,7 +9881,7 @@ namespace weaveinfer {
     /**
      * 在当前计算流上把完整 FP16 结果写入进程验证槽，避免通用深拷贝重新分配 GPU 地址。
      * @param to 已按本轮形状设置的独占张量，物理容量可以大于本轮长度。
-     * @param from 单请求连续的归一化隐状态或递归矩阵，首维为 1，内部各维步长必须与目标一致。
+     * @param from 单请求连续的递归输出或状态矩阵，首维为 1，内部各维步长必须与目标一致。
      */
     static void Qwen35WriteVerificationState(Data &to, const Data &from) {
         if (!to.cudaData || !from.cudaData || to.cudaData == from.cudaData ||
@@ -9996,6 +9997,11 @@ namespace weaveinfer {
         if (processProjectionSum && (tensorParallel || precomputedHiddenStates))
             throw std::logic_error("invalid Qwen3.5 process TP forward mode");
         auto *verify = trace ? trace->verification : nullptr;
+        if (verify && (!trace->work || precomputedHiddenStates || tensorParallel || processLayers.empty() ||
+                       computeType != DataType::FLOAT16 || !verify->hidden.cudaData ||
+                       verify->hidden.dataType != computeType || verify->hidden.dataDevice != DataDevice::CUDA ||
+                       verify->hidden.expansionSize < uint64_t(inputIds.Count(0)) * embed_dim))
+            throw std::logic_error("invalid Qwen3.5 verification workspace");
         const bool collectRows = verify || speculativeCollectAllLogits;
         const bool captureHidden = (trace && trace->hidden) || speculativeCaptureAllHiddenStates;
         if (!processProjectionSum && !collectRows && !(trace && trace->hidden) &&
@@ -10012,9 +10018,10 @@ namespace weaveinfer {
             if (!processEmbedding || tensorParallel)
                 throw std::logic_error("invalid Qwen3.5 process embedding binding");
             const auto name = language_prefix + "embed_tokens.weight";
+            // 验证时直接在请求独占的槽中更新残差，最终归一化后供预测层校准使用。
+            hiddenStatesPtr = verify ? &verify->hidden : &localHiddenStates;
             processEmbedding(*requireLocal((Data&)inputIds, "inputIds"),
-                             *requireLocal(weight[name], name), localHiddenStates);
-            hiddenStatesPtr = &localHiddenStates;
+                             *requireLocal(weight[name], name), *hiddenStatesPtr);
         } else {
             Qwen3CudaEmbeddingDirect(cudaRunner,
                                      *requireLocal((Data&)inputIds, "inputIds"),
@@ -10029,16 +10036,24 @@ namespace weaveinfer {
         }
         mtpWorkerProfileSyncMark(mtpWorkerProfileSetupUs);
 
-        Data attenInput, merged, qgate, gate, q, k, v, attenOutput, attenLastOutput;
+        std::optional<ProcessVerificationWork> localWork;
+        auto &work = verify ? *trace->work : localWork.emplace();
+        Data &attenInput = work.attenInput, &merged = work.merged, &qgate = work.qgate, &gate = work.gate;
+        Data &q = work.q, &k = work.k, &v = work.v;
+        Data &attenOutput = work.attenOutput, &attenLastOutput = work.attenLastOutput;
+        Data &gateupResult = work.gateupResult, &swigluResult = work.swigluResult, &mlpPart = work.mlpPart;
+        Data &gdnMerged = work.gdnMerged, &baMerged = work.baMerged;
+        Data &qkvConvInput = work.qkvConvInput, &qkvConvInputPermuted = work.qkvConvInputPermuted;
+        Data &z = work.z, &convOutput = work.convOutput, &convOutputPermuted = work.convOutputPermuted;
+        Data &coreAttnOut = work.coreAttnOut;
+
         Data qForAttentionHolder;
-        Data gateupResult, swigluResult, mlpPart;
         Data routerLogits, routerLogitsTemp, expertIndex, expertScore;
         Data w1, w2, w3, tempInput, tempOutput, moeInputTemp, moeOutputTemp;
         Data moeFinal, sharedGate, sharedOutput;
         Data qSizes, pageSizes, pageIndexs, lastPageLens, insertIndexs, insertPositions;
-        Data gdnMerged, baMerged, qkvConvInput, qkvConvInputPermuted;
-        Data z, b, a, g, conv, convOutput, convOutputPermuted;
-        Data coreAttnOut, coreTemp, gatedCoreAttnOut;
+        Data b, a, g, conv;
+        Data coreTemp, gatedCoreAttnOut;
         Data convInputWithCache;
         Data convToken0, convToken1, convOutput0, convOutput1;
         Data convRow0, convRow1, baRow0, baRow1;
@@ -11619,7 +11634,10 @@ namespace weaveinfer {
                                 }
                             }
                             if (fusedSmallDecode) {
-                                coreAttnOut.CopyFrom(fusedRows);
+                                if (verify) {
+                                    coreAttnOut.Resize(fusedRows.dims);
+                                    Qwen35WriteVerificationState(coreAttnOut, fusedRows);
+                                } else coreAttnOut.CopyFrom(fusedRows);
                             }
                         }
                     }
@@ -12177,7 +12195,10 @@ namespace weaveinfer {
         if (trace && trace->normalization) trace->normalization(block_cnt, "final_out", *headInput);
         if (keepAllRowsForSpeculative && (!tensorParallel || firstTensorParallelRank)) {
             if (verify) {
-                Qwen35WriteVerificationState(verify->hidden, *headInput);
+                if (headInput != &verify->hidden || headInput->dataType != DataType::FLOAT16 ||
+                    headInput->dims != std::vector<int>{1, int(inputIds.Count(0)), embed_dim} ||
+                    headInput->strides.at(1) != size_t(embed_dim) || headInput->strides.at(2) != 1)
+                    throw std::runtime_error("invalid Qwen3.5 verification hidden state");
                 verify->hiddenWritten = true;
             } else if (trace && trace->hidden) trace->hidden->CopyFrom(*headInput);
             else speculativeHiddenStates.CopyFrom(*headInput);
@@ -12300,7 +12321,7 @@ namespace weaveinfer {
             throw std::logic_error("missing or inconsistent Qwen3.5 process layer plan");
         if (trace) trace->visited.clear();
         auto *verify = trace ? trace->verification : nullptr;
-        if (verify && (!deviceToken || trace->hidden != &verify->hidden || &logits != &verify->projection ||
+        if (verify && (!deviceToken || !trace->work || trace->hidden != &verify->hidden || &logits != &verify->projection ||
                        logits.dataType != DataType::FLOAT16 || !logits.cudaData || tokens.empty() ||
                        tokens.size() > QWEN35_MTP_PREFIX_SNAPSHOT_MAX || verify->states.size() != size_t(block_cnt) ||
                        verify->written.size() != size_t(block_cnt)))

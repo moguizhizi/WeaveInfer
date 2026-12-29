@@ -391,6 +391,103 @@ Qwen3_5Model::ProcessEmbedding BindEmbedding(std::shared_ptr<VocabularyEmbedding
     };
 }
 
+/**
+ * 本卡稠密验证前向共用的设备存储。所有行按同一流串行使用，独占至本行前向完成。
+ * 加载计划与实际分配共用同一份容量表。绑定后禁止移动对象，卸载前须确认设备访问结束。
+ */
+class VerificationWorkspace {
+    /** 单个连续 FP16 张量的分配记录，成员地址指向本对象持有的张量。 */
+    struct Binding {
+        Data *tensor;           ///< 张量本体管理设备分配，算子可以调整逻辑形状。
+        uint64_t elements;      ///< 最大验证宽度需要的元素数，加载后不变。
+        const void *address{};  ///< 分配后记下的本卡首址，逐行复核，不跨进程传输。
+    };
+    std::vector<Binding> bindings; ///< 用同一顺序规划、分配和核对各个中间张量。
+    int device;                    ///< 本实例所属的 CUDA 设备编号。
+
+public:
+    Qwen3_5Model::ProcessVerificationWork work; ///< 只供当前验证前向借用，禁止用于保存请求结果。
+    uint64_t bytes{}; ///< 本卡只计一次的 FP16 中间张量总字节数，不含各请求自己的输出。
+    uint64_t uses{};  ///< 已完成并通过地址检查的验证行数，卸载随实例清零。
+
+    /**
+     * 只计算空间，不申请显存，供启动预算在权重和页池分配前使用。
+     * @param layout 本卡头数、MLP 通道切分与完整隐藏宽度。
+     * @param cache 已按同一卡的头数核准的卷积和线性投影宽度。
+     * @param width 最大候选数量加一。
+     * @param gpu 本卡设备号。
+     */
+    VerificationWorkspace(const DenseLayout &layout, const qwen35::DenseCachePlan &cache,
+                          uint32_t width, int gpu) : device(gpu) {
+        const auto &local = layout.partition;
+        const auto &config = layout.config;
+        const uint64_t hidden = config.hidden, mlp = local.mlp.count;
+        const auto q = CacheBytes(local.queries.count, config.headDim);
+        const auto kv = CacheBytes(local.kv.count, config.headDim);
+        const auto values = CacheBytes(local.values.count, config.valueDim);
+        auto bind = [&](Data &tensor, uint64_t channels) {
+            const auto elements = CacheBytes(width, channels);
+            if (elements > INT32_MAX) throw std::overflow_error("Qwen3.5 verification tensor too large");
+            bindings.push_back({&tensor, elements});
+            bytes += elements * sizeof(uint16_t);
+        };
+        bind(work.attenInput, hidden);
+        bind(work.merged, 2 * (q + kv));
+        bind(work.qgate, 2 * q);
+        bind(work.gate, q);
+        bind(work.q, q);
+        bind(work.k, kv);
+        bind(work.v, kv);
+        bind(work.attenOutput, q);
+        bind(work.attenLastOutput, hidden);
+        bind(work.gateupResult, 2 * mlp);
+        bind(work.swigluResult, mlp);
+        bind(work.mlpPart, hidden);
+        bind(work.gdnMerged, cache.projection);
+        bind(work.baMerged, 2ULL * local.values.count);
+        bind(work.qkvConvInput, cache.channels);
+        bind(work.qkvConvInputPermuted, cache.channels);
+        bind(work.z, values);
+        bind(work.convOutput, cache.channels);
+        bind(work.convOutputPermuted, cache.channels);
+        bind(work.coreAttnOut, values);
+    }
+
+    VerificationWorkspace(const VerificationWorkspace &) = delete;
+    VerificationWorkspace &operator=(const VerificationWorkspace &) = delete;
+
+    /** 通过预热容量检查后一次分配最大形状，后续调用只改逻辑尺寸。 */
+    void Allocate() {
+        for (auto &binding : bindings) {
+            auto &tensor = *binding.tensor;
+            tensor.dataDevice = DataDevice::CUDA;
+            tensor.dataDeviceIds = {device};
+            tensor.dataType = DataType::FLOAT16;
+            tensor.Resize({int(binding.elements)});
+            tensor.Allocate(false);
+            binding.address = tensor.cudaData;
+        }
+        std::unordered_set<const void *> addresses;
+        Check(addresses);
+    }
+
+    /**
+     * 检查固定容量和独占性，任一检查失败须隔离本卡。
+     * @param addresses 已占用的输入输出和缓存地址，调用中加入各工作张量的地址。
+     */
+    void Check(std::unordered_set<const void *> &addresses) const {
+        for (const auto &binding : bindings) {
+            const auto &data = *binding.tensor;
+            if (!binding.address || data.cudaData != binding.address || data.isFake || data.cudaDataBorrowed ||
+                data.dataType != DataType::FLOAT16 || data.dataDevice != DataDevice::CUDA ||
+                data.dataDeviceIds.size() != 1 || data.dataDeviceIds.front() != device ||
+                data.expansionSize != binding.elements || data.expansionBytes != binding.elements * sizeof(uint16_t) ||
+                data.Count(0) > binding.elements || !addresses.insert(binding.address).second)
+                throw std::runtime_error("invalid Qwen3.5 verification scratch storage");
+        }
+    }
+};
+
 /** GPU Worker 的本卡稠密实例。权重分片常驻，每个活动请求独立持有本卡逐层状态。 */
 class DenseExecutor final : public IModelExecutor {
     using Layers = std::vector<std::pair<Data, Data>>;
@@ -444,6 +541,7 @@ class DenseExecutor final : public IModelExecutor {
     std::optional<BatchWorkspace<Data>> scoreWorkspace; ///< 本卡多行 FP32 结果按行计费，输出消费者和末段共同持有。
     using Verification = Qwen3_5Model::ProcessVerification;
     std::optional<BatchWorkspace<Verification>> verificationPool; ///< 每请求验证行独占一份，确认回调释放前不可覆盖。
+    std::unique_ptr<VerificationWorkspace> verificationWork; ///< 验证前向逐行复用，保留回调只持有各自的验证槽。
     uint32_t verificationSlots{}; ///< 当前加载已创建的验证槽数，空闲槽原地复用，卸载清零。
     std::optional<ForwardTail> tail;   ///< 一次只允许一个批次占用，确认完成后清空，故障时随实例隔离。
     ParallelConfig parallel{};          ///< 当前模型绑定的设备与进程组，用于校验局部拒绝权限和标记完成来源。
@@ -1147,6 +1245,7 @@ public:
             const auto stateBytes = StatePoolPlan::Plan(info).Additional({});
             const auto afterKV = p.options.modelStorageLimit - minimum.totalBytes;
             // 多行图输出和逐项前向拼接都使用连续 FP32 矩阵，不能挤占 KV 额度。
+            std::unique_ptr<VerificationWorkspace> plannedWork;
             const auto scoreRows = CacheBytes(info.capacity.slots, 1 + draftLimit);
             uint64_t scratch = scoreRows > 1 ? CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), scoreRows) : 0;
             if (draftLimit) {
@@ -1163,6 +1262,8 @@ public:
                 reserve(CacheBytes(CacheBytes(info.vocabCount, sizeof(uint16_t)), scoreRows)); // 每个验证槽保留本卡 FP16 投影。
                 reserve(CacheBytes(scoreRows, 2 * sizeof(float)));  // 各验证槽的 FP32 输入与绝对位置。
                 reserve(CacheBytes(info.capacity.slots, (5 + minimum.pages) * sizeof(int32_t)));
+                plannedWork = std::make_unique<VerificationWorkspace>(next, cache, draftLimit + 1, p.parallel.device);
+                reserve(plannedWork->bytes);
             }
             const auto slotFailure = [&](uint32_t first) {
                 isolated = true;
@@ -1377,7 +1478,11 @@ public:
                 exclusivePools = std::move(pools);
             }
             scoreWorkspace.emplace(scoreRows > 1 ? scoreRows : 0);
-            if (draftLimit) verificationPool.emplace(info.capacity.slots);
+            if (draftLimit) {
+                plannedWork->Allocate();
+                verificationWork = std::move(plannedWork);
+                verificationPool.emplace(info.capacity.slots);
+            }
             stateSlots = std::make_unique<qwen35::DenseStateSlots>(info.capacity.slots);
             graphReady = p.options.graph;
             graphReplays = batchGraphReplays = fourGraphReplays = paddedGraphReplays = 0;
@@ -1977,6 +2082,7 @@ private:
 
         size_t cursor = 2;
         std::unordered_set<const void *> addresses{state.ids.cudaData, state.hidden.cudaData};
+        verificationWork->Check(addresses);
         for (auto *data : {&state.projection, &state.positions, &state.queries, &state.pageSizes, &state.pages, &state.tail}) {
             if (state.addresses.at(cursor++) != data->cudaData || !addresses.insert(data->cudaData).second)
                 throw std::runtime_error("moved or aliased Qwen3.5 verification buffer");
@@ -2230,6 +2336,7 @@ private:
             if (req.draft) {
                 trace.hidden = verification ? &verification->hidden : &ordinaryHidden.emplace();
                 trace.verification = verification.get();
+                if (verification) trace.work = &verificationWork->work;
             }
             auto execute = [&](Qwen35CacheProgress &updates) {
                 if (batchWrites) {
@@ -2358,12 +2465,20 @@ private:
                     return Retain(item, before, *verification, verification->hidden, ids, keep);
                 };
                 ++verification->uses;
-                if (std::getenv("WEAVEINFER_QWEN35_MTP_TRACE"))
+                ++verificationWork->uses;
+                if (std::getenv("WEAVEINFER_QWEN35_MTP_TRACE")) {
+                    std::fprintf(stderr, "QWEN35_VERIFY_WORK %u %llu %llu %llu %u %u %llu %llu\n", parallel.rank,
+                                 static_cast<unsigned long long>(req.handle),
+                                 static_cast<unsigned long long>(item.key.generation),
+                                 static_cast<unsigned long long>(*item.sampleStep), item.count, draftLimit + 1,
+                                 static_cast<unsigned long long>(verificationWork->bytes),
+                                 static_cast<unsigned long long>(verificationWork->uses));
                     std::fprintf(stderr, "QWEN35_VERIFY_SLOT %u %llu %llu %llu %u %llu %u\n", parallel.rank,
                                  static_cast<unsigned long long>(req.handle),
                                  static_cast<unsigned long long>(item.key.generation),
                                  static_cast<unsigned long long>(*item.sampleStep), verification->slot,
                                  static_cast<unsigned long long>(verification->uses), item.draftCount);
+                }
                 return progress;
             }
             req.position.Confirm(end);
@@ -3032,6 +3147,7 @@ public:
         stateSlots.reset();
         scoreWorkspace.reset();
         verificationPool.reset();
+        verificationWork.reset();
         verificationSlots = 0;
         draftLimit = 0;
         exclusivePools.clear();

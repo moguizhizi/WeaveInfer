@@ -1131,6 +1131,72 @@ void StartupReservation(const std::string &name) {
 }
 
 /**
+ * 核对已落实的验证工作区从预留转为常驻后的各阶段额度。
+ * @param name 每例在本卡规划 10 字节工作区，其中 6 字节在加载完成前已常驻。
+ */
+void StartupScratch(const std::string &name) {
+    BudgetDevice device;
+    device.reading = {120, 128};
+    WorkerMemoryManager<BudgetDriver> memory{BudgetDriver{device}};
+    auto plan = memory.BeginLoad(4);
+    const bool graph = name == "scratch_graph" || name == "scratch_shrink";
+    WarmupMemory sample{3, 128, 96, 12, 8, 4, 12};
+    sample.batchScratch = graph ? 4 : 10;
+    sample.residentScratch = graph ? 6 : 0;
+    if (name == "scratch_overflow") {
+        sample.residentScratch = UINT64_MAX;
+        Reject([&] { plan.RecordWarmup(sample, 4); });
+        Check(!plan.warmupKVLimit && plan.pending == 4, "mutated failed warmup");
+        return;
+    }
+
+    plan.RecordWarmup(sample, 4);
+    device.reading.free = 100;
+    Check(plan.warmupKVLimit == 73 && plan.modelStorageLimit == 97 &&
+          memory.KVBytes(plan, 12, 12, 8) == 73, "incorrect KV allocation before confirmation");
+    if (name == "scratch_shrink" || name == "scratch_excess") {
+        Reject([&] { plan.ConfirmScratch(graph ? 5 : 11); });
+        Check(plan.batchScratch == sample.batchScratch && plan.residentScratch == sample.residentScratch &&
+              plan.pending == 8 + sample.batchScratch, "mutated rejected workspace");
+        return;
+    }
+
+    plan.ConfirmScratch(6);
+    plan.ConfirmScratch(6);
+    Check(plan.pending == 12 && plan.batchScratch == 4 && plan.residentScratch == 6 &&
+          plan.modelStorageLimit == 97 && plan.warmupKVLimit == 73, "double charged workspace");
+    if (name == "scratch_floor" || graph) {
+        // 其他进程归还了显存，驱动增量低于本次分配下限。
+        memory.PlanRemaining(plan, 12, {8, 6, 0}, {4, 8});
+        Check(memory.RemainingBytes() == 71, "missing resident floor");
+        return;
+    }
+
+    device.reading.free = 29;
+    memory.PlanRemaining(plan, 12, {8, 0, 0}, {4, 8});
+    Check(memory.RemainingBytes() == 8, "charged resident twice");
+    if (name == "scratch_short") {
+        device.reading.free = 23;
+        Reject([&] { memory.AllocateForLoad(plan, 12, 4); });
+        Check(!device.allocations, "ignored pending workspace");
+        return;
+    }
+    if (name != "scratch_eager" && name != "scratch_late")
+        throw std::invalid_argument("unknown workspace check");
+    device.reading.free = 24;
+    const auto result = memory.AllocateForLoad(plan, 12, 4);
+    const auto sampling = memory.AllocateForLoad(plan, 12, 4);
+    if (name == "scratch_late") {
+        --device.reading.free;
+        Reject([&] { memory.ConfirmLoad(plan, 12); });
+    } else {
+        Check(memory.ConfirmLoad(plan, 12).free == 16, "missing final workspace");
+    }
+    memory.Release(sampling);
+    memory.Release(result);
+}
+
+/**
  * 用可变设备余量验证按卡计费，分别检查预算拒绝和驱动拒绝。
  * @param name 单个主机用例名称。失败时抛出异常交给检查器记录。
  */
@@ -2130,6 +2196,7 @@ int main(int argc, char **argv) {
         if (argc == 3 && std::string(argv[1]) == "--memory-protocol") {
             if (std::string(argv[2]).find("memory_limit_") == 0) MemoryBudget(argv[2]);
             else if (std::string(argv[2]).find("reserve_") == 0) StartupReservation(argv[2]);
+            else if (std::string(argv[2]).find("scratch_") == 0) StartupScratch(argv[2]);
             else MemoryProtocol(argv[2]);
             std::cout << "QWEN35_MEMORY_PASS " << argv[2] << '\n';
             return 0;

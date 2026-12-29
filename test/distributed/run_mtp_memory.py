@@ -3,14 +3,18 @@
 
 import json
 import os
+import re
 
 from run_cache_release import RELEASE, check_release
 from run_forward_completion import probe as host_probe
 from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 from run_qwen35_memory import audit_snapshots, storage_layout
+from run_qwen35_tp_budget import MEMORY, READY, records
 
-HOST = ("ws_storage", "ws_invalid_storage")
+SCRATCH_HOST = tuple("scratch_" + case for case in (
+    "eager", "graph", "excess", "shrink", "overflow", "floor", "short", "late"))
+HOST = ("ws_storage", "ws_invalid_storage") + SCRATCH_HOST
 DEVICE = ("mtp_memory_eager", "mtp_memory_graph")
 FIXTURES = {"eager": "", "graph": "", "missing": "snapshot fields", "truncated": "snapshot fields",
             "wrong_k": "candidate count", "not_retained": "position", "stale": "position",
@@ -23,6 +27,60 @@ FIXTURES = {"eager": "", "graph": "", "missing": "snapshot fields", "truncated":
             "missing_release": "release events", "extra_release": "release events",
             "wrong_device": "release rank", "missing_graph_slot": "accounting",
             "stale_snapshot": "inventory", "linear_direct": "accounting"}
+
+
+WORKSPACE = {"ws_eager": "", "ws_graph": "", "ws_overcharge": "reservation",
+             "ws_undercount": "reservation", "ws_wrong_phase": "reservation", "ws_missing": "record",
+             "ws_duplicate": "record", "ws_wrong_rank": "reservation"}
+FIXTURES.update(WORKSPACE)
+
+
+def check_workspace(logs, graph, work, slots, total, row):
+    """/**
+     * 对照预热和正式发布阶段的常驻字节及预留量。
+     * @param logs 单卡加载日志。
+     * @param graph Graph 预热时已持有工作区和固定输入输出，Eager 在扩容后分配工作区。
+     * @param work 逐行复用的一份前向工作区字节数。
+     * @param slots 两个验证槽的固定输入输出和页表字节，不含线性状态快照。
+     * @param total 预测与验证所需的全部工作区字节。
+     * @param row 保留实际记录及最终应预留字节量。
+     * @return 未落实的工作区字节量。
+     */"""
+    entries = row["workspace"] = [s for s in logs if s.startswith("WORKER_BATCH_WORKSPACE ")]
+    if len(entries) != 1 or not (match := re.fullmatch(
+            r"WORKER_BATCH_WORKSPACE rank=(\d+) warmup=(\d+) reserved=(\d+) resident=(\d+) pending=(\d+)", entries[0])):
+        raise ValueError("invalid workspace record")
+    resident = work + (slots if graph else 0)
+    warmup = resident if graph else 0
+    pending = row["expected_pending"] = total - resident
+    if list(map(int, match.groups())) != [0, warmup, total - warmup, resident, pending]:
+        raise ValueError("workspace reservation")
+    return pending
+
+
+def check_startup(logs, config, graph, sample, row):
+    """/** 按单卡双槽、每槽最多四个候选的实际验证流程，独立核对工作区、发布余额及首次资源快照。 */"""
+    from run_mtp_process import work_bytes
+
+    work = work_bytes(config, 5)
+    hidden, vocab = config["hidden_size"], config["vocab_size"]
+    slots = 2 * (5 * (2 * (hidden + vocab) + 8) + 4 * (5 + 16))
+    draft = config["num_key_value_heads"] * config["head_dim"] * 4 * 2048 * 2
+    total = work + slots + draft + 2 * hidden * (2048 + 2) + 4 * vocab * 11
+    pending = check_workspace(logs, graph, work, slots, total, row)
+    m = row["startup"] = records(logs, "WORKER_MEMORY", MEMORY, [0])[0]
+    r = row["ready"] = records(logs, "WORKER_MANAGED_READY", READY, [0])[0]
+    peak = records(logs, "WORKER_WARMUP_MEMORY", "gpu samples total min_free base_kv active_state states kv_limit", [0])[0]
+    if (r["scratch"] != pending or r["reserved"] != m["reserved"] or
+            r["free"] < pending + m["reserved"] or m["slots"] != 2 or
+            sum(r[k] for k in ("result", "sampling", "logits")) != m["managed"]):
+        raise ValueError("incorrect pending workspace")
+
+    known = sum(m[k] for k in ("weights", "kv", "conv", "recurrent")) + total - pending
+    remaining = m["engine"] - max(known, m["before"] - m["after"]) - m["reserved"] - pending - m["managed"]
+    if (m["remaining"] != min(remaining, peak["kv_limit"] - m["kv"]) or
+            sample[6:] != [m[key] for key in ("managed", "remaining", "kv", "conv", "recurrent")]):
+        raise ValueError("incorrect workspace balance")
 
 
 def audit(samples, logs, layout, graph, layers, row):
@@ -79,6 +137,25 @@ def audit(samples, logs, layout, graph, layers, row):
 
 def fixture(directory, name, row):
     """/** 使用固定小布局验证报告判读。模拟数据不代表执行器已运行。 */"""
+    if name in WORKSPACE:
+        graph = name in ("ws_graph", "ws_wrong_phase")
+        fields = {"ws_graph": (0, 70, 30, 70, 30), "ws_overcharge": (0, 0, 100, 50, 100),
+                  "ws_undercount": (0, 0, 100, 50, 0), "ws_wrong_rank": (1, 0, 100, 50, 50)}
+        line = "WORKER_BATCH_WORKSPACE rank=%d warmup=%d reserved=%d resident=%d pending=%d" % fields.get(
+            name, (0, 0, 100, 50, 50))
+        logs = [line] * {"ws_duplicate": 2, "ws_missing": 0}.get(name, 1)
+        (directory / "evidence.json").write_text(json.dumps(logs))
+        try:
+            check_workspace(logs, graph, 50, 20, 100, row)
+        except ValueError as exc:
+            if not WORKSPACE[name] or WORKSPACE[name] not in str(exc):
+                raise
+            row["rejected"] = str(exc)
+        else:
+            if WORKSPACE[name]:
+                raise ValueError("accepted invalid workspace")
+        return
+
     graph = name in ("graph", "shared_twice", "bad_start", "no_graph", "bad_replay", "missing_unload",
                      "missing_graph_slot")
     states = [8, 9, 9, 9, 9, 9] if graph else [0, 1, 2, 5, 5, 5]
@@ -143,6 +220,13 @@ def fixture(directory, name, row):
 def probe(args, directory, row, *, peer=False):
     """/** 主机检查租约遍历，设备通过已有的进程组检查器执行变长预测。 */"""
     name = row["case"]
+    if name in SCRATCH_HOST:
+        command = [str(args.build.resolve() / "weaveinfer_qwen35_index_check"), "--memory-protocol", name]
+        result = row["native"] = run_case(name, command, directory, 30, parse_json=False)
+        if result["status"] != "PASS" or f"QWEN35_MEMORY_PASS {name}" not in (
+                directory / f"{name}.stdout.log").read_text().splitlines():
+            raise ValueError("missing workspace check verdict")
+        return
     if name in HOST:
         return host_probe(args, directory, row)
     build = args.build.resolve()
@@ -162,14 +246,16 @@ def probe(args, directory, row, *, peer=False):
     total = config["num_hidden_layers"]
     kinds = config.get("layer_types")
     full = kinds.count("full_attention") if kinds else total // config["full_attention_interval"]
-    return storage_layout(config), (full, total - full)
+    return storage_layout(config), (full, total - full), config
 
 
-def device(directory, layout, layers, row):
+def device(directory, layout, layers, config, row):
     """/** 只接受正式运行产生的物理读数、实际槽位、验证路径及卸载记录。 */"""
     samples = [list(map(int, line.split())) for line in (directory / "memory.txt").read_text().splitlines()]
     logs = (directory / f"{row['case']}.stderr.log").read_text().splitlines()
-    audit(samples, logs, layout, row["case"] == "mtp_memory_graph", layers, row)
+    graph = row["case"] == "mtp_memory_graph"
+    audit(samples, logs, layout, graph, layers, row)
+    check_startup(logs, config, graph, samples[0], row)
 
 
 if __name__ == "__main__":

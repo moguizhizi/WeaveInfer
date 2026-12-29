@@ -803,7 +803,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04O2c](#tp-04o2c) | 提前续算的调度与收尾 | 已接 9 个 C++ 主机用例 | 待编译及运行 | 未验收 | 逐请求核对输出、跳过、取消、错代、迟到结果与归还顺序 |
 | [TP-04O2d](#tp-04o2d) | 提前接收记录判定 | Python 合成日志 | 15/15 通过 | 验收成功 | 仅覆盖日志的顺序、深度、批次匹配及证据缺失判定 |
 | [TP-04O2e](#tp-04o2e) | 稠密单卡常驻会话提前续算 | 已接正式设备对照入口 | 待编译及 GPU 验证 | 未验收 | 核对采样前接收多请求计划、逐步采样回执和独立生成对照 |
-| [TP-04O2a](#tp-04o2a) | [采样结果异步回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-scheduling-overlap) | 已接[单卡非阻塞回传](../docs/tp/IMPLEMENTATION_PLAN.md#async-worker-reply)，已接[普通 TP 回执协议](../docs/tp/IMPLEMENTATION_PLAN.md#tp-group-replies)，多卡续算已接，设备拷贝重叠待验证 | 待验证 | 未验收 | 两条 GPU 路径均按请求和生成步只回报一次，延迟回报时设备端仍可按已提交的计划续算 |
+| [TP-04O2a](#tp-04o2a) | [采样结果异步回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-scheduling-overlap) | 已接[单卡非阻塞回传](../docs/tp/IMPLEMENTATION_PLAN.md#async-worker-reply)，已接[普通 TP 回执协议](../docs/tp/IMPLEMENTATION_PLAN.md#tp-group-replies)，已接[多卡单连接受压检查](../docs/tp/IMPLEMENTATION_PLAN.md#tp-reply-pressure)，设备拷贝重叠待验证 | 待验证 | 未验收 | 两条 GPU 路径均按请求和生成步只回报一次，延迟回报时设备端仍可按已提交的计划续算 |
 | [TP-04O2a1](#tp-04o2a1) | 回执短写与双向收发 | 已接 7 个 C++ 主机用例 | 待编译及运行 | 未验收 | 检查短写续传、反向收帧、错误终止及有序交付 |
 | [TP-04O2a2](#tp-04o2a2) | 首帧受阻日志判定 | Python 合成日志 | 6/6 通过 | 验收成功 | 仅覆盖暂存、续算完成和首帧写完的依赖判定 |
 | [TP-04O2a3](#tp-04o2a3) | 稠密单卡回传受阻时的续算 | 已接正式会话独立压力用例 | 待编译及 GPU 验证 | 未验收 | 实际延迟首帧写入，核对续算完成先于首帧写完且结果有序 |
@@ -811,6 +811,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04O2a5](#tp-04o2a5) | 写端受阻与提前计划关联判定 | Python 合成日志 | 3/3 通过 | 验收成功 | 仅核对正确关联、缺少内核受阻证据和错误序号 |
 | [TP-04O2a6](#tp-04o2a6) | 普通 TP 回执布局与异常样例 | Python 独立构造逐卡帧 | 24/24 通过 | 验收成功 | 仅验证单卡、根卡及非根卡回执样例 |
 | [TP-04O2a7](#tp-04o2a7) | 普通 TP 批次回执编解码与汇总 | C++ 主机检查器已接 | 待编译及运行 | 未验收 | 逐字节比对编码，检查采样唯一来源、各卡进度与独立用量、错误拒绝 |
+| [TP-04O2a8](#tp-04o2a8) | [普通 TP 单连接受阻证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-reply-pressure) | 已接 Python 判读 | 离线 27/27 通过 | 验收成功 | 同一窗口关联目标卡写满、待写、续算完成、排空和其他卡应答，拒绝跨窗口拼接 |
+| [TP-04O2a9](#tp-04o2a9) | [双连接受阻与独立收件](../docs/tp/IMPLEMENTATION_PLAN.md#tp-reply-pressure) | 已接 C++ 主机检查 | 待编译及运行 0/4 | 未验收 | 分别阻塞两条连接之一，快卡两轮进度独立可见，另查非法目标和未启用保护 |
+| [TP-04O2a10](#tp-04o2a10) | [普通 TP 根卡回传受阻续算](../docs/tp/IMPLEMENTATION_PLAN.md#tp-reply-pressure) | 已接 C++ 诊断与 Python 检查 | 待 GPU 实测 0/2 | 未验收 | TP2、TP4 根卡首帧待写时完成续算，协调器先收到其他卡续算，验证实际生成 |
+| [TP-04O2a11](#tp-04o2a11) | [普通 TP 非根卡回传受阻续算](../docs/tp/IMPLEMENTATION_PLAN.md#tp-reply-pressure) | 已接 C++ 诊断与 Python 检查 | 待 GPU 实测 0/2 | 未验收 | TP2、TP4 末卡首帧待写时完成续算，协调器先收到其他卡续算，验证实际生成 |
 | [TP-04O2f](#tp-04o2f) | [普通 TP 提前续算主机协议](../docs/tp/IMPLEMENTATION_PLAN.md#tp-ahead-window) | 已接 C++ 协议和双连接检查 | 待编译及运行 0/19 | 未验收 | 复核提交时机、进度汇总、原行撤销和错误拒绝 |
 | [TP-04O2g](#tp-04o2g) | [普通 TP 提前续算记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-ahead-window) | 已完成 | 模拟 21/21 | 验收成功 | 仅检查逐卡排队和执行记录的判读 |
 | [TP-04O2h](#tp-04o2h) | [普通 TP 提前续算设备对照](../docs/tp/IMPLEMENTATION_PLAN.md#tp-ahead-window) | 已接常驻会话 | 待运行 0/4 | 未验收 | TP2、TP4 下定长生成与单行 EOS |
@@ -4290,6 +4294,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04o2a7"></a>
 
 **TP-04O2a7｜普通 TP 批次回执编解码与汇总**　[C++ 主机检查器](../test/distributed/group_replies_check.cpp)通过[正式批次协议](../docs/tp/IMPLEMENTATION_PLAN.md#tp-group-replies)处理上述 24 组输入。核对根卡结果、各卡逻辑页和独立工作区字节数、诊断行、拒绝原因。多进程 GPU 执行和受阻时续算仍归 [TP-04O2a](#tp-04o2a)。
+
+<a id="tp-04o2a8"></a>
+
+**TP-04O2a8｜普通 TP 单连接受阻证据判读**　离线记录 `20261229T075958Z_tp_reply_pressure_8e063bca` 覆盖四条正常链和 23 组缺失、错序、跨卡与跨窗口错误。原多卡窗口和单卡提前提交判读分别复查 21、24 项，均通过。范围仅限日志判定。
+
+<a id="tp-04o2a9"></a>
+
+**TP-04O2a9｜双连接受阻与独立收件**　主机用两条本地流式套接字发送两行首批与行序反转的续算。要求目标卡写入实际受阻，快卡的两轮进度均能独立交付，恢复后输出和资源用量归属正确。
+
+<a id="tp-04o2a10"></a>
+
+**TP-04O2a10｜普通 TP 根卡回传受阻续算**　以组内 0 号卡为受压方。每个规模单独启动常驻组，核对根卡的实际发送与续算顺序，验证各卡的回执和生成结果。
+
+<a id="tp-04o2a11"></a>
+
+**TP-04O2a11｜普通 TP 非根卡回传受阻续算**　以组内末卡为受压方。沿用根卡用例的输入和判据，分别记录 TP2 的 1 号卡与 TP4 的 3 号卡。两组均不替代设备拷贝重叠测量。
 
 <a id="tp-04o2f"></a>
 

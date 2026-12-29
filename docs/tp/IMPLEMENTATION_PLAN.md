@@ -3275,3 +3275,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [稠密执行器](../../src/distributed/qwen35_executor.cpp)沿用独立的前向索引诊断，在槽位被本轮采样覆盖前通过 CUDA Runtime 读取实际 Decode 输入。[CUDA C++ 采样](../../src/distributed/executor_sampling.cu)沿用根卡选择和 NCCL 广播。
 - [C++ 进程组检查器](../../test/distributed/qwen35_index_check.cpp)按 A/B/C、C/A、B、A/C/B、A 新代/B、C/A 新代的顺序提交六批。首批依次使用三个空槽，第二批从槽 2、0 读取。B 恢复时仍读槽 1。A 归还后新代重新执行 Prefill，收到重复的旧代释放指令也不得丢失新代上下文。最后核对各卡请求占用。
 - [Python 判读](../../test/distributed/run_tp_decode_mapping.py)分卡对照十三项回执与执行器输入，允许卡间上下文编号不同。普通 TP2、TP4 各测全贪心和混合采样，后者只有根卡的 A、C 使用请求随机流。[后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--tp-decode-mapping-only`，离线附加 `--fixtures-only`，设备运行指定 `--build`、`--model` 和 `--architecture`。本组验证常规 Eager 执行的输入归属，不评价调度策略或模型准确性。
+
+<a id="tp-reply-pressure"></a>
+
+### 7.192 普通 TP 单条连接受阻时的续算
+
+- [C++ 协调器](../../src/distributed/executor_window.h)仅在进度跟踪和回传压力测试同时启用，且明确指定组内卡号时，对多请求提前续算启用单连接停读。[事件循环](../../src/distributed/process_group.cpp)从目标连接首次可读起暂停该连接最多 200 毫秒，保留原有超时、半帧和进程退出检查。其他连接的收件和窗口撤销继续处理。
+- [C++ Worker](../../tools/src/tp_worker.cpp)只在受压卡已提前收到多行续算指令时缩小该连接发送缓冲并逐字节发送原帧。仅实际写满才记录受阻。保持原有 CUDA C++ 计算和 NCCL 通信。此检查只证明主机应答待写期间能够续算，不能说明设备拷贝与计算发生重叠。
+- [主机检查器](../../test/distributed/tp_window_check.cpp)使用两条真实流式连接。[Python 验证](../../test/distributed/run_tp_reply_pressure.py)按组内卡号和相邻指令序号核对受压卡的排队、写满、待写、完成与排空，并要求同一窗口中至少一张其他卡的续算已在目标首帧收齐之前交付。设备用例还要通过逐卡窗口、逐请求生成和停止条件检查。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--tp-reply-pressure-only`。离线判读追加 `--fixtures-only`，双连接检查指定已有的 `--build`，真实 TP2、TP4 再提供 `--model` 与 `--architecture`。仅独立压力会话设置 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1`、`WEAVEINFER_TEST_REPLY_PRESSURE=1` 和 `WEAVEINFER_TEST_REPLY_RANK`。

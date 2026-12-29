@@ -433,6 +433,8 @@ private:
     /** 归还方的页和槽位全程计入预算。只在前批已核实且通信线程开放交接时追加。 */
     bool ReleaseAndAdvance(uint64_t order, const ExecutorCommand &end, const GenerationEvents &events,
                            bool &released);
+    /** 在新代分配转为可用前，核对已交付历史和实际需要重算的尾段。 */
+    void ConfirmReentry(const Waiting &item, const ExecutorCommand &begin, uint32_t restored) const;
     /** 统一记录普通生成和连续批处理的已确认进度。 */
     static void TraceCounts(const char *event, const RequestLifecycle &request, const ExecutorCommand &cmd,
                             int64_t token = -1);

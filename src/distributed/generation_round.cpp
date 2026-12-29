@@ -243,7 +243,9 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
         GenerationBudget &room, const AdmissionRoom &available) {
     auto &item = running.at(order);
     auto &request = item.request;
-    auto allocated = [&] {
+    auto allocated = [&](uint32_t restored) {
+        if (begin.key.generation > 1) ConfirmReentry(item, begin, restored);
+        item.residentTokens = restored;
         for (size_t rank = 0; rank < backend.ranks; ++rank) request.Allocated(begin.key, rank);
     };
     auto initialize = [&] {
@@ -252,8 +254,7 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
                                     !begin.expertEligible.at(*init.expertOwner)))
             throw std::runtime_error("missing expert request owner");
         item.expertOwner = init.expertOwner;
-        item.residentTokens = init.computed;
-        allocated();
+        allocated(init.computed);
         return init;
     };
     const bool recompute = !begin.restoreLimit;
@@ -299,8 +300,7 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
             prefixRefs.Advance(commands[i].key, result.batch[i].computed / ResidentLimit().pageTokens);
     }
     ConfirmControl(begin, result.initialization);
-    item.residentTokens = result.initialization.computed;
-    allocated();
+    allocated(result.initialization.computed);
     if (recompute) {
         // 即使期间已取消，首块也已发出。保留本轮开销，丢弃迟到结果并按本代正常归还。
         if (events.budget) {

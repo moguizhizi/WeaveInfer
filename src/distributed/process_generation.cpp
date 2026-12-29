@@ -34,6 +34,31 @@ static bool TraceGenerationProgress() {
 }
 
 /**
+ * 抢占后按实际恢复回执确认新代计算边界，保留已接受的输出历史。
+ *
+ * 与独立批次合并的初始化可能已经提交首块，因此只核对不可变的历史和尾段，
+ * 不以计划计数代替已恢复位置。异常时不将新代分配交给下一轮。
+ * @param item 仍由调度线程持有的原请求及已交付的结果。
+ * @param begin 本代初始化指令，包含原输入及已确认输出。
+ * @param restored 经各卡确认的共同恢复位置，单位 Token。
+ */
+void ProcessGeneration::ConfirmReentry(const Waiting &item, const ExecutorCommand &begin, uint32_t restored) const {
+    const auto &request = item.request;
+    const auto end = request.PrefillEnd();
+    if (!(begin.key == request.Key()) || begin.step != request.Counts().generated ||
+        begin.step != item.result.tokenIds.size() || begin.prompt.size() != end ||
+        restored > end || end - restored < prefill.tailMinimum)
+        throw std::runtime_error("invalid generation reentry boundary");
+
+    if (!TraceGenerationProgress()) return;
+    const auto id = RequestIdText(begin.key.uuid);
+    std::fprintf(stderr, "WEAVEINFER_GENERATION_REENTRY %s %llu %u %llu %u %u %u %u\n",
+                 id.data(), static_cast<unsigned long long>(begin.key.generation), end,
+                 static_cast<unsigned long long>(begin.step), begin.restoreLimit, begin.restorePages,
+                 restored, end - restored);
+}
+
+/**
  * 仅在显式诊断时记录协调器的三个计数边界，不增加 Worker 通信。
  * @param event 提交、汇总前向完成或有效采样事件。
  * @param request 当前请求，快照取自生命周期记录。

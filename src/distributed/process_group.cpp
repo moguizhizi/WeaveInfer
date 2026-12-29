@@ -1284,6 +1284,7 @@ struct ProcessGroup::Impl {
     std::map<RequestId, std::pair<size_t, uint64_t>> expertOwners;
     size_t expertCursor{}; ///< 仅通信线程在自动准入成功时前移，下次加载从首卡开始。
     uint32_t expertVocab{}; ///< 仅通信线程在 EP 整组加载确认后设置，卸载或重新启动时归零。
+    SamplingCapability sampling; ///< 通信线程在模型加载确认后更新，卸载及重启时清空。
     uint32_t mtpLimit{}; ///< 仅通信线程维护当前模型的共同候选上限。未加载或已卸载时为零。
     DecodeGraphs graphs;                     ///< 仅通信线程在模型加载确认后发布。跨控制事务不复用失效规格。
     ProcessGroupState state = ProcessGroupState::Stopped; ///< 通信线程内部状态，退出后由 Stop 接管。
@@ -2204,6 +2205,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
     }
     impl->options = options;
     impl->graphs = {};
+    impl->sampling = {};
     impl->mtpLimit = 0;
     impl->expertVocab = 0;
     impl->expertOwners.clear();
@@ -2362,6 +2364,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
         // 只读查询仍应明确指定目标连接，不能将某张卡的应答当作整组状态。
         if (impl->children.size() > 1 && command.op == ExecutorOp::QueryState)
             throw std::invalid_argument("multi-worker query requires a target rank");
+        impl->sampling.CheckBegin(command);
         try {
             const int timeout = command.op == ExecutorOp::LoadModel ? 300000 : impl->options.operationTimeoutMs;
             const auto deadline = Clock::now() + std::chrono::milliseconds(timeout);
@@ -2417,6 +2420,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                         throw std::runtime_error("model rollback not confirmed");
                     protocol::DecodeGroupControlReply(unload, results, impl->children.size());
                 });
+                impl->sampling = SamplingCapability(loaded.enabled);
                 impl->mtpLimit = ReplicaMtpLimit(command.mtp, loaded.rankFeatures, impl->children.size());
                 impl->graphs = impl->options.cudaGraph ?
                     DecodeGraphs::Read(loaded.enabled, command.requestSlots, impl->options.graphPadding,
@@ -2436,6 +2440,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             auto result = protocol::DecodeGroupControlReply(command, messages, impl->children.size(), true);
             if (command.op == ExecutorOp::UnloadModel) {
                 impl->graphs = {};
+                impl->sampling = {};
                 impl->mtpLimit = 0;
                 impl->expertVocab = 0;
             }
@@ -2497,6 +2502,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
         if (impl->state != ProcessGroupState::Ready || !impl->options.expertParallel || !impl->expertVocab ||
             world < 2 || (target && *target >= world) || impl->sequence == UINT64_MAX)
             throw std::logic_error("no active expert worker");
+        impl->sampling.CheckBegin(cmd);
         const auto owner = impl->expertOwners.find(cmd.key.uuid);
         auto rank = target.value_or(impl->expertCursor);
         if (!target && !begin && owner != impl->expertOwners.end()) rank = owner->second.first;
@@ -2807,6 +2813,7 @@ std::future<RestoreBatchReply> ProcessGroup::ExecuteRestoreBatchAsync(
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly ||
             impl->options.expertParallel || impl->children.size() < 2)
             throw std::logic_error("restore batch requires a ready TP group");
+        impl->sampling.CheckBegin(begin);
         protocol::CheckMtpPlans(plans, impl->mtpLimit);
         try {
             return protocol::ExchangeRestoreBatch(impl->WatchWorkers(), impl->sequence,

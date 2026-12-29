@@ -648,9 +648,7 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
 
     // 上下文和生成长度是独立的执行能力约束，不影响输入本身的最低驻留量。
     backend.validate(prompt, options, confirmed.vocab);
-    if (!features.empty() && options.temperature > 0 &&
-        std::find(features.begin(), features.end(), "random_sampling") == features.end())
-        throw std::invalid_argument("unsupported model feature: random_sampling");
+    if (options.temperature > 0) SamplingCapability(features).Require(options.temperature);
     if (!backend.fusedPrefill && prompt.size() < prefill.tailMinimum)
         throw std::invalid_argument("prompt shorter than minimum Prefill tail");
     if (backend.fusedPrefill && prompt.size() > chunkSize)

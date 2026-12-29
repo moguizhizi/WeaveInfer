@@ -163,6 +163,43 @@ struct ExecutorCommand {
 };
 
 /**
+ * 协调器按本次加载的整组能力交集检查请求。仅保存判定结果，卸载后不再引用旧模型报告。
+ * 旧适配器没有能力报告时仍由原后端验证参数。公共执行器在确认加载时已拒绝空报告。
+ */
+class SamplingCapability final {
+public:
+    SamplingCapability() = default;
+
+    /**
+     * 从本次模型加载结果提取采样能力，不保留原列表的引用。
+     * @param features 已确认的公共能力，任一卡缺少随机采样支持都会从交集中移除。
+     */
+    explicit SamplingCapability(const FeatureSet &features)
+        : unavailable(!features.empty() &&
+                      std::find(features.begin(), features.end(), "random_sampling") == features.end()) {}
+
+    /**
+     * 在占用排队序号或提交设备指令前拒绝不支持的正温度请求，保留贪心路径。
+     * @param temperature 已由请求入口检查取值的采样温度。
+     */
+    void Require(double temperature) const {
+        if (unavailable && temperature > 0)
+            throw std::invalid_argument("unsupported model feature: random_sampling");
+    }
+
+    /**
+     * 检查直接下发和抢占后重新准入的固定参数。后续计算与归还沿用已创建的上下文。
+     * @param command 尚未分配通信序号的指令。
+     */
+    void CheckBegin(const ExecutorCommand &command) const {
+        if (command.op == ExecutorOp::BeginRequest) Require(command.sampling.temperature);
+    }
+
+private:
+    bool unavailable{}; ///< 仅在已确认的报告明确缺少随机采样时置位。
+};
+
+/**
  * 检查本代初始化和首个重算分块是否可以在同一条连接上连续下发。
  * @param begin 抢占后重新分配，必须明确从零重算，不能包含任何待协商的恢复范围。
  * @param cmd 同一代的首块，只在覆盖所有历史位置时允许产生下一步新输出。

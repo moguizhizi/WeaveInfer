@@ -428,7 +428,7 @@ private:
     /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
     void Isolate(const RequestKey &key);
     /** 在允许更新空闲量的回执边界核对所有卡的本次证据。 */
-    void ObserveReadyPages(const ExecutorReply &reply, uint64_t restored = 0);
+    void ObserveReadyPages(const ExecutorReply &reply, uint64_t occupied = 0);
     /** 入队前和重建后复查的静态上限。普通 TP 取交集，EP 允许任一可独立容纳完整历史的卡。 */
     ResidentKVLimit InputLimit() const {
         auto limit = ResidentLimit();
@@ -502,8 +502,8 @@ private:
                           Waiting *reclaiming = nullptr);
     /** 按已确认的本卡资源登记实际提交的计算范围。 */
     void SubmitRow(Waiting &item, const ExecutorCommand &cmd);
-    /** 校验整组控制回执，成功后才更新公共共享页数。 */
-    void ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply);
+    /** 校验控制回执后才更新共享页数。专家组归还时借用原请求的驻留进度核对本卡剩余占用。 */
+    void ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply, const Waiting *reclaiming = nullptr);
     /** 确认重新分配和可独立执行的首批，返回空值表示本轮已经提交了该请求的重算首块。 */
     std::optional<ExecutorReply> BeginRound(uint64_t order, const ExecutorCommand &begin, const GenerationEvents &events,
                                             std::vector<ExecutorCommand> &commands, std::vector<uint64_t> &orders,

@@ -168,14 +168,13 @@ ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const Gener
     }
 
     if (!reply) throw std::runtime_error("unconfirmed request resource change");
-    if (!expertPrefixes.empty() && reclaiming && reply->expertOwner != reclaiming->expertOwner)
-        throw std::runtime_error("incorrect expert release owner");
-    ConfirmControl(cmd, *reply);
+    ConfirmControl(cmd, *reply, reclaiming);
     return std::move(*reply);
 }
 
 /** 分离提交和核对，保证普通控制帧与带独立计算的恢复帧使用完全相同的记账条件。 */
-void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply) {
+void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply,
+                                        const Waiting *reclaiming) {
     const bool begin = cmd.op == ExecutorOp::BeginRequest;
     if (reply.declinedPrefix || !reply.HasUsageFrom(backend.ranks) ||
         ((backend.ranks > 1 || reply.vocab) && reply.vocab != confirmed.vocab) ||
@@ -190,6 +189,9 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
                 (cmd.restoreLimit && (!reply.readyPages ||
                  reply.usage.pages > uint64_t(reply.sharedPages) + cmd.expertRestorePages.at(*reply.expertOwner))))))
             throw std::runtime_error("unconfirmed expert prefix assignment");
+        if (!begin && (!reclaiming || !(reclaiming->request.Key() == cmd.key) ||
+                       reclaiming->expertOwner != reply.expertOwner))
+            throw std::runtime_error("incorrect expert release owner");
         local = &expertPrefixes[*reply.expertOwner];
     }
     auto &refs = local ? local->refs : prefixRefs;
@@ -198,7 +200,12 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
         if (reply.sharedPages > reply.usage.pages || reply.usage.pages - reply.sharedPages > cmd.restorePages ||
             (!prefix && (reply.sharedPages || !reply.sharedWith.empty())))
             throw std::runtime_error("invalid restored page accounting");
-        if (reply.readyPages || (safePages && reply.computed)) ObserveReadyPages(reply, reply.usage.pages);
+        if (reply.readyPages || (safePages && reply.computed)) {
+            // 新请求尚未登记驻留进度。其共享前缀已计入同卡原有占用，只需加上本次独占的页。
+            const auto occupied = local ? WorkerPages(*reply.expertOwner) + reply.usage.pages - reply.sharedPages :
+                                          reply.usage.pages;
+            ObserveReadyPages(reply, occupied);
+        }
         if (prefix) refs.Attach(cmd.key, backend.ranks, reply.computed / ResidentLimit().pageTokens,
                                 reply.sharedPages, reply.sharedWith);
         duplicates += reply.sharedPages;
@@ -206,7 +213,16 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
         if (!reply.sharedWith.empty() || reply.sharedPages > duplicates ||
             (running.size() == 1 && reply.sharedPages != duplicates))
             throw std::runtime_error("invalid detached page accounting");
-        ObserveReadyPages(reply);
+        uint64_t occupied = 0;
+        if (local) {
+            // 本代尚未从运行集合移除。解除共享只减少引用，仍被同卡其他请求持有的页不能计入余量。
+            const auto held = ResidentLimit().Required(reclaiming->residentTokens);
+            const auto before = WorkerPages(*reply.expertOwner);
+            if (reply.sharedPages > held || held > before)
+                throw std::runtime_error("invalid detached expert pages");
+            occupied = before - held + reply.sharedPages;
+        }
+        ObserveReadyPages(reply, occupied);
         if (prefix) refs.Detach(cmd.key, reply.sharedPages);
         duplicates -= reply.sharedPages;
         slotsBlocked = false;
@@ -1013,22 +1029,30 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
                                     bool split, bool ahead, bool ordinary) {
     CheckRoundProgress(plans, orders, replies, ordinary && !split && !ahead);
     if (!expertPrefixes.empty()) {
-        // 每张参与卡只在其本地最后一行上报容量。空闲卡仅参加专家通信，不改变本卡余量。
-        std::vector<bool> seen(backend.expertWorld);
-        for (size_t n = 0; n < replies.size(); ++n) {
-            // 拆成单行执行时逐次接收，正常组批则从末尾定位每张卡最后一行。
-            const auto i = split ? n : replies.size() - 1 - n;
-            const auto owner = running.at(orders[i]).expertOwner.value();
+        // 同卡未参批的请求仍占用物理页。用上轮已去重的占用加上各行实际增长，不能只看末行。
+        std::vector<std::optional<uint64_t>> occupied(backend.expertWorld);
+        std::vector<bool> reported(backend.expertWorld);
+        for (size_t i = 0; i < replies.size(); ++i) {
+            const auto &item = running.at(orders[i]);
+            const auto owner = item.expertOwner.value();
             const auto &reply = replies[i];
-            if (reply.expertOwner != owner || owner >= seen.size())
+            if (reply.expertOwner != owner || owner >= occupied.size())
                 throw std::runtime_error("incorrect expert batch owner");
-            if (!split && seen[owner]) {
-                if (reply.readyPages || reply.safePages) throw std::runtime_error("duplicate expert page room");
-                continue;
+            if (!split && reported[owner]) throw std::runtime_error("early expert page room");
+            if (!occupied[owner]) occupied[owner] = WorkerPages(owner);
+            if (item.residentTokens != plans[i].start || reply.computed < plans[i].start)
+                throw std::runtime_error("invalid expert resident progress");
+            *occupied[owner] += ResidentLimit().Additional(plans[i].start, reply.computed - plans[i].start);
+
+            // 拆帧时每条回执对应一个真实边界。普通组批只有本卡最后一行携带余量。
+            if (split || reply.readyPages || reply.safePages || !reply.rankReadyPages.empty() ||
+                !reply.rankSafePages.empty()) {
+                ObserveReadyPages(reply, *occupied[owner]);
+                reported[owner] = true;
             }
-            ObserveReadyPages(reply);
-            seen[owner] = true;
         }
+        for (size_t rank = 0; rank < occupied.size(); ++rank)
+            if (occupied[rank] && !reported[rank]) throw std::runtime_error("missing expert page room");
     } else if (split) {
         for (const auto &reply : replies) ObserveReadyPages(reply);
     } else if (!replies.empty()) {

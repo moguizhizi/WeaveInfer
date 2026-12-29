@@ -535,7 +535,10 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
         throw std::runtime_error("unreleased generation resources");
     }
 
-    if (batch || cmd.op == ExecutorOp::EndRequest) ObserveReadyPages(*reply);
+    if (batch || cmd.op == ExecutorOp::EndRequest) {
+        const auto occupied = batch && !expertPrefixes.empty() ? ResidentLimit().Required(reply->computed) : 0;
+        ObserveReadyPages(*reply, occupied);
+    }
     if (cmd.op == ExecutorOp::BeginRequest && (reply->readyPages || (safePages && reply->computed)))
         ObserveReadyPages(*reply, reply->usage.pages);
     confirmed = std::move(*reply);
@@ -546,16 +549,16 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
 /**
  * 只消费已确认的前缀恢复、整批或本代归还回执。逐卡核对上限，绝不以总和或根卡值替代共同余量。
  * @param reply 本次操作的最终回执。旧实现允许一直无扩展，启用后缺少任一卡的证据则拒绝续算。
- * @param restored 前缀初始化已占用的页数，这些页不可能同时在空闲栈中。
+ * @param occupied 当前边界已确认的占页下限。专家组含本卡其他请求，扣除重复引用。
  */
-void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply, uint64_t restored) {
+void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply, uint64_t occupied) {
     const auto &ranks = reply.rankReadyPages;
     const auto &totals = reply.rankSafePages;
     if (!expertPrefixes.empty()) {
         if (!reply.expertOwner || *reply.expertOwner >= expertPrefixes.size() ||
             !reply.ValidPageRoom() || !ranks.empty() || !totals.empty() ||
-            !reply.readyPages || !reply.safePages || restored > pools.Capacity(*reply.expertOwner) ||
-            *reply.safePages > pools.Capacity(*reply.expertOwner) - restored)
+            !reply.readyPages || !reply.safePages || occupied > pools.Capacity(*reply.expertOwner) ||
+            *reply.safePages > pools.Capacity(*reply.expertOwner) - occupied)
             throw std::runtime_error("invalid expert prefix page room");
         auto &local = expertPrefixes[*reply.expertOwner];
         local.ready = reply.readyPages;
@@ -569,13 +572,13 @@ void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply, uint64_t r
         if (readyPages || !ranks.empty()) throw std::runtime_error("missing available KV pages");
         return;
     }
-    if (!prefix || restored > ResidentLimit().pages ||
-        reply.safePages.value_or(*reply.readyPages) > ResidentLimit().pages - restored ||
+    if (!prefix || occupied > ResidentLimit().pages ||
+        reply.safePages.value_or(*reply.readyPages) > ResidentLimit().pages - occupied ||
         (backend.ranks == 1 ? !ranks.empty() : ranks.size() != backend.ranks))
         throw std::runtime_error("invalid available KV pages");
     for (size_t rank = 0; rank < ranks.size(); ++rank) {
         const auto available = totals.empty() ? ranks[rank] : totals[rank];
-        if (ranks[rank] > available || available > pools.Capacity(rank) - restored)
+        if (ranks[rank] > available || available > pools.Capacity(rank) - occupied)
             throw std::runtime_error("worker KV capacity exceeded");
     }
     if (!ranks.empty() && *std::min_element(ranks.begin(), ranks.end()) != *reply.readyPages)

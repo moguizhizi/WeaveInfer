@@ -615,7 +615,7 @@ test/distributed/launch_qwen35_process.sh --lifecycle-only --build "$BUILD"
 | 已确认无在途访问 | 可直接记为已停止访问。正常归还回执只有首次生效 |
 | 分配、访问或归还情况不明 | 隔离该代资源。核实后可分别记录仍有访问、已停止访问或已经归还。超时和恢复通信均不构成归还证据 |
 
-[公共生成会话](../../src/distributed/process_generation.cpp)在 C++ 适配层提交分离初始化或合并首批前登记各卡分配。当前同步收尾只在收到完整有效应答后确认停止访问及归还。组级通信失败时保守隔离本次组内结果不明的资源，不重发。异步分卡上报、故障恢复查询和预算恢复由后续通信与资源管理任务接入。
+[公共生成会话](../../src/distributed/process_generation.cpp)在 C++ 适配层提交分离初始化或合并首批前登记各卡分配。当前同步收尾只在收到完整有效应答后确认停止访问及归还。组级通信失败时保守隔离本次组内结果不明的资源，不重发。常驻生成的[逐卡归还与回执核实](#tp-release-progress)和[故障隔离](#idle-group-failure)单独跟踪。
 
 沿用第 5.1 节的后台检查入口。Python 主机模式新增 8 项 [C++ 契约](../../test/distributed/executor_contract.cpp)，覆盖两张卡进度不一致、取消后才收到分配确认、重复归还、故障核实和两种初始化路径的回执丢失。模拟应答模式只检查服务侧行为。
 
@@ -1875,6 +1875,10 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [Worker 事件循环](../../tools/src/tp_worker.cpp)和[控制重放](../../src/distributed/control_replay.h)，C++ | 一条连接跟踪一次普通归还，不另起归还线程。没有输入时也继续检查。首次未完成回显原序号和消息体，同一事务在途补发只登记序号。最终回执补入重放记录，归并的所有序号使用同一结果 |
 | [控制协议](../../src/distributed/process_protocol.h)和[进程组](../../src/distributed/process_group.cpp)，C++ | 追加 `ReleasePending` 帧，既有编号不变。按原会话、首发序号、连接和完整消息体核对，无补发配置时仍支持进度。每张卡最多一次进度，暂停该卡补发并保存已发送范围。其他卡仍可按时补发。最终结果须来自该连接真正发送过的序号，进度不延长总时限 |
 | [主机检查](../../test/distributed/release_progress_check.cpp)，C++ 和[报告核对](../../test/distributed/run_release_progress.py)，Python | `--release-progress-only --build <已有产物目录>` 驱动 4 例完成句柄、11 例双连接和 9 例增量接收检查。`--fixtures-only` 单独检查 26 份模拟报告 |
+
+[C++ 控制线程](../../src/distributed/generation_round.cpp)按[原事务的逐卡事件](../../include/distributed/scheduler_wake.h)核实普通归还。显式配置补发时，首次补发前仅将没有收到反馈的卡标为 `UNKNOWN`，原结束原因与占用保持不变。迟到的在途报告可以转为 `DRAINING`。原序号或已发送的补发序号返回经核验的最终零占用回执后，才允许[本代结清](../../include/distributed/request_lifecycle.h)。组故障会撤销本次核实资格。已确认的卡不重复归还。请求查无记录、进度通知和单卡完成均不能恢复整组额度。
+
+此路径使用原指令的回执记录，不重新执行回收，不增加正常查询或改变默认重试配置。[C++ 调度检查](../../test/distributed/kv_release_check.cpp)覆盖单卡、多卡、超时和同时下发独立计算时的核实。断连后不向新组查询旧代资源，旧组仍按[故障回收](#idle-group-failure)单独核实。
 
 Worker 进度检查允许处理其他活动请求的普通计算、只读查询和心跳。常驻调度器可在[轮末下发独立计算](#tp-release-batch)并在[确认后逐批追加](#release-stream)，最终归还保留设备同步。端到端交错执行及其收益尚未验证。无新数据时，事件循环在归还进行中以 1 毫秒的轮询超时检查进度。原归还完成后不再轮询。
 

@@ -86,8 +86,8 @@ public:
 };
 
 /**
- * 首次初始化被预检拒绝，或申请私有元数据失败且已核实零占用。只证明本条指令没有新增占用，
- * 不代表同名的既有请求已归还。单卡给出本地理由，协调器收到全组一致证据后再交给调度器。
+ * 首次初始化被预检拒绝，或申请私有元数据失败且本次增量已清零。只证明本条指令没有遗留占用，
+ * 不代表同名的既有请求已归还。单卡只报告本地拒绝，按卡归还证据由协调器保留。
  */
 class BeginRejected final : public std::runtime_error {
 public:
@@ -95,10 +95,13 @@ public:
     const ExecutorCode code;        ///< 初始化失败原因，不能由普通执行异常或超时推断。
     const size_t confirmedRanks;    ///< 协调器核验的连接数，本地拒绝时为零。
     const std::optional<ResourceUsage> usage; ///< 仅私有分配失败携带本次增量的显式零值，预检拒绝不填。
+    const std::vector<uint8_t> released; ///< 仅部分成功时按 Rank 保存最终归还凭据，1 为已归还，0 为明确未分配。
 
     BeginRejected(RequestKey request, ExecutorCode status, const std::string &message, size_t ranks = 0,
-                  std::optional<ResourceUsage> residual = std::nullopt)
-        : std::runtime_error(message), key(request), code(status), confirmedRanks(ranks), usage(residual) {}
+                  std::optional<ResourceUsage> residual = std::nullopt,
+                  std::vector<uint8_t> rollback = std::vector<uint8_t>())
+        : std::runtime_error(message), key(request), code(status), confirmedRanks(ranks), usage(residual),
+          released(std::move(rollback)) {}
 
     /** 申请失败必须逐项证明无遗留资源。预检错误不能捎带占用信息。 */
     static bool Supported(ExecutorCode status, const std::optional<ResourceUsage> &residual) {
@@ -111,10 +114,15 @@ public:
     /** 仅在全组证据通过后判断是否等待已有请求归还槽位。 */
     bool SlotsBusy() const { return code == ExecutorCode::BUSY; }
 
-    /** 不能把重算、部分分配、来源不全或错代的失败解释为未启动。 */
+    /** 只接受首次申请。部分成功必须既有拒绝卡又有已归还卡，不能将未核实的分配解释为零占用。 */
     bool Confirmed(const RequestKey &request, size_t ranks) const {
-        return ranks && confirmedRanks == ranks && key == request && key.generation == 1 &&
-               key.uuid != RequestId{} && Supported(code, usage);
+        if (!ranks || confirmedRanks != ranks || !(key == request) || key.generation != 1 ||
+            key.uuid == RequestId{} || !Supported(code, usage)) return false;
+        if (released.empty()) return true;
+        return code == ExecutorCode::RESOURCE_EXHAUSTED && released.size() == ranks &&
+               std::all_of(released.begin(), released.end(), [](uint8_t flag) { return flag <= 1; }) &&
+               std::find(released.begin(), released.end(), 1) != released.end() &&
+               std::find(released.begin(), released.end(), 0) != released.end();
     }
 };
 

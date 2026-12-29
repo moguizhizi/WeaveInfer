@@ -593,9 +593,8 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                 init = BeginRound(order, begin, events, commands, selected, room, available);
             } catch (const BeginRejected &rejection) {
                 if (!initial || !rejection.Confirmed(begin.key, backend.ranks)) throw;
-                // 只撤销本次申请。旧的同名上下文仍在使用，不能发送 EndRequest 或增加可用额度。
-                for (size_t rank = 0; rank < backend.ranks; ++rank)
-                    request.AllocationRejected(begin.key, rank);
+                // 只有本次实际分配的卡可登记归还。初始额度还未抵扣，不重复增加可用容量。
+                request.RejectInitialAllocation(rejection);
                 request.ResolveInitialAdmission(false);
                 if (rejection.SlotsBusy()) {
                     // 所有卡都没有空槽，本轮不再探测后继请求。只等待已知占用的真实归还。

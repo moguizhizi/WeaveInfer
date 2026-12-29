@@ -492,6 +492,7 @@ struct ControlAttempts {
 
     bool release = true; ///< 仅归还可接收一次进行中反馈，查询须直接给出最终状态。
     std::function<void(size_t)> onDraining{}; ///< 仅普通归还设置，在首发身份核实后通知所属事务。
+    const std::vector<uint8_t> *owners{}; ///< 部分初始化回滚期间借用已核实的持有卡位图，首发和重发使用同一范围。
 
     /** 接受本卡对首发归还的一次进度通知。后续继续监视这张卡的最终回执。 */
     void Progress(size_t rank, const Message &reply, uint64_t session) {
@@ -517,7 +518,12 @@ struct ControlAttempts {
         if (accepted == limit) throw std::runtime_error("unmatched control reply sequence");
         ValidateExecution(reply, watch.session, *accepted, uint32_t(watch.workers[rank].rank), cmd);
         // 未命中的查询交给调用方按原类型处理。归还则逐卡立即验证身份和零占用。
-        const auto vocab = release ? DecodeReply(cmd, reply.payload, rank).vocab : 0u;
+        uint32_t vocab = 0;
+        if (release) {
+            const auto ack = DecodeReply(cmd, reply.payload, rank);
+            if (owners && ack.sharedPages) throw std::runtime_error("unexpected shared pages on rollback");
+            vocab = ack.vocab;
+        }
         if (count == 1) return vocab;
         auto &tail = *watch.workers[rank].tail;
         tail.accepted = reply;
@@ -640,6 +646,18 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
         remaining = 1;
         for (size_t i = 0; i < size; ++i)
             if (i != *attempts->target) fds[i].fd = -1;
+    }
+    if (attempts && attempts->owners) {
+        if (!attempts->release || attempts->target || attempts->owners->size() != size ||
+            waiting || paired || query || heartbeat || resume || shutdown)
+            throw std::logic_error("invalid rollback participants");
+        // 仍监听全部 pidfd，未取得资源的卡不接收归还，也不等待这些卡的应答。
+        for (size_t i = 0; i < size; ++i) {
+            if ((*attempts->owners)[i]) continue;
+            fds[i].fd = -1;
+            --remaining;
+        }
+        if (!remaining || remaining == size) throw std::logic_error("expected partial rollback");
     }
     if (attempts) attempts->SendPending(context, deadline, fds);
     while (remaining) {
@@ -934,6 +952,64 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
     std::vector<Message> single;
     single.push_back(std::move(replies[*target]));
     return single;
+}
+
+/**
+ * 普通 TP 首次初始化部分成功时，仅向已确认分配的卡归还本代上下文。
+ * 收齐初始化回执且逐卡验证后才允许发出归还。未确认的前缀、身份冲突、缺失或损坏的回执均交给组隔离。
+ * @param watch 通信线程借用本次初始化的会话与按 Rank 排列的连接。
+ * @param sequence 入口为原初始化指令号，归还首发及补发各自递增。
+ * @param timeoutMs 本次归还事务的总时限，单位毫秒，收到进行中回执不会延长。
+ * @param policy 已配置的归还重试策略，不重发初始化。
+ * @param begin 首次不恢复前缀的申请，不能含已提交的计算。
+ * @param replies 原始初始化最终回执，按连接编号排列。
+ * @return 只有所有持有卡确认本代零占用才返回请求级拒绝，其他异常由调用方隔离进程组。
+ */
+static BeginRejected RollbackPartialBegin(WaitContext watch, uint64_t &sequence, int timeoutMs,
+                                           ControlRetryPolicy policy, const ExecutorCommand &begin,
+                                           const std::vector<Message> &replies) {
+    const auto world = watch.workers.size();
+    if (begin.op != ExecutorOp::BeginRequest || begin.key.generation != 1 || begin.retryPrefix ||
+        begin.restoreLimit || world < 2 || world > INT_MAX || replies.size() != world ||
+        !watch.session || watch.sequence != sequence || !policy.Valid(timeoutMs) ||
+        sequence >= UINT64_MAX - policy.retries)
+        throw std::runtime_error("invalid partial begin");
+
+    std::vector<uint8_t> owners(world);
+    std::string reason;
+    uint32_t vocab = 0;
+    for (size_t rank = 0; rank < world; ++rank) {
+        const auto &reply = replies[rank];
+        if (!watch.workers[rank].tail || watch.workers[rank].rank != int(rank))
+            throw std::runtime_error("invalid rollback connection");
+        if (reply.kind == Kind::ExecutorRejected) {
+            const auto refusal = ConfirmBeginRejection(begin, {reply}, watch.session, sequence, 1, uint32_t(rank));
+            if (refusal.code != ExecutorCode::RESOURCE_EXHAUSTED)
+                throw std::runtime_error("inconsistent process TP replies");
+            if (reason.empty()) reason = refusal.what();
+            continue;
+        }
+        ValidateExecution(reply, watch.session, sequence, uint32_t(rank), begin);
+        const auto ack = DecodeReply(begin, reply.payload, rank);
+        if (vocab && vocab != ack.vocab) throw std::runtime_error("inconsistent rollback vocabulary");
+        vocab = ack.vocab;
+        owners[rank] = 1;
+    }
+    if (!vocab || reason.empty()) throw std::runtime_error("expected mixed begin replies");
+
+    ExecutorCommand end{ExecutorOp::EndRequest, begin.key};
+    end.reason = FinishReason::ERROR;
+    const auto body = EncodeCommand(end);
+    ControlAttempts attempts{sequence, policy, std::nullopt, policy.retries ? WrapControl(sequence + 1, body) : body,
+                             {}, Clock::now(), std::vector<size_t>(world)};
+    attempts.owners = &owners;
+    const auto deadline = attempts.next + std::chrono::milliseconds(timeoutMs);
+    ReceiveGroup(watch, deadline, [&](size_t rank, const Message &reply) {
+        if (!owners[rank] || attempts.Confirm(watch, rank, end, reply) != vocab)
+            throw std::runtime_error("inconsistent rollback receipt");
+    }, &attempts);
+    return BeginRejected(begin.key, ExecutorCode::RESOURCE_EXHAUSTED, reason, world, ResourceUsage{},
+                         std::move(owners));
 }
 
 /**
@@ -1559,13 +1635,14 @@ struct ProcessGroup::Impl {
      * @param forwarded 本次是否已转发取消，仅可取消 Begin 提供。
      * @param onValidated 多卡应答通过信封校验后在通信线程内同步调用，回调自行校验消息体。
      * @param allowQuery 普通多卡执行批次或抢占归还允许已回复的连接交错处理只读查询和心跳。
+     * @param partialBegin 仅首次无前缀申请允许收齐不同类型的应答，随后必须逐卡核实和回滚。
      * @return 按 rank 排列的响应；失败包含 rank 信息并抛异常。
      */
     std::vector<Message> Exchange(Kind kind, Kind reply, const std::vector<uint8_t> &payload,
                                   Deadline deadline, int cancelFd = -1,
                                   const std::function<bool()> &cancelled = nullptr, bool *forwarded = nullptr,
                                   const std::function<void(size_t, const Message &)> &onValidated = nullptr,
-                                  bool allowQuery = false) {
+                                  bool allowQuery = false, bool partialBegin = false) {
         if (owner != this) throw std::logic_error("process TP control connection used outside I/O thread");
         if (sequence == UINT64_MAX) throw std::overflow_error("process TP sequence exhausted");
         const auto originalSequence = ++sequence;
@@ -1612,7 +1689,7 @@ struct ProcessGroup::Impl {
             } else {
                 Validate(message, reply, session, originalSequence);
             }
-            if (received && message.kind != *received)
+            if (received && message.kind != *received && !partialBegin)
                 throw std::runtime_error("inconsistent process TP replies");
             received = message.kind;
         };
@@ -2271,11 +2348,18 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
 
             if (!impl->graphs.Empty() && DecodeGraphs::Eligible(command))
                 payload = protocol::EncodeScheduledPlans({command}, impl->graphs);
+            const bool partialBegin = command.op == ExecutorOp::BeginRequest && command.key.generation == 1 &&
+                                      !command.retryPrefix && !command.restoreLimit && impl->children.size() > 1;
             auto messages = (command.op == ExecutorOp::EndRequest || policy.retries) ?
                 protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload,
                                                target, progress.get(), impl->Queries()) :
                 impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline, -1, {}, nullptr,
-                               partial, command.op == ExecutorOp::ExecuteBatch);
+                               partial, command.op == ExecutorOp::ExecuteBatch, partialBegin);
+            if (partialBegin && std::any_of(messages.begin(), messages.end(), [&](const Message &message) {
+                    return message.kind != messages.front().kind;
+                }))
+                throw RollbackPartialBegin(impl->WatchWorkers(), impl->sequence, timeout, impl->options.releaseRetry,
+                                           command, messages);
             if (!messages.empty() && messages.front().kind == Kind::ExecutorRejected) {
                 if (command.op == ExecutorOp::BeginRequest)
                     throw ConfirmBeginRejection(command, messages, impl->session, impl->sequence, impl->children.size());
@@ -2325,7 +2409,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             // 仅公开加载与卸载的统一拒绝到达这里，已开始的卸载故障仍由终止路径隔离。
             throw;
         } catch (const BeginRejected &) {
-            // 全组均未触及模型或分配资源，已有请求继续执行。
+            // 全部拒绝或已逐卡完成本次分配的回滚，已有请求继续执行。
             throw;
         } catch (const RequestQueryError &) {
             // 只读查询明确未命中，原调用方处理。未知状态、身份冲突和损坏帧仍由下方隔离。

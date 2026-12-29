@@ -144,7 +144,7 @@ inline ModelBusy ConfirmModelBusy(ExecutorOp op, const std::vector<Message> &rep
 
 /** 将工作进程确认无新增占用的初始化失败编码为独立帧，终止错误与请求拒绝不可混用。 */
 inline Message EncodeBeginRejection(const BeginRejected &rejection, ExecutorOrigin origin) {
-    if (origin.op != ExecutorOp::BeginRequest || rejection.confirmedRanks ||
+    if (origin.op != ExecutorOp::BeginRequest || rejection.confirmedRanks || !rejection.released.empty() ||
         rejection.key.generation != 1 || !BeginRejected::Supported(rejection.code, rejection.usage))
         throw std::invalid_argument("invalid initial request rejection");
     auto frame = EncodeExecutorFailure({rejection.code, ErrorScope::Request, rejection.what(), rejection.key,

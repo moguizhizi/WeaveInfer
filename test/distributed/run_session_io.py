@@ -30,17 +30,20 @@ HOST = (*MONITOR, *WAKE, *QUEUE, "session_cancel", "session_legacy", "session_pa
         "session_truncated", "session_bad_id", "session_pressure")
 
 
-def fixture(directory, name, row):
+def fixture(directory, name, row, *, broken=BROKEN, rejected=REJECTED):
     """/**
      * 向真实 Python 客户端提交两个请求并检查各自的 Token 和最终应答。
      * @param directory 每例独立的模拟模型与会话日志目录。
      * @param name 夹具的成功或故障模式。
      * @param row 记录实际事件、错误和回收状态。
+     * @param broken 必须隔离连接的应答与预期报错。
+     * @param rejected 允许会话继续使用的请求级异常。
      */"""
+    rejection = name.startswith("mux_round_reject_")
     config = dict(model_type="qwen3_5", text_config=dict(model_type="qwen3_5_text", vocab_size=16))
     (directory / "config.json").write_text(json.dumps(config))
     binary = Path(__file__).with_name("qwen35_entry_fixture.py").resolve()
-    session = Qwen3ProcessSession(binary, binary, directory, "0", directory / "logs", timeout=8,
+    session = Qwen3ProcessSession(binary, binary, directory, "0", directory / "logs", timeout=8, online=rejection,
                                   environment=dict(os.environ, CUDA_VISIBLE_DEVICES="0"))
     if name == "mux_bad_capability":
         try:
@@ -85,9 +88,13 @@ def fixture(directory, name, row):
                     raise
             else:
                 raise AssertionError("active UUID reused")
-        second = pool.submit(session.generate, dict(token_ids=[3], max_new_tokens=1), on_token=observe_b, _uuid=b,
+        other = dict(token_ids=[3], max_new_tokens=2 if rejection else 1)
+        if name == "mux_round_reject_waiting":
+            other["max_new_tokens"] = None  # 原生入队校验失败时，不能再用非法上限解释空步骤。
+        second = pool.submit(session.generate, other,
+                             on_token=None if name == "mux_round_reject_bad_steps" else observe_b, _uuid=b,
                              cancel_event=cancel if name == "mux_cancel" else None)
-        if name in BROKEN:
+        if name in broken:
             errors = []
             for future in (second, first):
                 try:
@@ -95,16 +102,20 @@ def fixture(directory, name, row):
                 except RuntimeError as exc:
                     errors.append(str(exc))
             row["errors"] = errors
-            if len(errors) != 2 or BROKEN[name] not in errors[0] or session.state != "failed":
+            if len(errors) != 2 or broken[name] not in errors[0] or session.state != "failed":
                 raise AssertionError(f"unexpected disconnect evidence {errors}")
         else:
             try:
                 result = second.result(timeout=6)
             except (GenerationRejected, GenerationObserverError) as exc:
-                if (type(exc) != REJECTED.get(name) or exc.report["uuid"] != b or
+                if (type(exc) != rejected.get(name) or exc.report["uuid"] != b or
                         exc.report["id"] != 2 or exc.report["error"] != name):
                     raise
                 row["failure_b"] = type(exc).__name__
+                if rejection:
+                    steps = [dict(token_id=4)] if name == "mux_round_reject_partial" else []
+                    if exc.report["steps"] != steps or exc.report["admitted"] != (name != "mux_round_reject_waiting"):
+                        raise AssertionError("lost rejection progress")
             else:
                 if name in REJECTED or (result["id"], result["uuid"], result["token_ids"]) != (2, b, [4]):
                     raise AssertionError("incorrect B result")
@@ -113,9 +124,10 @@ def fixture(directory, name, row):
             result = first.result(timeout=6)
             if (result["id"], result["uuid"], result["token_ids"]) != (1, a, [2]):
                 raise AssertionError("incorrect A result")
-            if events != [[2], [] if name in ("mux_cancel", "mux_reject") else [4]]:
+            silent = name in ("mux_cancel", "mux_reject", "mux_round_reject_waiting", "mux_round_reject_active")
+            if events != [[2], [] if silent else [4]]:
                 raise AssertionError("token callbacks crossed")
-    if not session.process_group_reaped or session.state != ("failed" if name in BROKEN else "closed"):
+    if not session.process_group_reaped or session.state != ("failed" if name in broken else "closed"):
         raise AssertionError("session not reaped")
     row["reaped"] = True
 

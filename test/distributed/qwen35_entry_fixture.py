@@ -229,6 +229,38 @@ def concurrent(channel, model, report, cache):
                         token_ids=[token(data)["token_id"]], finish_reason="length",
                         reusable=True, cache_after_generate=cache)
 
+        if case.startswith("mux_round_reject_"):
+            mode = case.removeprefix("mux_round_reject_")
+            partial = mode in ("partial", "unadmitted_output")
+            answer = dict(report, event="result", id=2, uuid=b["uuid"], status="FAIL", reusable=True,
+                          admitted=mode != "waiting", cancelled=False, error=case, cache_after_error=cache,
+                          steps=[dict(token_id=4)] if partial else [])
+            if mode != "waiting":
+                answer.update(request=b["request"], finish_reason="error")
+            if mode == "no_error":
+                answer.pop("error")
+            elif mode == "missing_request":
+                answer.pop("request")
+            else:
+                answer.update({
+                    "unadmitted_output": dict(admitted=False), "wrong_request": dict(request=a["request"]),
+                    "conflict": dict(finish_reason="length"), "bad_flag": dict(admitted=1),
+                    "final_tokens": dict(token_ids=[4]), "double_cache": dict(cache_after_generate=cache),
+                    "bad_steps": dict(steps=[dict(token_id=True)]),
+                }.get(mode, {}))
+            if partial:
+                send(channel, token(b))
+            send(channel, answer)
+            if mode not in ("waiting", "active", "partial"):
+                reader.read(1)
+                return
+            send(channel, token(a))
+            send(channel, success(a))
+            if receive() != dict(op="shutdown", id=3):
+                raise ValueError("unexpected frame after rejection")
+            send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
+            return
+
         if case in ("mux_bad_step", "mux_missing_step", "mux_not_admitted"):
             send(channel, token(b))
             answer = success(b)

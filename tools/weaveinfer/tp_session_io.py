@@ -85,7 +85,7 @@ class _Pending:
         self.sequence = message["id"]  # 当前连接递增序号，取消引用同一值。
         self.uuid = message.get("uuid")  # 生成命令的内部请求标识，控制命令为空。
         self.deadline = time.monotonic() + timeout  # 绝对截止时间，收到中间事件不续期。
-        self.events = queue.Queue()  # 单读者按线序接收 Token、负载和最终应答。
+        self.events = queue.Queue()  # 唯一读者按线序发布校验完成的单调时刻（秒）及应答或异常。
         self.exposed = False  # 隔离事件到达时已在提交表内，只有这类请求可以收到重建后的故障回执。
         self.streaming = message.get("stream_tokens") is True  # 只对显式流式提交核对已转交的步数。
         payload = message.get("request")
@@ -157,18 +157,21 @@ class SessionResponses:
         ticket.cancel_sent = True
 
     def wait(self, ticket, on_event=None, on_load=None, cancel_event=None):
-        """/** 在调用线程执行该请求的回调，慢回调不会占用连接读写锁。 */"""
+        """/** 在调用线程执行回调。按读者交付时刻判定通信超时，慢回调不延长收包期限。 */"""
         while True:
             if cancel_event is not None and cancel_event.is_set():
                 self.cancel(ticket)
-            remaining = ticket.deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("session response deadline exceeded")
+            remaining = max(0, ticket.deadline - time.monotonic())
             watch = cancel_event is not None and not ticket.cancel_sent
             try:
-                result = ticket.events.get(timeout=min(0.001, remaining) if watch else remaining)
+                # 到期后只取已入队的应答。调用者可能仍在处理上一条 Token，读者已收到终帧。
+                received_at, result = ticket.events.get(timeout=min(0.001, remaining) if watch else remaining)
             except queue.Empty:
+                if remaining == 0:
+                    raise TimeoutError("session response deadline exceeded") from None
                 continue
+            if received_at >= ticket.deadline:
+                raise TimeoutError("session response deadline exceeded")
             if isinstance(result, Exception):
                 raise result
             event = result.get("event")
@@ -231,7 +234,7 @@ class SessionResponses:
                 if event not in ("token", "load"):
                     with self._lock:
                         del self._pending[ticket.sequence]
-                ticket.events.put(result)
+                ticket.events.put((time.monotonic(), result))
                 if event == "shutdown":
                     return
         except BaseException as error:
@@ -244,8 +247,9 @@ class SessionResponses:
                     except Exception as invalid:
                         error = invalid
                 self._error = f"session receive failed: {error}"
+                received_at = time.monotonic()
                 for ticket in self._pending.values():
-                    ticket.events.put(reports.get(ticket.sequence) or RuntimeError(self._error))
+                    ticket.events.put((received_at, reports.get(ticket.sequence) or RuntimeError(self._error)))
                 self._pending.clear()
             # 协议错误也必须唤醒仅监听挂断的副本监督器，不能等下一条请求才发现读者已经退出。
             try:

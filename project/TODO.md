@@ -578,7 +578,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L8c](#tp-04l8c) | [8.2.4 搜索上限性能对比](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-head-of-line) | 已确认对比 0、8、16、32，待实现后评估 | 待实测 | 未验收 | 固定请求到达顺序及资源条件，对比调度耗时、吞吐量和排队延迟，单独观察队首长请求的等待时间 |
 | [TP-04L9a](#tp-04l9a) | [8.2.5 等待保护的触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 已接单卡累计等待和单对象保护，默认 5000 毫秒 | 待编译与原生联调 | 未验收 | 在 FCFS 和优先级模式下核对默认及自定义阈值的候选资格边界，跳过本轮不重置计时 |
 | [TP-04L9b](#tp-04l9b) | [8.2.5 每个副本的保护对象选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 已接单卡累计等待和单对象保护，默认 5000 毫秒 | 待编译与原生联调 | 未验收 | 多个请求达到阈值时选择等待最久者，保持原优先级和 WAITING 状态 |
-| [TP-04L9c](#tp-04l9c) | [8.2.5 逻辑预留与资源使用边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-starvation) | 已接单卡逻辑预留、准入和取消解除，故障路径待验 | 待编译与原生联调 | 未验收 | 核对仅限制竞争预留额度的新请求，已有任务正常增长，独立资源及余量仍可使用 |
+| [TP-04L9c](#tp-04l9c) | [8.2.5 逻辑预留与资源使用边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-starvation) | 已接普通 TP 与 EP 逻辑预留、准入和取消解除，故障路径待验 | 待编译与原生联调 | 未验收 | 核对仅限制竞争预留额度的新请求，已有任务正常增长，独立资源及余量仍可使用 |
+| [TP-04L9c1](#tp-04l9c1) | [等待保护触发与公共额度](../docs/tp/IMPLEMENTATION_PLAN.md#expert-wait-guard) | C++ 已接 5 秒边界与普通 TP 对照 | 待编译与主机运行 0/3 | 未验收 | 核对 4999 毫秒、5000 毫秒及普通 TP，保留全组名额和 Token 约束 |
+| [TP-04L9c2](#tp-04l9c2) | [EP 等待保护仅限制竞争的页](../docs/tp/IMPLEMENTATION_PLAN.md#expert-wait-guard) | C++ 逐卡逻辑预留与选卡 | 待编译与主机运行 0/4 | 未验收 | 目标卡满、有多个可选卡、同额和独占竞争四种情况 |
+| [TP-04L9c3](#tp-04l9c3) | [EP 取消或归还后重新评估保护](../docs/tp/IMPLEMENTATION_PLAN.md#expert-wait-guard) | C++ 按轮重建预算 | 待编译与主机运行 0/2 | 未验收 | 保护请求取消后解除，本卡归还页足够时先为保护对象准入 |
 | [TP-04L9d](#tp-04l9d) | [8.2.5 解除等待保护和预留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 已接单卡逻辑预留、准入和取消解除，故障路径待验 | 待编译与原生联调 | 未验收 | 核对准入、取消、超时和异常结束后无残留保护或重复记账 |
 | [TP-04L9e](#tp-04l9e) | [8.2.5 超出副本最大可用容量的请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 稠密单卡已接 KV 静态上限检查，其他资源待接 | 待验证 | 未验收 | 最低需求超过副本容量时不进入等待保护。最低需求见 [TP-04L22a](#tp-04l22a)，副本容量见 [TP-04L23](#tp-04l23)，检查时机见 [TP-04L24](#tp-04l24) |
 | [TP-04L10a](#tp-04l10a) | [8.3.1 自动计算并发上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#max-batch) | 稠密单卡已接自动和显式预算，常驻会话最多 16 槽 | 待验证 | 未验收 | 省略参数与显式指定 `-1` 时，核对各副本根据可用资源计算的并发上限 |
@@ -3309,6 +3312,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l9c"></a>
 
 **TP-04L9c｜逻辑预留与资源使用边界**　按[图 30](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-starvation)让可用页数从 4 增至 6，再增至 8，核对竞争预留额度的新请求不能占用这些页。检查保护期间未提前分配显存、强制抢占或增加跨卡屏障，运行中请求的必要增长不受阻。另以 10 页可用、需预留 8 页验证其他请求仍可使用余下 2 页及独立资源。
+
+<a id="tp-04l9c1"></a>
+
+**TP-04L9c1｜等待保护触发与公共额度**　[主机检查器](../test/distributed/expert_group_check.cpp)使用固定单调时钟。`budget_guard_before`、`budget_guard_boundary` 和 `budget_guard_tp` 对照阈值两侧、共同 Token、名额和模型状态槽。模拟入口回归无法替代 C++ 调度结果。
+
+<a id="tp-04l9c2"></a>
+
+**TP-04L9c2｜EP 等待保护仅限制竞争的页**　同一检查器的 `budget_guard_full`、`budget_guard_best`、`budget_guard_peer` 和 `budget_guard_conflict` 分别检查独立页、单份试算、一致容量下的候选数以及同池竞争。运行请求仍按实际物理页继续。
+
+<a id="tp-04l9c3"></a>
+
+**TP-04L9c3｜EP 取消或归还后重新评估保护**　`budget_guard_cancel`、`budget_guard_retry` 在相同队列上重建下一轮预算，检查解除保护和优先执行。
 
 <a id="tp-04l9d"></a>
 

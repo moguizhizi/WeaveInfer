@@ -3141,3 +3141,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [等待队列](../../include/distributed/admission_queue.h)逐候选查询[本轮预算](../../include/distributed/generation_budget.h)。仅在静态容量足够的卡中筛选能放入最小首块的卡，交给原有路由。实际只扣本轮计划的页。重算包含已接受的历史，原始入队检查不预扣未来生成量。
 - 已绑定请求按当代归属卡诊断增长失败。C++ [服务协调器](../../tools/src/tp_generate.cpp)随 EP 增长超限错误返回逻辑编号 `kv_growth_rank`。[Python 会话](../../tools/weaveinfer/qwen3_process_session.py)从已核实的逐卡总量独立复算。换组时整体替换快照，迟到的消费回调仍使用收到帧时的证据。共同容量与负载统计口径保持不变。
 - Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--expert-capacity-only` 调用 [Python 专项](../../test/distributed/run_expert_capacity.py)。`--fixtures-only` 验证服务判读，指定 `--build` 时驱动 [C++ 调度检查](../../test/distributed/expert_group_check.cpp)。小容量测试使用模拟 Worker，不代表 GPU 实测。
+
+<a id="expert-wait-guard"></a>
+
+### 7.176 等待保护中的独立 EP 页池
+
+- C++ [等待队列](../../include/distributed/admission_queue.h)只在保护对象无法准入时计算逻辑预留。名额、模型状态槽和 Token 继续统一保留。普通 TP 维持共同页约束。
+- C++ [预算](../../include/distributed/generation_budget.h)在可以独立容纳保护对象完整历史的卡中选取当前余量最大的一张，仅在试算时扣除一份首块页需求，最多扣至该卡扣除运行项及增长后的余量。其他卡的独立页可用于新请求。[组批](../../src/distributed/generation_round.cpp)每轮重新确定余量，实际分配仍由原路由执行。期间不改归属、不领页、不额外查询 Worker。
+- Bash 后台入口 `--expert-capacity-only` 使用 [Python 驱动](../../test/distributed/run_expert_capacity.py)。指定已有构建目录时由 [C++ 程序](../../test/distributed/expert_group_check.cpp)执行 9 个 `budget_guard_` 主机用例。模拟模式仅覆盖原有回执判读。

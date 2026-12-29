@@ -393,6 +393,10 @@ elif [[ ${1:-} == --progress-only ]]; then
     shift
     name=qwen35_progress
     runner=run_qwen35_progress.py
+elif [[ ${1:-} == --continuation-timeline-only ]]; then
+    shift
+    name=continuation_timeline
+    runner=run_continuation_timeline.py
 elif [[ ${1:-} == --continuation-perf-only ]]; then
     shift
     name=continuation_perf

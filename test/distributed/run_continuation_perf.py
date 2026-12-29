@@ -139,6 +139,37 @@ def verify_log(log, mode, counts, row):
         require("WEAVEINFER_AHEAD " not in log, "unexpected worker advance")
 
 
+def open_session(args, path, mode, label):
+    """/** 三类会话共用同一组输入和预算，仅诊断记录日志，仅时间线开启 NVTX。 */"""
+    require(label in ("measurement", "diagnosis", "timeline") and mode in MODES, "unknown profile")
+    build = args.build.resolve()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_TEST_")}
+    for key in ("WEAVEINFER_GENERATION_PROGRESS_TRACE", "WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR",
+                "WEAVEINFER_QWEN35_VERIFY_SCORES_DIR", "WEAVEINFER_QWEN35_MTP_TRACE",
+                "WEAVEINFER_CONTINUATION_TIMELINE"):
+        env.pop(key, None)
+    env["WEAVEINFER_BENCH_CONTINUATION"] = mode
+    if label == "diagnosis":
+        env["WEAVEINFER_GENERATION_PROGRESS_TRACE"] = "1"
+    elif label == "timeline":
+        env["WEAVEINFER_CONTINUATION_TIMELINE"] = "1"
+    return Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker",
+                               args.model.resolve(), "0", path, environment=env, online=True,
+                               request_log=False, chunked_prefill_size=LENGTH, max_batch=WIDTH,
+                               max_batched_tokens=LENGTH * WIDTH, cuda_graph=False, prefix_cache=False, mtp=0)
+
+
+def check_ready(ready, mode, metadata):
+    """/** 核对进程侧的模式和单卡执行条件，同一报告中的硬件必须一致。 */"""
+    require(ready.get("continuation_mode") == mode and ready["backend"] == QWEN35_BACKEND and
+            ready["execution"] == "eager" and ready["continuous_batching"] == 1 and
+            ready["chunked_prefill_size"] == LENGTH and "prefix_cache" not in ready and not ready.get("mtp"),
+            "unconfirmed schedule or execution mode")
+    worker, = ready["workers"]
+    for name, value in (("gpu", worker["gpu"]), ("cuda", worker["cuda_runtime_version"])):
+        require(value and metadata.setdefault(name, value) == value, "hardware mismatch")
+
+
 def run_device(args, directory, mode, row, baseline, metadata):
     """/**
      * 用相同的单卡常驻入口分别取证和测量，保留原始回执、时钟和首组参考输出。
@@ -147,31 +178,14 @@ def run_device(args, directory, mode, row, baseline, metadata):
      */"""
     reference = baseline.get("tokens")
     require(mode == "serial" or reference is not None, "serial group failed")
-    build = args.build.resolve()
     for diagnosis in (True, False):
-        env = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_TEST_")}
-        for key in ("WEAVEINFER_GENERATION_PROGRESS_TRACE", "WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR",
-                    "WEAVEINFER_QWEN35_VERIFY_SCORES_DIR", "WEAVEINFER_QWEN35_MTP_TRACE"):
-            env.pop(key, None)
-        env["WEAVEINFER_BENCH_CONTINUATION"] = mode
-        if diagnosis:
-            env["WEAVEINFER_GENERATION_PROGRESS_TRACE"] = "1"
         label = "diagnosis" if diagnosis else "measurement"
         path = directory / label
-        session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker",
-                                      args.model.resolve(), "0", path, environment=env, online=True,
-                                      request_log=False, chunked_prefill_size=LENGTH, max_batch=WIDTH,
-                                      max_batched_tokens=LENGTH * WIDTH, cuda_graph=False, prefix_cache=False, mtp=0)
+        session = open_session(args, path, mode, label)
         detail = row[label] = dict(samples=[])
         with session, ThreadPoolExecutor(max_workers=WIDTH) as pool:
             ready = detail["ready"] = session.ready
-            require(ready.get("continuation_mode") == mode and ready["backend"] == QWEN35_BACKEND and
-                    ready["execution"] == "eager" and ready["continuous_batching"] == 1 and
-                    ready["chunked_prefill_size"] == LENGTH and "prefix_cache" not in ready and not ready.get("mtp"),
-                    "unconfirmed schedule or execution mode")
-            worker, = ready["workers"]
-            for name, value in (("gpu", worker["gpu"]), ("cuda", worker["cuda_runtime_version"])):
-                require(value and metadata.setdefault(name, value) == value, "hardware mismatch")
+            check_ready(ready, mode, metadata)
             for _ in range(1 if diagnosis else WARMUP + REPEATS):
                 sample = measure(session, pool)
                 detail["samples"].append(sample)

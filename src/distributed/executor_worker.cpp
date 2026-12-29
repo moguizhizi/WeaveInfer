@@ -49,10 +49,11 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
     if (auditSampling && (parallel.world < 2 || graph || expertParallel))
         throw std::invalid_argument("invalid independent sampling audit");
     if (expertParallel) {
-        if (host || graph || parallel.world < 2 || !startup || !startup->moe ||
+        if (graph || parallel.world < 2 || !startup || !startup->moe ||
             !WorkerCollective(parallel.device, parallel.rank, parallel.world, comm))
             throw std::invalid_argument("invalid expert worker configuration");
-        qwen35_moe::Register(registry, std::move(startup->moe), comm);
+        // 本卡独立保存和回载 Attention 状态，专家通信组不接管主机页和临时磁盘文件。
+        qwen35_moe::Register(registry, std::move(startup->moe), comm, host);
     } else if (startup && startup->full) {
         if (!reduce || host || graph || auditSampling || benchmark != SamplingBenchmark::Disabled)
             throw std::invalid_argument("unsupported scheduled TP features");

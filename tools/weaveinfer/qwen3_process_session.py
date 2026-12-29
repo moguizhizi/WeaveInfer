@@ -703,11 +703,11 @@ class Qwen3ProcessSession:
                             "WEAVEINFER_WORKER_WEIGHT_OFFLOAD" in environment):
                         raise ValueError("scheduled TP requires resident weights without HiCache")
                     if self._family == QWEN35_MOE_BACKEND and native_config and (
-                            self._expert_routing is not None or not self.prefix_cache or
+                            not self.prefix_cache or
                             native_config.get("enable_hierarchical_cache") is not True or
                             native_config.get("enable_metrics") or native_config.get("reload_experiment") or
                             native_config.get("hicache_write_policy") not in ("write_through", "write_through_selective")):
-                        raise ValueError("MoE HiCache requires single-GPU prefix caching and a write-through policy")
+                        raise ValueError("MoE HiCache requires prefix caching and a write-through policy")
                     self._disk_prefix = "hicache_disk_dir" in native_config
                     self._host_prefix = native_config.get("enable_hierarchical_cache") is True
                 self._process = self._stack.enter_context(isolated_process(

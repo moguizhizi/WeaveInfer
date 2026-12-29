@@ -55,7 +55,7 @@ def add_arguments(parser):
     group.add_argument("--enable-metrics", action="store_true", help="独立的服务指标开关，默认关闭")
     group.add_argument("--hicache-host-memory-fraction", type=_fraction, default=0.8,
                        help="预留 10 GiB 后的本机合计预算占比，默认 0.8")
-    group.add_argument("--hicache-disk-dir", help="Qwen3.5 稠密 TP 或单卡 MoE 进程后端临时前缀文件所在的已有绝对目录")
+    group.add_argument("--hicache-disk-dir", help="Qwen3.5 稠密 TP 或 TP=1 的 MoE 进程后端临时前缀文件所在的已有绝对目录")
     group.add_argument("--hicache-disk-bytes", type=int, help="本实例磁盘前缀数据总字节上限，须与目录一起设置")
     for key, choices in _CHOICES.items():
         group.add_argument("--" + key.replace("_", "-"), choices=choices, default=choices[0],
@@ -170,7 +170,7 @@ def startup_config(args, local_processes=1, *, allow_disk=False):
         raise ValueError("invalid local process count")
     if "hicache_disk_bytes" in config:
         if not allow_disk:
-            raise ValueError("disk prefixes require Qwen3.5 dense TP or single-GPU MoE")
+            raise ValueError("disk prefixes require Qwen3.5 dense TP or MoE with TP=1")
         if int(config["hicache_disk_bytes"]) < local_processes:
             raise ValueError("disk prefix budget must cover all local workers")
     enabled = config["enable_hierarchical_cache"]

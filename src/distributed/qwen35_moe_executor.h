@@ -21,7 +21,7 @@ std::shared_ptr<Prepared> Prepare(const LoadParams &hint);
  * @param registry 当前 Worker 的模型工厂表。
  * @param prepared 可选的本卡索引，只在目录、Rank 和通信组大小都匹配时消费。
  * @param experts 由 Worker 持有至模型卸载的 NCCL 组，普通单卡传空。
- * @param host 本卡分层缓存预算，借用至卸载。仅单卡且启用前缀时允许提供。
+ * @param host 本卡分层缓存预算，借用至卸载。仅启用前缀时提供，EP 组每卡独立持有。
  */
 void Register(ExecutorRegistry &registry, std::shared_ptr<Prepared> prepared = nullptr, ncclComm_t experts = nullptr,
               const hicache::Runtime *host = nullptr);

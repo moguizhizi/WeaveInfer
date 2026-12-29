@@ -648,7 +648,7 @@ struct Runtime {
 /** 本卡文本模型执行器。异步前向只有一个写入批次，各请求独立维护位置和代次。 */
 class Executor final : public IModelExecutor {
     ncclComm_t experts;                  ///< 本地注册时借用的专用 EP 组。空值禁止多卡加载。
-    const hicache::Runtime *host;       ///< 仅单卡使用的 Worker 预算，借用至卸载，不持有主机页。
+    const hicache::Runtime *host;       ///< 归属卡 Worker 的独立预算，借用至卸载，不持有主机页。
     std::shared_ptr<Prepared> prepared;  ///< 同一 Worker 预读的可选索引，首次匹配后消费。
     std::shared_ptr<Runtime> runtime;    ///< 已发布的运行环境，卸载前确认无使用者。
     ReleaseHistory released;            ///< 本实例的历史回执，仅保存主机元数据。
@@ -842,7 +842,7 @@ public:
         const auto &group = p.parallel;
         if (host) {
             const auto &config = host->config;
-            if (experts || !p.options.prefixCache || !config.enabled || config.metrics ||
+            if (!p.options.prefixCache || !config.enabled || config.metrics ||
                 !config.reloadExperiment.empty() || config.writePolicy == "write_back" ||
                 (config.snapshotTokens && uint32_t(config.snapshotTokens) != p.options.snapshotTokens))
                 return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "invalid MoE host cache options"};

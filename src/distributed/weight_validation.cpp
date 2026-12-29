@@ -189,8 +189,6 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
                     throw std::runtime_error("inconsistent MoE expert parallel capability");
                 if (bool(cmd.prefix) != has("prefix_cache") || (has("host_prefix") && !cmd.prefix))
                     throw std::runtime_error("inconsistent model feature: prefix_cache");
-                if (cmd.modelType == "qwen3_5_moe" && devices.size() > 1 && has("host_prefix"))
-                    throw std::runtime_error("unsupported expert host prefix capability");
                 if (has("disk_prefix") && !has("host_prefix"))
                     throw std::runtime_error("disk_prefix requires host_prefix");
 

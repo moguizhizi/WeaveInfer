@@ -149,8 +149,10 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     allowed.update(OPTIONS)
     if any(getattr(args, key, None) is not None for key in hicache.DISK_OPTIONS):
         path = Path(getattr(args, "path", "") or getattr(args, "model", "") or "").expanduser()
-        if allow_pd or is_attention_ep(args) or model_backend(path) not in (QWEN35_BACKEND, QWEN35_MOE_BACKEND):
-            raise ValueError("disk prefixes require Qwen3.5 dense TP or single-GPU MoE")
+        family = model_backend(path)
+        if (allow_pd or family not in (QWEN35_BACKEND, QWEN35_MOE_BACKEND) or
+                (is_attention_ep(args) and family != QWEN35_MOE_BACKEND)):
+            raise ValueError("disk prefixes require Qwen3.5 dense TP or MoE with TP=1")
     allowed.update(hicache.OPTIONS)
     if getattr(args, "prefix_cache_snapshot_interval_pages", -1) != -1:
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
@@ -293,11 +295,9 @@ class ProcessTPModel:
         if self._uses_executor:
             from .weight_offload import configuration
             family = compat or (QWEN35_BACKEND if self._dense_qwen35 else QWEN35_MOE_BACKEND)
-            if compat or expert:
-                if (getattr(args, 'enable_hierarchical_cache', False) or self.enable_metrics or _cache_config):
-                    raise ValueError('selected executor does not support HiCache')
-                if compat and getattr(args, 'prefix_cache', '') == 'true':
-                    raise ValueError('selected executor does not support prefix cache')
+            if compat and (getattr(args, 'prefix_cache', '') == 'true' or
+                           getattr(args, 'enable_hierarchical_cache', False) or self.enable_metrics or _cache_config):
+                raise ValueError('selected executor does not support prefix cache or HiCache')
             # 受监督组由副本池同时交付逻辑设备和延迟启动标志。独立启动沿用本组公开参数。
             if (_device_ids is not None) != (_defer_startup or expert) or getattr(args, 'dp', 1) != 1:
                 raise ValueError('invalid Qwen3.5 replica assignment')
@@ -350,11 +350,11 @@ class ProcessTPModel:
         else:
             session_options['custom_allreduce'] = getattr(args, 'custom_allreduce', False)
         from .weight_offload import worker_environment, weight_reader_count
-        disk_supported = self._dense_qwen35 or (self.config['model_type'] in MOE_TYPES and not expert)
+        disk_supported = self._dense_qwen35 or self.config['model_type'] in MOE_TYPES
         cache_config = _cache_config if _defer_startup else hicache.startup_config(
             args, len(self.devices.split(",")), allow_disk=disk_supported)
         if cache_config and "hicache_disk_dir" in cache_config and not disk_supported:
-            raise ValueError("disk prefixes require Qwen3.5 dense TP or single-GPU MoE")
+            raise ValueError("disk prefixes require Qwen3.5 dense TP or MoE with TP=1")
         if (self._dense_qwen35 or self.config['model_type'] in MOE_TYPES) and cache_config:
             if cache_config["enable_metrics"]:
                 raise ValueError("Qwen3.5 process TP does not support HiCache metrics")

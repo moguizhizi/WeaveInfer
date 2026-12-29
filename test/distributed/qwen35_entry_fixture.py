@@ -229,6 +229,15 @@ def concurrent(channel, model, report, cache):
                         token_ids=[token(data)["token_id"]], finish_reason="length",
                         reusable=True, cache_after_generate=cache)
 
+        if case in ("mux_bad_step", "mux_missing_step", "mux_not_admitted"):
+            send(channel, token(b))
+            answer = success(b)
+            answer["admitted"] = case != "mux_not_admitted"
+            if case != "mux_missing_step":
+                answer["steps"] = [dict(token_id=2 if case == "mux_bad_step" else 4)]
+            send(channel, answer)
+            reader.read(1)
+            return
         if case in ("mux_wrong_id", "mux_wrong_uuid", "mux_bad_index", "mux_bad_result"):
             bad = dict(mux_wrong_id=dict(id=3), mux_wrong_uuid=dict(uuid=a["uuid"]),
                        mux_bad_index=dict(index=1), mux_bad_result=dict(event="result", uuid=a["uuid"]))
@@ -1160,16 +1169,20 @@ def main():
             serve(args, report, children, stack)
         else:
             request = json.loads(Path(args["--request"]).read_text())
-            if moe or len(devices) > 1 or args.get("--cuda-graph") == "1":
-                report["cache_after_generate"] = [dict(active=False, tokens=0, capacity=0, device_bytes=0)
-                                                  for _ in devices]
-                report["cache_after_unload"] = [dict(item) for item in report["cache_after_generate"]]
-                if model.name == "graph_bad_release":
-                    report["cache_after_unload"][0]["active"] = True
-                if model.name == "tp_missing_release":
-                    report["cache_after_generate"].pop()
-                if model.name == "tp_bool_release":
-                    report["cache_after_unload"][-1]["tokens"] = False
+            report["cache_after_generate"] = [dict(active=False, tokens=0, capacity=0, device_bytes=0)
+                                              for _ in devices]
+            report["cache_after_unload"] = [dict(item) for item in report["cache_after_generate"]]
+            if model.name in ("graph_bad_release", "tp1_active"):
+                report["cache_after_unload"][0]["active"] = True
+            if model.name in ("tp_missing_release", "tp1_missing_release"):
+                report["cache_after_generate"].pop()
+            if model.name in ("tp_bool_release", "tp1_bool_release"):
+                report["cache_after_unload"][-1]["tokens"] = False
+            if model.name == "tp1_no_unload":
+                del report["cache_after_unload"]
+            if model.name != "tp1_no_steps":
+                steps = {"tp1_bad_token": [4], "tp1_bad_type": [3.0], "tp1_extra_step": [3, 3]}
+                report["steps"] = [dict(token_id=token) for token in steps.get(model.name, [3])]
             print(json.dumps(dict(report, request=request, token_ids=[3], finish_reason="length",
                                   shutdown_complete=True)))
 

@@ -17,6 +17,7 @@ from weaveinfer.qwen3_process_session import (
 
 BROKEN = dict(mux_wrong_id="ID or UUID mismatch", mux_wrong_uuid="ID or UUID mismatch",
               mux_bad_index="out-of-order token", mux_bad_result="ID or UUID mismatch",
+              mux_bad_step="generation steps", mux_missing_step="generation steps", mux_not_admitted="admission",
               mux_disconnect="session disconnected")
 REJECTED = dict(mux_cancel=GenerationCancelled, mux_observer=GenerationObserverError, mux_reject=GenerationRejected)
 FIXTURES = (*BROKEN, *REJECTED, "mux_reorder", "mux_slow", "mux_duplicate", "mux_bad_capability")

@@ -26,9 +26,20 @@ FAULTS = {
 }
 
 
+OUTPUT_FAULTS = {
+    "tp_missing_release": "per-worker release", "tp_bool_release": "per-worker release",
+    "tp1_active": "per-worker release", "tp1_missing_release": "per-worker release",
+    "tp1_bool_release": "per-worker release", "tp1_no_unload": "per-worker release",
+    "tp1_no_steps": "generation steps", "tp1_bad_token": "generation steps",
+    "tp1_bad_type": "generation steps", "tp1_extra_step": "generation steps",
+}
+
+
 def simulate(name, folder, row):
     """核对正式单次入口、启动回执及退出检查。进程已回收后只核对身份数据。"""
     devices = [1, 0] if name == "tp2" else [3, 1, 2, 0]
+    if name == "tp1" or name.startswith("tp1_"):
+        devices = [0]
     if name in FAULTS:
         data = deepcopy(json.loads((folder.parent / "tp4" / "started.json").read_text()))
         workers = data["workers"]
@@ -81,13 +92,13 @@ def simulate(name, folder, row):
     fixture = Path(__file__).with_name("qwen35_entry_fixture.py").resolve()
     (folder / "config.json").write_text(json.dumps(dict(model_type="qwen3_5", vocab_size=5000)))
     request = dict(token_ids=[1, 2], max_new_tokens=1, temperature=0, top_k=0, top_p=1, seed=0, eos_token_ids=[])
-    invalid = name in ("tp_missing_release", "tp_bool_release")
+    invalid = OUTPUT_FAULTS.get(name)
     row.update(devices=devices, request=request)
     try:
         row["result"] = run_native(fixture, fixture, folder, request, ",".join(map(str, devices)), folder,
                                    max_batched_tokens=128 if name == "tp2" else -1)
     except RuntimeError as error:
-        if not invalid or "per-worker release" not in str(error):
+        if not invalid or invalid not in str(error):
             raise
         row["detected"] = str(error)
         return
@@ -171,7 +182,7 @@ def main():
     if args.fixtures_only:
         if args.devices or args.model or args.architecture or args.resident:
             parser.error("模拟不需要设备或模型配置")
-        cases = {name: [] for name in ("tp2", "tp4", "tp_missing_release", "tp_bool_release", *FAULTS)}
+        cases = {name: [] for name in ("tp1", "tp2", "tp4", *OUTPUT_FAULTS, *FAULTS)}
     else:
         if not args.devices or not args.model or not args.architecture:
             parser.error("需要设备列表、模型目录和编译架构")

@@ -397,6 +397,67 @@ void DriveBusy(const std::string &mode) {
 }
 
 /**
+ * 通过实际完成句柄检查求交前的请求错误。验证失败不会伪造成功、变更错误类型或重发集合通信。
+ * @param mode 分别注入重入、缩短重试、延迟完成、资源错误、通信异常及提交后失败。
+ */
+void FailedVote(const std::string &mode) {
+    const bool initial = mode == "vote_fail_initial";
+    const bool later = mode == "vote_fail_delayed";
+    const bool after = mode == "vote_fail_after";
+    const bool device = mode == "vote_fail_native";
+    const bool group = mode == "vote_fail_group";
+    const bool retry = mode == "vote_fail_retry";
+    const bool memory = mode == "vote_fail_memory";
+    Check(initial || later || after || device || group || retry || memory || mode == "vote_fail_resume",
+          "unknown failure scenario");
+    const RequestKey key{{1}, initial || retry ? 1u : 2u};
+    ExecutorError fault{retry ? ExecutorCode::INVALID_STATE : ExecutorCode::RESOURCE_EXHAUSTED,
+                        group ? ErrorScope::Group : ErrorScope::Request, "begin failed", key,
+                        std::nullopt, ResourceUsage{}};
+    if (device) fault.nativeCode = 1;
+
+    int calls = 0;
+    auto intersect = [&](uint8_t *flags, size_t count) {
+        Check(++calls == 1 && count == 16, "wrong participation count");
+        Check(flags[0] == uint8_t(after) && std::all_of(flags + 1, flags + count, [](auto bit) { return !bit; }),
+              "wrong local candidate");
+    };
+    PrefixParticipation vote(16);
+    vote.Begin(true);
+    sync_worker::PendingExecution pending;
+    Completion<BeginInfo> operation([fault, wait = later]() mutable -> std::optional<Result<BeginInfo>> {
+        if (std::exchange(wait, false)) return std::nullopt;
+        return Result<BeginInfo>{fault};
+    });
+    try {
+        vote.Guard([&] {
+            if (memory) throw std::bad_alloc();
+            if (after) {
+                uint8_t flags[16] = {1};
+                vote.Submit(flags, 16, intersect);
+            }
+            return pending.Start(std::move(operation), [](BeginInfo) -> std::vector<uint8_t> {
+                throw std::logic_error("unexpected allocation");
+            }, nullptr, initial ? &key : nullptr);
+        }, intersect);
+        Check(later && pending.Pending() && !calls, "vote before completion");
+        vote.Guard([&] { return pending.Poll(); }, intersect);
+        Check(false, "lost failure");
+    } catch (const BeginRejected &error) {
+        Check(initial && error.key == key && error.code == fault.code, "unsafe downgrade");
+    } catch (const ExecutorFailure &failure) {
+        const auto &error = failure.detail;
+        Check(!initial && !memory && error.key && *error.key == key && error.code == fault.code &&
+              error.scope == fault.scope && error.nativeCode == fault.nativeCode, "changed failure");
+    } catch (const std::bad_alloc &) {
+        Check(memory, "unexpected host error");
+    }
+    Check(calls == int(!group && !device), "incorrect collective count");
+    if (calls) vote.Confirm();
+    std::cout << "CHECKED " << mode << '\n';
+}
+
+/**
  * 在主机上检查单次前缀协商。通信回调模拟位置求交，失败后不得再次进入。
  * @param mode 正常、拒绝、故障或跳过协商的用例名。
  */
@@ -684,6 +745,7 @@ int main(int argc, char **argv) {
         const std::string mode = argv[1];
         if (argc == 5) Device(mode, argv[2], argv[3], std::stoul(argv[4]));
         else if (argc == 3) Partial(mode, argv[2]);
+        else if (mode.rfind("vote_fail_", 0) == 0) FailedVote(mode);
         else if (mode.rfind("vote_", 0) == 0) Vote(mode);
         else if (mode.rfind("rollback_", 0) == 0) Drive(mode.substr(9), true, true);
         else if (mode.rfind("alloc_drive_", 0) == 0) Drive(mode.substr(12), true);

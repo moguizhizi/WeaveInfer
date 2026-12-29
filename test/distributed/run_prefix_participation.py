@@ -6,6 +6,8 @@ from run_qwen35_batch import run_suite
 
 VOTES = tuple("vote_" + name for name in ("zero", "hit", "duplicate", "width", "corrupt", "missing",
                                           "failure", "bypass"))
+FAULTS = tuple("vote_fail_" + name for name in ("resume", "retry", "delayed", "memory", "native", "group",
+                                                "initial", "after"))
 
 
 def verify(directory, name, output, row):
@@ -28,5 +30,5 @@ def verify(directory, name, output, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("TP 前缀协商中的部分申请失败", PREFIX_CASES, PREFIX_CASES + VOTES,
+    raise SystemExit(run_suite("TP 前缀协商中的部分申请失败", PREFIX_CASES, PREFIX_CASES + VOTES + FAULTS,
                                tuple(PREFIX_DEVICE), fixture, verify, probe=probe, device_backend="process/TP2-TP4"))

@@ -539,7 +539,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L3h](#tp-04l3h) | [多卡结果的汇总条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-replies) | 已接整组批次核对及归还期间的独立续算 | 待编译及多卡验证 | 未验收 | 必要分片缺失或无效时禁止使用部分结果，无关任务仍可推进 |
 | [TP-04L3i](#tp-04l3i) | [应答乱序下的计算语义与顺序](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-replies) | 已确认保持原有语义，已保留按 Rank 排列的结果 | 待验证 | 未验收 | 变更应答到达顺序，核对集合通信顺序、分片拼接顺序及输出 |
 | [TP-04L3j](#tp-04l3j) | [Worker 控制连接独占收发](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已接[单线程收发](../docs/tp/IMPLEMENTATION_PLAN.md#worker-io-owner)，调用线程只提交任务 | 待编译及验证 | 未验收 | 核对只有通信线程直接收发心跳、查询和计算指令，其他线程通过消息提交任务 |
-| [TP-04L3k](#tp-04l3k) | [进程组通信锁的持有范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已移除跨计算和通信等待的大锁，已接[定向查询与普通批次交错](#tp-04l3f2)，心跳待核对 | 待编译及验证 | 未验收 | 核对计算及等待应答期间不持续持有进程组通信锁，其他就绪连接仍可处理 |
+| [TP-04L3k](#tp-04l3k) | [进程组通信锁的持有范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已移除跨计算和通信等待的大锁，普通批次已接[定向查询](#tp-04l3f2)与[逐卡心跳](#tp-04l3k1) | 待编译及验证 | 未验收 | 核对计算及等待应答期间不持续持有进程组通信锁，其他就绪连接仍可处理 |
+| [TP-04L3k1](#tp-04l3k1) | [普通多卡计算期间的显式与自动心跳](../docs/tp/IMPLEMENTATION_PLAN.md#batch-heartbeat) | C++ 已接普通批次及抢占归还 | 待编译及主机运行 0/20 | 未验收 | 一张卡保持计算，另一张卡先探测。核对自动触发、查询顺序、跨批次半帧和故障隔离 |
+| [TP-04L3k2](#tp-04l3k2) | [双进程心跳对端与异常帧](../docs/tp/IMPLEMENTATION_PLAN.md#batch-heartbeat) | Python 协议模拟 | 20/20 通过 | 验收成功 | 只验对端和传输证据，自动触发时刻及通信线程另验 |
 | [TP-04L3l](#tp-04l3l) | [线程间消息交接的同步保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已接有序队列、独立结果和异常通知 | 待编译及验证 | 未验收 | 核对并发交接期间共享消息内容完整，未发生丢失或重复交付 |
 | [TP-04L3m](#tp-04l3m) | [进程生命周期与连接关闭的同步保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-connection-ownership) | 已接停止拒收、在途收尾和故障回收 | 待编译及验证 | 未验收 | 核对启停和故障清理期间无关闭后读写或重复回收 |
 | [TP-04L3m1](#tp-04l3m1) | Worker 慢响应与故障夹具 | Python 双进程应答顺序、放行与故障注入 | 3/3 通过 | 验收成功 | 只核对控制协议夹具，未运行 C++ 进程组 |
@@ -3105,6 +3107,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l3k"></a>
 
 **TP-04L3k｜进程组通信锁的持有范围**　延迟 Worker 0 的计算应答，核对指令发出到结果返回期间的持锁范围，以及 Worker 1 已就绪的心跳应答能否先处理。依赖 Worker 0 的结果仍按[汇总条件](#tp-04l3h)处理。
+
+<a id="tp-04l3k1"></a>
+
+**TP-04L3k1｜普通多卡计算期间的显式与自动心跳**　通过[主机检查器](../test/distributed/batch_peer_check.cpp)调用公开入口，对调两张卡的返回顺序。慢卡未放行时错误心跳必须能终止等待。计算先完成时保留有效计算结果，错误尾帧仍隔离整组。自动心跳通过实际时限触发，另查显式探测和只读查询前后次序。
+
+<a id="tp-04l3k2"></a>
+
+**TP-04L3k2｜双进程心跳对端与异常帧**　本地 `20261229T044458Z_batch_heartbeat_26a60b07` 在 `--fixtures-only` 下检查双进程模拟。两种卡序分别覆盖显式、自动场景对端、允许查询补发、前后插入查询、半帧、半帧后序号错误、错序、错误正文和旧会话。回归模拟覆盖普通批次 18 项、归还查询 14 项、通信线程对端 3 项和连续追加 24 项。未执行 C++ 或 GPU。
 
 <a id="tp-04l3l"></a>
 

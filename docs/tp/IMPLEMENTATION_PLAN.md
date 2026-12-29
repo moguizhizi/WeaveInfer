@@ -867,7 +867,7 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 
 **停止与故障。** 主动停止时关闭提交入口，尚未出队的任务收到未发送错误，已出队的事务沿用原截止时间。通信线程完成退出握手和回收后，停止方才释放唤醒句柄。发生故障时先关闭提交入口并通知控制线程本组已隔离，完成有界回收并发布最终结果后再通知未下发的事务。无法确认回收的进程保留在本组，禁止重新启动。重新启动清除旧序号和加载标志。
 
-**本阶段边界。** 每组同一时刻仍只有一条普通在途事务，已支持同一事务中按连接就绪顺序接收多卡应答。独立资源事件的逐卡提前转交、协调器在等待计算结果期间处理其他调度事件，以及常驻会话多请求收发仍需后续接入。当前改动不改变默认入口。
+**后续接入。** 普通批次等待期间的[定向查询](#batch-target-query)、[逐卡心跳](#batch-heartbeat)和[归还过程中的独立计算](#release-stream)沿用同一通信线程。默认入口保持不变。
 
 [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--worker-io-only`。加 `--fixtures-only` 核对双进程夹具，加 `--build` 并指定已有产物目录运行四项 C++ 主机检查。两组都不执行 GPU 推理。
 
@@ -3029,3 +3029,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 交接记录](../../include/distributed/release_window.h)借用[一次性计划入口](../../include/distributed/batch_window.h)。每次最多交接一批，不叠加提前提交。末卡完成时取走已受理计划并关闭入口，拒收的计划不推进执行位置。控制线程未选出合法任务时主动关闭入口。单卡只读查询尚未读完时继续由其原读者收帧。
 - [C++ 通信线程](../../src/distributed/process_group.cpp)保持原归还时限和补发范围，追加批次使用独立的递增序号，不重发计算。归还先确认可交付原请求，独立结果先确认可交付该批输出。失败时唤醒等待者并由原事务反馈原因。只有整组操作完成后才按每张卡的最后一条计算或归还回执更新空闲量与可安全回收后的容量。
 - [C++ 主机检查器](../../test/distributed/release_batch_check.cpp)与 [Python 报告校验](../../test/distributed/run_release_stream.py)使用 `--release-stream-only`。主机模式检查真实调度与模拟对端，`--fixtures-only` 检查合成报告。见 [TP-04S1e](../../project/TODO.md#tp-04s1e) 和 [TP-04S1f](../../project/TODO.md#tp-04s1f)。
+
+<a id="batch-heartbeat"></a>
+
+### 7.163 普通 TP 批次执行期间的心跳
+
+- [C++ 进程组](../../src/distributed/process_group.cpp)在普通多卡批次及抢占归还时继续监听自动心跳期限和队首的[显式心跳](../../include/distributed/process_group.h)。最先空闲的卡启动本次全组探测，后续卡逐个在本卡原应答确认后使用同一序号。未确认卡继续监听原批次。每个批次最多交错一次心跳。
+- 控制连接只由原通信线程读写。已出队的单卡查询先完成，已发出的心跳先于后续指令完成。半帧按连接保留，已校验的卡不再探测。批次完成后可独立返回计算结果，尚未完成的心跳继续沿用首次发送的时限。只有整组回执均通过会话、序号、类型与空正文校验后才算探测成功。协议故障隔离整组并唤醒等待者。
+- [C++ 主机用例](../../test/distributed/batch_peer_check.cpp)用文件事件控制[两个 Python 对端](../../test/distributed/batch_peer_worker.py)先后返回的时机。[Python 检查入口](../../test/distributed/run_batch_heartbeat.py)使用 `--batch-heartbeat-only`，附加 `--fixtures-only` 只验证模拟对端。见 [TP-04L3k1](../../project/TODO.md#tp-04l3k1) 和 [TP-04L3k2](../../project/TODO.md#tp-04l3k2)。

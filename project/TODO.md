@@ -609,6 +609,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L5a1](#tp-04l5a1) | [入口未结束请求总数上限与过载响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#entry-request-limit) | 已按服务进程共用上限，默认不限，满额返回 503 | 待真实副本验证 | 未验收 | 每个 Python 服务进程合计所服务的各副本，默认不限，可配置上限。满额时新推理请求返回 HTTP 503，取消仍可受理 |
 | [TP-04L5a2](#tp-04l5a2) | [单次提交的入口名额占用与归还](../docs/tp/QWEN35_PROCESS_MIGRATION.md#entry-request-limit) | 已实现 UUID 登记、提交失败撤销与最终应答归还 | 待抢占及原生收尾验证 | 未验收 | 同一 UUID 只计一次，抢占重新入队不重计，收尾中仍计入。确认结束或提交前明确失败时只归还一次 |
 | [TP-04L5a3](#tp-04l5a3) | HTTP 入口并发与限流模拟 | 正式 Python HTTP 服务对接模拟执行端 | 20/20 通过 | 验收成功 | 仅核对 HTTP、会话和参数适配，不含真实 C++ 排队、GPU 或 DP 调度 |
+| [TP-04L5a4](#tp-04l5a4) | [非流式 HTTP 交付前取消与超时](../docs/tp/IMPLEMENTATION_PLAN.md#http-admission) | Python 旧队列与直接转发共用交付检查 | 4/4 通过 | 验收成功 | 本机回环和模拟生成，核对最终状态、名额释放及后续请求 |
 | [TP-04L5b](#tp-04l5b) | [8.2.1 C++ 调度器统一管理副本排队](../docs/tp/QWEN35_PROCESS_MIGRATION.md#entry-queue-boundary) | 常驻组批已接[逐轮调度](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)、FCFS 与抢占重排 | 待验证 | 未验收 | 每个副本仅一条推理等待队列。运行名额已满时新请求可通过容量检查入队，抢占后由原副本重新排队 |
 | [TP-04L5b1](#tp-04l5b1) | [单卡生成等待队列主机协议](../docs/tp/IMPLEMENTATION_PLAN.md#generation-queue) | C++ 会话接入及 6 项主机用例已编写 | 待编译与主机运行 | 未验收 | 检查排队次序、等待与运行取消、非法输入隔离及管理命令边界，核对模拟 Worker 实收指令 |
 | [TP-04L6](#tp-04l6) | [8.2.2 等待请求默认按 FCFS 准入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-scheduling-policy) | 稠密单卡已接[逐轮调度](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)、FCFS 与抢占重排 | 待验证 | 未验收 | 同一副本使用默认配置，多个等待请求均满足条件且只剩一个名额时，核对先入队的请求先获准执行 |
@@ -3556,6 +3557,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l5a3"></a>
 
 **TP-04L5a3｜HTTP 入口并发与限流模拟**　2026-12-27 后台运行[入口用例](../test/distributed/run_http_admission.py)，记录 `20261227T141051Z_http_admission_3a0ddf54`，退出码 0。通过本机回环和模拟协调器验证 JSON、SSE 交错应答与内部 UUID，使用受控会话核对默认第 13 个请求放行、上限 12 时拒绝、最后一个名额争用、取消和超时后等待确认、重复结束、输入准备及线程启动失败。另核对模拟副本池总数和命令行参数。真实运行与等待比例、跨副本并发和抢占后归还仍按上两项独立检查。见[实施范围](../docs/tp/IMPLEMENTATION_PLAN.md#http-admission)。
+
+<a id="tp-04l5a4"></a>
+
+**TP-04L5a4｜非流式 HTTP 交付前取消与超时**　2026-12-29，[入口用例](../test/distributed/run_http_admission.py)在模拟生成返回后暂缓文本解码。旧队列在取消和超时后均误回 200。修复后，旧队列与直接转发都在主动取消受理后向原请求返回 499，到期返回 504。两种路径均在解码结束前保留名额，收尾后下一请求返回正确文本。后台回环报告 `20261229T173440Z_http_admission_a5e9d5cd` 共 24/24 通过，含新增 4 项。取消接口另回归 27/27，未执行原生或设备验证。
 
 <a id="tp-04l5b"></a>
 

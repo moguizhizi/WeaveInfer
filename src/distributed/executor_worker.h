@@ -88,7 +88,8 @@ private:
                                  std::vector<ExecutorCommand> original, uint32_t skipped, uint32_t graphRows,
                                  uint32_t expertRows = 0);
     std::vector<ExecutorReply> Finish(const std::vector<ExecutorCommand> &plans, const BatchInput &submitted,
-                                      BatchReport report, const std::optional<LogitsView> &logits);
+                                      const sync_worker::SampleBindings &bindings, BatchReport report,
+                                      const std::optional<LogitsView> &logits);
 };
 
 }

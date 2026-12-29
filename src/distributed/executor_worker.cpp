@@ -171,7 +171,8 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
                                verify ? "unavailable mtp verification graph" : "unavailable decode graph"});
 
     auto *results = static_cast<float *>(memory.Address(output));
-    auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots, mtpLimit);
+    sync_worker::SampleBindings bindings;
+    auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots, mtpLimit, &bindings);
     const bool eligible = !mtpLimit && !verify && prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
         return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
     });
@@ -183,8 +184,10 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
                                     original.empty() && !releasing;
     auto submission = Require(executor->ExecuteBatch(submitted));
     return pending.Start(std::move(submission.completion),
-        [this, plans = std::move(plans), original = std::move(original), skipped,
+        [this, plans = std::move(plans), original = std::move(original), skipped, bindings, allocation = output,
          submitted = std::move(submitted), logits = std::move(submission.logits)](BatchReport report) {
+            // 分配编号优先于地址，即使新缓冲区复用了旧地址也不能接收旧完成。
+            if (output != allocation) throw std::runtime_error("changed worker sample allocation");
             if (submitted.expertRows) {
                 const protocol::ExpertLayout layout{parallel.rank, parallel.world, submitted.expertRows};
                 if (plans.empty()) {
@@ -193,9 +196,9 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
                         throw std::runtime_error("idle expert worker returned local progress");
                     return protocol::EncodeExpertReplies(layout, plans, {});
                 }
-                return protocol::EncodeExpertReplies(layout, plans, Finish(plans, submitted, std::move(report), logits));
+                return protocol::EncodeExpertReplies(layout, plans, Finish(plans, submitted, bindings, std::move(report), logits));
             }
-            auto replies = Finish(plans, submitted, std::move(report), logits);
+            auto replies = Finish(plans, submitted, bindings, std::move(report), logits);
             if (!original.empty()) return protocol::EncodeAheadReplies(original, skipped, replies, parallel.rank);
             return protocol::EncodePlanReplies(plans, replies, parallel.rank);
         }, eligible ? prefetch : nullptr);
@@ -205,14 +208,17 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
  * 前向完成后核对原始上下文并按行采样。仅整批校验及采样成功才提交新 Token。
  * @param plans 提交时的实际任务列表。
  * @param submitted 本轮原始映射，设备采样槽由本卡持续持有。
+ * @param bindings 提交时的读写位置，先检查全部目标再允许首个采样。
  * @param report 已消费一次的逐请求完成结果。
  * @param logits 仅需采样时存在的本卡 FP32 分数分片及有效行映射。
  * @return 按原提交顺序排列的行回执。
  */
 std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorCommand> &plans,
-                                                   const BatchInput &submitted, BatchReport report,
+                                                   const BatchInput &submitted,
+                                                   const sync_worker::SampleBindings &bindings, BatchReport report,
                                                    const std::optional<LogitsView> &logits) {
     auto *results = static_cast<float *>(memory.Address(output));
+    bindings.Check(submitted, active, results, model.capacity.slots);
     // 共享前缀可能已经发布，提前计划也可能已引用设备槽。两种情况均不能单独隔离当前批次。
     const bool isolateSampling = plans.size() > 1 && !releasing && (parallel.world == 1 || group.Broadcasts()) &&
         std::find(model.enabled.begin(), model.enabled.end(), "prefix_cache") == model.enabled.end();

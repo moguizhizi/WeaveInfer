@@ -277,18 +277,61 @@ inline void FinishPreempted(ActiveRequests &active, const RequestKey &key, const
 }
 
 /**
+ * 单个 Worker 在批次提交到完成期间保留的采样槽映射。只记录本地地址和真实行的槽号，
+ * 不持有设备内存，不写入控制消息，也不把采样目标交给模型执行器。
+ */
+struct SampleBindings {
+    const float *base{}; ///< 借用加载期 FP32 结果区的首地址，前向和采样结束前必须保持有效。
+    uint32_t capacity{}; ///< 结果槽个数，不含 MTP 尾部的临时位置。
+    size_t count{}; ///< 实际提交行数，不含补齐和撤销位置。无本地请求的 EP 卡为零。
+    std::array<uint32_t, kMaxLocalRequests> slots{}; ///< 按提交行顺序保留的独占目标，只读前 count 项。
+
+    /**
+     * 在任何一次采样或随机流推进前核对整批，含尚未读取旧 Token 的首轮采样和未调度的占用。
+     * @param input 随完成句柄保留的本轮原始映射，按压缩后的真实行排列。
+     * @param active 本卡当前请求表，归还后旧代次不能重新绑定。
+     * @param results 此时的 FP32 采样区，只比较地址，不从设备回读。
+     * @param available 当前加载的请求槽数。映射失配时中止整批，不写入其他请求。
+     */
+    void Check(const BatchInput &input, const ActiveRequests &active, const float *results, uint64_t available) const {
+        if (!base || results != base || available != capacity || count != input.items.size() || count > capacity)
+            throw std::runtime_error("changed worker sample storage");
+        FirstFreeSlot(active, capacity);
+        for (size_t i = 0; i < count; ++i) {
+            const auto &item = input.items[i];
+            const auto found = active.find(item.key.uuid);
+            if (found == active.end() || !(found->second.begin.key == item.key) ||
+                found->second.begin.context != item.context || found->second.outputInvalid ||
+                found->second.resultSlot != slots[i])
+                throw std::runtime_error("changed worker sample binding");
+
+            if (item.phase == Phase::Decode) {
+                if (item.decodeToken != base + slots[i] || !item.decodeId || item.decodeId != found->second.sample)
+                    throw std::runtime_error("changed worker decode source");
+            } else if (item.decodeToken || item.decodeId) {
+                throw std::runtime_error("unexpected prefill sample source");
+            }
+        }
+    }
+};
+
+/**
  * 按本轮指令生成独立的批次映射，不借用活动表中的地址。
  * @param plans 已由协议排除重复 UUID 并校验范围的有序计划。
  * @param active 控制线程当前持有的请求与本卡上下文。
  * @param results 本卡加载期分配的 FP32[capacity]。本轮前向完成前不写入新结果。
  * @param capacity 本卡采样槽总数。
  * @param mtpLimit 本次加载允许的候选上限。普通解码和可撤销提前提交传零。
+ * @param bindings 正式提交时保存目标槽。仅预检提前计划时允许省略，发生异常时丢弃本次快照。
  * @return 保留到完成时的提交快照。仅 Decode 项引用本代上一步已确认的设备采样结果。
  */
 inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active,
-                               const float *results, uint32_t capacity, uint32_t mtpLimit = 0) {
+                               const float *results, uint32_t capacity, uint32_t mtpLimit = 0,
+                               SampleBindings *bindings = nullptr) {
     if (!results) throw std::runtime_error("missing worker sample storage");
     FirstFreeSlot(active, capacity);
+    if (plans.size() > capacity) throw std::runtime_error("batch exceeds worker sample capacity");
+    if (bindings) *bindings = SampleBindings{results, capacity, plans.size()};
 
     BatchInput batch;
     batch.items.reserve(plans.size());
@@ -319,6 +362,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
             item.decodeToken = results + req.resultSlot;
             item.decodeId = req.sample;
         }
+        if (bindings) bindings->slots[batch.items.size()] = req.resultSlot;
         batch.items.push_back(std::move(item));
         offset += cmd.count;
     }

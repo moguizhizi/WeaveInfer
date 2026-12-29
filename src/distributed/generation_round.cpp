@@ -645,7 +645,9 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             if (init->computed) request.Restored(begin.key, init->computed);
             plan(order, &available, nullptr);
             return true;
-        }, lastOrder);
+        }, lastOrder, [&](uint64_t order, uint64_t pages) {
+            return room.ProtectPages(ResidentLimit().Required(history(order)), pages);
+        });
         // 此路径没有独立在途传输或归还。空副本仍不能容纳任何候选的最小一步时，
         // 保留等待项并报告动态资源异常，不空转，也不当成输入超出静态上限。
         if (!attempted && running.empty() && !waiting.empty() && safePages && *safePages < ResidentLimit().pages) {

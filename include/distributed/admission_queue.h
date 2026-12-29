@@ -7,6 +7,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace weaveinfer::distributed {
@@ -168,10 +169,11 @@ public:
      * @param minimum 根据请求计算首个合法块的最低需求，不含本轮之后的输出。
      * @param admit 在给定余量内扣账并移除本请求。允许等待期间移除其他排队项，返回 false 停止接纳。
      * @param cutoff 本轮开始时的末尾登记序号。交接期间新到的请求留到下一轮。
+     * @param reservePages 保护对象受阻时按其序号和首块需求预留独立池的页，返回仍需从公共额度扣除的页数。
      */
-    template<class Remaining, class Minimum, class Admit>
+    template<class Remaining, class Minimum, class Admit, class ReservePages = std::nullptr_t>
     void Scan(Clock::time_point now, Remaining remaining, Minimum minimum, Admit admit,
-              uint64_t cutoff = UINT64_MAX) {
+              uint64_t cutoff = UINT64_MAX, ReservePages reservePages = nullptr) {
         if (ages.empty()) return;
         RefreshProtection(now);
 
@@ -179,8 +181,11 @@ public:
         if (protectedOrder) {
             const auto need = minimum(protectedOrder);
             const auto room = remaining(protectedOrder);
-            if (!room.Fits(need)) held = need;
-            else if (!admit(protectedOrder, room) || protectedOrder) return;
+            if (!room.Fits(need)) {
+                held = need;
+                if constexpr (!std::is_same_v<ReservePages, std::nullptr_t>)
+                    held.pages = reservePages(protectedOrder, need.pages);
+            } else if (!admit(protectedOrder, room) || protectedOrder) return;
         }
 
         bool blocked = false;

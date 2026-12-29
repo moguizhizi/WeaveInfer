@@ -144,9 +144,13 @@ class GenerationBudget {
         uint64_t remaining;   ///< 扣除运行项及本轮实际计划的物理余量，不含其他卡。
         uint64_t growth{};    ///< 已核算的下一次最小增长，仅限制新请求预占。
         uint64_t scheduled{}; ///< 仅本轮可撤回的新增页数，不能撤回已提交或原有占用。
+        uint64_t protectedPages{}; ///< 仅本轮受保护请求的首块预留，不能作为在途占用或归还，预算重建后清空。
 
-        /** 返回可分给新请求的页数，增长缺口不向其他卡借用。 */
-        uint64_t Available() const { return remaining - std::min(remaining, growth); }
+        /** 返回可分给新请求的页数，运行项增长优先，等待保护只占剩余部分。 */
+        uint64_t Available() const {
+            const auto spare = remaining - std::min(remaining, growth);
+            return spare - std::min(spare, protectedPages);
+        }
     };
     std::vector<ExpertPool> experts; ///< EP 才有，索引采用本组物理 Rank。并发名额和 Token 仍由 free 统一扣除。
 
@@ -205,6 +209,25 @@ public:
         for (const auto &local : experts)
             mask.push_back(local.capacity >= history && local.Available() >= minimum);
         return mask;
+    }
+
+    /**
+     * 为本轮唯一受保护的等待请求保留首块页额度。仅影响后续准入，不绑定请求或分配物理页。
+     * EP 选能容纳整段历史且当前余量最多的一卡试算，下一轮根据实际回执重新评估。
+     * @param history 已确认完整输入所需的常驻页数。
+     * @param minimum 首个合法分块需要的页数。
+     * @return 普通 TP 由队列保留共同额度。EP 已在本地扣除，返回零以免重复占用其他卡。
+     */
+    uint64_t ProtectPages(uint64_t history, uint64_t minimum) {
+        if (experts.empty()) return minimum;
+        ExpertPool *best = nullptr;
+        for (auto &local : experts) {
+            if (local.capacity < history) continue;
+            if (!best || local.Available() > best->Available()) best = &local;
+        }
+        if (!best) throw std::logic_error("protected input exceeds all expert capacities");
+        best->protectedPages = std::min(minimum, best->Available());
+        return 0;
     }
 
     /** 按已确认进度登记进入本轮时的物理占用。未被选中续算的活动请求也计入。 */

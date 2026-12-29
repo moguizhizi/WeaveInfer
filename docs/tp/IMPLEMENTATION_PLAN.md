@@ -3003,3 +3003,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 续算窗口](../../src/distributed/executor_window.h)按已校验连接、会话及两个已发送的指令号分配回执。两轮分别核对原计划中的请求、代次、生成步、行序和跳过掩码。重复、未发送或跨会话的帧触发原故障处理。原指令号和集合通信顺序不变。
 - [C++ 控制线程](../../src/distributed/generation_round.cpp)仍先消费首轮，再复核续算。早到的进度各自归属原交接区，不能提前兑现 Token 或页预算。仅首轮完整校验后才切换下一轮接收时限。保持最多提前一轮的限制。
 - [C++ 双连接检查](../../test/distributed/tp_window_check.cpp)由 [Python 入口](../../test/distributed/run_tp_window.py)通过 `--tp-window-only` 组织。共 21 个模拟、19 个原有主机场景、[4 个跨轮场景](../../project/TODO.md#tp-04l3f1)和 6 个设备场景。控制查询与计算、归还同时在途的覆盖范围仍见 [TP-04L3f](../../project/TODO.md#tp-04l3f)。
+
+<a id="batch-target-query"></a>
+
+### 7.160 普通多卡批次等待期间的单卡只读查询
+
+- [C++ 进程组](../../src/distributed/process_group.cpp)在普通 TP 批次等待其余卡回执时，由同一通信线程监听队首的[单卡查询](../../include/distributed/process_group.h)。仅目标连接的本轮回执通过校验后才能发出，其他卡不补发空指令。没有诊断请求时不额外发送查询。
+- 组批次保留原指令号，查询单独分配序号、接收位置和截止时间。同一时刻最多穿插一个查询。查询先到便发布独立凭据。批次先到则先交付整批，由原线程继续收齐查询，禁止重发或把半帧当作新消息头。协议故障沿用组隔离，查询未命中仅通知查询方。
+- 不跨越排队中的写操作。单卡、提前续算、归还窗口、重试查询和专家并行仍沿用原收发路径。定向查询不参与正常推理的准入和资源归还。
+- [C++ 主机检查](../../test/distributed/batch_peer_check.cpp)与 [Python 对端](../../test/distributed/batch_peer_worker.py)按两张卡的身份交替设置放行条件。[Python 入口](../../test/distributed/run_batch_peer.py)通过 `--batch-peer-only` 组织 18 项模拟、32 项主机检查。新增范围见 [TP-04L3f2](../../project/TODO.md#tp-04l3f2) 和 [TP-04L3f3](../../project/TODO.md#tp-04l3f3)。

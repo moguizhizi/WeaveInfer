@@ -3301,3 +3301,13 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)与 [C++ MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)分别按初始化确认的容量预检。仅当当前写入位置恰好到达容量上限、尚未提交该行、原进度与持有资源可核实时，才在普通单卡多请求批次中保留其他合法行。原请求保留原有页和末次采样，拒绝行不分配新页、不前向、不推进随机流。沿用各自现有 CUDA C++ 前向及采样算子。
 - [C++ Worker](../../src/distributed/executor_batch.h)在采样前核对请求代次、位置、上一步 ID、步数与原占用。[公共应答](../../include/distributed/executor_command.h)沿用现有单行拒绝帧。拒绝行须单独收尾，不能直接增加可用容量。图回放、跨卡、提前提交窗口及 MTP 验证不允许按此路径删行。原有长度停止和调度预算不变。
 - [C++ 进程用例](../../test/distributed/input_rejection_check.cpp)直接提交一条超过本代容量的普通 Decode，检查其他行仍能续算并在原进程退出前分别归还。[Python 用例](../../test/distributed/run_decode_rejection.py)通过后台入口 `--decode-rejection-only` 核对每条请求的阶段、采样步、设备槽和同一份分数的贪心 ID。该项验证证据归属和采样一致性，模型生成准确性单独验收。离线 32 项、主机 15 项、稠密和 MoE 设备各 1 项分列 [TP-04B10h](../../project/TODO.md#tp-04b10h) 至 [TP-04B10k](../../project/TODO.md#tp-04b10k)。
+
+<a id="kv-pool-geometry"></a>
+
+### 7.195 逐卡逐层的物理页长与逻辑容量
+
+- [C++ 加载协议](../../src/distributed/executor_protocol.h)保留原有 KPL1。可选 KPL2 在每层的物理页数后显式传递 K、V 页各自覆盖的位置数。上限已扣除固定预留，正常分配和归还不会修改该快照。
+- [C++ 容量校验](../../include/distributed/kv_page_demand.h)要求每个逻辑页恰好能按整数个物理页分配，且最小实际容量精确落在逻辑页边界。以 128 个位置为一个调度单位时，32 个 64 Token 的 K 页和 16 个 128 Token 的 V 页可以共同覆盖 2048 个位置。无法无损换算的配置在加载时失败，不能静默截断或当作某个用户的输入超限。
+- [C++ 公共调度](../../include/distributed/generation_budget.h)用完整历史长度在各池独立向上取整。[入队](../../src/distributed/process_generation.cpp)、[重建后容量缩小复查及增长诊断](../../src/distributed/generation_round.cpp)使用同一份快照。TP 要求各卡均可容纳，EP 入队至少有一卡可行，已选择归属后只核对该卡。动态占用和回收仍按已确认的整组逻辑页计量。
+- [稠密权重校验](../../src/distributed/qwen35_checkpoint.cpp)和 [MoE 加载校验](../../src/distributed/weight_validation.cpp)各自限定现有执行路径的 128 Token 页长。未修改设备分配、CUDA C++ 算子或启动默认值。非整数映射和独立增长的异构物理池尚无对应的动态记账及设备前向支持。
+- [Python 后台判读](../../test/distributed/run_kv_pool_geometry.py)通过 `--kv-pool-geometry-only` 提供离线检查及已有产物入口。[C++ 公共与稠密检查](../../test/distributed/qwen35_validation.cpp)和 [C++ MoE 检查](../../test/distributed/qwen35_moe_report_check.cpp)分别覆盖准入、模型限制和加载失败回滚。验收分列 [TP-04L23v](../../project/TODO.md#tp-04l23v) 至 [TP-04L23y](../../project/TODO.md#tp-04l23y)。

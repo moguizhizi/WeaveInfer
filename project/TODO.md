@@ -693,7 +693,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L22c](#tp-04l22c) | [8.7.1 共享前缀页的驻留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-minimum-pages) | 已接 TP2 驻留命中与清空后重算对照 | 待编译及验证 | 未验收 | 已驻留的共享前缀计入请求所需容量，不重复申请 |
 | [TP-04L22d](#tp-04l22d) | [8.7.1 执行方式对最低驻留量的影响](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 已接完整历史回载路径及 TP2 主机、磁盘来源检查 | 待编译及验证 | 未验收 | 分层存储不降低完整驻留量，滑动窗口及分层计算仅在支持时另核 |
 | [TP-04L22d1](#tp-04l22d1) | [最低驻留量判定与页表增长的证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#kv-residency) | Python 合成入队记录、增长及回载证据 | 34/34 通过 | 验收成功 | 仅覆盖模拟证据及损坏拒绝 |
-| [TP-04L22e](#tp-04l22e) | [8.7.1 逐卡逐池核算最低需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密 TP 已按卡、层和 K/V 池分别比较，异构页长待接 | 待验证 | 未验收 | 各 GPU 的各层 K、V 页池分别计算，不能跨池抵扣 |
+| [TP-04L22e](#tp-04l22e) | [8.7.1 逐卡逐池核算最低需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 已按逐卡逐层 K/V 物理页长比较，支持[整数映射](#tp-04l23w)，独立异构分配待接 | 待验证 | 未验收 | 各 GPU 的各层 K、V 页池分别计算，不能跨池抵扣 |
 | [TP-04L22f](#tp-04l22f) | [8.7.1 模型特有状态单独核算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡单独核算模型状态槽及各池 KV 页 | 待验证 | 未验收 | 卷积历史与递归状态单独计入模型特有资源预算 |
 | [TP-04L22g](#tp-04l22g) | [8.7.1 上下文长度独立校验](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 稠密单卡单独检查服务上下文，待验证 | 待验证 | 未验收 | 最低 KV 页检查与上下文长度限制分别生效 |
 | [TP-04L23](#tp-04l23) | [8.7.2 副本最大可用 KV 页容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | [稠密 TP](#tp-04l23j) 和 [MoE](#tp-04l23m) 已接逐层快照，多卡待验 | 待验证 | 未验收 | 分别维护立即可用容量、回收后可用容量与单个请求可使用的上限 |
@@ -702,7 +702,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L23a2](#tp-04l23a2) | 主机逐层核对与逐卡准入 | C++ 检查器已接 | 待编译运行 | 未验收 | 13 项，含非零固定页、缺失和重复池 |
 | [TP-04L23b](#tp-04l23b) | [8.7.2 临时占用与容量上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 同规格池已分开加载上限和运行期占用、预留及可回收量 | 待验证 | 未验收 | 运行中请求、可淘汰缓存、回收中页面和逻辑预留不降低上限 |
 | [TP-04L23c](#tp-04l23c) | [8.7.2 GPU Worker 上报本卡页池上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | [稠密](#tp-04l23j) 和 [MoE](#tp-04l23m) 已接本卡各层 K、V 明细，保留兼容上限 | 待验证 | 未验收 | 各卡在页池初始化后独立上报各层 K、V 页池上限 |
-| [TP-04L23d](#tp-04l23d) | [8.7.2 调度器逐池比较](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 同页长已接稠密 TP 和 [EP 归属卡](#tp-04l23o) 逐池比较，异构页长待接 | 待验证 | 未验收 | 复用各卡上报的容量，逐卡逐池检查，不增加逐请求全组查询或同步 |
+| [TP-04L23d](#tp-04l23d) | [8.7.2 调度器逐池比较](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 已接 TP 和 [EP 归属卡](#tp-04l23o) 的[逐池核算](#tp-04l23w)，非整数映射待接 | 待验证 | 未验收 | 复用各卡上报的容量，逐卡逐池检查，不增加逐请求全组查询或同步 |
 | [TP-04L23e](#tp-04l23e) | [8.7.2 容量信息更新](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-capacity-report) | 已接加载、卸载和整组重建，同组在线扩缩容待接 | 待验证 | 未验收 | 模型重载后重建，扩缩容或配置改变实际容量时更新 |
 | [TP-04L23f](#tp-04l23f) | [8.7.2 最低需求与上限的比较边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages) | 普通 TP 入口已接逐卡逐池核对，等于放行、超过拒绝 | 待验证 | 未验收 | 等于上限时通过，仅在必需页池确定超限时判定该副本无法承载 |
 | [TP-04L23g](#tp-04l23g) | 副本逐卡容量与预热失败回执 | [已接 8 个 C++ 主机用例](../docs/tp/IMPLEMENTATION_PLAN.md#tp-load-capacity) | 待编译及运行 | 未验收 | TP2、TP4 核对容量来源、需求边界、预热不足与协议或分片错误的处理 |
@@ -720,6 +720,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L23s](#tp-04l23s) | [EP 完整输入准入与错误选卡保护](../docs/tp/IMPLEMENTATION_PLAN.md#expert-input-capacity) | 已接 C++ 单次及常驻调度 | 待编译与主机运行 0/4 | 未验收 | 单次、分块、错误归属、全组无可用归属卡时拒绝且不消耗入队号 |
 | [TP-04L23t](#tp-04l23t) | [EP 暂时缺页与短请求绕过](../docs/tp/IMPLEMENTATION_PLAN.md#expert-input-capacity) | 已接 C++ 候选逐项预算 | 待编译与主机运行 0/1 | 未验收 | 长请求需要的大卡暂满，小卡仍接受短请求，归还后长请求继续 |
 | [TP-04L23u](#tp-04l23u) | [EP 归属卡生成增长上限](../docs/tp/IMPLEMENTATION_PLAN.md#expert-input-capacity) | 已接 C++ 增长诊断与响应 | 待编译与主机运行 0/1 | 未验收 | 保留已交付输出、归属卡和错误原因，结束后归还一次 |
+| [TP-04L23v](#tp-04l23v) | [显式物理页长的回执判读](../docs/tp/IMPLEMENTATION_PLAN.md#kv-pool-geometry) | 已接 Python 合成报告 | 离线 18/18 通过 | 验收成功 | 仅核对容量段、逐池 Token 上限与异常帧 |
+| [TP-04L23w](#tp-04l23w) | [逐池页长与请求准入](../docs/tp/IMPLEMENTATION_PLAN.md#kv-pool-geometry) | 已接 C++ 通信和公共调度 | 待编译与主机运行 0/18 | 未验收 | 核对精确上限、临时缺页、TP 交集、EP 单卡可行性和错误帧 |
+| [TP-04L23x](#tp-04l23x) | [稠密不兼容页长保护](../docs/tp/IMPLEMENTATION_PLAN.md#kv-pool-geometry) | 已接加载期分片校验 | 待编译与主机运行 0/1 | 未验收 | TP2 末卡报告 64 Token 的 K 页时整组拒绝并卸载一次 |
+| [TP-04L23y](#tp-04l23y) | [MoE 不兼容页长保护](../docs/tp/IMPLEMENTATION_PLAN.md#kv-pool-geometry) | 已接独立加载校验 | 待编译与主机运行 0/1 | 未验收 | 单卡报告 64 Token 的 V 页时拒绝并卸载一次 |
 | [TP-04L24](#tp-04l24) | [8.7.3 拒绝检查时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 已接首次入队和重建后复查，同组在线变化待接 | 待验证 | 未验收 | 由目标副本的 C++ 公共调度器使用已上报的有效上限检查，主状态仍由生命周期管理模块更新 |
 | [TP-04L24a](#tp-04l24a) | [8.7.3 入队前超限处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-rejection-timing) | 单卡超限时由生命周期模块按错误收尾，待验证 | 待验证 | 未验收 | 确认超限时直接从 CREATED 进入 FINISHING，不入队、不占用运行名额 |
 | [TP-04L24b](#tp-04l24b) | [8.7.3 正常排队期间的检查次数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡入队时检查，取出队首不重复检查 | 待验证 | 未验收 | 上限不变时仅在首次入队前检查一次 |
@@ -3928,6 +3932,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l23u"></a>
 
 **TP-04L23u｜EP 归属卡生成增长上限**　同组 `budget_input_growth` 在三页卡上完成 384 个输入并生成一个输出，下一步无法追加时返回归属编号。未扩大正式模型支持的上下文上限。
+
+<a id="tp-04l23v"></a>
+
+**TP-04L23v｜显式物理页长的回执判读**　离线判读证据见 `20261229T083354Z_kv_pool_geometry_c78e82df`。独立按页数与物理页长乘积计算可覆盖位置数，另核对旧格式、最低容量和畸形报告。
+
+<a id="tp-04l23w"></a>
+
+**TP-04L23w｜逐池页长与请求准入**　公共主机检查使用合成加载回执和正式二进制编解码、调度器及入队路径，覆盖一、二、四卡容量。动态占用仍以完整逻辑页记账，不能整除的页长和无法精确表示的上限均拒绝加载。
+
+<a id="tp-04l23x"></a>
+
+**TP-04L23x｜稠密不兼容页长保护**　主机加载小型稠密权重并替换最后一张卡的容量段，核对层号、实际失败原因和回滚次数。该页长不作为稠密前向支持项。
+
+<a id="tp-04l23y"></a>
+
+**TP-04L23y｜MoE 不兼容页长保护**　MoE 使用单独生成的专家权重和模型专有加载校验，错误回执在执行前被拒绝。该项不表示支持异构页长设备分配。
 
 <a id="tp-04l24"></a>
 

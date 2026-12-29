@@ -51,11 +51,13 @@ def release_peer(conn, root, mode, slow, session, rank):
     """/** 仅在本卡所有操作均已答复后接收一次诊断，慢卡保留最终归还并核对关闭序号。 */"""
     key = bytes([3]) + bytes(15)
     preempt = mode == "preempt"
-    paired = mode in ("overlap", "reserved")
+    paired = mode in ("overlap", "reserved", "pairretry")
+    retry = mode in ("queryretry", "pairretry", "wrongretry")
+    invalid = mode in ("badquery", "wrongretry")
     point = struct.pack("<4sIQ", b"REL1", 5, 2) if preempt else b""
     command = (struct.pack("<II16sQ", 3, 0, key, 7) + point if preempt else
                struct.pack("<I16sQI", 4, key, 7, 3))
-    if mode in ("reserved", "tail"):
+    if mode in ("reserved", "tail", "pairretry"):
         command = struct.pack("<4sQ", b"RTY1", 3) + command
     if receive(conn) != (EXECUTE, session, 3, command):
         raise ValueError("wrong release request")
@@ -69,7 +71,7 @@ def release_peer(conn, root, mode, slow, session, rank):
     else:
         conn.sendall(frame(REPLY, session, 3, result))
 
-    seq = 4 + int(mode in ("tail", "reserved"))
+    seq = 4 + int(mode in ("tail", "reserved", "pairretry"))
     if paired:
         kind, actual, step, data = receive(conn)
         if (kind, actual, step) != (EXECUTE, session, seq):
@@ -80,7 +82,7 @@ def release_peer(conn, root, mode, slow, session, rank):
 
     if slow:
         (root / "blocked").touch()
-        if mode == "badquery":
+        if invalid:
             if conn.recv(1):
                 raise ValueError("unexpected dispatch to slow worker")
             return
@@ -91,18 +93,24 @@ def release_peer(conn, root, mode, slow, session, rank):
     else:
         (root / "sent").touch()
         query = struct.pack("<I16sQ", 5, key, 7) if mode == "miss" else struct.pack("<I", 5) + bytes(24)
-        if receive(conn) != (EXECUTE, session, seq, query):
+        wire = struct.pack("<4sQ", b"RTY1", seq) + query if retry else query
+        if receive(conn) != (EXECUTE, session, seq, wire):
             raise ValueError("wrong release query target or sequence")
+        if retry and receive(conn) != (EXECUTE, session, seq + 1, wire):
+            raise ValueError("wrong retry identity or target")
         if mode == "tail":
             conn.sendall(frame(REPLY, session, 4, result))
         snapshot = (query + struct.pack("<Q4sI", 0, b"QER1", 1) if mode == "miss" else
                     struct.pack("<I16sQQIIIQQQI", 5, bytes(16), 0, 0, 8, 0, 0, 2, 2, 128 + rank, 0))
-        conn.sendall(frame(REPLY, session, 3 if mode == "badquery" else seq, snapshot))
-        if mode == "badquery":
+        conn.sendall(frame(REPLY, session, 3 if invalid else seq + retry, snapshot))
+        if retry and not invalid:
+            conn.sendall(frame(REPLY, session, seq, snapshot))
+        if invalid:
             if conn.recv(1):
                 raise ValueError("query protocol violation not isolated")
             return
 
+    seq += int(retry)
     if receive(conn) != (SHUTDOWN, session, seq + 1, b""):
         raise ValueError("lost diagnostic sequence")
     conn.sendall(frame(BYE, session, seq + 1))
@@ -252,7 +260,8 @@ def main():
     conn.sendall(frame(READY, session, 2))
     if mode.startswith("roll"):
         return partial_begin(conn, root, mode, rank == int(target), session, rank)
-    if mode in ("return", "preempt", "overlap", "reserved", "tail", "miss", "badquery"):
+    if mode in ("return", "preempt", "overlap", "reserved", "tail", "miss", "badquery",
+                "queryretry", "pairretry", "wrongretry"):
         return release_peer(conn, root, mode, rank == int(target), session, rank)
 
     kind, actual, seq, payload = receive(conn)
@@ -273,19 +282,29 @@ def main():
     conn.sendall(packet)
     if not inject:
         (root / "sent").touch()
-    diagnostic = mode in ("query", "split")
+    retry = mode in ("batchretry", "splitretry")
+    diagnostic = mode in ("query", "split") or retry
     if diagnostic and not inject:
-        if receive(conn) != (EXECUTE, session, 4, struct.pack("<I", 5) + bytes(24)):
+        query = struct.pack("<I", 5) + bytes(24)
+        wire = struct.pack("<4sQ", b"RTY1", 4) + query if retry else query
+        if receive(conn) != (EXECUTE, session, 4, wire):
             raise ValueError("expected one worker query")
         snapshot = struct.pack("<I16sQQIIIQQQI", 5, bytes(16), 0, 0, 8, 0, 0, 2, 2, 128 + rank, 0)
         message = frame(REPLY, session, 4, snapshot)
-        if mode == "split":
+        if mode in ("split", "splitretry"):
             # 分别在帧头、正文中间停下，等主机收到批次后才允许补齐。
             cut = 13 if rank else 51
             conn.sendall(message[:cut])
             (root / "partial_query").touch()
             wait_for((root / "finish_query").exists)
             message = message[cut:]
+        if retry:
+            if receive(conn) != (EXECUTE, session, 5, wire):
+                raise ValueError("query retry lost original operation")
+            # 批次先结束时补完原帧，否则只返回补发应答。
+            if mode == "splitretry":
+                conn.sendall(message)
+            message = frame(REPLY, session, 5, snapshot)
         conn.sendall(message)
     try:
         following = receive(conn)
@@ -293,7 +312,7 @@ def main():
         if mode == "ok" or diagnostic:
             raise
         return
-    shutdown = 5 if diagnostic else 4
+    shutdown = 5 + retry if diagnostic else 4
     if (mode != "ok" and not diagnostic) or following != (SHUTDOWN, session, shutdown, b""):
         (root / "unexpected_dispatch").touch()
         raise ValueError("unexpected dispatch after failure")

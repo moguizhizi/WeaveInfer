@@ -55,11 +55,11 @@ def verify_reply(packet, rank, mode, directory, *, sequence=3):
     require(offset == len(data), "unclaimed suffix")
 
 
-def snapshot(sock, rank, directory):
+def snapshot(sock, rank, directory, sequence=4):
     """/** 单独记录已返回卡的资源快照，不能把它交付为另一张卡的批次数据。 */"""
     kind, session, seq, payload = receive(sock)
-    (directory / "query.bin").write_bytes(payload)
-    require((kind, session, seq) == (46, 123, 4) and
+    (directory / ("query.bin" if sequence == 4 else "query_retry.bin")).write_bytes(payload)
+    require((kind, session, seq) == (46, 123, sequence) and
             struct.unpack("<I16sQQIIIQQQI", payload) == (5, bytes(16), 0, 0, 8, 0, 0, 2, 2, 128 + rank, 0),
             "wrong diagnostic result")
 
@@ -86,12 +86,18 @@ def fixture(directory, name, row):
         verify_reply(receive(sockets[1 - target]), 1 - target, "ok", directory)
         wait_for((directory / "blocked").exists)
         require(peers[target].poll() is None, "fault before gate")
-        diagnostic = mode in ("query", "split")
+        retry = mode in ("batchretry", "splitretry")
+        diagnostic = mode in ("query", "split") or retry
         fast = sockets[1 - target]
         if diagnostic:
-            fast.sendall(frame(45, 123, 4, struct.pack("<I", 5) + bytes(24)))
-            if mode == "query":
-                snapshot(fast, 1 - target, directory)
+            request = struct.pack("<I", 5) + bytes(24)
+            if retry:
+                request = struct.pack("<IQ", 0x31595452, 4) + request
+            fast.sendall(frame(45, 123, 4, request))
+            if mode in ("query", "batchretry"):
+                if retry:
+                    fast.sendall(frame(45, 123, 5, request))
+                snapshot(fast, 1 - target, directory, 4 + retry)
             else:
                 wait_for((directory / "partial_query").exists)
 
@@ -110,10 +116,14 @@ def fixture(directory, name, row):
             require(peers[target].wait(timeout=3) == 23, "unexpected exit")
         else:
             verify_reply(receive(sockets[target]), target, mode, directory)
-        if mode == "split":
+        if mode in ("split", "splitretry"):
             (directory / "finish_query").mkdir()
+            if retry:
+                fast.sendall(frame(45, 123, 5, request))
             snapshot(fast, 1 - target, directory)
-        shutdown = 5 if diagnostic else 4
+            if retry:
+                snapshot(fast, 1 - target, directory, 5)
+        shutdown = 5 + retry if diagnostic else 4
         for rank, sock in enumerate(sockets):
             if mode == "ok" or diagnostic:
                 sock.sendall(frame(8, 123, shutdown))

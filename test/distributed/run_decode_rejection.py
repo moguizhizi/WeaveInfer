@@ -14,7 +14,7 @@ from run_qwen35_moe_forward import weights
 HOST = ("decode_mixed", "decode_all", "decode_spare", "decode_guarded", "decode_draft",
         "decode_token", "decode_step", "decode_source", "decode_graph", "decode_expert",
         "decode_unknown", "decode_usage", "wire_decode_phase", "wire_decode_step", "wire_decode_pages")
-DEVICE = ("decode_dense", "decode_moe")
+DEVICE = ("decode_dense", "decode_moe", "moe_prefix_decode")
 BAD = ("missing", "malformed", "wrong_owner", "bad_uuid", "extra_step", "old_generation", "change_context",
        "shared_context", "missing_map", "extra_map", "wrong_source", "wrong_target", "bad_token", "wrong_score",
        "not_finite", "bad_vocab", "changed_vocab", "lost_page", "advanced", "missing_first", "swapped",
@@ -25,10 +25,11 @@ FIXTURES = ("valid_moe", "valid_dense", *BAD)
 
 def audit(directory, name, lines, row):
     """/** 逐步核对同一行的控制应答、采样 ID、原始分数和槽位。被拒绝行只能留下首步。 */"""
-    if len(lines) != 7 or lines[3] != "REJECT 2 2 1" or lines[-1] != f"CHECKED {name}":
+    computed, pages = (130, 2) if name == "moe_prefix_decode" else (2, 1)
+    if len(lines) != 7 or lines[3] != f"REJECT 2 {computed} {pages}" or lines[-1] != f"CHECKED {name}":
         raise ValueError("missing rejection, prior page or shutdown")
     vocab = int(lines[0].split()[-1])
-    valid_vocab = vocab == 16 if name == "decode_moe" else 1003 < vocab <= 250000
+    valid_vocab = vocab == 16 if name in ("decode_moe", "moe_prefix_decode") else 1003 < vocab <= 250000
     if not valid_vocab:
         raise ValueError("wrong model vocabulary")
     expected = {}
@@ -45,7 +46,7 @@ def audit(directory, name, lines, row):
 
     root = directory / "samples"
     handles, seen, maps, references = {}, set(), set(), set()
-    row.update(vocab=vocab, rejected=2, computed=2, pages=1, samples=[])
+    row.update(vocab=vocab, rejected=2, computed=computed, pages=pages, samples=[])
     for path in sorted(root.glob("sample_*.bin")):
         match = re.fullmatch(r"sample_([1-9][0-9]*)_1_([123])", path.stem)
         data = path.read_bytes()
@@ -167,7 +168,7 @@ def probe(args, directory, row, *, peer=False):
         return host_probe(args, directory, row, peer=peer)
     build = args.build.resolve()
     model = args.model.resolve()
-    if name == "decode_moe":
+    if name in ("decode_moe", "moe_prefix_decode"):
         weights(directory, "packed")
         model = directory / "model"
     (directory / "samples").mkdir()

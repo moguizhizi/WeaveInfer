@@ -11,7 +11,7 @@ from run_qwen35_batch import run_suite
 from run_qwen35_moe_forward import forward, weights
 
 DEVICE = ("moe_middle", "moe_head", "moe_tail", "moe_all", "moe_prior", "moe_chunk",
-          "moe_early", "moe_missing")
+          "moe_early", "moe_missing", "moe_prefix_middle", "moe_prefix_tail", "moe_prefix_all")
 BAD = ("extra_sample", "lost_page", "advance", "missing", "swapped", "duplicate", "stale",
        "bad_step", "token", "corrupt", "shutdown", "bad_vocab", "nonfinite")
 SCORES = struct.Struct("<16f")
@@ -19,13 +19,18 @@ SCORES = struct.Struct("<16f")
 
 def rejected(name):
     """/** 返回应保留原占用且不能采样的逻辑请求编号。 */"""
-    return {"moe_head": {1}, "moe_tail": {3}, "moe_all": {1, 2, 3}}.get(name, {2})
+    return {"moe_head": {1}, "moe_tail": {3}, "moe_all": {1, 2, 3}}.get(name.replace("moe_prefix_", "moe_"), {2})
 
 
-def generation(owner, steps):
+def prior_position(name):
+    """/** 前缀命中和分块首步都持有一页，但已提交的 Token 数不同。 */"""
+    return 128 if name.startswith("moe_prefix_") else int(name in ("moe_prior", "moe_missing"))
+
+
+def generation(prompt, steps):
     """/** 按单个请求整理两步贪心输出，测试模型用十进制词表。 */"""
     tokens = [step["token_id"] for step in steps]
-    request = dict(token_ids=[2, 2 + owner], max_new_tokens=2, temperature=0, top_k=0, top_p=1,
+    request = dict(token_ids=prompt, max_new_tokens=2, temperature=0, top_k=0, top_p=1,
                    seed=0, eos_token_ids=[])
     return dict(status="PASS", request=request, finish_reason="length", steps=steps,
                 token_ids=tokens, text=" ".join(map(str, tokens)))
@@ -37,13 +42,15 @@ def prepare(directory, name):
     expected = {}
     for owner in sorted({1, 2, 3} - rejected(name)):
         state, steps = ([], []), []
-        forward(2, state, model)
-        token = 2 + owner
+        prompt = ([1] * 128 if name.startswith("moe_prefix_") else []) + [2, 2 + owner]
+        for token in prompt[:-1]:
+            forward(token, state, model)
+        token = prompt[-1]
         for _ in range(2):
             logits = forward(token, state, model)
             token = max(range(16), key=logits.__getitem__)
             steps.append(dict(token_id=token, logits=logits))
-        expected[owner] = generation(owner, steps)
+        expected[owner] = generation(prompt, steps)
     (directory / "reference.json").write_text(json.dumps(expected))
     (directory / "samples").mkdir()
     return expected
@@ -72,11 +79,11 @@ def audit(directory, name, lines, expected, row):
     row.update(rejected=sorted(rejected(name)), requests={})
     for owner, line in zip((2, 1, 3), lines):
         if owner in rejected(name):
-            prior = int(name in ("moe_prior", "moe_missing"))
-            if line != f"REJECT {owner} {prior} {prior}":
+            prior = prior_position(name)
+            if line != f"REJECT {owner} {prior} {int(prior > 0)}":
                 raise ValueError("changed state at rejection")
             continue
-        actual = generation(owner, [records[owner, "1"], records[owner, "2"]])
+        actual = generation(expected[owner]["request"]["token_ids"], [records[owner, "1"], records[owner, "2"]])
         first, second = actual["token_ids"]
         if line != f"CONTINUE {owner} {first} {second} 16":
             raise ValueError("incorrect request or continuation")
@@ -93,8 +100,9 @@ def fixture(directory, case, row):
     lines = []
     for owner in (2, 1, 3):
         if owner not in expected:
-            prior = int(name in ("moe_prior", "moe_missing"))
-            lines.append(f"REJECT {owner} {prior + (case == 'advance')} {prior - (case == 'lost_page')}")
+            prior = prior_position(name)
+            pages = int(prior > 0) - (case == "lost_page")
+            lines.append(f"REJECT {owner} {prior + (case == 'advance')} {pages}")
             continue
         first, second = expected[owner]["token_ids"]
         lines.append(f"CONTINUE {owner} {first + (case == 'token')} {second} {15 if case == 'bad_vocab' else 16}")

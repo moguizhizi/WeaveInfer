@@ -241,14 +241,18 @@ void Round(const std::string &mode) {
  * @param mode 两种模型均检查 Prefill 采样边界和普通 Decode 容量，MoE 另覆盖不同位置及分块限制。
  */
 void Device(const std::string &worker, const std::string &directory, const std::string &mode) {
-    const bool decode = mode == "decode_dense" || mode == "decode_moe";
+    const bool prefix = mode.rfind("moe_prefix_", 0) == 0;
+    const uint32_t restored = prefix ? 128u : 0u;
+    const bool decode = mode == "decode_dense" || mode == "decode_moe" || mode == "moe_prefix_decode";
     const bool moe = mode == "decode_moe" || mode.rfind("moe_", 0) == 0;
     const bool early = mode == "dense_early" || mode == "moe_early";
     const bool missing = mode == "dense_missing" || mode == "moe_missing";
     const bool prior = mode == "moe_prior" || missing;
     const bool chunk = mode == "moe_chunk";
     const auto reject = [&](uint32_t id) {
-        return mode == "moe_all" || id == (mode == "moe_head" ? 1u : mode == "moe_tail" ? 3u : 2u);
+        if (mode == "moe_all" || mode == "moe_prefix_all") return true;
+        if (mode == "moe_tail" || mode == "moe_prefix_tail") return id == 3;
+        return id == (mode == "moe_head" ? 1u : 2u);
     };
     ProcessGroupOptions options;
     if (moe) {
@@ -267,39 +271,69 @@ void Device(const std::string &worker, const std::string &directory, const std::
     load.modelType = moe ? options.startupModelType : "qwen3_5";
     load.modelDir = directory;
     load.requestSlots = 3;
-    load.prefillLimit = chunk ? 2 : 8;
+    load.prefillLimit = prefix ? restored : (chunk ? 2u : 8u);
+    if (prefix) load.prefix = PrefixOptions{restored, 0};
     const auto vocab = group.ExecuteModel(load).vocab;
     Check(moe ? vocab == 16 : vocab > 1003, "wrong vocabulary");
 
+    std::optional<uint32_t> available;
     std::vector<ExecutorCommand> plans;
     for (uint32_t id = 1; id <= 3; ++id) {
         ExecutorCommand begin{ExecutorOp::BeginRequest, {{uint8_t(id)}, 1}};
-        begin.capacity = decode ? (reject(id) ? 2u : 4u) : 3u;
+        begin.capacity = restored + (decode ? (reject(id) ? 2u : 4u) : 3u);
         const uint32_t base = moe ? 2 : 1000;
         begin.prompt = {base, base + id};
         if (chunk && reject(id)) begin.prompt.push_back(7);
+        if (prefix) {
+            begin.prompt.insert(begin.prompt.begin(), restored, 1);
+            begin.restoreLimit = restored;
+            begin.restorePages = 1;
+        }
         const auto state = group.ExecuteModel(begin);
-        Check(!state.computed && !state.usage.pages && state.usage.slots == 1, "invalid initial state");
+        const bool hit = prefix && id != 1;
+        Check(state.computed == (hit ? restored : 0u) && state.usage.pages == unsigned(hit) &&
+              state.sharedPages == unsigned(hit) && state.usage.slots == 1, "invalid initial state");
+
         ExecutorCommand step{ExecutorOp::ExecuteBatch, begin.key};
+        if (prefix) {
+            // 第一行先发布，另外两行必须从仍在使用的页恢复。三行都保留本卡独立的活动状态。
+            if (!hit) {
+                step.count = restored;
+                const auto first = group.ExecuteModel(step);
+                Check(first.computed == restored && first.readyPages && first.safePages == first.readyPages,
+                      "missing shared prefix");
+                available = first.readyPages;
+            } else {
+                Check(state.sharedWith == std::vector<RequestKey>{plans.front().key} &&
+                      state.readyPages == available && state.safePages == available, "prefix not reused");
+            }
+            step.start = restored;
+        }
         if (prior && reject(id)) {
             step.count = 1;
             const auto partial = group.ExecuteModel(step);
             Check(partial.computed == 1 && partial.usage.pages == 1, "missing initial page");
             step.start = 1;
         }
-        step.count = 2 - step.start;
+        step.count = restored + 2 - step.start;
         step.step = 1;
         if (!decode && reject(id)) {
             if (early) step.count = 1;
             else if (missing) step.step = 0;
-            else step.count = 3 - step.start;
+            else step.count = restored + 3 - step.start;
         }
         if (decode) {
             const auto first = group.ExecuteModel(step);
-            Check(first.computed == 2 && first.usage.pages == 1 && first.token < vocab, "invalid first sample");
+            Check(first.computed == restored + 2 && first.usage.pages == 1u + unsigned(prefix) &&
+                  first.token < vocab, "invalid first sample");
+            if (prefix) {
+                Check(available && *available && first.readyPages == *available - 1 &&
+                      first.safePages == first.readyPages, "wrong initial tail pages");
+                available = first.readyPages;
+            }
             std::cout << "FIRST " << id << ' ' << first.token << ' ' << vocab << '\n';
             step.phase = Phase::Decode;
-            step.start = 2;
+            step.start = restored + 2;
             step.count = 1;
             step.step = 2;
         }
@@ -307,6 +341,16 @@ void Device(const std::string &worker, const std::string &directory, const std::
     }
     const auto results = group.ExecuteModelBatch(plans);
     Check(results.size() == 3, "incomplete batch");
+    if (prefix) {
+        // 末项也可能被拒绝。整批全拒时无新增页，普通 Decode 则继续使用先前的尾页。
+        uint32_t added = 0;
+        for (uint32_t id = 1; id <= plans.size(); ++id) {
+            if (!decode && !reject(id)) ++added;
+        }
+        const auto &tail = results.back();
+        Check(available && *available >= added && tail.readyPages == *available - added &&
+              tail.safePages == tail.readyPages, "wrong page budget after rejection");
+    }
     for (size_t i : {1u, 0u, 2u}) {
         auto cmd = plans[i];
         const auto &reply = results[i];
@@ -322,8 +366,8 @@ void Device(const std::string &worker, const std::string &directory, const std::
             if (moe || decode)
                 std::cout << "REJECT " << i + 1 << ' ' << query.computed << ' ' << query.usage.pages << '\n';
         } else {
-            Check(reply.rejectedInput.empty() && reply.computed == (decode ? 3u : 2u) && reply.usage.pages == 1 &&
-                  reply.token < vocab, "unexpected successful row");
+            Check(reply.rejectedInput.empty() && reply.computed == restored + (decode ? 3u : 2u) &&
+                  reply.usage.pages == 1u + unsigned(prefix) && reply.token < vocab, "unexpected successful row");
             cmd.phase = Phase::Decode;
             cmd.start = reply.computed;
             cmd.count = 1;
@@ -337,7 +381,8 @@ void Device(const std::string &worker, const std::string &directory, const std::
         ExecutorCommand end{ExecutorOp::EndRequest, cmd.key};
         end.reason = failed ? FinishReason::ERROR : FinishReason::LENGTH;
         const auto released = group.ExecuteModel(end);
-        Check(!released.usage.slots && !released.usage.pages, "incomplete release");
+        Check(!released.usage.slots && !released.usage.pages && released.sharedPages == unsigned(prefix && i != 2),
+              "incomplete release or wrong shared prefix count");
     }
     Check(pid == group.Workers().at(0).pid && group.ExecuteModel({ExecutorOp::UnloadModel}).HasUsageFrom(1),
           "worker replaced or unload failed");
@@ -356,7 +401,9 @@ int main(int argc, char **argv) {
                           mode == "dense_early" || mode == "dense_missing" ||
                           mode == "moe_early" || mode == "moe_missing" ||
                           mode == "moe_middle" || mode == "moe_head" || mode == "moe_tail" ||
-                          mode == "moe_all" || mode == "moe_prior" || mode == "moe_chunk"))
+                          mode == "moe_all" || mode == "moe_prior" || mode == "moe_chunk" ||
+                          mode == "moe_prefix_middle" || mode == "moe_prefix_tail" ||
+                          mode == "moe_prefix_all" || mode == "moe_prefix_decode"))
             Device(argv[2], argv[3], mode);
         else if (mode == "round" || mode == "round_bad_usage") Round(mode);
         else if (mode.rfind("wire_", 0) == 0) Wire(mode);

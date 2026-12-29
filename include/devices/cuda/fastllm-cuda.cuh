@@ -400,6 +400,21 @@ bool FastllmCudaPagedCacheCopyMultiPage(uint8_t *pagedData, const int *pageIdxHo
                                         int firstPageOffset, int pageLen, int numHeads, int headDim,
                                         weaveinfer::DataType dstType, uint8_t *inputData,
                                         weaveinfer::DataType srcType, int seqLen);
+/**
+ * 用一份设备页表将一条序列的 K 和 V 同时追加到本卡两个页池，按 FP16 位模式复制。
+ * @param key 本卡连续的 [头数, 本段长度, 头维度] K 张量。
+ * @param value 与 key 同布局的 V 张量。
+ * @param keys [物理页数, 页长, 头数, 头维度] K 目标池。
+ * @param values 与 keys 同布局的独立 V 目标池。
+ * @param pages 从逻辑页号到本卡物理页号的 INT32 映射。调用方已核对独占范围和页号。
+ * @param sizes INT32 [0, 本次写入后的页数]。
+ * @param tail INT32 [末页有效位置数]，满页时为页长。
+ * @return 布局不符或设备提交失败时返回 false，调用方须隔离该次写入。
+ */
+bool FastllmCudaAppendPagedKVPairFP16(const weaveinfer::Data &key, const weaveinfer::Data &value,
+                                      weaveinfer::Data &keys, weaveinfer::Data &values,
+                                      const weaveinfer::Data &pages, const weaveinfer::Data &sizes,
+                                      const weaveinfer::Data &tail);
 bool FastllmCudaPreparePagedBatchParamsSingle(
     int32_t *qSizes, int32_t *pageSizes, int32_t *pageIndexs,
     int32_t *lastPageLens, const int *pageIdxHost, int pageIndexCount,

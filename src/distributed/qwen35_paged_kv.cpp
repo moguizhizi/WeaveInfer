@@ -39,8 +39,8 @@ bool KVLayout::Valid(const Data &cache, int end) const {
     return true;
 }
 
-KVProbe::KVProbe(const std::string &path, KVLayout dims, int begin, int limit)
-    : layout(dims), start(begin), end(limit), file(std::fopen(path.c_str(), "wbx"), std::fclose),
+KVProbe::KVProbe(const std::string &path, KVLayout dims, int begin, int limit, bool verify)
+    : layout(dims), start(begin), end(limit), verification(verify), file(std::fopen(path.c_str(), "wbx"), std::fclose),
       row(size_t(dims.heads) * dims.width) {
     if (!file) throw std::runtime_error("cannot create Qwen3.5 KV trace");
 }
@@ -64,7 +64,9 @@ void KVProbe::BeforeAppend(int layer, bool value, const Data &input) {
     if (cudaStreamSynchronize(cudaStreamPerThread) != cudaSuccess)
         throw std::runtime_error("Qwen3.5 KV input not ready");
     const size_t bytes = sizeof(uint16_t) * layout.width;
-    for (int pos = std::max(start, layout.pageLen - 2); pos < std::min(end, layout.pageLen + 1); ++pos) {
+    const int first = verification ? start : std::max(start, layout.pageLen - 2);
+    const int limit = verification ? end : std::min(end, layout.pageLen + 1);
+    for (int pos = first; pos < limit; ++pos) {
         const auto *src = static_cast<const uint16_t *>(input.cudaData) + size_t(pos - start) * layout.width;
         if (cudaMemcpy2D(row.data(), bytes, src, bytes * (end - start), bytes, layout.heads,
                          cudaMemcpyDeviceToHost) != cudaSuccess)
@@ -75,7 +77,9 @@ void KVProbe::BeforeAppend(int layer, bool value, const Data &input) {
 
 void KVProbe::AfterAppend(int layer, bool value, const Data &cache) {
     const auto *pool = cache.pagedKVCacheData;
-    for (int pos = layout.pageLen - 2; pos < std::min(end, layout.pageLen + 1); ++pos) {
+    const int first = verification ? start : layout.pageLen - 2;
+    const int limit = verification ? end : std::min(end, layout.pageLen + 1);
+    for (int pos = first; pos < limit; ++pos) {
         const int page = cache.pageIndex.at(pos / layout.pageLen);
         const int offset = pos % layout.pageLen;
         const auto *src = static_cast<const uint16_t *>(pool->cudaData) +

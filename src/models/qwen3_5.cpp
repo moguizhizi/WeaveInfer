@@ -5071,7 +5071,21 @@ namespace weaveinfer {
                 }
 
                 if (trace && trace->heads) trace->heads(layerIdx, "query", *q);
-                if (batch == 1) {
+                auto *verify = trace ? trace->verification : nullptr;
+                if (verify) {
+                    Data &pastKey = *(*batchPastKeys)[0];
+                    Data &pastValue = *(*batchPastValues)[0];
+                    if (batch != 1 || !pastKey.pagedKVCacheData || !pastValue.pagedKVCacheData ||
+                        pastKey.pageIndex != verify->pages.cpuIntDatas || pastValue.pageIndex != pastKey.pageIndex ||
+                        pastKey.lastPageLen != verify->tail.cpuIntDatas.at(0) || pastValue.lastPageLen != pastKey.lastPageLen ||
+                        k->dims.size() != 3 || k->dims[1] != seqlen || seqlen != verify->queries.cpuIntDatas.at(1))
+                        throw std::runtime_error("inconsistent Qwen3.5 verification KV table");
+
+                    if (trace->beforeAppend) trace->beforeAppend(layerIdx, *k, *v);
+                    if (!FastllmCudaAppendPagedKVPairFP16(*k, *v, *pastKey.pagedKVCacheData,
+                            *pastValue.pagedKVCacheData, verify->pages, verify->pageSizes, verify->tail))
+                        throw std::runtime_error("failed to append Qwen3.5 verification KV");
+                } else if (batch == 1) {
                     Data &pastKey = *(*batchPastKeys)[0];
                     Data &pastValue = *(*batchPastValues)[0];
                     Data kCacheDesc = makeCacheDesc(*k, pastKey.dataType);
@@ -5109,10 +5123,17 @@ namespace weaveinfer {
                 Data &vCaches = *(*batchPastValues)[0];
                 Data &qForAttention =
                     preparePagedAttentionQ(*q, kCaches.dataType);
-                Qwen3CudaGeneratePagedBatchParams(
-                    runner, qForAttention, *batchPastKeys, batch,
-                    *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
-                    seqLens);
+                if (verify) {
+                    qSizes = &verify->queries;
+                    pageSizes = &verify->pageSizes;
+                    pageIndexs = &verify->pages;
+                    lastPageLens = &verify->tail;
+                } else {
+                    Qwen3CudaGeneratePagedBatchParams(
+                        runner, qForAttention, *batchPastKeys, batch,
+                        *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
+                        seqLens);
+                }
                 Qwen3CudaAttentionPagedBatch(
                     runner, qForAttention, kCaches, vCaches,
                     *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
@@ -12300,6 +12321,18 @@ namespace weaveinfer {
             if (ids.dims != std::vector<int>{1, count} || ids.dataType != DataType::FLOAT32 ||
                 ids.dataDevice != DataDevice::CUDA || !ids.cudaData || ids.expansionBytes < count * sizeof(float))
                 throw std::invalid_argument("invalid Qwen3.5 verification storage");
+
+            // 整次验证只准备一次页表。页数和末页长度包含候选，接受后再缩短逻辑历史。
+            const auto &pages = verify->pages.cpuIntDatas;
+            const int total = verify->pageSizes.cpuIntDatas.at(1);
+            const int tail = verify->tail.cpuIntDatas.at(0);
+            if (total <= 0 || size_t(total) != pages.size() || verify->pages.expansionSize < pages.size() ||
+                !FastllmCudaPreparePagedBatchParamsSingle(
+                    static_cast<int32_t *>(verify->queries.cudaData), static_cast<int32_t *>(verify->pageSizes.cudaData),
+                    static_cast<int32_t *>(verify->pages.cudaData), static_cast<int32_t *>(verify->tail.cudaData),
+                    pages.data(), total, total, count, tail))
+                throw std::runtime_error("invalid Qwen3.5 verification page metadata");
+            distributed::RequireWorkerCuda(cudaGetLastError(), "prepare Qwen3.5 verification table");
 
             // 第零行直接取本卡采样值。候选上传源和目标均由本次租约保留到流完成。
             std::copy(tokens.begin(), tokens.end(), verify->candidates.begin());

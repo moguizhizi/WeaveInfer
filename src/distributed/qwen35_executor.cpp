@@ -467,7 +467,7 @@ class DenseExecutor final : public IModelExecutor {
     std::string graphTraceDir;            ///< 显式指定后逐次核查已回放的输入和页表，卸载时清空。
     std::string progressTraceDir;         ///< 仅显式开启时，在段末导出实际输入和有效前缀，卸载时清空。
     std::string releaseTraceDir;          ///< 仅回收验收时记录每个上下文首段状态和归还结果，卸载时清空。
-    std::string kvTraceDir;               ///< 非空时才采集第一个页边界，目录由验收进程独占。
+    std::string kvTraceDir;               ///< 非空时采集第一个页边界及完整验证段，目录由验收进程独占。
     qwen35::ConvLayout convLayout;        ///< 本卡线性注意力的 QKV 通道、固定窗口和输入投影宽度。
     std::string convTraceDir;             ///< 仅诊断时提供的卷积记录目录，卸载后清空。
     RecurrentLayout recurrentLayout;      ///< 来自本卡模型配置，卸载后清空。
@@ -1159,6 +1159,7 @@ public:
                                    kServicePositions + info.capacity.slots + scoreRows));
                 reserve(CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), 1 + draftLimit));
                 reserve(CacheBytes(scoreRows, sizeof(float)));  // 各验证槽的 FP32 真实输入和候选 ID。
+                reserve(CacheBytes(info.capacity.slots, (5 + minimum.pages) * sizeof(int32_t)));
             }
             const auto slotFailure = [&](uint32_t first) {
                 isolated = true;
@@ -1805,6 +1806,10 @@ private:
         bind(state.hidden, DataType::FLOAT16, {1, int(draftLimit + 1), model->embed_dim}, false);
         state.ids.Resize({1, int(count + 1)});
         state.hidden.Resize({1, int(count + 1), model->embed_dim});
+        bind(state.queries, DataType::INT32, {2}, false);
+        bind(state.pageSizes, DataType::INT32, {2}, false);
+        bind(state.pages, DataType::INT32, {kServicePositions / kvLayout.pageLen}, false);
+        bind(state.tail, DataType::INT32, {1}, false);
 
         const auto layers = plan.layerPlanId.size();
         if (state.states.empty()) {
@@ -1826,6 +1831,51 @@ private:
     }
 
     /**
+     * 在验证前为各层的两个池领取后缀，按完整验证区间建立唯一页表。只更新临时物理范围，
+     * 逻辑进度仍由请求的保留回调确认。任何部分分配或引用检查失败都交给 Worker 隔离。
+     * @param req 当前代次的活动请求，既有只读页只能作为历史。
+     * @param item 已核准页额度的验证行，含 X 和 K 个候选。
+     * @param state 该行独占的固定地址缓冲区，设备写页及注意力读取共用同一份本卡映射。
+     */
+    void PrepareVerificationPages(Request &req, const BatchItem &item, Verification &state) const {
+        const auto end = item.start + item.count;
+        const auto first = item.start / kvLayout.pageLen;
+        const int tail = (end - 1) % kvLayout.pageLen + 1;
+        const auto count = (end - 1) / kvLayout.pageLen + 1;
+        if (!CacheReady(req, item.start) || first < req.readOnly || count > state.pages.expansionSize)
+            throw std::runtime_error("invalid Qwen3.5 verification page range");
+
+        for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
+            if (plan.layerPlanId[i] != 'F') continue;
+            auto &[key, value] = req.cache->layers[i];
+            for (auto *cache : {&key, &value}) {
+                auto &pool = *cache->pagedKVCacheData;
+                cache->pageIndex.reserve(count);
+                while (cache->pageIndex.size() < count)
+                    cache->pageIndex.push_back(pool.GetUnusedPageIndex(true));
+                cache->lastPageLen = tail;
+                cache->Resize({kvLayout.heads, int(end), kvLayout.width});
+
+                std::lock_guard<std::mutex> guard(pool.pageIndexLocker);
+                for (size_t n = first; n < count; ++n) {
+                    const int page = cache->pageIndex[n];
+                    if (pool.pageRefCount.at(page) != 1 || pool.pageToTrieNode.count(page) ||
+                        pool.transfers.count(page))
+                        throw std::runtime_error("nonexclusive Qwen3.5 verification destination");
+                }
+            }
+        }
+        if (!CacheReady(req, end) || req.pages.size() != count)
+            throw std::runtime_error("inconsistent Qwen3.5 verification page allocation");
+
+        state.queries.cpuIntDatas = {0, int(item.count)};
+        state.pageSizes.cpuIntDatas = {0, int(count)};
+        state.pages.Resize({int(count)});
+        state.pages.cpuIntDatas = req.pages;
+        state.tail.cpuIntDatas = {tail};
+    }
+
+    /**
      * 校验验证行所有可回退位置。前向已完成，主模型活动状态仍是完整 K+1 行的结果。
      * @param req 当前请求，必须持有与验证结束位置对应的完整页表。
      * @param state 本请求在本批次独占的快照。
@@ -1838,6 +1888,10 @@ private:
 
         size_t cursor = 2;
         std::unordered_set<const void *> addresses{state.ids.cudaData, state.hidden.cudaData};
+        for (auto *data : {&state.queries, &state.pageSizes, &state.pages, &state.tail}) {
+            if (state.addresses.at(cursor++) != data->cudaData || !addresses.insert(data->cudaData).second)
+                throw std::runtime_error("moved or aliased Qwen3.5 verification page table");
+        }
         for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
             if (plan.layerPlanId[i] != 'L') continue;
             const auto &[window, matrix] = req.cache->layers.at(i);
@@ -2014,9 +2068,10 @@ private:
             trace.heads = ForwardHeadTrace();
         }
         try {
-            if (!kvTraceDir.empty() && int(end) > kvLayout.pageLen - 2 && int(item.start) <= kvLayout.pageLen) {
-                const auto file = ItemPath(req, item, kvTraceDir, "kv");
-                probe = std::make_unique<qwen35::KVProbe>(file, kvLayout, int(item.start), int(end));
+            const bool boundary = int(end) > kvLayout.pageLen - 2 && int(item.start) <= kvLayout.pageLen;
+            if (!kvTraceDir.empty() && (verification || boundary)) {
+                const auto file = ItemPath(req, item, kvTraceDir, verification ? "verify_kv" : "kv");
+                probe = std::make_unique<qwen35::KVProbe>(file, kvLayout, int(item.start), int(end), bool(verification));
                 trace.beforeAppend = [&probe](int layer, const Data &key, const Data &value) {
                     probe->BeforeAppend(layer, false, key);
                     probe->BeforeAppend(layer, true, value);
@@ -2062,6 +2117,7 @@ private:
                         std::any_of(ids.begin(), ids.end(), [&](auto id) { return id >= plan.vocabSize; }))
                         throw std::runtime_error("invalid Qwen3.5 process predictions");
                 }
+                if (verification) PrepareVerificationPages(req, item, *verification);
                 trace.progress = &updates;
                 auto forward = [&] {
                     model->ForwardProcessTokens(ids, item.start, req.cache->layers, logits, !sample, &trace,

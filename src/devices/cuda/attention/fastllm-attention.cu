@@ -2200,6 +2200,76 @@ bool FastllmCudaPreparePagedBatchParamsSingle(
     return true;
 }
 
+/**
+ * 每个线程块搬运一个位置中一个头的 K 和 V。页表、页数和尾长都在执行时读取，
+ * 跨页时无需把新页号或尾页偏移固化到图节点。两个池使用同一映射，寻址以 FP16 元素为单位。
+ * @param key 连续源 K [H,L,D]，仅借用到当前流完成。
+ * @param value 与 K 同布局的源 V。
+ * @param keys 本卡 K 页池 [P,T,H,D]，调用者已保留可写后缀。
+ * @param values 与 K 同布局的独立 V 页池。
+ * @param pages 本卡 INT32 物理页号。
+ * @param sizes INT32 页数前缀和 [0, N]。
+ * @param tail INT32 末页有效长度，范围为 [1, T]。
+ * @param pageLen 页长 T，网格沿 x、y 依次覆盖 H 和 L。
+ * @param width 头宽 D。
+ */
+static __global__ void FastllmAppendPagedKVPairKernel(
+        const uint16_t *key, const uint16_t *value, uint16_t *keys, uint16_t *values,
+        const int32_t *pages, const int32_t *sizes, const int32_t *tail, int pageLen, int width) {
+    const size_t end = size_t(sizes[1] - 1) * pageLen + tail[0];
+    const size_t position = end - gridDim.y + blockIdx.y;
+    const size_t slot = size_t(pages[position / pageLen]) * pageLen + position % pageLen;
+    const size_t src = (size_t(blockIdx.x) * gridDim.y + blockIdx.y) * width;
+    const size_t dst = (slot * gridDim.x + blockIdx.x) * width;
+
+    for (unsigned d = threadIdx.x; d < unsigned(width); d += blockDim.x) {
+        keys[dst + d] = key[src + d];
+        values[dst + d] = value[src + d];
+    }
+}
+
+bool FastllmCudaAppendPagedKVPairFP16(const weaveinfer::Data &key, const weaveinfer::Data &value,
+                                      weaveinfer::Data &keys, weaveinfer::Data &values,
+                                      const weaveinfer::Data &pages, const weaveinfer::Data &sizes,
+                                      const weaveinfer::Data &tail) {
+    using namespace weaveinfer;
+    auto dense = [](const Data &data, DataType type, size_t rank) {
+        if (!data.cudaData || data.dataDevice != DataDevice::CUDA || data.dataType != type ||
+            data.dims.size() != rank || data.strides.size() != rank) return false;
+        uint64_t stride = 1;
+        for (size_t i = rank; i-- > 0;) {
+            if (data.dims[i] <= 0 || data.strides[i] != stride) return false;
+            stride *= data.dims[i];
+        }
+        return true;
+    };
+    if (!dense(key, DataType::FLOAT16, 3) || !dense(value, DataType::FLOAT16, 3) ||
+        !dense(keys, DataType::FLOAT16, 4) || !dense(values, DataType::FLOAT16, 4) ||
+        !dense(pages, DataType::INT32, 1) || !dense(sizes, DataType::INT32, 1) || !dense(tail, DataType::INT32, 1) ||
+        key.dims != value.dims || keys.dims != values.dims || keys.cudaData == values.cudaData ||
+        key.dims[0] != keys.dims[2] || key.dims[2] != keys.dims[3] || key.dims[1] > 65535 ||
+        sizes.dims[0] != 2 || tail.dims[0] != 1 || key.cudaData == keys.cudaData ||
+        key.cudaData == values.cudaData || value.cudaData == keys.cudaData || value.cudaData == values.cudaData)
+        return false;
+
+    // 主机镜像与设备元数据来自同一次页表准备。提交前排除负偏移和超出页池的地址。
+    if (sizes.cpuIntDatas.size() != 2 || sizes.cpuIntDatas[0] != 0 || sizes.cpuIntDatas[1] != pages.dims[0] ||
+        pages.cpuIntDatas.size() != size_t(pages.dims[0]) || tail.cpuIntDatas.size() != 1 ||
+        tail.cpuIntDatas[0] <= 0 || tail.cpuIntDatas[0] > keys.dims[1] ||
+        size_t(pages.dims[0] - 1) * keys.dims[1] + tail.cpuIntDatas[0] < size_t(key.dims[1]))
+        return false;
+    for (int page : pages.cpuIntDatas)
+        if (page < 0 || page >= keys.dims[0]) return false;
+
+    const dim3 grid(key.dims[0], key.dims[1]);
+    FastllmAppendPagedKVPairKernel<<<grid, 128, 0, cudaStreamPerThread>>>(
+        static_cast<const uint16_t *>(key.cudaData), static_cast<const uint16_t *>(value.cudaData),
+        static_cast<uint16_t *>(keys.cudaData), static_cast<uint16_t *>(values.cudaData),
+        static_cast<const int32_t *>(pages.cudaData), static_cast<const int32_t *>(sizes.cudaData),
+        static_cast<const int32_t *>(tail.cudaData), keys.dims[1], key.dims[2]);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 // CUDA kernel for batch copying data from input to paged KV cache
 // input: [batch, numHeads, headDim], pagedData: [maxPages, pageLen, numHeads, headDim]
 // Each batch has 1 token, so we copy [numHeads, headDim] for each batch

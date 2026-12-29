@@ -573,7 +573,7 @@ struct DeviceRuntime {
 
     /**
      * 解码无状态 Prefill、请求初始化或单 token Decode，统一打包词表分片。
-     * @param payload 前两项为 position/token、timeout；Begin 另有 capacity，之后为 Prompt ID。
+     * @param payload 稠密请求计划或旧位置/Token 帧，第二项固定为回载超时毫秒数。
      * @param kind PrefillQwen3、BeginQwen3Request 或 DecodeQwen3。
      * @param session 当前进程组会话，用于建立兼容请求键。
      * @param sequence 已验证的当前指令序号，仅 Begin 和无状态诊断用于建立请求键。
@@ -584,8 +584,15 @@ struct DeviceRuntime {
                                  const std::function<bool()> &cancelled = {}) {
         const bool decode = kind == Kind::DecodeQwen3, begin = kind == Kind::BeginQwen3Request;
         const size_t header = begin ? 12 : 8;
-        const bool valid = decode ? payload.size() == 8 :
-            (payload.size() >= header + 4 && payload.size() <= header + weaveinfer::distributed::kQwen3MaxPromptTokens * 4 && (payload.size() - header) % 4 == 0);
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+        const bool planned = (begin || decode) && payload.size() >= 8 && Get32(payload, 0) == kQwen3RequestPlan;
+        if (planned && (!reportCompatFeatures || !dense || pdRequest))
+            throw std::runtime_error("unexpected Qwen3 request plan");
+#else
+        const bool planned = false;
+#endif
+        const bool valid = planned || (decode ? payload.size() == 8 :
+            (payload.size() >= header + 4 && payload.size() <= header + weaveinfer::distributed::kQwen3MaxPromptTokens * 4 && (payload.size() - header) % 4 == 0));
         if (controlOnly || !valid || !Get32(payload, 4) || Get32(payload, 4) > INT_MAX) {
             throw std::runtime_error("invalid Qwen3 prefill payload/state");
         }
@@ -594,11 +601,16 @@ struct DeviceRuntime {
             throw std::runtime_error("Qwen3 weights not loaded");
         }
         std::vector<uint32_t> ids;
-        for (size_t offset = header; offset < payload.size(); offset += 4) {
-            ids.push_back(Get32(payload, offset));
+        if (!planned) {
+            for (size_t offset = header; offset < payload.size(); offset += 4) {
+                ids.push_back(Get32(payload, offset));
+            }
         }
+
         std::vector<float> logits;
-        if (dense && begin) {
+        if (planned) {
+            logits = dense->ExecutePlan(payload, begin, cancelled);
+        } else if (dense && begin) {
             logits = dense->Begin(dense->Key(session, sequence), std::move(ids), Get32(payload, 8),
                                   Get32(payload, 0), cancelled);
         } else if (dense && kind == Kind::PrefillQwen3) {
@@ -692,7 +704,8 @@ struct DeviceRuntime {
     }
 
     /** 查询或同步释放唯一请求 KV；未加载模型也返回全零状态，禁止 control-only。 */
-    std::vector<uint8_t> RequestState(bool end, bool clearPrefix = false, int clearLayer = -1, bool preparePrefix = false) {
+    std::vector<uint8_t> RequestState(bool end, bool clearPrefix, int clearLayer, bool preparePrefix,
+                                      const std::vector<uint8_t> &payload) {
         if (controlOnly) {
             throw std::runtime_error("Qwen3 request requires CUDA");
         }
@@ -702,7 +715,9 @@ struct DeviceRuntime {
                 *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
         if (end) {
-            if (dense && !pdRequest) dense->End();
+            if (!payload.empty() && (!reportCompatFeatures || !dense || pdRequest))
+                throw std::runtime_error("unexpected Qwen3 finish identity");
+            if (dense && !pdRequest) dense->End(payload);
             else if (layerExecutor) layerExecutor->EndRequest();
             pdRequest = false;
         }
@@ -1084,7 +1099,7 @@ int main(int argc, char **argv) {
                 message.kind != Kind::StepMoe && message.kind != Kind::PDStorage && message.kind != Kind::PDPrefill &&
                 message.kind != Kind::ReadWeight && message.kind != Kind::ForwardLayer &&
                 message.kind != Kind::PrefillQwen3 && message.kind != Kind::BeginQwen3Request &&
-                message.kind != Kind::ClearQwen3Prefix &&
+                message.kind != Kind::ClearQwen3Prefix && message.kind != Kind::EndQwen3Request &&
                 message.kind != Kind::DecodeQwen3 && message.kind != Kind::AllReduce && !message.payload.empty()) {
                 throw std::runtime_error("unexpected worker command payload");
             }
@@ -1217,7 +1232,7 @@ int main(int argc, char **argv) {
                     {
                         bool clear = message.kind == Kind::ClearQwen3Prefix;
                         int layer = -1;
-                        if (!message.payload.empty()) {
+                        if (message.kind != Kind::EndQwen3Request && !message.payload.empty()) {
                             if (!clear || message.payload.size() != 8) throw std::runtime_error("invalid prefix clear payload");
                             uint32_t target = Get32(message.payload, 0), selected = Get32(message.payload, 4);
                             if (target != UINT32_MAX && target >= uint32_t(world)) throw std::runtime_error("invalid prefix clear rank");
@@ -1226,7 +1241,7 @@ int main(int argc, char **argv) {
                             layer = selected == UINT32_MAX ? -1 : int(selected);
                         }
                         payload = runtime.RequestState(message.kind == Kind::EndQwen3Request, clear, layer,
-                                                       message.kind == Kind::ClearQwen3Prefix);
+                                                       message.kind == Kind::ClearQwen3Prefix, message.payload);
                     }
                     response = message.kind == Kind::ClearQwen3Prefix ? Kind::Qwen3PrefixCleared :
                         message.kind == Kind::EndQwen3Request ? Kind::Qwen3RequestEnded : Kind::Qwen3RequestState;

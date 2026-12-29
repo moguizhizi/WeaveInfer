@@ -50,6 +50,7 @@ private:
     ProcessGroup &group;             ///< 进程组由入口持有，适配层不负责启动或停止。
     uint64_t maxTensorBytes;         ///< 每卡读取单张量的主机字节上限，仅用于加载。
     std::vector<Qwen3RequestInfo> states; ///< 按 Rank 排列的已确认状态，空表示无快照。
+    bool requestIdentity = false;  ///< 本组稠密 Worker 加载时一致确认，旧组沿用会话和指令序号。
     bool checkActive = true;        ///< 借用已加载组或 PD 改动后为真，避免结束其他调用的请求。
 
     /** 将完整首批和后续单步计划映射到原协议，空值仅表示已确认的回载取消。 */

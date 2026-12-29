@@ -71,7 +71,7 @@ public:
             !plan.vocabSize || plan.vocabSize > UINT32_MAX || !plan.vocabCount ||
             plan.vocabBegin >= plan.vocabSize || plan.vocabCount > plan.vocabSize - plan.vocabBegin)
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Worker, "mismatched Qwen3 TP plan"};
-        FeatureSet enabled{"text", "single_request", "host_logits"};
+        FeatureSet enabled{"text", "single_request", "host_logits", "request_identity"};
         if (p.options.graph) enabled.emplace_back("legacy_decode_graph");
         if (p.options.prefixCache) enabled.emplace_back("prefix_cache");
         if (p.options.precision != "float16" || !p.options.pageSize || p.options.pageSize != uint32_t(GetPageLen()) ||

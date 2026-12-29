@@ -4,6 +4,7 @@
 #include "distributed/batch_invariant.h"
 #include "process_protocol.h"
 #include "executor_protocol.h"
+#include "qwen3_request_protocol.h"
 #include "executor_failure.h"
 #include "control_replay.h"
 #include "executor_window.h"
@@ -1862,7 +1863,8 @@ struct ProcessGroup::Impl {
     }
 
     /** 查询或释放请求缓存；验证各 rank 的活动状态、长度和容量一致。 */
-    std::vector<Qwen3RequestInfo> RequestStates(bool end, bool clearPrefix = false, int clearRank = -1, int clearLayer = -1) {
+    std::vector<Qwen3RequestInfo> RequestStates(bool end, bool clearPrefix = false, int clearRank = -1,
+                                                 int clearLayer = -1, const ExecutorCommand *finish = nullptr) {
         return Submit([&]() -> std::vector<Qwen3RequestInfo> {
             if (state != ProcessGroupState::Ready || options.controlOnly) {
                 throw std::runtime_error("Qwen3 request requires a ready CUDA process TP group");
@@ -1870,11 +1872,19 @@ struct ProcessGroup::Impl {
             if (clearRank < -1 || clearRank >= int(options.devices.size()) || clearLayer < -1 ||
                 (moeModel && (clearRank >= 0 || clearLayer >= 0))) throw std::invalid_argument("invalid selective prefix clear");
             const bool clearAll = clearPrefix && clearRank < 0 && clearLayer < 0;
-            std::vector<uint8_t> clearPayload;
-            if (clearPrefix && !clearAll) { Put32(clearPayload, uint32_t(clearRank)); Put32(clearPayload, uint32_t(clearLayer)); }
+            std::vector<uint8_t> payload;
+            if (finish) {
+                if (!end || clearPrefix || finish->op != ExecutorOp::EndRequest || finish->reason == FinishReason::NONE ||
+                    finish->reason > FinishReason::ERROR || !finish->key.generation || finish->key.uuid == RequestId{})
+                    throw std::invalid_argument("invalid Qwen3 finish command");
+                payload = EncodeCommand(*finish);
+            } else if (clearPrefix && !clearAll) {
+                Put32(payload, uint32_t(clearRank));
+                Put32(payload, uint32_t(clearLayer));
+            }
             try {
                 auto replies = Exchange(clearPrefix ? Kind::ClearQwen3Prefix : end ? Kind::EndQwen3Request : Kind::QueryQwen3Request,
-                    clearPrefix ? Kind::Qwen3PrefixCleared : end ? Kind::Qwen3RequestEnded : Kind::Qwen3RequestState, clearPayload,
+                    clearPrefix ? Kind::Qwen3PrefixCleared : end ? Kind::Qwen3RequestEnded : Kind::Qwen3RequestState, payload,
                     Clock::now() + std::chrono::milliseconds(options.operationTimeoutMs));
                 std::vector<Qwen3RequestInfo> result;
                 for (const auto &reply : replies) {
@@ -3315,6 +3325,15 @@ std::vector<float> ProcessGroup::BeginQwen3Request(const std::vector<uint32_t> &
     return impl->Logits(Kind::BeginQwen3Request, payload, timeoutMs, cancelFd, cancelled);
 }
 
+std::vector<float> ProcessGroup::ExecuteQwen3Plan(const ExecutorCommand &plan, std::optional<uint32_t> previous,
+                                                   int cancelFd, const std::function<bool()> &cancelled) {
+    constexpr int timeoutMs = 300000;
+    auto payload = EncodeQwen3Plan(plan, previous, timeoutMs);
+    if (plan.phase == Phase::Prefill)
+        return impl->Logits(Kind::BeginQwen3Request, payload, timeoutMs, cancelFd, cancelled);
+    return impl->Logits(Kind::DecodeQwen3, payload, timeoutMs);
+}
+
 std::vector<float> ProcessGroup::DecodeQwen3(uint32_t tokenId, int timeoutMs) {
     if (timeoutMs <= 0) {
         throw std::invalid_argument("invalid Qwen3 decode timeout");
@@ -3374,6 +3393,10 @@ void ProcessGroup::EndQwen3Request() {
 
 std::vector<Qwen3RequestInfo> ProcessGroup::EndQwen3RequestWithState() {
     return impl->RequestStates(true);
+}
+
+std::vector<Qwen3RequestInfo> ProcessGroup::EndQwen3RequestWithState(const ExecutorCommand &end) {
+    return impl->RequestStates(true, false, -1, -1, &end);
 }
 
 void ProcessGroup::ClearQwen3PrefixCache(int rank, int layer) {

@@ -439,10 +439,23 @@ public:
      */
     std::vector<float> DecodeQwen3(uint32_t tokenId, int timeoutMs = 300000);
 
+    /**
+     * 向已确认支持请求身份的 Qwen3 稠密组下发合并首批或单步 Decode。
+     * @param plan 含 UUID、代次及本次计算范围的公共执行行。
+     * @param previous 首批为空，Decode 传上一步选出的 Token。
+     * @param cancelFd 首批回载的取消通知描述符，负值禁用。
+     * @param cancelled 仅在首批回载期间使用的取消探针。
+     * @return 按 Rank 拼接的完整分数，已确认回载取消时返回空向量。
+     */
+    std::vector<float> ExecuteQwen3Plan(const ExecutorCommand &plan, std::optional<uint32_t> previous,
+                                      int cancelFd, const std::function<bool()> &cancelled);
+
     /** 同步释放活动请求的全部 KV，允许重复调用；失败终止整组。 */
     void EndQwen3Request();
     /** 同步收尾并返回按 Rank 排列的已校验状态，供协调器直接生成报告。 */
     std::vector<Qwen3RequestInfo> EndQwen3RequestWithState();
+    /** 按公共结束指令核对请求代次、传递已裁决的原因并复用各卡收尾快照。 */
+    std::vector<Qwen3RequestInfo> EndQwen3RequestWithState(const ExecutorCommand &end);
 
     /** 同组调用已授权的 PD 本地存储接口；返回每个 rank 的真实 IPC 描述，失败终止整组。 */
     std::vector<std::vector<PDRegion>> PDStorage(const PDCommand &command);

@@ -66,18 +66,23 @@ inline void PutKey(std::vector<uint8_t> &out, const RequestKey &key) {
 }
 
 /**
- * 禁止把不属于计算行的参数附在批次上，避免本地计划与实际下发内容不一致。
- * @param cmd 单个计算项。归还指令、初始化数据和协调器选卡条件均不能写入计算行。
+ * 检查普通计算行与兼容首批共用的元数据，提示词和容量由对应帧另行核对。
+ * @param cmd 单个计算项。归还指令、采样参数和协调器选卡条件均不能写入计算行。
  * @param multi 多请求批次不能回传单请求诊断分数。
  * @return 仅检查字段归属和必需身份。调用方确认全批身份无歧义后再定位范围错误。
  */
-inline bool ValidPlanFields(const ExecutorCommand &cmd, bool multi) {
+inline bool ValidPlanMetadata(const ExecutorCommand &cmd, bool multi) {
     return cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.guard && cmd.sampling.IsDefault() &&
            !cmd.memoryStats && !cmd.mtp && !cmd.prefillLimit && !cmd.prefix && !cmd.restoreLimit &&
            !cmd.restorePages && !cmd.retryPrefix && cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization &&
-           cmd.modelDir.empty() && cmd.modelType.empty() && cmd.prompt.empty() && !cmd.capacity &&
+           cmd.modelDir.empty() && cmd.modelType.empty() &&
            cmd.requestSlots == 1 && cmd.reason == FinishReason::NONE && cmd.expertEligible.empty() &&
            cmd.key.uuid != RequestId{} && cmd.key.generation && (!cmd.trace || (!multi && cmd.step));
+}
+
+/** 独立初始化后的标准计算行不允许重复携带提示词和请求容量。 */
+inline bool ValidPlanFields(const ExecutorCommand &cmd, bool multi) {
+    return ValidPlanMetadata(cmd, multi) && cmd.prompt.empty() && !cmd.capacity;
 }
 
 /**
@@ -215,6 +220,8 @@ inline FeatureSet ReadCompatFeatures(const std::vector<uint8_t> &data, bool grap
     if (graph) expected.emplace_back("legacy_decode_graph");
     if (prefix) expected.emplace_back("prefix_cache");
     if (std::find(features.begin(), features.end(), "moe") != features.end()) expected.emplace_back("moe");
+    else if (std::find(features.begin(), features.end(), "request_identity") != features.end())
+        expected.emplace_back("request_identity");
     if (features.size() != expected.size() || !std::is_permutation(features.begin(), features.end(), expected.begin()))
         throw std::runtime_error("inconsistent compatibility features");
     return features;

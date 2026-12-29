@@ -147,6 +147,9 @@ def check_compat_features(report, model_type, world, *, graph, prefix):
     expected = {"text", "single_request", "host_logits"}
     if model_type == "qwen2_moe":
         expected.add("moe")
+    elif isinstance(info["ranks"][0], list) and "request_identity" in info["ranks"][0]:
+        # 旧协调器可省略此能力，同一组内各卡必须一致。
+        expected.add("request_identity")
     if graph:
         expected.add("legacy_decode_graph")
     if prefix:

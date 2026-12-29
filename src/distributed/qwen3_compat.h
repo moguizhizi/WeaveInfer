@@ -2,6 +2,7 @@
 
 #include "distributed/qwen3_generation.h"
 #include "executor_result.h"
+#include "qwen3_request_protocol.h"
 
 namespace weaveinfer::distributed {
 
@@ -14,6 +15,8 @@ class Qwen3Compat {
     ModelInfo model;                         ///< 加载确认的本卡词表和页上限。
     bool prefixCache;                        ///< 模型加载时确定是否协商共同恢复位置。
     std::optional<BeginInfo> active;          ///< 取消回载后保留至收到收尾确认。
+    bool keyed{};                             ///< 合并首批携带协调器身份时置位，直至同一代次确认收尾。
+    std::optional<EndParams> lastEnd;          ///< 本模型最近一次带身份的收尾，供重复确认，不保留上下文。
     uint32_t computed{};                      ///< 当前请求已确认的 Token 数，收尾后归零。
     uint64_t step{};                          ///< 已返回的分数行数，首个预填充返回第 1 行。
 
@@ -83,10 +86,11 @@ public:
      * @param capacity 含输入在内的请求逻辑容量。
      * @param position 首个位置的绝对 RoPE 偏移。
      * @param cancelled 仅在本轮同步回载中可调用的取消探针。
+     * @param identified 为真时后续解码和收尾必须继续携带本次身份。
      * @return 本卡末位置的 FP32 分数，不做本地采样。
      */
     std::vector<float> Begin(RequestKey key, std::vector<uint32_t> ids, uint32_t capacity, uint32_t position,
-                             const std::function<bool()> &cancelled) {
+                             const std::function<bool()> &cancelled, bool identified = false) {
         if (active) throw std::runtime_error("Qwen3 request already active");
         if (ids.empty() || ids.size() > capacity) throw std::runtime_error("invalid Qwen3 request capacity/position");
         const uint32_t length = uint32_t(ids.size());
@@ -95,6 +99,7 @@ public:
         if (prefixCache) params.restore = RestorePlan{length - 1, {}};
         auto begin = executor->BeginRequest(std::move(params));
         active = sync_worker::Completed(begin);
+        keyed = identified;
         if (!(active->key == key) || !active->context || active->contextPool.empty() || active->restoredTokens >= length ||
             (!prefixCache && active->restoredTokens))
             throw std::runtime_error("unexpected Qwen3 initialization result");
@@ -110,8 +115,26 @@ public:
                       std::make_shared<const std::vector<uint32_t>>(std::move(ids)), position);
     }
 
-    /** 追加协调器上一次从全局词表选出的单个 ID。 */
+    /**
+     * 核对公共首批或解码指令。任何键、进度或生成步不一致都不得进入模型前向。
+     * @param bytes 含公共执行行和输入的完整兼容消息体。
+     * @param begin 是否由合并首批指令派发。
+     * @param cancelled 仅首批回载时借用。
+     * @return 本卡末位置的词表分数分片。
+     */
+    std::vector<float> ExecutePlan(const std::vector<uint8_t> &bytes, bool begin,
+                                   const std::function<bool()> &cancelled = nullptr) {
+        std::optional<uint32_t> previous;
+        auto plan = protocol::DecodeQwen3Plan(bytes, begin, previous);
+        if (begin) return Begin(plan.key, std::move(plan.prompt), plan.capacity, 0, cancelled, true);
+        if (!keyed || !active || !(plan.key == active->key) || plan.start != computed || plan.step != step + 1)
+            throw std::runtime_error("stale Qwen3 decode plan");
+        return Execute(Phase::Decode, 1, std::make_shared<const std::vector<uint32_t>>(1, *previous));
+    }
+
+    /** 旧帧只能追加到使用旧帧创建的上下文。 */
     std::vector<float> Decode(uint32_t token) {
+        if (keyed) throw std::runtime_error("missing Qwen3 decode identity");
         return Execute(Phase::Decode, 1, std::make_shared<const std::vector<uint32_t>>(1, token));
     }
 
@@ -144,18 +167,37 @@ public:
         sync_worker::Require(executor->ClearCache(params));
     }
 
-    /** 旧收尾帧未携带生成原因，普通收尾仅表示协调器要求停止，不改写其最终生成原因。 */
-    void End() {
-        if (!active) return;
-        auto release = executor->EndRequest({active->key, active->cancelled ? FinishReason::CANCELLED : FinishReason::STOP});
+    /**
+     * 带身份的请求采用协调器已裁决的原因。仅无活动请求时允许原样重取最近一次确认。
+     * @param bytes 公共结束指令，空帧仅适用于旧协议。错误或过期身份不释放活动上下文。
+     */
+    void End(const std::vector<uint8_t> &bytes = std::vector<uint8_t>()) {
+        const bool identified = !bytes.empty();
+        if (!active && !identified) return;
+        if (active && keyed != identified) throw std::runtime_error("mismatched Qwen3 finish protocol");
+
+        EndParams params{};
+        if (identified) {
+            auto cmd = protocol::DecodeCommand(bytes);
+            if (cmd.op != ExecutorOp::EndRequest) throw std::runtime_error("invalid Qwen3 finish operation");
+            if (!active && lastEnd && lastEnd->key == cmd.key && lastEnd->reason == cmd.reason) return;
+            if (!active || !(cmd.key == active->key)) throw std::runtime_error("stale Qwen3 finish command");
+            params = {cmd.key, cmd.reason};
+        } else {
+            params = {active->key, active->cancelled ? FinishReason::CANCELLED : FinishReason::STOP};
+        }
+
+        auto release = executor->EndRequest(params);
         if (!sync_worker::ContextReturned(*active, sync_worker::Completed(release)))
             throw std::runtime_error("mismatched Qwen3 release");
+        if (keyed) lastEnd = params;
+        keyed = false;
         active.reset();
         computed = 0;
         step = 0;
     }
 
-    /** 沿用原先允许直接卸载的行为，先完成活动请求的收尾。 */
+    /** 仅为旧帧代做收尾，带身份的请求必须先取得协调器的结束指令。 */
     void Unload() {
         End();
         sync_worker::Require(executor->UnloadModel());

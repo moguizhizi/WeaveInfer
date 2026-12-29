@@ -531,7 +531,7 @@ struct ControlAttempts {
 /**
  * 多卡同一指令按连接就绪顺序读取和校验，输出保持原有 Rank 布局。
  * @param context 当前指令借用的连接、退出监听及可选取消通知。
- * @param deadline 当前截止时间。只有提前续算窗口可在核实首轮后切换到下一轮时限。
+ * @param deadline 当前截止时间。两帧交错时，通信线程在核实首组应答后切换到第二组时限。
  * @param validate 一帧收齐即传入连接下标和完整应答，检查序号与响应类型，错误不等待慢卡。
  * @param attempts 仅控制操作提供。跨补发保留所有连接的半帧和已确认的结果。
  * @param paired 联合接收时按原指令分发消息。返回真表示本卡已不再需要任何应答。
@@ -616,6 +616,8 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
                         }
                     }
                 } catch (const ExecutorFailure &) {
+                    throw;
+                } catch (const GroupControlError &) {
                     throw;
                 } catch (const WarmupCapacityError &error) {
                     throw WarmupCapacityError("rank " + std::to_string(worker.rank) + ": " + error.what(), error.slotsOnly);
@@ -814,22 +816,37 @@ RestoreBatchReply ExchangeRestoreBatch(WaitContext watch, uint64_t &sequence, st
     const auto initDeadline = Clock::now() + timeout;
     for (const auto &worker : watch.workers) Send(worker.fd, init, initDeadline, &watch);
 
+    const auto world = watch.workers.size();
+    auto deadline = initDeadline;
     auto batchDeadline = Deadline::max();
-    auto initialized = ReceiveGroup(watch, initDeadline, [&](size_t rank, const Message &message) {
-        ValidateExecution(message, watch.session, init.sequence, uint32_t(watch.workers[rank].rank), begin);
-        DecodeReply(begin, message.payload, rank);
-        if (batchDeadline == Deadline::max()) batchDeadline = Clock::now() + timeout;
-        Send(watch.workers[rank].fd, batch, batchDeadline, &watch);
-    });
-    auto result = DecodeGroupControlReply(begin, initialized, watch.workers.size(), true);
+    std::vector<Message> initialized(world), completed(world);
+    ExecutorReply result;
+    RankBatchReplies<ExecutorReply> arrivals(plans, world);
+    size_t confirmed = 0;
+    ReceiveGroup(watch, deadline, {}, nullptr, [&](size_t rank, Message &message) {
+        const auto &worker = watch.workers[rank];
+        if (!initialized[rank].sequence) {
+            ValidateExecution(message, watch.session, init.sequence, uint32_t(worker.rank), begin);
+            DecodeReply(begin, message.payload, rank);
+            initialized[rank] = std::move(message);
+            if (batchDeadline == Deadline::max()) batchDeadline = Clock::now() + timeout;
+            Send(worker.fd, batch, batchDeadline, &watch);
+            if (++confirmed == world) {
+                // 共同恢复位置冲突须立即隔离，不能被尚未返回的计算超时掩盖。
+                result = DecodeGroupControlReply(begin, initialized, world, true);
+                watch.sequence = batch.sequence;
+                deadline = batchDeadline;
+            }
+            return false;
+        }
 
-    watch.sequence = batch.sequence;
-    RankBatchReplies<ExecutorReply> arrivals(plans, watch.workers.size());
-    auto completed = ReceiveGroup(watch, batchDeadline, [&](size_t rank, const Message &message) {
-        ValidateExecution(message, watch.session, batch.sequence, uint32_t(watch.workers[rank].rank), plans);
+        // 本卡初始化完成并发出独立批次后即可接收计算进度，不占用其他卡的恢复凭据。
+        ValidateExecution(message, watch.session, batch.sequence, uint32_t(worker.rank), plans);
         arrivals.Observe(rank, message, progress);
+        completed[rank] = std::move(message);
+        return true;
     });
-    auto replies = DecodeGroupPlanReplies(plans, completed, watch.workers.size(), false, &arrivals);
+    auto replies = DecodeGroupPlanReplies(plans, completed, world, false, &arrivals);
     const bool retried = result.declinedPrefix != 0;
     // 先收完已经发出的独立批次。即使需要多次撤销恢复，也不得重放其中任何一行。
     auto restored = CompletePrefixRestore(begin, std::move(result), [&](const ExecutorCommand &next) {

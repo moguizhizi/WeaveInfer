@@ -869,6 +869,12 @@ inline void MergeReadyPages(ExecutorReply &result, const ExecutorReply &peer) {
     }
 }
 
+/** 组内控制回执的校验错误。异常持有按原卡号定位的原因，不归因于最后到达的连接。 */
+class GroupControlError final : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 /**
  * 逐卡核对请求初始化、独立归还、结束、清缓存或卸载的回执。按需查询不走组操作。
  * @param cmd 原指令，抢占归还必须携带已确认的输入进度及生成步。
@@ -913,7 +919,7 @@ inline ExecutorReply DecodeGroupControlReply(const ExecutorCommand &cmd, const s
             result.rankUsage.push_back(peer.usage);
             if (!peer.sharedWith.empty()) result.sharedWith.push_back(peer.sharedWith.front());
         } catch (const std::exception &error) {
-            throw std::runtime_error("rank=" + std::to_string(rank) + " " + error.what());
+            throw GroupControlError("rank=" + std::to_string(rank) + " " + error.what());
         }
     }
     if (declined) {

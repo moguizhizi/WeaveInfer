@@ -764,6 +764,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04O2f](#tp-04o2f) | [普通 TP 提前续算主机协议](../docs/tp/IMPLEMENTATION_PLAN.md#tp-ahead-window) | 已接 C++ 协议和双连接检查 | 待编译及运行 0/19 | 未验收 | 复核提交时机、进度汇总、原行撤销和错误拒绝 |
 | [TP-04O2g](#tp-04o2g) | [普通 TP 提前续算记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-ahead-window) | 已完成 | 模拟 21/21 | 验收成功 | 仅检查逐卡排队和执行记录的判读 |
 | [TP-04O2h](#tp-04o2h) | [普通 TP 提前续算设备对照](../docs/tp/IMPLEMENTATION_PLAN.md#tp-ahead-window) | 已接常驻会话 | 待运行 0/4 | 未验收 | TP2、TP4 下定长生成与单行 EOS |
+| [TP-04O2i](#tp-04o2i) | [普通 TP 带停止条件的请求初始化](../docs/tp/IMPLEMENTATION_PLAN.md#tp-guarded-begin) | 已修正进程组入口并补测试 | 待编译和 GPU 运行 0/2 | 未验收 | TP2、TP4 拒绝非法 EOS 后原请求能继续生成，未指定卡的跨卡查询仍拒绝 |
 | [TP-04O3](#tp-04o3) | [12.4 失效任务及结果处理，排队任务撤销](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-invalidated) | 已接普通 TP 初始撤销、增量通知与多卡有效行交集 | 待验证 | 未验收 | 核对结束或取消后，可安全撤销的续算被移除或跳过，同批有效请求的输入映射正确 |
 | [TP-04O3a](#tp-04o3a) | [12.4 在途任务安全收尾](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-sampling-invalidated) | 已接续算在途行完成后核对全组用量并独立收尾 | 待验证 | 未验收 | 在健康 TP 组的共享批次中取消 A，核对各卡保持必要的通信顺序，B 可继续执行，无需等待 A 的资源归还确认 |
 | [TP-04O3b](#tp-04o3b) | [12.4 失效生成结果过滤](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-invalidated) | 普通 TP 已接迟到结果过滤和逐卡占用核对 | 待验证 | 未验收 | 核对失效 Token 不输出、不推进生成、不供续算，已确定的结束原因保持不变，仍处理资源确认和故障报告 |
@@ -3997,6 +3998,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04o2h"></a>
 
 **TP-04O2h｜普通 TP 提前续算设备对照**　[真实进程入口](../test/distributed/run_tp_window.py)对照同一组卡独立与并发生成。校准首个请求的停止 ID 后，按实际预排位置核对该行跳过、同伴继续、设备槽和生成三级比对。正式时延及吞吐见 [TP-04L28d](#tp-04l28d)。
+
+<a id="tp-04o2i"></a>
+
+**TP-04O2i｜普通 TP 带停止条件的请求初始化**　[进程组设备检查](../test/distributed/begin_rejection_check.cpp)要求所有卡收到停止条件，核对拒绝原因、进程身份、原请求进度和前后两次贪心采样。`--tp-window-only`、`--begin-rejection-only`、`--mtp-tp-only` 的既有离线样例分别通过 21、17、24 项（报告末段 `33b52dc3`、`87032e68`、`ad0c583b`），不覆盖这两项新增设备用例。
 
 <a id="tp-04o3"></a>
 

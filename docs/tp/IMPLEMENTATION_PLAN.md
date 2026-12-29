@@ -2938,3 +2938,10 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [公共选图逻辑](../../src/distributed/decode_graph_plan.h)按各卡交集精确匹配。等长请求先在图外生成所有候选。各卡按本轮请求顺序重建输入、页表和线性状态，再各提交一次整批图。图内按流顺序执行每行主模型前向，复用临时计算区。未合并为一次跨请求矩阵乘法，不据此推断提速。
 - [C++ 模型前向](../../src/models/qwen3_5.cpp)沿用现有 CUDA C++ 算子。每行固定存储的地址在捕获与回放时均需核对，输入、投影、隐藏状态和可回退快照保持行间独占。同一行在不同规格间共用固定存储，启动预算只计算一次。失效时先销毁所有图再释放共享的中转区。整批完成后才确认回放，各请求仍独立判断接受范围和回退。
 - [Python 后台入口](../../test/distributed/run_mtp_batch_graph.py)使用 `--mtp-batch-graph-only`。复用[真实提交与保留检查](../../test/distributed/run_mtp_rounds.py)对照逐卡预测、验证、回放、槽位及卸载，核对并发与单独生成的实际输出。缺少目标规格的真实批次时测试失败。模拟检查与设备验收独立记录。
+
+<a id="tp-guarded-begin"></a>
+
+### 7.152 普通 TP 请求初始化时传递停止条件
+
+- [C++ 进程组](../../src/distributed/process_group.cpp)允许提前续算和 MTP 随请求上下文向各参与卡传递同一份停止条件。沿用[二进制协议](../../src/distributed/executor_protocol.h)的初始化指令约束，各卡由 [C++ Worker](../../src/distributed/executor_worker.cpp)在分配前检查 EOS 范围。普通多卡查询仍须指定目标卡，专家组维持原有请求归属。
+- [Python 用例入口](../../test/distributed/run_tp_window.py)通过 `--tp-window-only` 调用 [C++ 进程组检查](../../test/distributed/begin_rejection_check.cpp)，分别在 TP2、TP4 验证合法初始化、非法停止条件的全组拒绝、原请求的逐卡状态与真实输出。

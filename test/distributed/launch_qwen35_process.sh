@@ -73,6 +73,10 @@ elif [[ ${1:-} == --executor-pending-only ]]; then
     shift
     name=executor_pending
     runner=run_executor_pending.py
+elif [[ ${1:-} == --cache-release-only ]]; then
+    shift
+    name=cache_release
+    runner=run_cache_release.py
 elif [[ ${1:-} == --model-lifetime-only ]]; then
     shift
     name=model_lifetime

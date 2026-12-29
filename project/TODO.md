@@ -791,10 +791,13 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Oc4](#tp-04oc4) | [部署采样基线判读](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-perf) | Python 合成计时与角色记录 | 34/34 离线通过 | 验收成功 | 只核对路径、预热剔除、计时、原始输出和统计，不作为性能结论 |
 | [TP-04Oc5](#tp-04oc5) | [稠密单卡采样性能基线](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-perf) | 已接普通 TP1 正式生成 | 待编译及设备测量 0/2 | 未验收 | 贪心和正温度各预热一次、测五轮，输出和采样角色须与取证组一致 |
 | [TP-04Oc6](#tp-04oc6) | [稠密多卡广播采样性能基线](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-perf) | 已接普通 TP2、TP4 正式生成 | 待编译及设备测量 0/4 | 未验收 | 各规模分别测贪心和随机。仅根卡采样，逐卡参与广播，逐步取证与计时分组 |
-| [TP-04O1](#tp-04o1) | [12.3 Token 占位与设备端输入映射](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-async) | 已接[稠密单卡设备结果槽](../docs/tp/IMPLEMENTATION_PLAN.md#device-decode-token)，多卡待接 | 待编译及 GPU 验证 | 未验收 | 核对批次重排、暂缓及恢复后各请求使用的 Token 来源和生成步，禁止将占位值送入模型 |
+| [TP-04O1](#tp-04o1) | [12.3 Token 占位与设备端输入映射](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-async) | 已接[稠密单卡设备结果槽](../docs/tp/IMPLEMENTATION_PLAN.md#device-decode-token)及[普通 TP 换序与暂缓](#tp-04o1e) | 待编译及 GPU 验证 | 未验收 | 核对批次重排、暂缓及恢复后各请求使用的 Token 来源和生成步，禁止将占位值送入模型 |
 | [TP-04O1a](#tp-04o1a) | 单卡采样槽主机映射 | 已接 12 项 C++ 主机用例 | 待编译及运行 | 未验收 | 核对换序、暂缓、重入及无效槽位、生成步和资源代次的拒绝 |
 | [TP-04O1b](#tp-04o1b) | 设备结果映射记录判定 | Python 合成输入、槽号和采样证据 | 14/14 通过 | 验收成功 | 只覆盖证据判定，含冲突、错代、错误输入、记录截断和缺失 |
 | [TP-04O1c](#tp-04o1c) | 稠密单卡设备结果续算 | 已接正式进程组和诊断入口 | 待编译及 GPU 验证 | 未验收 | 逐步核对真实槽位、嵌入输入、采样与独立生成结果，复验抢占重入 |
+| [TP-04O1d](#tp-04o1d) | [多卡设备输入映射判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-decode-mapping) | 已接 Python 模拟 | 37/37 离线通过 | 验收成功 | 只验收批次换序、槽位归属、新旧代隔离、抽样值、前向输入和逐卡结果的证据判定 |
+| [TP-04O1e](#tp-04o1e) | [普通 TP 贪心续算的设备输入](../docs/tp/IMPLEMENTATION_PLAN.md#tp-decode-mapping) | 已接正式进程组与逐卡诊断 | 待编译及 GPU 验证 0/2 | 未验收 | TP2、TP4 分别核对六批十三项，暂缓恢复后读取本代槽位，新代 Prefill 不读旧 ID |
+| [TP-04O1f](#tp-04o1f) | [普通 TP 混合采样续算的设备输入](../docs/tp/IMPLEMENTATION_PLAN.md#tp-decode-mapping) | 已接请求级随机流与设备输入取证 | 待编译及 GPU 验证 0/2 | 未验收 | TP2、TP4 各卡使用相同的结果，贪心请求与非采样卡不消费随机数，停排请求不推进抽样流 |
 | [TP-04O2](#tp-04o2) | [12.3 下一轮计算任务的提前提交](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-async) | 已接[单卡](../docs/tp/IMPLEMENTATION_PLAN.md#ahead-decode)与[普通 TP](../docs/tp/IMPLEMENTATION_PLAN.md#tp-ahead-window) 提前一轮 Decode | 待验证 | 未验收 | 核对 Worker 可在第 N 轮采样完成前收到第 N+1 轮计划，且第 N+1 轮开始前不提交第 N+2 轮 |
 | [TP-04O2b](#tp-04o2b) | 提前计划收发与撤销协议 | 已接 7 个 C++ 主机用例 | 待编译及运行 | 未验收 | 验证同一连接两轮序号、半帧、封口、初始与后续撤销及停止边界 |
 | [TP-04O2c](#tp-04o2c) | 提前续算的调度与收尾 | 已接 9 个 C++ 主机用例 | 待编译及运行 | 未验收 | 逐请求核对输出、跳过、取消、错代、迟到结果与归还顺序 |
@@ -4223,6 +4226,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04o1c"></a>
 
 **TP-04O1c｜稠密单卡设备结果续算**　按[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#device-decode-token)运行设备用例，核对混排和独立执行的 18 个前向区间与 16 个采样结果。通过原有抢占重入检查复验新代重算和同卡其他请求的续算。同步读取设备端结果不能代替下一轮提前提交和异步回传验收。
+
+<a id="tp-04o1d"></a>
+
+**TP-04O1d｜多卡设备输入映射判读**　离线报告 `20261229T075147Z_tp_decode_mapping_e71555f3` 覆盖四组有效场景和 33 种错误。单卡映射回归 33 项通过。
+
+<a id="tp-04o1e"></a>
+
+**TP-04O1e｜普通 TP 贪心续算的设备输入**　使用固定计划验证 C、A 换序后的本卡输入，暂缓的 B 独立恢复。旧代清理通知在新代创建后重复到达，新代和其他活动请求仍应正常推进。仅验证输入映射，抢占重算另验。
+
+<a id="tp-04o1f"></a>
+
+**TP-04O1f｜普通 TP 混合采样续算的设备输入**　A 和 C 使用不同种子，B 保持贪心。根卡每步抽样值按请求单独重放，核对各卡实际读取的 Token 和上一步结果，最后确认各卡请求占用归零。
 
 <a id="tp-04o2"></a>
 

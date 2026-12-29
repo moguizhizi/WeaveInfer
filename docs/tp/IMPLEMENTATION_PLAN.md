@@ -3266,3 +3266,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 会话](../../test/distributed/run_sampling_traffic.py)统一两组参数。取证组逐步检查通信和输出，计时组关闭故障注入与逐步诊断。两次加载须具有相同的 GPU、CUDA、NCCL、模型能力、KV 容量和调度参数。[性能脚本](../../test/distributed/run_sampling_perf.py)复核每轮输出与诊断序列。若输出分歧且缺少候选证据，本次比较不能通过。
 - 每组固定 16 个提示 Token、8 个生成 Token、单并发、Eager、关闭前缀缓存和 MTP。分别测试贪心和固定种子的随机采样。预热一次后独立调用五次，保存原始单调时钟，按完整请求计算中位耗时、最近秩 P95、总体 CV 和生成吞吐量。首 Token 从公开调用开始计算，后续按相邻流式回调的时间差统计。单列取证组单次请求的通信量。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--sampling-perf-only`，离线附加 `--fixtures-only`，实测提供 `--build`、`--model` 与 `--architecture`，可按 `--world` 选择 1、2 或 4。此基线不将带额外通信的逐卡核对和 Worker 内 CPU 复算计作三路性能对照。
+
+<a id="tp-decode-mapping"></a>
+
+### 7.191 普通 TP 换序和暂缓后的设备输入
+
+- [C++ Worker](../../src/distributed/executor_worker.cpp)在显式开启 `WEAVEINFER_TRACE_DECODE_SLOTS=1` 时记录本代身份、已校验的源槽、目标槽、预期输入、生成步、抽样值和实际结果。沿用[本卡映射检查](../../src/distributed/executor_batch.h)，启用此标记不额外回读设备或新增跨卡等待。
+- [稠密执行器](../../src/distributed/qwen35_executor.cpp)沿用独立的前向索引诊断，在槽位被本轮采样覆盖前通过 CUDA Runtime 读取实际 Decode 输入。[CUDA C++ 采样](../../src/distributed/executor_sampling.cu)沿用根卡选择和 NCCL 广播。
+- [C++ 进程组检查器](../../test/distributed/qwen35_index_check.cpp)按 A/B/C、C/A、B、A/C/B、A 新代/B、C/A 新代的顺序提交六批。首批依次使用三个空槽，第二批从槽 2、0 读取。B 恢复时仍读槽 1。A 归还后新代重新执行 Prefill，收到重复的旧代释放指令也不得丢失新代上下文。最后核对各卡请求占用。
+- [Python 判读](../../test/distributed/run_tp_decode_mapping.py)分卡对照十三项回执与执行器输入，允许卡间上下文编号不同。普通 TP2、TP4 各测全贪心和混合采样，后者只有根卡的 A、C 使用请求随机流。[后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--tp-decode-mapping-only`，离线附加 `--fixtures-only`，设备运行指定 `--build`、`--model` 和 `--architecture`。本组验证常规 Eager 执行的输入归属，不评价调度策略或模型准确性。

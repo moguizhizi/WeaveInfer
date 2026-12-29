@@ -2883,7 +2883,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [Worker 工厂](../../src/distributed/executor_worker.cpp)以精确模型类型选择专用读取器和执行器。[C++ 执行器](../../src/distributed/qwen35_moe_executor.cpp)先绑定权重、KV 页池和每槽状态，再执行真实的短前向。公共预算只抵回已建 KV 数据，扩容时扣除新增页映射并先销毁旧池。
 - C++ 在提交前检查每行的请求代次、输入区间、资源需求和采样步。CUDA C++ 与 cuBLAS 复用整模型前向，设备事件完成后才能确认追加。公共 Worker 持有 FP32 分数视图期间禁止下一批覆盖。抢占只在已计算位置和已接受步数均匹配时执行，历史回执不能释放新代次。
-- 当前注册范围为单卡文本、FP16 Eager、每页 128 个位置、每请求至多 2048 个位置。单卡可显式开启[贪心 MTP](#moe-mtp)，暂不注册分层缓存、前缀恢复或 Graph 路径。
+- 当前注册范围为单卡文本、FP16 Eager、每页 128 个位置、每请求至多 2048 个位置。单卡可显式开启[贪心 MTP](#moe-mtp)，也可单独启用 [GPU 前缀缓存](#moe-prefix)。暂不注册分层缓存或 Graph。
 - [Python 判读](../../test/distributed/run_qwen35_moe_executor.py)使用独立逐请求参考。后台启动参数 `--qwen35-moe-executor-only --fixtures-only` 仅检查报告逻辑。设备验收使用预先构建的 `weaveinfer_qwen35_moe_executor_check`，同时检查 C++ 回收行为和四行原始分数。
 
 <a id="tp-moe-native"></a>
@@ -2892,17 +2892,27 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [专有读取器](../../src/distributed/qwen35_moe_shard_loader.cpp)在 C++ 中逐一检查专家来源、连续编号和对应矩阵范围。打包权重报告首轴区间，独立矩阵以 `experts.[0,N)` 记录专家编号和相同的行列范围。每层每种投影保留一条，不放宽公共二进制帧大小限制。
 - [C++ 协调器](../../src/distributed/weight_validation.cpp)从模型目录重新读取索引，逐条核对本卡回执。在完整分片、词表和缓存能力确认前禁止接单。加载失败走已有卸载与隔离流程。
-- [进程生成入口](../../tools/src/tp_generate.cpp)传入 `--model-type qwen3_5_moe` 和单个显式设备后复用公共调度、GPU 采样和回收。返回 `qwen35_moe_process_tp1_eager`。普通多卡 TP、前缀缓存、CUDA Graph 及多卡 EP 与 MTP 的组合在创建进程组前拒绝。稠密版本、旧入口及默认后端保持原有选择。
+- [进程生成入口](../../tools/src/tp_generate.cpp)传入 `--model-type qwen3_5_moe` 和单个显式设备后复用公共调度、GPU 采样和回收。返回 `qwen35_moe_process_tp1_eager`。普通多卡 TP、CUDA Graph、分层缓存、前缀与 MTP 同开、多卡 EP 与前缀或 MTP 的组合在创建进程组前拒绝。稠密版本、旧入口及默认后端保持原有选择。
 - [Python 检查](../../test/distributed/run_qwen35_moe_generate.py)以 `--qwen35-moe-generate-only` 区分模拟、已构建主机和已构建设备三种模式。主机检查对照原文件，设备检查使用 CUDA C++ 正式前向和公共 GPU 采样，与 Python 独立重算的自由生成轨迹逐级比对。
 
 <a id="tp-moe-entry"></a>
 
 ### 7.127 Qwen3.5 MoE 单卡 Python 入口
 
-- [Python 模型工厂](../../tools/weaveinfer/process_tp.py)在显式进程模式识别未量化的 Qwen3.5 MoE 文本配置。用 `--tp-backend process --tp 1` 选择单卡 Eager，支持 `run`、`chat`、`serve`、`server`。默认后端保持原样。多卡 TP、前缀缓存和 CUDA Graph 在启动前拒绝。单卡 MTP 还需校验执行器的预测上限。
+- [Python 模型工厂](../../tools/weaveinfer/process_tp.py)在显式进程模式识别未量化的 Qwen3.5 MoE 文本配置。用 `--tp-backend process --tp 1` 选择单卡 Eager，支持 `run`、`chat`、`serve`、`server`。默认后端保持原样。多卡 TP、分层缓存和 CUDA Graph 在启动前拒绝。单卡 MTP 还需校验执行器的预测上限。
 - [单次请求](../../tools/weaveinfer/qwen3_process_chat.py)和[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)从本地配置固定模型类型和预期后端，校验启动与重建回执、批处理能力和会话退出。[服务层](../../tools/weaveinfer/qwen3_process_server.py)按请求 UUID 关联生命周期。Python 只做分词、配置和协议适配，C++ 负责调度和资源管理，CUDA C++ 负责 MoE 前向和公共 GPU 采样。
 - [C++ 权重读取公共参数](../../src/distributed/weight_transfer.h)从各 Worker 环境解析读取线程数，默认 2，范围 1 到 32。稠密与 MoE 专有加载器分别使用该值，各自解释权重布局。
 - [Python 验证](../../test/distributed/run_qwen35_moe_entry.py)通过 `--qwen35-moe-entry-only --fixtures-only` 检查入口参数和进程协议。使用已有构建目录及架构参数时运行单卡生成和服务就绪检查，不打开网络端口。
+
+<a id="moe-prefix"></a>
+
+#### Qwen3.5 MoE 单卡 GPU 前缀复用
+
+- Python [模型工厂](../../tools/weaveinfer/process_tp.py)透传配置，[会话](../../tools/weaveinfer/qwen3_process_session.py)核对启动回执。使用 `--tp-backend process --tp 1 --prefix-cache true --prefix-cache-snapshot-interval-tokens 128`。间隔也可按页指定，两种单位互斥。普通 DP 的每个单卡副本单独缓存。按前缀选副本还需要原生前缀目录，单独开启本卡缓存不提供该目录。
+- C++ [MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)在 FP16 Eager 预热前计入 8 份混合状态快照的显存，每个上下文最多保留 4 份。仅支持本卡 GPU 前缀，不能与 MTP、分层缓存或多卡专家组同开。
+- C++ [MoE 缓存](../../src/distributed/qwen35_moe_cache.cpp)只在已确认的 Prefill 段末或 Decode 步末发布整页。按 Token 配置时要求命中指定间隔。一次 Prefill 跨多个边界时先预检整批容量，中间段按原位置保存，末段按原批序采样。共享页按物理页扣容量，按每个引用者分别预留页表空间。按页配置时允许首个完整边界，后续按绝对位置检查间隔，缺省为 16 页。通过 CUDA Runtime 在本卡执行流复制卷积历史与递归状态，复制成功后才登记快照或确认恢复进度。
+- C++ [公共前缀索引](../../src/distributed/worker_prefix.h)按预算和 Token 内容选择最长可复用位置，保留至少一个输入位置继续前向。逐层核对 K、V 页并增加引用，请求仅写入自己的后续页和私有状态。清除索引不会收回仍在使用的页，最后一个请求解除引用后才恢复可用额度。
+- [入口用例](../../test/distributed/run_qwen35_moe_entry.py)分别检查页间隔、Token 间隔、前缀变更未命中、Decode 补齐整页、单块跨两次保存和第二页变更后回退至第一页。设备执行需比较清缓存前后的真实输出。[主机用例](../../test/distributed/worker_kv_room_check.cpp)覆盖两个请求同时引用、发布者退出、清除索引和逐次归还。Python 模拟仅检查协议、路由和报告判定。
 
 <a id="moe-mtp"></a>
 
@@ -3315,7 +3325,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 ### 7.174 加载回执的逐卡能力约束
 
 - C++ [加载校验](../../src/distributed/weight_validation.cpp)在构造共同能力前检查 Qwen3.5 稠密与 MoE 的专家并行标记。首卡容量不足时，以首个成功加载的成员为参照核对主机和磁盘前缀配置。配置冲突使本次加载失败，保持原有整组回收边界。
-- Python [进程入口](../../tools/weaveinfer/qwen3_process_chat.py)根据本地选定的执行器、并行方式和已确认槽数复核逐卡能力。多槽要求支持抢占释放，当前 MoE 路径拒绝任一成员报告的前缀缓存能力。稠密模型要求磁盘、主机和 GPU 缓存依赖完整。允许各卡保留不进入交集的可选扩展。
+- Python [进程入口](../../tools/weaveinfer/qwen3_process_chat.py)根据本地选定的执行器、并行方式和已确认槽数复核逐卡能力。多槽要求支持抢占释放，单卡 MoE 逐卡核对 GPU 前缀能力与请求的配置，专家组禁止声明已启用前缀。稠密模型要求磁盘、主机和 GPU 缓存依赖完整。允许各卡保留不进入交集的可选扩展。
 - Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--family-features-only` 使用 [Python 稠密入口用例](../../test/distributed/run_family_features.py)，`--expert-entry-only` 使用 [Python 专家入口用例](../../test/distributed/run_expert_entry.py)。`--fixtures-only` 检查模拟异常回执。前一组指定 `--build` 后通过 [主机驱动](../../test/distributed/run_model_features.py)调用已有的 [C++ 校验程序](../../test/distributed/qwen35_validation.cpp)，核对 TP2 误报和 TP4 降档冲突。
 
 <a id="expert-input-capacity"></a>

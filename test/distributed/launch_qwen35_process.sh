@@ -441,6 +441,10 @@ elif [[ ${1:-} == --policy-only ]]; then
     shift
     name=admission_policy
     runner=run_admission_policy.py
+elif [[ ${1:-} == --qwen3-batch-only ]]; then
+    shift
+    name=qwen3_batch
+    runner=run_qwen3_batch.py
 elif [[ ${1:-} == --rounds-only ]]; then
     shift
     name=generation_rounds

@@ -113,7 +113,7 @@ def fixture(directory, name, row):
 
 
 def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=False, mtp=0, budget=17,
-                   trace_scores=False, verification_batch=0, pressure_rank=None):
+                   trace_scores=False, verification_batch=0, pressure_rank=None, qwen3_batch=False):
     """/**
      * 使用同一常驻实例先独立生成，再并发提交相同输入。保留原始采样行及实际批次证据。
      * @param args 已有程序、模型目录和架构参数。
@@ -126,6 +126,7 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
      * @param budget 每轮 Token 的显式上限，预测专项用紧预算制造竞争。
      * @param trace_scores 仅投影检查启用，首个三请求验证批次另存每卡原始分数。
      * @param pressure_rank 仅 TP2、TP4 普通续算诊断使用的单个受压连接。默认所有连接正常读取。
+     * @param qwen3_batch 显式验证稠密 Qwen3 公共批次入口，其他套件仍核对原执行器。
      * @param verification_batch 非零时启用验证图，用同一常驻会话分别并发提交长、短两组请求。
      * @return 本次模型的有效词表和本地分词器。
      */"""
@@ -186,7 +187,7 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
     session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker", model,
                                   ",".join(map(str, devices)), directory / "session", environment=env,
                                   online=True, max_batch=concurrency, cuda_graph=bool(verification_batch),
-                                  max_batched_tokens=budget, chunked_prefill_size=16, mtp=mtp)
+                                  max_batched_tokens=budget, chunked_prefill_size=16, mtp=mtp, qwen3_batch=qwen3_batch)
     gate = Barrier(concurrency, timeout=15)
 
     def run(i, concurrent):
@@ -199,8 +200,9 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
 
     with session, ThreadPoolExecutor(max_workers=concurrency) as pool:
         row["ready"] = session.ready
-        require(session.ready.get("continuous_batching") == 1 and
-                session.ready["backend"] == qwen35_backend(devices, cuda_graph=bool(verification_batch)),
+        expected = (f"qwen3_batch_process_tp{world}_eager" if qwen3_batch else
+                    qwen35_backend(devices, cuda_graph=bool(verification_batch)))
+        require(session.ready.get("continuous_batching") == 1 and session.ready["backend"] == expected,
                 "batching unavailable")
         if stop_first:
             calibration = row["calibration"] = session.generate(dict(requests[0], max_new_tokens=1))

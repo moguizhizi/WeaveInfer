@@ -2840,3 +2840,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)在提交主模型前向时显式标明有无候选。[C++ 缓存位置](../../src/distributed/qwen35_cache_state.h)只允许普通前向按整段确认。含候选的前向必须先确定有效输入前缀，再核对 KV 页、卷积历史和递归状态，即使全部接受也要走相同的保留流程。
 - 等长批次先检查全部请求及位置，再撤销旧进度的可用性。只有所有层写入完整，单步 Decode 才能立即确认。多位置验证只登记各请求待确认的结束位置，随后按请求独立提交。设备执行失败、状态回退失败时不得沿用已被覆盖的旧状态。
 - [Python 后台入口](../../test/distributed/run_mtp_output.py)通过 `--mtp-output-only` 执行 [C++ 主机检查](../../test/distributed/mtp_output_check.cpp)。原有 [39 项回执检查](../../project/TODO.md#tp-04an6a)和新增 [11 项缓存确认检查](../../project/TODO.md#tp-04ao1a)共 50 项。此处只验证位置与逐层写入记录，CUDA Graph 捕获与回放另行验收。
+
+<a id="mtp-verification-slots"></a>
+
+### 7.140 Qwen3.5 稠密进程的 MTP 验证工作区
+
+- C++ [执行器](../../src/distributed/qwen35_executor.cpp)用本卡[有界工作区](../../src/distributed/batch_workspace.h)管理验证槽。在淘汰前缀或提交前向前，为每个验证请求分别取得租约。按已核准的最大宽度预留 FP32 输入和 FP16 隐状态，卷积窗口和递归矩阵按实际触及的回退位置分配，后续不换地址。采样确认与回退持有同一租约，未归还时禁止覆盖和卸载。
+- C++ [模型](../../src/models/qwen3_5.cpp)通过 CUDA Runtime 将本卡真实 Token 和候选写入同一行，直接写回归一化隐状态。CUDA C++ 沿用卷积、递归及其快照算子。每轮清空有效写入标记，完成后逐项检查地址和布局。图捕获与页表适配仍单独跟踪，本次不发布验证图能力。
+- [Python 常驻会话检查](../../test/distributed/run_mtp_rounds.py)通过 `--mtp-rounds-only` 核对每卡槽号、使用次数与验证步的对应关系。槽号只在本卡内比较。41 项模拟和 9 项设备检查分开运行。新增覆盖见 [TP-04AQ4a](../../project/TODO.md#tp-04aq4a) 和 [TP-04AQ4b](../../project/TODO.md#tp-04aq4b)。

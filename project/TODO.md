@@ -1157,7 +1157,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ3](#tp-04aq3) | [18.5 TP 组的 MTP 有效缓存进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-tp-verify) | 已按保留位置恢复各卡缓存，待实际续算验证 | 待验证 | 未验收 | 各卡独立恢复到同一有效输入前缀，按同一 Token 续算 |
 | [TP-04AQ3a](#tp-04aq3a) | [多卡预测记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-tp-eager) | 已完成 | 模拟 24/24 | 验收成功 | 仅检查 Python 对候选、结果、位置及采样归属的核对 |
 | [TP-04AQ3b](#tp-04aq3b) | [稠密 TP 贪心预测对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-tp-eager) | 正式进程入口已接入 | 待运行 0/8 | 未验收 | TP2、TP4 逐卡输入和进度，对照同配置普通生成 |
-| [TP-04AQ4](#tp-04aq4) | [18.5 MTP 验证图的捕获范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认，待实现 | 待验证 | 未验收 | 首版只捕获主模型批量验证前向，各 Worker 持有本卡验证图和固定缓冲区 |
+| [TP-04AQ4](#tp-04aq4) | [18.5 MTP 验证图的捕获范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 验证工作区已接入，待主模型捕获 | 待验证 | 未验收 | 首版只捕获主模型批量验证前向，各 Worker 持有本卡验证图和固定缓冲区 |
+| [TP-04AQ4a](#tp-04aq4a) | [MTP 验证槽复用记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-slots) | 已核对每卡每轮记录 | 模拟 7/7 | 验收成功 | 仅覆盖并发槽及异常证据判读 |
+| [TP-04AQ4b](#tp-04aq4b) | [MTP 验证槽独占与复用](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-slots) | 稠密执行器已接入真实验证路径 | 待编译和设备实测 0/3 | 未验收 | TP1、TP2、TP4 分别核对三请求同轮验证、跨轮复用及生成结果 |
 | [TP-04AQ5](#tp-04aq5) | [18.5 MTP 验证图的匹配与回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已接公共选图与计划，待模型捕获及回放 | 待验证 | 未验收 | 按请求数与等长验证输入匹配全组共同规格，核对实际回放路径 |
 | [TP-04AQ5a](#tp-04aq5a) | [验证图逐卡能力与共同规格判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 Python 正式入口 | 模拟 21/21 | 验收成功 | 仅检查启动报告、候选上限及交集 |
 | [TP-04AQ5b](#tp-04aq5b) | [验证图选图与进程组计划](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 C++ 选图、编解码和本卡复核 | 待编译，主机 0/27 | 未验收 | 等长精确匹配、Eager 回退、拒绝错误帧 |
@@ -5575,6 +5577,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aq4"></a>
 
 **TP-04AQ4｜MTP 验证图的捕获范围**　2026-12-26 用户确认[第 18.5 节设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph)。先用 Eager 记录有效输出和缓存进度，再核对预热时各卡捕获的操作及固定地址。检查预测使用 Eager，接受判断、缓存提交与回退、结果回报留在图外。MTP 验证规格与普通 Decode 规格分别管理，预热状态不进入正式请求。
+
+<a id="tp-04aq4a"></a>
+
+**TP-04AQ4a｜MTP 验证槽复用记录判读**　[Python 检查器](../test/distributed/run_mtp_rounds.py)在 `20261229T014609Z_mtp_rounds_49c7a8ec` 复核原 34 项，新增同批三槽和 6 种错误记录，41 项退出码 0。
+
+<a id="tp-04aq4b"></a>
+
+**TP-04AQ4b｜MTP 验证槽独占与复用**　[稠密执行器](../src/distributed/qwen35_executor.cpp)按本卡并发上限设置验证槽。每轮 15 个位置的三项设备检查要求每卡同批三个不同请求同时占槽，核对使用序号、验证长度、实际保留进度和逐请求输出。普通解码和没有预测历史的请求不借槽。
 
 <a id="tp-04aq5"></a>
 

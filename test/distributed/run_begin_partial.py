@@ -15,8 +15,12 @@ RECOVER = ("rollok", "rollpending", "rollretry")
 NO_RELEASE = ("rollbusy", "rollrank", "rollkey", "rollusage", "rollslot")
 BAD_RELEASE = ("rollresidual", "rollstale", "rollvocab")
 CASES = tuple(f"{mode}_{owner}" for mode in RECOVER + NO_RELEASE + BAD_RELEASE for owner in (0, 1))
+PREFIX_REJECT = ("rollxclaim", "rollxdecline", "rollxmissing", "rollxbytes")
+PREFIX_RELEASE = ("rollxready", "rollxsafe", "rollxabsent")
+PREFIX_CASES = tuple(f"{mode}_{owner}" for mode in ("rollxok",) + PREFIX_REJECT + PREFIX_RELEASE for owner in (0, 1))
 SCHEDULE = ("rollback_direct", "rollback_round", "rollback_cancel", "rollback_tie")
 DEVICE = {"partial_tp2": (2, 0), "partial_tp4": (0, 2, 0, 2)}
+PREFIX_DEVICE = {"prefix_tp2": (3, 0), "prefix_tp4": (0, 3, 0, 3)}
 KEY = bytes([1]) + bytes(15)
 RESULT = struct.Struct("<I16sQQIIIQQQI")
 
@@ -25,7 +29,11 @@ def fixture(directory, name, row):
     """/** 核对独立对端的初始化应答、定向归还范围和错误注入，保存原始回复。 */"""
     mode, target = name.split("_")
     owner = int(target)
+    prefix = mode.startswith("rollx")
     begin = struct.pack("<I16sQIII", 2, KEY, 1, 3, 1, 1)
+    if prefix:
+        begin = struct.pack("<I16sQII", 2, KEY, 1, 130, 129) + struct.pack("<I", 1) * 129
+        begin += bytes(8) + b"RST1" + struct.pack("<II", 128, 1)
     with workers(name, evidence=directory, batch=True) as (sockets, peers):
         row.update(pids=[p.pid for p in peers], owner=owner, release_sequences=[])
         for rank, sock in enumerate(sockets):
@@ -45,8 +53,18 @@ def fixture(directory, name, row):
             kind, session, seq, data = packet
             require((session, seq) == (123, 3), "wrong initial sequence")
             if rank == owner:
-                require(kind == 46 and RESULT.unpack(data) ==
-                        (2, KEY, 1, 0, 8, 0, 0, 0, int(mode != "rollslot"), 0, 0), "invalid owner evidence")
+                claim = int(mode == "rollxclaim")
+                require(kind == 46 and RESULT.unpack_from(data) ==
+                        (2, KEY, 1, 0, 8, 128 * claim, 0, claim, int(mode != "rollslot"),
+                         int(mode == "rollxbytes"), 0), "invalid owner evidence")
+                extra = b""
+                if prefix:
+                    extra = b"SHR1" + bytes(4) + b"KVR2" + struct.pack("<II", 9, 12)
+                    if mode == "rollxmissing":
+                        extra = extra[:8]
+                    if mode == "rollxdecline":
+                        extra = b"DCL1" + struct.pack("<I", 128)
+                require(data[RESULT.size:] == extra, "wrong prefix evidence")
                 continue
             tag, sender, op, code, scope, flags, uuid, generation = struct.unpack_from("<4s5I16sQ", data)
             busy = mode == "rollbusy"
@@ -56,7 +74,7 @@ def fixture(directory, name, row):
             require(data[48:-8] == (b"" if busy else struct.pack("<3Q", 0, 0, int(mode == "rollusage"))) and
                     data[-8:] == struct.pack("<I", 4) + b"test", "wrong usage proof")
 
-        if mode not in NO_RELEASE:
+        if mode not in NO_RELEASE + PREFIX_REJECT:
             end = struct.pack("<I16sQI", 4, KEY, 1, 6)
             if mode == "rollretry":
                 end = struct.pack("<4sQ", b"RTY1", 4) + end
@@ -69,12 +87,17 @@ def fixture(directory, name, row):
                 packet = receive(sockets[owner])
                 (directory / f"release{seq}.bin").write_bytes(frame(*packet))
                 require(packet[:3] == (46, 123, seq - int(mode == "rollstale")) and
-                        RESULT.unpack(packet[3]) == (4, KEY, 1, 0, 8 + int(mode == "rollvocab"), 0, 0,
+                        RESULT.unpack_from(packet[3]) == (4, KEY, 1, 0, 8 + int(mode == "rollvocab"), 0, 0,
                                                      int(mode == "rollresidual"), 0, 0, 0), "wrong release receipt")
+                extra = b""
+                if prefix and mode != "rollxabsent":
+                    extra = b"KVR2" + struct.pack("<II", 8 if mode == "rollxready" else 9,
+                                                   11 if mode == "rollxsafe" else 12)
+                require(packet[3][RESULT.size:] == extra, "wrong returned capacity")
 
         ping = 6 if mode == "rollretry" else 5
         for rank, sock in enumerate(sockets):
-            if mode in RECOVER:
+            if mode in RECOVER + ("rollxok",):
                 sock.sendall(frame(6, 123, ping))
                 require(receive(sock) == (7, 123, ping, b""), "lost heartbeat")
                 sock.sendall(frame(8, 123, ping + 1))
@@ -88,26 +111,28 @@ def fixture(directory, name, row):
 def check_scope(directory, mode, owner):
     """/** 只允许成功卡收到本次错误归还，预检或混合身份异常时不得发送。 */"""
     actual = {p.name for p in directory.glob("received_*.bin")}
-    expected = set() if mode in NO_RELEASE else {f"received_{owner}_4.bin"}
+    expected = set() if mode in NO_RELEASE + PREFIX_REJECT else {f"received_{owner}_4.bin"}
     if mode == "rollretry":
         expected.add(f"received_{owner}_5.bin")
     require(actual == expected and not (directory / "unexpected_dispatch").exists(), "wrong rollback scope")
 
 
 def probe(args, directory, row, *, peer=False):
-    """/** 主机以已有 C++ 协调器驱动模拟进程，设备路径由正式 Worker 在指定卡第二次申请时注入失败。 */"""
+    """/** 主机以已有 C++ 协调器驱动模拟进程，设备路径由正式 Worker 在指定卡对应申请时注入失败。 */"""
     name = row["case"]
     build = args.build.resolve()
     command = [str(build / "weaveinfer_begin_rejection_check")]
-    if name in SCHEDULE:
+    devices = PREFIX_DEVICE if name in PREFIX_DEVICE else DEVICE
+    if name in SCHEDULE or name.startswith("vote_"):
         command.append(name)
         settings = {}
-    elif name in DEVICE:
-        ranks = len(DEVICE[name])
-        command.extend(["partial", str(build / "weaveinfer_tp_worker"), str(args.model.resolve()), str(ranks)])
+    elif name in devices:
+        ranks = len(devices[name])
+        mode = "prefix" if name in PREFIX_DEVICE else "partial"
+        command.extend([mode, str(build / "weaveinfer_tp_worker"), str(args.model.resolve()), str(ranks)])
         settings = dict(WEAVEINFER_QWEN35_INDEX_TRACE_DIR=str(directory.resolve()),
-                        WEAVEINFER_QWEN35_TEST_DESCRIPTOR=",".join(map(str, DEVICE[name])),
-                        WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_SKIP_WARMUP="0")
+                        WEAVEINFER_QWEN35_TEST_DESCRIPTOR=",".join(map(str, devices[name])),
+                        WEAVEINFER_PREFIX_CACHE="1" if name in PREFIX_DEVICE else "0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_SKIP_WARMUP="0")
         row.update(world=ranks, backend=f"process/TP{ranks}", settings=settings)
     else:
         source = Path(__file__).resolve().parent
@@ -118,15 +143,17 @@ def probe(args, directory, row, *, peer=False):
                         PYTHONPATH=str(source), PYTHONDONTWRITEBYTECODE="1")
         command.extend([name, str(worker)])
 
-    native = row["native"] = run_case(name, command, directory, 600 if name in DEVICE else 35,
+    native = row["native"] = run_case(name, command, directory, 600 if name in devices else 35,
                                       parse_json=False, environment=dict(os.environ, **settings))
     output = (directory / f"{name}.stdout.log").read_text()
     require(native["status"] == "PASS", f"native failure {output!r}")
     if name in SCHEDULE:
         require(output.strip() == "PRESERVED 1 3", "changed adjacent request")
-    elif name not in DEVICE:
+    elif name.startswith("vote_"):
+        require(output.strip() == f"CHECKED {name}", "missing vote evidence")
+    elif name not in devices:
         mode, target = name.split("_")
-        verdict = "RECOVERED" if mode in RECOVER else "ISOLATED"
+        verdict = "RECOVERED" if mode in RECOVER + ("rollxok",) else "ISOLATED"
         require(output.strip() == f"{verdict} {name}", "unexpected group disposition")
         check_scope(directory, mode, int(target))
     return name, output

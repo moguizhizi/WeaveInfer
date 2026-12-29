@@ -170,11 +170,22 @@ def partial_begin(conn, root, mode, owner, session, rank):
      * @param rank 本卡的连接编号。
      */"""
     key = bytes([1]) + bytes(15)
+    prefix = mode.startswith("rollx")
     begin = struct.pack("<I16sQIII", 2, key, 1, 3, 1, 1)
+    if prefix:
+        begin = struct.pack("<I16sQII129IQ4sII", 2, key, 1, 130, 129, *([1] * 129), 0, b"RST1", 128, 1)
     if receive(conn) != (EXECUTE, session, 3, begin):
         raise ValueError("unexpected initial request")
     if owner:
-        reply_body = struct.pack("<I16sQQIIIQQQI", 2, key, 1, 0, 8, 0, 0, 0, int(mode != "rollslot"), 0, 0)
+        pages = int(mode == "rollxclaim")
+        reply_body = struct.pack("<I16sQQIIIQQQI", 2, key, 1, 0, 8, pages * 128, 0, pages,
+                                 int(mode != "rollslot"), int(mode == "rollxbytes"), 0)
+        if mode == "rollxdecline":
+            reply_body += struct.pack("<4sI", b"DCL1", 128)
+        elif prefix:
+            reply_body += struct.pack("<4sI", b"SHR1", 0)
+            if mode != "rollxmissing":
+                reply_body += struct.pack("<4sII", b"KVR2", 9, 12)
         conn.sendall(frame(REPLY, session, 3, reply_body))
     else:
         busy = mode == "rollbusy"
@@ -184,7 +195,8 @@ def partial_begin(conn, root, mode, owner, session, rank):
             rejection += struct.pack("<3Q", 0, 0, int(mode == "rollusage"))
         conn.sendall(frame(50, session, 3, rejection + struct.pack("<I", 4) + b"test"))
 
-    invalid = mode in ("rollslot", "rollbusy", "rollrank", "rollkey", "rollusage")
+    invalid = mode in ("rollslot", "rollbusy", "rollrank", "rollkey", "rollusage", "rollxclaim",
+                       "rollxbytes", "rollxdecline", "rollxmissing")
     if owner and not invalid:
         end = struct.pack("<I16sQI", 4, key, 1, 6)
         if mode == "rollretry":
@@ -198,11 +210,13 @@ def partial_begin(conn, root, mode, owner, session, rank):
             conn.sendall(frame(48, session, 4, end))
         ack = struct.pack("<I16sQQIIIQQQI", 4, key, 1, 0, 8 + int(mode == "rollvocab"), 0, 0,
                           int(mode == "rollresidual"), 0, 0, 0)
+        if prefix and mode != "rollxabsent":
+            ack += struct.pack("<4sII", b"KVR2", 9 - int(mode == "rollxready"), 12 - int(mode == "rollxsafe"))
         conn.sendall(frame(REPLY, session, 3 if mode == "rollstale" else 4, ack))
         if mode == "rollretry":
             conn.sendall(frame(REPLY, session, 5, ack))
 
-    if invalid or mode in ("rollresidual", "rollvocab", "rollstale"):
+    if invalid or mode in ("rollresidual", "rollvocab", "rollstale", "rollxabsent", "rollxready", "rollxsafe"):
         if conn.recv(1):
             (root / "unexpected_dispatch").touch()
             raise ValueError("sent traffic after invalid evidence")

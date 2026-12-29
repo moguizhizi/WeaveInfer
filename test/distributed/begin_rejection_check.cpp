@@ -1,5 +1,6 @@
 #include "distributed/executor_failure.h"
 #include "distributed/executor_pending.h"
+#include "distributed/prefix_participation.h"
 #include "distributed/process_generation.h"
 #include "distributed/process_group.h"
 #include "distributed/process_sampling.h"
@@ -396,13 +397,73 @@ void DriveBusy(const std::string &mode) {
 }
 
 /**
+ * 在主机上检查单次前缀协商。通信回调模拟位置求交，失败后不得再次进入。
+ * @param mode 正常、拒绝、故障或跳过协商的用例名。
+ */
+void Vote(const std::string &mode) {
+    PrefixParticipation vote(16);
+    uint8_t flags[16] = {1};
+    int calls = 0;
+    auto intersect = [&](uint8_t *data, size_t width) {
+        ++calls;
+        Check(width == 16 && data, "incorrect vote shape");
+        if (mode == "vote_zero" || mode == "vote_corrupt") {
+            Check(std::all_of(data, data + width, [](uint8_t x) { return !x; }), "nonzero rejected vote");
+            if (mode == "vote_corrupt") data[1] = 1;
+        } else {
+            Check(data[0] == 1, "lost local candidate");
+            if (mode == "vote_failure") throw std::runtime_error("collective error");
+        }
+    };
+    auto expect = [](auto action, const std::string &why) {
+        try {
+            action();
+        } catch (const std::exception &error) {
+            Check(why == error.what(), error.what());
+            return;
+        }
+        Check(false, "missed invalid vote");
+    };
+
+    vote.Begin(mode != "vote_bypass");
+    if (mode == "vote_missing") {
+        expect([&] { vote.Confirm(); }, "missing prefix participation");
+    } else if (mode == "vote_width") {
+        expect([&] { vote.Submit(flags, 15, intersect); }, "unexpected prefix participation");
+    } else if (mode == "vote_corrupt") {
+        expect([&] { vote.Reject(intersect); }, "nonempty rejected prefix");
+    } else if (mode == "vote_zero") {
+        vote.Reject(intersect);
+        vote.Confirm();
+    } else if (mode == "vote_bypass") {
+        vote.Confirm();
+        PrefixParticipation local;
+        local.Begin(true);
+        local.Confirm();
+    } else {
+        if (mode == "vote_failure")
+            expect([&] { vote.Submit(flags, 16, intersect); }, "collective error");
+        else {
+            Check(mode == "vote_hit" || mode == "vote_duplicate", "unknown vote test");
+            vote.Submit(flags, 16, intersect);
+            vote.Confirm();
+        }
+        if (mode != "vote_hit")
+            expect([&] { vote.Reject(intersect); }, "unexpected prefix participation");
+    }
+    const bool skip = mode == "vote_missing" || mode == "vote_width" || mode == "vote_bypass";
+    Check(calls == int(!skip), "wrong number of votes");
+    std::cout << "CHECKED " << mode << '\n';
+}
+
+/**
  * 通过真实通信线程对接两个独立协议对端，验证非对称首次申请的定向归还。
  * @param name 场景名及实际持有槽位的卡号。
  * @param worker 只模拟控制协议的可执行文件。
  */
 void Partial(const std::string &name, const std::string &worker) {
     const auto mode = name.substr(0, name.find('_'));
-    const bool valid = mode == "rollok" || mode == "rollretry" || mode == "rollpending";
+    const bool valid = mode == "rollok" || mode == "rollretry" || mode == "rollpending" || mode == "rollxok";
     ProcessGroupOptions options;
     options.workerPath = worker;
     options.devices = {0, 1};
@@ -415,6 +476,12 @@ void Partial(const std::string &name, const std::string &worker) {
     ExecutorCommand begin{ExecutorOp::BeginRequest, {{1}, 1}};
     begin.capacity = 3;
     begin.prompt = {1};
+    if (mode.rfind("rollx", 0) == 0) {
+        begin.capacity = 130;
+        begin.prompt.assign(129, 1);
+        begin.restoreLimit = 128;
+        begin.restorePages = 1;
+    }
     try {
         group.ExecuteModelAsync(begin).get();
         Check(false, "accepted partial allocation");
@@ -429,6 +496,10 @@ void Partial(const std::string &name, const std::string &worker) {
         const std::string expected = mode == "rollbusy" ? "inconsistent process TP replies" :
             mode == "rollrank" ? "invalid executor failure source" :
             mode == "rollkey" || mode == "rollusage" ? "inconsistent initial request rejection" :
+            mode == "rollxclaim" || mode == "rollxbytes" || mode == "rollxmissing" || mode == "rollxdecline" ?
+                "inconsistent partial prefix allocation" :
+            mode == "rollxabsent" || mode == "rollxready" || mode == "rollxsafe" ?
+                "changed partial prefix capacity" :
             mode == "rollvocab" ? "inconsistent rollback receipt" :
             mode == "rollstale" ? "unmatched control reply sequence" : "invalid executor progress or usage";
         Check(!valid && why.find(expected) != std::string::npos &&
@@ -467,7 +538,9 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     load.modelDir = directory;
     const bool busy = mode == "busy";
     load.requestSlots = busy ? 1 : 2;
-    load.prefillLimit = 8;
+    const bool prefix = mode == "prefix";
+    load.prefillLimit = prefix ? 256 : 8;
+    if (prefix) load.prefix = PrefixOptions{128, 0};
     if (mode == "unregistered") {
         Check(ranks == 1, "expected a single worker");
         try {
@@ -485,10 +558,26 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     }
 
     const bool guarded = mode == "guarded";
-    const bool allocation = mode == "allocation" || mode == "partial";
+    const bool allocation = mode == "allocation" || mode == "partial" || prefix;
     Check(mode == "duplicate" || mode == "invalid" || busy || guarded || allocation, "unknown device case");
     const auto loaded = group.ExecuteModel(load);
     Check(loaded.vocab > 1001, "unexpected vocabulary");
+    ExecutorCommand seed{ExecutorOp::BeginRequest, {{4}, 1}};
+    if (prefix) {
+        // 独立发布一页快照，B 的健康卡必须放弃该命中，C 则必须能恢复它。
+        seed.prompt.assign(129, 1000);
+        seed.capacity = 132;
+        seed.restoreLimit = 128;
+        seed.restorePages = 1;
+        Check(!group.ExecuteModel(seed).computed, "unexpected seed hit");
+        ExecutorCommand publish{ExecutorOp::ExecuteBatch, seed.key};
+        publish.count = 128;
+        Check(group.ExecuteModel(publish).computed == 128, "missing prefix publication");
+        ExecutorCommand release{ExecutorOp::EndRequest, seed.key};
+        release.reason = FinishReason::CANCELLED;
+        Check(group.ExecuteModel(release).HasUsageFrom(ranks), "seed release failed");
+    }
+
     const RequestKey key{{1}, 1};
     ExecutorCommand begin{ExecutorOp::BeginRequest, key};
     begin.capacity = 3;
@@ -512,7 +601,7 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     Check(first.computed == 2 && first.logits.size() == loaded.vocab &&
           first.token == SampleCpuRow(first.logits, SamplingParameters{}, 0.0), "incorrect first token");
 
-    auto invalid = begin;
+    auto invalid = prefix ? seed : begin;
     const bool duplicate = mode == "duplicate";
     if (!duplicate) {
         invalid.key.uuid[0] = 2;
@@ -529,7 +618,7 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
         if (allocation)
             Check(error.usage && !error.SlotsBusy() && std::string(error.what()) == "request descriptor allocation failed",
                   "missing verified descriptor rollback");
-        if (mode == "partial") {
+        if (mode == "partial" || prefix) {
             Check(error.released.size() == ranks, "missing per-rank release");
             for (size_t rank = 0; rank < ranks; ++rank)
                 Check(error.released[rank] == (ranks == 2 ? rank : 1 - rank % 2), "wrong rollback rank");
@@ -542,10 +631,12 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     }
     if (allocation) {
         // A 仍持有一槽，C 必须能立即领到 B 撤回的另一槽，禁止借 A 的归还掩盖泄漏。
-        auto other = begin;
+        auto other = prefix ? seed : begin;
         other.key.uuid[0] = 3;
         const auto admitted = group.ExecuteModel(other);
-        Check(admitted.HasUsageFrom(ranks) && !admitted.computed && admitted.usage.slots == 1, "lost released slot");
+        Check(admitted.HasUsageFrom(ranks) && admitted.computed == (prefix ? 128u : 0u) &&
+              admitted.usage.pages == uint64_t(prefix) && !admitted.sharedPages && admitted.usage.slots == 1,
+              "lost released slot or snapshot");
         ExecutorCommand release{ExecutorOp::EndRequest, other.key};
         release.reason = FinishReason::CANCELLED;
         Check(group.ExecuteModel(release).HasUsageFrom(ranks), "unconfirmed replacement release");
@@ -593,6 +684,7 @@ int main(int argc, char **argv) {
         const std::string mode = argv[1];
         if (argc == 5) Device(mode, argv[2], argv[3], std::stoul(argv[4]));
         else if (argc == 3) Partial(mode, argv[2]);
+        else if (mode.rfind("vote_", 0) == 0) Vote(mode);
         else if (mode.rfind("rollback_", 0) == 0) Drive(mode.substr(9), true, true);
         else if (mode.rfind("alloc_drive_", 0) == 0) Drive(mode.substr(12), true);
         else if (mode.rfind("alloc_", 0) == 0) VerifyAllocation(mode.substr(6));

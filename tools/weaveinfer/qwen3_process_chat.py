@@ -590,11 +590,12 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
     return request
 
 
-def check_generation_stop(request, report):
+def check_generation_stop(request, report, *, require_steps=False):
     """/**
      * 按原请求核对已接受序列和最终原因。不能将首个停止位置之后的 Token 当成有效输出。
      * @param request 已提交的固定请求参数。
      * @param report 单次或常驻会话的成功回执，原始序列保留触发停止的采样 ID。
+     * @param require_steps 单次 Qwen3.5 入口要求回传逐步记录。旧会话可同时省略准入标记和逐步记录。
      */"""
     ids = report.get("token_ids")
     limit = request.get("max_new_tokens", 32)
@@ -605,6 +606,15 @@ def check_generation_stop(request, report):
     if (report.get("finish_reason") != reason or (reason == "length" and len(ids) != limit)
             or any(token_finish(request, token) for token in ids[:-1])):
         raise RuntimeError("invalid session stopping condition")
+
+    if report.get("admitted", True) is not True:
+        raise RuntimeError("invalid generation admission")
+    if require_steps or "admitted" in report or "steps" in report:
+        steps = report.get("steps")
+        if (not isinstance(steps, list) or len(steps) != len(ids) or
+                any(not isinstance(step, dict) or type(step.get("token_id")) is not int or step["token_id"] != token
+                    for step, token in zip(steps, ids))):
+            raise RuntimeError("invalid generation steps")
 
 
 def visible_tokens(request, report):
@@ -654,13 +664,13 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
         check_qwen35_process(report, selected, process.pid, live=False, family=family, cuda_graph=cuda_graph,
                             cuda_graph_padding=cuda_graph_padding, mtp=mtp,
                             utilization=utilization, max_batch=max_batch, max_batched_tokens=max_batched_tokens)
-        if family == QWEN35_MOE_BACKEND or cuda_graph or len(selected) > 1:
-            empty = dict(active=False, tokens=0, capacity=0, device_bytes=0)
-            for key in ("cache_after_generate", "cache_after_unload"):
-                states = report.get(key)
-                if states != [empty] * len(selected) or any(
-                        type(row[k]) is not type(v) for row in states for k, v in empty.items()):
-                    raise RuntimeError("invalid Qwen3.5 per-worker release evidence")
+        # 单卡 Eager 也必须确认请求已归还和模型已卸载。进程退出不能代替这两份证据。
+        empty = dict(active=False, tokens=0, capacity=0, device_bytes=0)
+        for key in ("cache_after_generate", "cache_after_unload"):
+            states = report.get(key)
+            if states != [empty] * len(selected) or any(
+                    type(row[k]) is not type(v) for row in states for k, v in empty.items()):
+                raise RuntimeError("invalid Qwen3.5 per-worker release evidence")
     else:
         check_compat_features(report, model_type, len(devices.split(",")), graph=cuda_graph, prefix=False)
     if family not in QWEN35_EXECUTORS and cuda_graph:
@@ -672,7 +682,7 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
         validate_graph(report.get("graph_after_unload"), world, True)
     if report.get("request") != request or report.get("shutdown_complete") is not True:
         raise RuntimeError("generation request mismatch or incomplete shutdown")
-    check_generation_stop(request, report)
+    check_generation_stop(request, report, require_steps=family in QWEN35_EXECUTORS)
     return report
 
 

@@ -25,7 +25,7 @@ ERRORS = {
     "short": "not enough visible CUDA devices",
 }
 CASES = tuple("resident_load_dp_" + kind for kind in (
-    "tp1", "tp2", "four", "tp1_rr", "tp2_rr", "text", "stream", "vocab", "cache", "restart", *ERRORS))
+    "tp1", "tp2", "four", "tp1_rr", "tp2_rr", "text", "stream", "vocab", "cache", "restart", "single_restart", "moe_single_restart", *ERRORS))
 
 
 
@@ -85,11 +85,11 @@ def exercise(directory, model, kind, dp, tp, policy, row, *, moe=False):
         return
 
     if kind == "restart":
-        old, peer = model.replicas
+        old, peers = model.replicas[0], model.replicas[1:]
         terminate(model)
         wait_replacement(model, old)
         row["recovery_file"] = str(model.output / "recovery-0-1.json")
-        require(model.replicas[1] is peer and model.replicas[0].session.devices == old.session.devices,
+        require(model.replicas[1:] == peers and model.replicas[0].session.devices == old.session.devices,
                 "recovery moved a TP group")
         check_pool(model, dp, tp, policy, row, moe=moe)
 
@@ -122,11 +122,13 @@ def fixture(directory, name, row):
         kind = kind.removeprefix("moe_")
     errors = ERRORS if not moe else dict(ERRORS, tp2="single GPU Eager", prefix="does not support prefix cache",
                                          missing="incomplete Qwen3.5 MoE resident capabilities")
-    dp = 4 if kind == "four" else 2
+    dp = 1 if kind == "single_restart" else 4 if kind == "four" else 2
+    if dp == 1:
+        kind = "restart"
     tp = 3 if kind == "short" else 1 if kind.startswith("tp1") or dp == 4 else 2
     if moe and kind != "tp2":
         tp = 1
-    policy = "round_robin" if kind.endswith("_rr") else "prefix" if kind == "prefix" else "load"
+    policy = "round_robin" if dp == 1 or kind.endswith("_rr") else "prefix" if kind == "prefix" else "load"
     flags = [] if policy == "load" else ["--dp-routing", policy]
     if kind in ("cache", "prefix"):
         flags += ["--prefix-cache", "true"]

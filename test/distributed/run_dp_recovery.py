@@ -2,6 +2,7 @@
 """普通 DP 故障后的分组重建。只运行正式 Python 工厂和本机模拟协调器。"""
 
 from contextlib import contextmanager
+import http.client
 import json
 from pathlib import Path
 import sys
@@ -23,6 +24,8 @@ INVALID = {
 }
 CASES = tuple(INVALID) + tuple(f"{kind}_{policy}" for policy in POLICIES
                                for kind in ("replace", "waiting", "cancel")) + (
+    "http_waiting", "http_cancel", "http_timeout", "http_both_exhausted", "http_busy", "http_completed",
+    "http_partial", "http_standalone",
     "replace_tp2", "startup_failure", "startup_retry", "changed_model", "limit", "both_exhausted",
     "lost_cleanup", "stop_handshake", "stop_interval", "creation_error", "bad_capability", "timeout", "completed", "independent", "busy", "empty_pool")
 
@@ -99,16 +102,17 @@ def wait_case(model, template, kind, row):
         with service._tokenizer_lock:
             job = service.submit(payload(), "queued")
             original = job.internal_uuid, job.deadline
-            terminate(model, 0)
-            terminate(model, 1)
-            wait_for(lambda: all((folder / f"launch-{d}.json").exists() for d in (0, 1)), "rebuild not started")
+            for rank in range(model.dp_size):
+                terminate(model, rank)
+            wait_for(lambda: all((folder / f"launch-{d}.json").exists() for d in range(model.dp_size)),
+                     "rebuild not started")
         require(model.state == "recovering" and not job.done.is_set(), "entry prematurely ended")
         require(call(server, "health", method="GET")[0] == 503, "unready pool healthy")
         require(call(server, "new", payload())[0] == 503, "admission during full outage")
         if kind == "cancel":
             require(service.cancel_submission(job.id, job.internal_uuid)[0] == 202, "cancel failed")
         elif kind == "waiting":
-            (folder / "release-1").touch()
+            (folder / f"release-{model.dp_size - 1}").touch()
         elif kind == "both_exhausted":
             for d in (0, 1):
                 (folder / f"fail-{d}").touch()
@@ -118,7 +122,7 @@ def wait_case(model, template, kind, row):
         row["native"] = records(folder, "uuid-*.json")
         require(original == (job.internal_uuid, job.deadline), "deadline or identity reset")
         if kind == "waiting":
-            require(job.status == 200 and job.dp_rank == 1 and job.response["choices"][0]["message"]["content"] == "1",
+            require(job.status == 200 and job.dp_rank == model.dp_size - 1 and job.response["choices"][0]["message"]["content"] == "1",
                     "not sent when first healthy replica returned")
             require([m["uuid"] for m in row["native"]] == [job.internal_uuid], "wrong dispatch count or identity")
         else:
@@ -270,6 +274,44 @@ def extra_case(model, template, name, row):
             require(row["http"][0]["status"] == (503 if name == "busy" else 200), "terminal status changed")
 
 
+def interrupted_stream(model, template, row):
+    """/** 确认已交付首段文本后故障只产生一次流式错误，新会话不得重发原请求。 */"""
+    old = model.replicas[0]
+    with serving(template.model, model, 4) as (_, server):
+        conn = http.client.HTTPConnection(*server.server_address, timeout=6)
+        try:
+            conn.request("POST", "/v1/chat/completions", json.dumps(dict(payload(stream=True), max_tokens=128)),
+                         {"Content-Type": "application/json", "X-Request-ID": "partial"})
+            response = conn.getresponse()
+            beginning = row["initial"] = b"".join(response.readline() for _ in range(4)).decode()
+            frames = [json.loads(line[6:]) for line in beginning.splitlines() if line.startswith("data: ")]
+            require(response.status == 200 and [f["choices"][0]["delta"]["content"] for f in frames] == ["", "1"],
+                    "first Token missing")
+            terminate(model)
+            tail = row["tail"] = response.read().decode()
+            errors = [json.loads(line[6:]) for line in tail.splitlines() if line.startswith("data: ")]
+            require(len(errors) == 1 and errors[0]["error"]["code"] == 503 and "[DONE]" not in tail,
+                    "partial output repeated or silently closed")
+        finally:
+            conn.close()
+        wait_replacement(model, old)
+        require(len(records(template.model, "uuid-*.json")) == 1, "original request replayed")
+        require(call(server, "after", payload())[0] == 200, "new request failed")
+
+
+def standalone(template, directory):
+    """/** 复用独立 HTTP 启动适配，显式指定逻辑卡 1，确保不会按使用一张卡解析成卡 0。 */"""
+    from types import SimpleNamespace
+    from weaveinfer.qwen3_process_server import _supervised_model
+    from weaveinfer.qwen3_process_chat import DEFAULT_GPU_MEMORY_UTILIZATION
+    args = SimpleNamespace(model=template.model, binary=template.fixture.fixture.binary,
+                           worker=template.fixture.fixture.binary, devices="1", request_timeout=2,
+                           queue_size=4, session_timeout=5, gpu_memory_utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
+                           dp_restart_limit=1, dp_restart_interval_ms=0, cuda_graph=False, cuda_graph_padding=True,
+                           mtp=0, max_batch=-1, max_batched_tokens=-1)
+    return _supervised_model(args, directory)
+
+
 def fixture(directory, name, row):
     template = ProcessDPTests()
     try:
@@ -278,9 +320,13 @@ def fixture(directory, name, row):
             check_options(template, name, row)
             return
         template.rename_model("dp_routing_uuid")
+        single = name.startswith("http_")
+        name = name.removeprefix("http_")
         kind, _, policy = name.partition("_")
         if policy not in POLICIES:
             kind, policy = name, "load"
+        if single:
+            policy = "round_robin"
         flags = ["--dp-routing", policy, "--tp-output", str(directory / "output"),
                  "--dp-restart-limit", "2" if name.startswith("startup") else "1",
                  "--dp-restart-interval-ms", "60000" if name == "stop_interval" else "0"]
@@ -289,11 +335,21 @@ def fixture(directory, name, row):
         if name in ("replace_tp2", "startup_retry", "startup_failure"):
             flags.extend(["--tp", "2"])
         args = template.args(*flags)
-        model = make_normal_llm_model(args)
+        if single:
+            args.dp, args.command = 1, "serve"
+        model = standalone(template, directory) if name == "standalone" else make_normal_llm_model(args)
         row["old_workers"] = model.ready["workers"]
         args.tp_binary = "must-not-be-read-again"
         try:
-            if kind in ("replace", "replace_tp2"):
+            if name == "partial":
+                interrupted_stream(model, template, row)
+            elif name == "standalone":
+                old = model.replicas[0]
+                terminate(model)
+                wait_replacement(model, old)
+                require(old.session.devices == model.replicas[0].session.devices == [1], "changed device")
+                require(model.generate(template.request)["token_ids"] == [1], "lost coordinator")
+            elif kind in ("replace", "replace_tp2"):
                 replace_case(model, template, row)
             elif kind in ("waiting", "cancel", "timeout", "both_exhausted"):
                 wait_case(model, template, kind, row)

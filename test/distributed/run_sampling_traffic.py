@@ -100,7 +100,7 @@ def request(mode):
     return data
 
 
-def sampling_session(args, world, path, *, independent=False, reference_dir=None, timing=False):
+def sampling_session(args, world, path, *, independent=False, reference_dir=None, timing=False, trial=None):
     """/** 诊断及计时使用同一配置和正式常驻入口。计时仅核对启动角色，禁用逐步取证和故障注入。 */"""
     devices = list(range(world))
     expected = qwen35_backend(devices)
@@ -109,8 +109,13 @@ def sampling_session(args, world, path, *, independent=False, reference_dir=None
     vocab = config.get("text_config", config)["vocab_size"]
     env = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_") or
            not (k.startswith(("WEAVEINFER_TEST_", "WEAVEINFER_BENCH_")) or "TRACE" in k or
-                k in (MARK, "WEAVEINFER_CONTINUATION_TIMELINE", "WEAVEINFER_SAMPLING_PROFILE",
+                k in (MARK, "WEAVEINFER_WORKER_HICACHE", "WEAVEINFER_WORKER_WEIGHT_OFFLOAD",
+                      "WEAVEINFER_CONTINUATION_TIMELINE", "WEAVEINFER_SAMPLING_PROFILE",
                       "WEAVEINFER_QWEN35_VERIFY_SCORES_DIR"))}
+    if trial:
+        require(trial in ("cpu", "independent") and (trial == "cpu" or timing) and
+                not independent and not reference_dir and world in (2, 4), "invalid sampling trial")
+        env["WEAVEINFER_BENCH_TP_SAMPLING"] = trial
     if reference_dir is not None:
         env["WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"] = str(reference_dir.resolve())
     if timing:
@@ -127,11 +132,12 @@ def sampling_session(args, world, path, *, independent=False, reference_dir=None
     return session, expected, vocab
 
 
-def check_ready(ready, expected, world, meta, independent=False):
+def check_ready(ready, expected, world, meta, independent=False, trial=None):
     """/** 关联每个会话的设备顺序和运行时信息，不允许切换模型、执行方式或采样模式。 */"""
     require(ready["backend"] == expected and ready["execution"] == "eager" and
             ready.get("continuous_batching") == 1 and not ready.get("mtp") and
             "prefix_cache" not in ready and len(ready["workers"]) == world, "unexpected backend")
+    require(ready.get("sampling_benchmark") == trial, "unexpected sampling benchmark")
     require(ready.get("sampling_audit") == ("independent_checked" if independent else None),
             "unconfirmed sampling mode")
     for rank, worker in enumerate(ready["workers"]):
@@ -152,15 +158,16 @@ def check_output(result, streamed, ready, expected, mode, vocab):
             _native_top5(step, token, vocab)
 
 
-def execute(args, world, mode, row, meta, *, independent=False, reference_dir=None):
+def execute(args, world, mode, row, meta, *, independent=False, reference_dir=None, trial=None):
     """/** 仅显式取证会话开启日志，沿用正式稠密模型加载、采样、回传与流式输出。 */"""
     path = args.output / row["case"]
-    session, expected, vocab = sampling_session(args, world, path, independent=independent, reference_dir=reference_dir)
+    session, expected, vocab = sampling_session(args, world, path, independent=independent,
+                                                reference_dir=reference_dir, trial=trial)
     streamed = row["streamed"] = []
     row.update(model=str(args.model.resolve()), vocab=vocab, backend=expected, prompt_length=16, output_tokens=OUTPUT)
     with session:
         ready = row["ready"] = session.ready
-        check_ready(ready, expected, world, meta, independent)
+        check_ready(ready, expected, world, meta, independent, trial)
         result = row["output"] = session.generate(request(mode), on_token=streamed.append)
     require(session.process_group_reaped, "worker leak")
     check_output(result, streamed, ready, expected, mode, vocab)

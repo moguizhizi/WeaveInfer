@@ -115,12 +115,63 @@ static int CheckAgreement(const std::string &name) {
 }
 
 /**
+ * 验证固定负载计时只在首个请求核对全组，拒绝失败的预热、变更输入或独立采样分歧。
+ * @param name 单个主机用例名称。
+ * @return 仅当判定结果及核对次数与预期一致时返回零。
+ */
+static int CheckWarmup(const std::string &name) {
+    SamplingWarmup warm;
+    RequestKey first{};
+    first.uuid.front() = 1;
+    first.generation = 1;
+    auto next = first;
+    ++next.uuid.front();
+    SamplingParameters params{0.75, 5, 0.9, 7};
+    std::vector<uint32_t> prompt{1, 2};
+    warm.Begin(first, prompt, params);
+    int checks = 0;
+    auto verify = [&] {
+        ++checks;
+        if (name == "failed") throw std::runtime_error("verification failed");
+    };
+    bool accepted = false;
+    if (name == "failed") {
+        try {
+            warm.Check(first, 1, 10, verify);
+            return 1;
+        } catch (const std::runtime_error &) {
+            accepted = warm.Check(next, 1, 10, verify);
+        }
+    } else {
+        if (!warm.Check(first, 1, 10, verify) || !warm.Check(first, 2, 11, verify)) return 1;
+        if (name == "seed") ++params.seed;
+        else if (name == "input") ++prompt.back();
+        else if (name == "reentry") ++next.generation;
+        else if (name != "match" && name != "diverged" && name != "longer") return 2;
+
+        try {
+            warm.Begin(next, prompt, params);
+            accepted = warm.Check(next, 1, 10, verify) &&
+                       warm.Check(next, 2, name == "diverged" ? 12 : 11, verify);
+            if (name == "longer") accepted = accepted && warm.Check(next, 3, 12, verify);
+        } catch (const std::invalid_argument &) {
+            if (name != "input" && name != "seed" && name != "reentry") throw;
+        }
+    }
+    const bool pass = accepted == (name == "match") && checks == (name == "failed" ? 1 : 2);
+    std::cout << Json(Json::object{{"status", pass ? "PASS" : "FAIL"}, {"warmup", name},
+        {"accepted", accepted}, {"checks", checks}}).dump() << std::endl;
+    return pass ? 0 : 1;
+}
+
+/**
  * 用确定的概率边界验证正式 CPU 采样入口，不启动 worker 或 CUDA。
  * @param argc 无参数时保留旧版全部黄金用例，指定单项时传入两个附加参数。
- * @param argv --case 选择采样用例，--stream 选择随机数状态用例，--agreement 检查多卡记录。
+ * @param argv --case 选择采样用例，--stream 选择随机数状态用例，--agreement 检查多卡记录，--warmup 检查预热基准。
  * @return 所有黄金输出和拒绝路径符合预期时为 0，否则为 1；输出逐例 JSON。
  */
 int main(int argc, char **argv) {
+    if (argc == 3 && std::string(argv[1]) == "--warmup") return CheckWarmup(argv[2]);
     if (argc == 3 && std::string(argv[1]) == "--agreement") return CheckAgreement(argv[2]);
     if (argc == 3 && std::string(argv[1]) == "--stream") return CheckStream(argv[2]);
     if (argc != 1 && (argc != 3 || std::string(argv[1]) != "--case")) return 2;

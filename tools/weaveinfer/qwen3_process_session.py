@@ -447,8 +447,12 @@ class Qwen3ProcessSession:
             self.worker_recovering = False
         else:
             self.worker_recovering = True
-        if self.worker_observer is not None:
-            self.worker_observer()
+
+    def _notify_workers(self):
+        """/** 读者发布隔离或恢复状态后再唤醒监督器。副本池在握手完成后才登记回调。 */"""
+        notify = self.worker_observer
+        if notify is not None:
+            notify()
 
     def _observe_frame(self, result):
         """/** 按原生应答顺序核对副本级累计值，避免慢回调使计数看起来倒退。 */"""
@@ -814,7 +818,8 @@ class Qwen3ProcessSession:
                     self._initial_workers = copy.deepcopy(self._workers)
                 (self.output / "ready.json").write_text(json.dumps(self.ready, ensure_ascii=False, indent=2))
                 if multiplex:
-                    self._responses = SessionResponses(self._socket, self.timeout, self._observe_frame)
+                    self._responses = SessionResponses(self._socket, self.timeout, self._observe_frame,
+                                                       worker_changed=self._notify_workers)
                     self._stack.callback(self._responses.stop)
                 self.state = "ready"
                 return self

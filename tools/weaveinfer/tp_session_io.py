@@ -97,11 +97,12 @@ class _Pending:
 class SessionResponses:
     """/** 一条常驻连接只有一个读者。按序号及 UUID 双重校验，协议损坏时唤醒全部等待者。 */"""
 
-    def __init__(self, channel, timeout, observe):
+    def __init__(self, channel, timeout, observe, *, worker_changed=None):
         self._socket = channel  # 借用会话套接字，关闭由外层的 ExitStack 负责。
         self._socket.settimeout(timeout)
         self._timeout = timeout  # 单次请求期限，单位为秒。
         self._observe = observe  # 按应答到达顺序核对原生累计计数，不执行用户回调。
+        self._worker_changed = worker_changed  # 校验并更新准入状态后在锁外通知副本监督器，独立读者可省略。
         self._writer = threading.Lock()  # 只保护一帧的写入，避免取消和新请求交错。
         self._lock = threading.Lock()  # 仅保护提交表和连接失败状态。
         self._pending = {}  # 序号到尚未收到最终应答的提交，出错时统一清空。
@@ -209,6 +210,9 @@ class SessionResponses:
                     if result["event"] == "worker_group_ready":
                         with self._lock:
                             self._suspended = False
+                    # 监督线程可能在收到通知后立即查询 suspended。先发布准入状态，避免空闲副本错过恢复。
+                    if self._worker_changed is not None:
+                        self._worker_changed()
                     continue
                 if type(result.get("id")) is not int:
                     raise RuntimeError("invalid session response id")

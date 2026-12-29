@@ -393,7 +393,7 @@ class ProcessTPModel:
         if self.session.state == "ready" and "worker_epoch" in self.session.ready:
             if self.session.coordinator_fault():
                 return "failed"
-            if self.session.worker_recovering:
+            if self.session.generation_suspended:
                 return "recovering"
         return self.session.state
 

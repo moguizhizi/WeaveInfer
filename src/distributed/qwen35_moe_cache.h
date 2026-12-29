@@ -138,7 +138,7 @@ private:
 
 /** 展平的 Token 位置。所有全注意力层共享逻辑映射，实际 K、V 页按层独立解析。 */
 struct Position {
-    uint32_t pageBase;  ///< 该请求的逻辑零号页在一层映射中的起始下标。
+    uint32_t pageBase;  ///< 本请求首个逻辑页下标，UINT32_MAX 为图补齐行，禁止访问 KV。
     uint32_t position;  ///< 请求内绝对位置，用于因果掩码和位置编码。
     uint32_t id;        ///< 主机输入 ID，有本卡采样引用时忽略。
     uint32_t sample;    ///< 本行应输出的分数行号，无采样时为 UINT32_MAX。
@@ -155,7 +155,7 @@ struct Page {
 struct Span {
     LinearView state;  ///< 借用当前请求所属槽的卷积历史和递归矩阵。
     uint32_t offset;   ///< 首个有效行的零起始下标。
-    uint32_t count;    ///< 连续追加的行数，大于零。
+    uint32_t count;    ///< 真实请求连续追加的行数。零为单行图补齐，状态指针均为空。
     uint32_t bank;     ///< 起始状态所在的快照编号，全接受时原地更新该份。
     uint32_t banks;    ///< 仅验证时非零，包含活动状态和所有可回退快照。
     size_t stride;     ///< 同一槽相邻快照的 FP16 元素间距，跨过全部线性层。
@@ -163,7 +163,7 @@ struct Span {
 
 /**
  * 一份在途批次的本卡位置映射。调用方保留缓存和本对象直到批次完成，才能重用或销毁。
- * 设备侧按有效行打包，不为 EP 其他卡的填充行分配位置或借用请求状态。
+ * EP 只打包本卡有效行。单卡 Decode 图的补齐行仅占映射和工作区，不持有请求、页面或状态。
  */
 class BatchIndex {
 public:
@@ -178,10 +178,10 @@ public:
      * @param items 实际参与的请求，零行卡传空数组。
      * @param stream 本批次所有投影和专家通信使用的本卡流。
      * @param tokens 每行一个输入编号，设备采样位置保留占位。为空仅用于已有激活的单层调用。
-     * @param fixed 图捕获和回放固定每层页表跨度，实际页指针、线性状态和输入槽仍逐批更新。
+     * @param graphRequests 捕获时的请求数，零表示 Eager。仅普通 Decode 可多于实际请求数。
      */
     void Prepare(const std::vector<BatchItem> &items, cudaStream_t stream,
-                 const std::vector<uint32_t> *tokens = nullptr, bool fixed = false);
+                 const std::vector<uint32_t> *tokens = nullptr, uint32_t graphRequests = 0);
     uint32_t Samples() const { return samples; }
     bool HasInput() const { return hasInput; }
     /** 在读写前核对层数、每页宽度和线性状态字节，防止不兼容的缓存布局越界。 */
@@ -204,10 +204,10 @@ private:
     size_t bytes;                   ///< 两端各自持有的最大字节数。
     uint8_t *host = nullptr;        ///< 锁页主机映射，提交后直到批次完成保持不变。
     uint8_t *device = nullptr;      ///< 本卡映射，依次为位置、分层 KV 页对和线性区间。
-    uint32_t rows = 0;              ///< 已提交的有效行数，空闲卡为零。
-    uint32_t samples = 0;           ///< 批内产生分数的请求数，按请求顺序紧凑排列。
+    uint32_t rows = 0;              ///< 本次前向的物理行数，含图补齐行，空闲卡为零。
+    uint32_t samples = 0;           ///< 工作区分数行数，图的补齐行位于尾部，不交付采样。
     bool hasInput = false;          ///< 仅显式附带逐行输入时允许整模型前向。
-    uint32_t requests = 0;          ///< 已提交的请求数，每个请求每层只有一个区间。
+    uint32_t requests = 0;          ///< 每层区间表跨度，图回放含没有状态的补齐区间。
     uint32_t pages = 0;             ///< 每层已提交的页对数，包含历史页。
     cudaStream_t stream = nullptr;  ///< 唯一消费映射的流，准备失败时为空。
 };

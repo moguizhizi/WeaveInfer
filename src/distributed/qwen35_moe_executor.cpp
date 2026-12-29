@@ -77,6 +77,7 @@ RegistrationProbe RegistrationDiagnostic(const ParallelConfig &group) {
 struct ForwardGraph {
     WorkerCudaGraph graph; ///< 预热时捕获，提交后等待同流完成，卸载时先于固定缓冲区销毁。
     uint64_t replays = 0;  ///< 设备返回成功、缓存写入完成后才计数，不含捕获或失败批次。
+    bool padding = false;  ///< 仅预热确认的普通解码规格可置真，允许在映射尾部填入无状态行。
 };
 
 /** 一次加载的本卡资源。待完成对象和分数视图均保留实例，不能提前销毁其显存。 */
@@ -88,7 +89,7 @@ struct Runtime {
     CacheStorage storage{};                 ///< 当前实际的三个常驻池字节数。
     std::unique_ptr<Cache> cache;           ///< 归属卡请求槽和物理页。
     std::unique_ptr<BatchIndex> index;      ///< 唯一在途批次的行及状态映射。
-    std::map<std::pair<uint32_t, uint32_t>, ForwardGraph> graphs; ///< 按请求数、每请求位置数精确索引，宽度一为普通解码。
+    std::map<std::pair<uint32_t, uint32_t>, ForwardGraph> graphs; ///< 按物理行数和每行宽度索引，普通解码宽度为一。
     ForwardGraph *launched = nullptr;      ///< 借用在途回放的稳定节点，完成确认后清空，推理期间不增删节点。
     std::map<RequestId, Request> active;    ///< 按 UUID 找本卡上下文，操作前另查代次。
     cudaStream_t stream = cudaStreamPerThread; ///< 绑定 Worker 执行线程，采样后由同一线程续算。
@@ -254,9 +255,11 @@ struct Runtime {
         driver.CheckDevice();
         ForwardGraph *selected = nullptr;
         if (graphRows) {
-            if (graphRows != items.size() || expertRows || launched)
+            if (items.empty() || graphRows < items.size() || expertRows || launched)
                 throw std::logic_error("invalid MoE graph submission");
             selected = &graphs.at({graphRows, items.front().count});
+            if (graphRows != items.size() && !selected->padding)
+                throw std::logic_error("unsupported MoE graph padding");
             if (selected->graph.Active() == warmup) throw std::logic_error("invalid MoE graph state");
             selected->graph.RequireWritable(stream);
         }
@@ -268,7 +271,7 @@ struct Runtime {
             for (const auto &item : items) Predict(item, tokens);
         }
         // 每轮更新输入和物理页指针，图内只借用固定地址的设备表。采样和预测仍在图外。
-        index->Prepare(items, stream, &tokens, graphRows != 0);
+        index->Prepare(items, stream, &tokens, graphRows);
         auto forward = [&] {
             Forward(model, *index, expertRows ? expertRows : index->Rows(), blas, workspace, scratch,
                     Logits(), scores, Failure(), Targets());
@@ -384,10 +387,12 @@ struct Runtime {
     /**
      * 用临时槽捕获本卡普通解码或等长验证。仅捕获主模型前向，真实候选由图外预测。
      * 预热从位置零开始，直接提供占位输入。每次回放重新上传位置、页表和状态映射。
-     * @param count 真实请求数，不补齐。
+     * @param count 预热时的真实请求数，等于回放时的物理批次大小。
      * @param width 每请求输入位置数，普通解码为一，验证为真实输入加候选数。
+     * @param padding 仅普通解码可在成功捕获后声明安全补齐能力。
      */
-    void CaptureDecode(uint32_t count, uint32_t width) {
+    void CaptureDecode(uint32_t count, uint32_t width, bool padding = false) {
+        if (padding && width != 1) throw std::logic_error("invalid MoE verification padding");
         if (!graphs.try_emplace(std::make_pair(count, width)).second)
             throw std::logic_error("duplicate MoE graph shape");
         std::vector<BatchItem> items(count);
@@ -413,6 +418,10 @@ struct Runtime {
         }
         if (width == 1) {
             info.enabled.emplace_back("decode_graph_" + std::to_string(count));
+            if (padding) {
+                graphs.at({count, width}).padding = true;
+                info.enabled.emplace_back("decode_graph_pad_" + std::to_string(count));
+            }
             std::fprintf(stderr, "QWEN35_MOE_GRAPH ready rows=%u\n", count);
         } else {
             info.enabled.emplace_back("mtp_graph_" + std::to_string(count) + "_" + std::to_string(width));
@@ -561,6 +570,12 @@ struct Runtime {
                     observe();
                 }
                 CaptureDecode(count, c.draftLimit + 1);
+                observe();
+            }
+            // 保留 1 至 4 行精确规格。增加一档单步图，不扩大 MTP 验证或分配请求槽。
+            if (slots > 4) {
+                const auto count = std::min(slots, 8u);
+                CaptureDecode(count, 1, p.options.graphPadding && count > 5);
                 observe();
             }
         }
@@ -905,11 +920,13 @@ public:
             input.positions.data || input.positions.bytes || input.positions.wait || input.uncachedPosition)
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported MoE input"};
         if (input.graphRows) {
-            if (experts || input.release || input.allowInputRejection || input.graphRows != input.items.size())
+            if (experts || input.release || input.allowInputRejection || input.items.empty() ||
+                input.graphRows < input.items.size())
                 return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "invalid MoE graph batch"};
             const auto width = input.items.front().count;
             const auto spec = runtime->graphs.find({input.graphRows, width});
             if (spec == runtime->graphs.end() || !spec->second.graph.Active() ||
+                (input.graphRows != input.items.size() && (width != 1 || !spec->second.padding)) ||
                 std::any_of(input.items.begin(), input.items.end(), [width](const BatchItem &item) {
                     return item.phase != Phase::Decode || item.count != width || !item.sampleStep ||
                            item.draftCount != width - 1;

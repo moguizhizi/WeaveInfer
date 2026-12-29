@@ -39,6 +39,10 @@ __global__ void Embed(const Position *positions, const half *table, half *hidden
     const size_t i = size_t(blockIdx.x) * 256 + threadIdx.x;
     if (i >= size_t(count)) return;
     const auto row = positions[i / width];
+    if (row.pageBase == UINT32_MAX) {
+        hidden[i] = __float2half_rn(0.f);
+        return;
+    }
     uint32_t id = row.id;
     if (row.local) {
         const auto token = *row.local;

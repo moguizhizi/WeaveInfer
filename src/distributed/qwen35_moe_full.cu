@@ -16,6 +16,7 @@ __global__ void Append(half *query, const half *key, const half *value, const fl
     if (row >= size_t(rows)) return;
     const int head = int(i % (queries + kv));
     const auto token = positions[row];
+    if (token.pageBase == UINT32_MAX) return; // 整个 warp 跳过补齐行，不读写任何请求页。
     const bool isKey = head >= queries;
     const auto *gain = isKey ? kn : qn;
     half *dest;
@@ -64,6 +65,10 @@ __global__ void Attend(const half *query, half *context, const Position *positio
     const size_t i = size_t(blockIdx.x) * 8 + threadIdx.x / 32;
     if (i >= size_t(rows) * queries) return;
     const auto token = positions[i / queries];
+    if (token.pageBase == UINT32_MAX) {
+        for (int d = lane; d < dim; d += 32) context[i * dim + d] = __float2half_rn(0.f);
+        return;
+    }
     const int head = int(i % queries) / (queries / kv);
     const auto *q = query + i * (2 * dim);
     const float factor = rsqrtf(float(dim));

@@ -24,6 +24,10 @@ __global__ void Convolve(const Span *spans, int requests, half *qkv, const float
     if (i >= size_t(requests) * width) return;
     const auto span = spans[i / width];
     const size_t channel = i % width;
+    if (!span.count) {
+        qkv[size_t(span.offset) * width + channel] = __float2half_rn(0.f);
+        return;
+    }
     auto *window = static_cast<half *>(span.state.conv) + channel * kernel;
     const auto *w = weight + channel * kernel;
     for (uint32_t j = 0; j < span.count; ++j) {
@@ -92,6 +96,11 @@ __global__ void Recur(const Span *spans, int requests, const half *qkv, const fl
     const auto span = spans[i / (values * vd)];
     const int lane = threadIdx.x % 32;
     const int column = int(i % vd), head = int(i / vd % values);
+    if (!span.count) {
+        // 空区间只写工作区，构造状态地址前退出，不能使用真实请求的卷积历史或递归矩阵。
+        if (!lane) core[(size_t(span.offset) * values + head) * vd + column] = __float2half_rn(0.f);
+        return;
+    }
     const int key = head / (values / keys);
     auto *state = static_cast<half *>(span.state.state) + size_t(head) * kd * vd + column;
     float previous[8];

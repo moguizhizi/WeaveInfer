@@ -636,11 +636,14 @@ BatchIndex::~BatchIndex() {
 }
 
 void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t target,
-                         const std::vector<uint32_t> *tokens, bool fixed) {
+                         const std::vector<uint32_t> *tokens, uint32_t graphRequests) {
     auto &c = *cache.impl;
     stream = nullptr;
     c.driver.CheckDevice();
     if (!target || items.size() > c.slots.size()) throw std::invalid_argument("invalid MoE batch index");
+    if (graphRequests && (items.empty() || !tokens || graphRequests < items.size() ||
+                          graphRequests > c.slots.size() || graphRequests > capacity))
+        throw std::invalid_argument("invalid MoE graph request count");
     hasInput = false;
     rows = pages = samples = 0;
     requests = uint32_t(items.size());
@@ -667,8 +670,20 @@ void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t targe
     }
 
     if (tokens && tokens->size() != rows) throw std::invalid_argument("extra MoE token input");
+    // 真实请求靠前，补齐行完全脱离页池和请求槽。图内临时分数保留物理行号，图外只交付真实行。
+    if (graphRequests > requests) {
+        if (rows != requests || samples != rows ||
+            std::any_of(items.begin(), items.end(), [](const BatchItem &item) {
+                return item.phase != Phase::Decode || item.count != 1 || item.draftCount;
+            }))
+            throw std::invalid_argument("only ordinary MoE Decode can use graph padding");
+        for (uint32_t i = requests; i < graphRequests; ++i)
+            new (host + size_t(i) * sizeof(Position)) Position{UINT32_MAX, 0, 0, i, nullptr};
+        rows = requests = samples = graphRequests;
+    }
+
     // 图的参数保存每层页表和状态表的起始地址。实际历史页数变化不能改变这些地址。
-    mapStride = fixed ? uint32_t(requests * c.limit.Required(2048)) : pages;
+    mapStride = graphRequests ? uint32_t(requests * c.limit.Required(2048)) : pages;
     if (mapStride < pages || mapStride > mapCapacity) throw std::logic_error("invalid MoE graph page stride");
     size_t used = size_t(rows) * sizeof(Position);
     for (size_t layer = 0; layer < c.pools.size() / 2; ++layer) {
@@ -693,6 +708,10 @@ void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t targe
             new (host + used) Span{cache.LinearState(item, layer), item.offset, item.count, slot.bank,
                                    item.draftCount ? uint32_t(c.banks) : 0u,
                                    c.linearLayers * (c.windowBytes + c.matrixBytes) / 2};
+            used += sizeof(Span);
+        }
+        for (uint32_t i = uint32_t(items.size()); i < requests; ++i) {
+            new (host + used) Span{{nullptr, nullptr}, i, 0, 0, 0, 0};
             used += sizeof(Span);
         }
     }

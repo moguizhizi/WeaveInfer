@@ -51,7 +51,9 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
             qwen35_moe::Register(registry, startup ? std::move(startup->moe) : nullptr);
     }
     if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"); dir && *dir) {
-        if (!vocabularyGroup.rank) sampleTraceDir = dir;
+        // 独立采样核对时每卡都有真实采样输入。本卡上下文编号可能重合，按 Rank 隔离诊断证据。
+        if (auditSampling) sampleTraceDir = std::string(dir) + "/rank" + std::to_string(parallel.rank);
+        else if (!vocabularyGroup.rank) sampleTraceDir = dir;
         const auto *trace = std::getenv("WEAVEINFER_TRACE_VOCAB_SHARDS");
         if (trace && trace[0] == '1' && !trace[1]) vocabularyTraceDir = dir;
     }

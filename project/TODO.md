@@ -717,7 +717,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L20c2](#tp-04l20c2) | [单请求同步生成逐卡容量校验](../docs/tp/IMPLEMENTATION_PLAN.md#tp-direct-room) | 已接 C++ 同步入口及四卡故障用例 | 待编译及主机运行 | 未验收 | 核对非根卡余量、逻辑占用和归还异常后的隔离 |
 | [TP-04L20d](#tp-04l20d) | [8.6.2 各 GPU Worker 独立回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-demand-eviction) | 已接本卡独立预检及回收，待核对多卡差异 | 待编译及 GPU 验证 | 未验收 | 逐卡逐池核对不同缺口和回收动作，检查无额外全组同步屏障 |
 | [TP-04L20e](#tp-04l20e) | [回载与最小追加容量的模拟判读](../docs/tp/IMPLEMENTATION_PLAN.md#kv-reload-room) | 已补容量边界与证据错误 | Python 模拟 21/21 | 验收成功 | 仅验证页数、淘汰量和持有量的模拟记录 |
-| [TP-04L20f](#tp-04l20f) | [回载前逐池复核及引用解除](../docs/tp/IMPLEMENTATION_PLAN.md#kv-reload-room) | 已接实际主机目录及 K、V 页池 | 待编译和主机运行 0/13 | 未验收 | 回载和最小追加同时可行才领取，不提前淘汰追加页，拒绝时原引用不泄漏 |
+| [TP-04L20f](#tp-04l20f) | [回载前逐池复核及引用解除](../docs/tp/IMPLEMENTATION_PLAN.md#kv-reload-room) | 已接 K、V 页池并补齐预检拒绝后的解绑和短前缀重试检查 | 待编译和主机运行 0/13 | 未验收 | 回载和最小追加同时可行才领取，不提前淘汰追加页，拒绝时无引用或旧绑定残留 |
 | [TP-04L21](#tp-04l21) | [8.6.3 KV 页不足时的延迟执行](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-delay) | 常驻固定页池下，[新请求延后](#tp-04l21a)和[运行中请求暂缓调度](#tp-04l21c)已共用处理规则，采用[逐轮复查](#tp-04l21f)、[条件变量等待](#tp-04l21g)、[事件通知](#tp-04l21h)、[定时唤醒](#tp-04l21i1)和[无法推进时的处理规则](#tp-04l21j) | 待编译及验证 | 未验收 | 分项验证延迟执行及[归还期间独立续算](#tp-04l21l)。正式抢占策略见 [TP-04X](#tp-04x) |
 | [TP-04L21a](#tp-04l21a) | [8.6.3 新请求延后时的排队状态](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-new-request-delay) | 稠密单卡按轮复核，未选中的运行请求仍占名额 | 待验证 | 未验收 | 留在原等待队列，保持 WAITING 和原排队顺序，执行阶段无效，等待时间连续累计 |
 | [TP-04L21b](#tp-04l21b) | [8.6.3 未准入请求的资源占用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-new-request-delay) | 稠密单卡按轮复核，未选中的运行请求仍占名额 | 待验证 | 未验收 | 不占并发名额，不扣本轮计算 Token 预算，不提前分配物理页 |
@@ -4020,11 +4020,11 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04l20e"></a>
 
-**TP-04L20e｜回载与最小追加容量的模拟判读**　2026-12-29 [Python 判读](../test/distributed/run_kv_reload_room.py)检查 13 个合法场景和 8 个损坏记录。目录 `20261229T053655Z_kv_reload_room_3cf56aaf`，退出码 0。
+**TP-04L20e｜回载与最小追加容量的模拟判读**　2026-12-29 [Python 判读](../test/distributed/run_kv_reload_room.py)检查 13 个合法场景和 8 个损坏记录。目录 `20261229T053655Z_kv_reload_room_3cf56aaf`，退出码 0。同日复核 `20261229T193547Z_kv_reload_room_364fa4f7`，21/21 通过，退出码 0。此范围不执行 C++ 页池操作。
 
 <a id="tp-04l20f"></a>
 
-**TP-04L20f｜回载前逐池复核及引用解除**　[C++ 页池检查器](../test/distributed/worker_kv_room_check.cpp)以 128 Token 页验证 128 和 129 的追加边界、不同驻留长度、传输保护与两池缺口。检查领取前后的活动引用与失败时零淘汰。仅检查分配，设备传输和模型输出见 [TP-04L18b3](#tp-04l18b3)、[TP-04L18b4](#tp-04l18b4)。
+**TP-04L20f｜回载前逐池复核及引用解除**　[C++ 页池检查器](../test/distributed/worker_kv_room_check.cpp)以 128 Token 页验证 128 和 129 的追加边界、不同驻留长度、传输保护与两池缺口。拒绝时要求零淘汰、引用归零、描述符解除绑定。`reload_cross` 还须在原 K、V 描述符上从 7 页缩至 2 页，保持 129 Token 追加需求，重试后各持一份引用，结束后全部归还。仅检查分配，设备传输和模型输出见 [TP-04L18b3](#tp-04l18b3)、[TP-04L18b4](#tp-04l18b4)。
 
 <a id="tp-04l21"></a>
 

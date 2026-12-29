@@ -3486,6 +3486,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [稠密 C++ 执行器](../../src/distributed/qwen35_executor.cpp)根据协商后的完整页边界和本代输入总长求出最小合法追加量。[主机及磁盘回载](../../src/distributed/worker_host_prefix.h)先保护已驻留的页，再把缺失的目标页数交给本卡[公共前缀索引](../../src/distributed/worker_prefix.h)。
 - C++ 索引核对本卡所有必需页池的安全可用量。若回载 5 页后还须追加 129 个 Token，每页 128 个位置时须至少有 7 页可用。只有 6 页时保留原缓存、退回刚领取的引用，沿用缩短恢复位置的流程。满足条件时只为 5 页回载补缺，追加页等前向时按实际计划领取。各卡独立检查，不新增集合通信。
+- C++ 回载预检拒绝时，先按原池归还所有驻留引用，再清空 K、V 描述符的形状、步长和页池绑定。即使驻留页数为零，也须撤销绑定。这样复用的常驻槽可通过空槽检查，同一请求能按更短的共同前缀重试。未知的页归属仍按故障隔离处理。
 - [Python 判读](../../test/distributed/run_kv_reload_room.py)使用 `--kv-reload-room-only`。模拟数据和 [C++ 主机页池检查器](../../test/distributed/worker_kv_room_check.cpp)分开运行。见 [TP-04L20e](../../project/TODO.md#tp-04l20e)、[TP-04L20f](../../project/TODO.md#tp-04l20f)。本项不修改 CUDA C++ 搬运与模型计算。
 
 <a id="tier-reentry"></a>

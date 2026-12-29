@@ -10,6 +10,62 @@ using namespace weaveinfer::distributed;
 using namespace weaveinfer::distributed::sync_worker;
 using namespace weaveinfer::distributed::protocol;
 
+/**
+ * 验证同批等长前向完成后，各请求可以保留不同长度，未选择前缀时不得发布位置。
+ * @param name 用例名。模拟层提交回执，不模拟 CUDA 图执行。
+ * @return 两个独立请求最终可用的绝对位置，或已确认拒绝的非法操作。
+ */
+std::string VerifyPositions(const std::string &name) {
+    using Position = qwen35::CachePosition;
+    using Progress = weaveinfer::Qwen35CacheProgress;
+    Position a, b;
+    a.Restore(127);
+    b.Restore(name == "pos_overflow" ? UINT32_MAX - 2 : 254);
+    std::vector<Position *> rows{&a, &b};
+    if (name == "pos_duplicate") rows.back() = &a;
+    const auto width = name == "pos_zero" ? 0u : 5u;
+    const auto write = [&](Progress &updates) {
+        updates.Record(0, Progress::Write::KV, width);
+        updates.Record(1, Progress::Write::Conv, width);
+        if (name != "pos_incomplete") updates.Record(1, Progress::Write::Recurrent, width);
+    };
+    auto retain = [&](Position &position, unsigned start, unsigned end) {
+        std::vector<int> pages((start + width + 127) / 128, 0);
+        bool restored = false;
+        position.Retain(start, width, end, 128, pages, 0, [&](auto slot, auto keep, auto tail) {
+            if (slot != end - start - 1 || keep != (end + 127) / 128 || tail != (end - 1) % 128 + 1)
+                throw std::runtime_error("wrong verification range");
+            restored = true;
+        }, [&] { return pages.size() == (end + 127) / 128 && restored == (end != start + width); });
+    };
+
+    if (name == "pos_confirm" || name == "pos_plain") {
+        a.Submit(127, width, "FL", write, name == "pos_confirm");
+        if (name == "pos_confirm") a.Confirm(132);
+        else retain(a, 127, 132);
+        throw std::runtime_error("accepted wrong completion type");
+    }
+    try {
+        Position::UpdateDecodeBatch(rows, "FL", write, width);
+    } catch (...) {
+        const bool before = name != "pos_incomplete";
+        if (a.UsableAt(127) != before || b.UsableAt(b.Confirmed()) != before)
+            throw std::runtime_error("partial batch accepted");
+        throw;
+    }
+    if (a.UsableAt(127) || b.UsableAt(254) || a.Confirmed() != 127 || b.Confirmed() != 254)
+        throw std::runtime_error("published tentative verification");
+    if (name == "pos_graph_confirm") a.Confirm(132);
+    if (name == "pos_resubmit") Position::UpdateDecodeBatch(rows, "FL", write, width);
+    const auto end = name == "pos_all" ? 132u : 128u;
+    retain(a, 127, end);
+    if (!a.UsableAt(end) || b.UsableAt(254)) throw std::runtime_error("lost request isolation");
+    if (name == "pos_twice") retain(a, 127, end);
+    retain(b, 254, 257);
+    if (!b.UsableAt(257)) throw std::runtime_error("missing second prefix");
+    return std::to_string(end) + " 257";
+}
+
 /** 用确定的主模型逐行选择驱动真实完成流程，跨页回退后独立验证根卡输出和进度。 */
 std::string Verify(const std::string &name) {
     const RequestKey key{{1}, 1}, other{{2}, 1};
@@ -60,7 +116,7 @@ std::string Verify(const std::string &name) {
         writes.Record(0, Write::KV, 5);
         writes.Record(1, Write::Conv, 5);
         writes.Record(1, Write::Recurrent, 5);
-    });
+    }, true);
     std::vector<int> pages{3, 1};
     if (name == "short_map") pages.pop_back();
     unsigned retained = 0, calls = 0, restored = 0;
@@ -206,6 +262,11 @@ std::string Verify(const std::string &name) {
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const std::map<std::string, std::string> rejected{
+        {"pos_zero", "empty Qwen3.5 graph batch"}, {"pos_duplicate", "invalid Qwen3.5 graph position"},
+        {"pos_overflow", "invalid Qwen3.5 graph position"}, {"pos_incomplete", "incomplete Qwen3.5 graph writes"},
+        {"pos_confirm", "invalid Qwen3.5 cache completion"}, {"pos_graph_confirm", "invalid Qwen3.5 cache completion"},
+        {"pos_plain", "invalid Qwen3.5 verification interval"}, {"pos_twice", "invalid Qwen3.5 verification interval"},
+        {"pos_resubmit", "invalid Qwen3.5 graph position"},
         {"no_room", "missing or unexpected verification page accounting"},
         {"bad_room", "invalid retained page accounting"}, {"short_map", "invalid Qwen3.5 verification interval"},
         {"old_start", "invalid Qwen3.5 verification interval"}, {"freeze_tail", "invalid Qwen3.5 verification interval"},
@@ -224,7 +285,8 @@ int main(int argc, char **argv) {
         {"ahead", "invalid generation step"}
     };
     try {
-        const auto result = Verify(argv[1]);
+        const std::string name = argv[1];
+        const auto result = name.rfind("pos_", 0) == 0 ? VerifyPositions(name) : Verify(name);
         if (rejected.count(argv[1])) return 1;
         std::cout << "OUTPUT " << argv[1] << ' ' << result << '\n';
     } catch (const std::exception &e) {

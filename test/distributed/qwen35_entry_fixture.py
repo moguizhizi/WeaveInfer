@@ -483,7 +483,7 @@ def replace_workers(channel, root, report, ready, children, stack, during=None):
         fresh["load"]["workers"][1].update(total_pages=18, free_pages=18)
     if mode.startswith("resize_"):
         name = mode.removeprefix("resize_")
-        totals = [20, 18] if name in ("grow", "slow", "old_reject") else [19, 16]
+        totals = [20, 18] if name in ("grow", "slow", "old_reject") or name.startswith("growth_") else [19, 16]
         capacity = dict(page_tokens=128, max_available_pages=min(totals), rank_pages=totals)
         fresh.update(kv_capacity=capacity)
         fresh["load"] = resident_load(fresh, 0)
@@ -824,7 +824,8 @@ def serve(args, report, children, stack):
         restarting = recovery_mode(case)
         midflight = (stopping or restarting in ("retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")
                      or case.startswith("resident_load_dp_wr_terminal_"))
-        deferred = resize in ("waiting", "retry", "leak", "stale", "unmarked", "old_reject")
+        deferred = (resize in ("waiting", "retry", "leak", "stale", "unmarked", "old_reject")
+                    or resize.startswith("growth_cleanup"))
         if (restarting and not midflight and not deferred
                 and not case.endswith(("_no_ack", "_slow", "_probe"))):
             replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
@@ -917,6 +918,20 @@ def serve(args, report, children, stack):
                                            request=data["request"], status="FAIL", finish_reason="error",
                                            reusable=True, steps=[], cancelled=False, admitted=True,
                                            cache_after_error=cache, error="invalid prefill input range"))
+                        continue
+                    if resize.startswith("growth_") and data["id"] == 1:
+                        # 旧组先交付首个 Token，清理时故障。新组只补交原终态和当前空闲负载。
+                        key = dict(id=data["id"], uuid=data["uuid"])
+                        active = ready["kv_capacity"]["max_available_pages"]
+                        send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(ready, active)))
+                        send(channel, dict(key, event="token", index=0, token_id=7))
+                        if deferred:
+                            replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
+                        send(channel, dict(key, event="load", sequence=1, phase="complete", **resident_load(ready, 0)))
+                        receipt = dict(report)
+                        if deferred:
+                            receipt["worker_recovery"] = dict(kind="cleanup", generation="1", worker_epoch=1)
+                        growth_response(channel, case, receipt, cache, dict(data, stream_tokens=False))
                         continue
                     if deferred and data["id"] == 1:
                         reject_resize(channel, Path(args["--model"]), report, ready, children, stack, cache, data)

@@ -557,7 +557,7 @@ struct ControlAttempts {
  * @param limit 握手只接收身份和错误帧，其他事务默认沿用协议上限。
  * @param shutdown 仅关闭时允许已发送完整回执的进程先退出，退出码由回收阶段核验。
  * @param waiting 提前续算窗口在每次监听前复核各连接是否仍需读取，已读半帧仍由原读者持有。
- * @param query 普通批次可在独立监听位接收队首只读查询。传入零事件时选择描述符，非零时处理就绪事件。
+ * @param query 普通批次及整组归还可在本卡操作均确认后接收队首只读查询。传入零事件时选择描述符，非零时处理就绪事件。
  * @return 按 Worker 顺序排列的完整回复，任一失败由调用方隔离进程组。
  */
 std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline,
@@ -566,7 +566,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
                                   const std::function<bool(size_t, Message&)> &paired = nullptr,
                                   uint32_t limit = kMaxPayload, bool shutdown = false,
                                   const std::function<bool(size_t)> &waiting = nullptr,
-                                  const std::function<int(const std::vector<pollfd> &, short)> &query = nullptr) {
+                                  const QueryMonitor &query = nullptr) {
     const size_t size = context.workers.size();
     std::vector<PendingFrame> pending(size);
     std::vector<Message> messages(size);
@@ -575,7 +575,8 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
     for (const auto &w : context.workers) fds.push_back({w.fd, POLLIN, 0});
     // 关闭时先读尽各连接已缓冲的尾帧和 Bye。提前断连仍会报错，不能用进程退出替代回执。
     for (const auto &w : context.workers) fds.push_back({shutdown ? -1 : w.pidfd, POLLIN, 0});
-    if (query && (context.cancelFd >= 0 || attempts || paired || shutdown))
+    if (query && (context.cancelFd >= 0 || waiting || shutdown ||
+                  (attempts && (!attempts->release || attempts->target)) || (paired && !attempts)))
         throw std::logic_error("unexpected worker query window");
     fds.push_back({context.cancelFd, POLLIN, 0});
 
@@ -597,7 +598,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
             }
             if (!remaining) break;
         }
-        if (query) fds.back().fd = query(fds, 0);
+        if (query) fds.back().fd = query(fds, 0, deadline);
         const auto now = Clock::now();
         if (now >= deadline) throw std::runtime_error("process TP control timeout");
         const auto until = attempts ? attempts->next : deadline;
@@ -607,7 +608,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
         if (ready < 0) throw std::runtime_error(std::string("process TP poll: ") + strerror(errno));
         if (Clock::now() >= deadline) throw std::runtime_error("process TP control timeout");
         if (query && fds.back().revents) {
-            query(fds, fds.back().revents);
+            query(fds, fds.back().revents, deadline);
         } else if (fds.back().revents) {
             if (fds.back().revents & (POLLERR | POLLHUP | POLLNVAL))
                 throw std::runtime_error("process TP cancellation channel failed");
@@ -710,7 +711,7 @@ bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> 
  */
 void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, ControlRetryPolicy policy,
                           const ExecutorCommand &end, const std::vector<ExecutorCommand> &plans,
-                          ReleaseBatchWindow &window, DecodeGraphs graphs) {
+                          ReleaseBatchWindow &window, DecodeGraphs graphs, const QueryMonitor &monitor) {
     const auto size = watch.workers.size();
     if (!size || !watch.session || watch.cancelFd >= 0 || !policy.Valid(timeoutMs) ||
         sequence > UINT64_MAX - policy.retries - 2 || end.op != ExecutorOp::EndRequest ||
@@ -725,7 +726,12 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
     DecodeCommand(body);
     const Message batch{Kind::ExecutorCommand, watch.session, sequence + policy.retries + 2,
                         EncodeScheduledPlans(plans, graphs)};
-    ControlAttempts attempts{sequence, policy, std::nullopt, policy.retries ? WrapControl(sequence + 1, body) : body,
+    // 预留本次归还的所有补发号及独立批次号。已交付两帧的卡可以先接收更大的查询号，
+    // 其余卡仍只在预留区间内重试。结束时不能用批次号覆盖已经使用的查询号。
+    auto releaseSequence = sequence;
+    sequence = batch.sequence;
+    ControlAttempts attempts{releaseSequence, policy, std::nullopt,
+                             policy.retries ? WrapControl(releaseSequence + 1, body) : body,
                              {}, Clock::now(), std::vector<size_t>(size)};
     attempts.onDraining = [&](size_t rank) {
         // 本卡报告在途或归还后才会下发独立计算，故此时两个操作都尚未收齐整组回执。
@@ -775,13 +781,13 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
             Send(watch.workers[rank].fd, batch, deadline, &watch);
         }
         return release.sequence && result.sequence;
-    });
-    sequence = batch.sequence;
+    }, kMaxPayload, false, nullptr, monitor);
 }
 
 std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence, int timeoutMs,
                                           ControlRetryPolicy policy, const std::vector<uint8_t> &body,
-                                          std::optional<size_t> target, WorkerReceipt *progress) {
+                                          std::optional<size_t> target, WorkerReceipt *progress,
+                                          const QueryMonitor &monitor) {
     const auto cmd = DecodeCommand(body);
     if (watch.workers.empty() || !watch.session || !policy.Valid(timeoutMs) ||
         !Replayable(cmd.op) || (cmd.op == ExecutorOp::QueryState && (!target || !policy.retries)) ||
@@ -805,7 +811,7 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
         const auto vocab = attempts.Confirm(watch, rank, cmd, reply);
         if (!target && progress && ++completed < watch.workers.size())
             progress->PublishRelease({cmd.key, rank, vocab});
-    }, &attempts);
+    }, &attempts, nullptr, kMaxPayload, false, nullptr, monitor);
     if (!target) return replies;
     std::vector<Message> single;
     single.push_back(std::move(replies[*target]));
@@ -1343,6 +1349,14 @@ struct ProcessGroup::Impl {
         return fd;
     }
 
+    /** 仅普通多卡、无查询补发时借用本次事务的空闲连接。每轮重新检查队首一次。 */
+    QueryMonitor Queries() {
+        if (children.size() < 2 || options.expertParallel || options.queryRetry.retries) return {};
+        return [this, inspect = true](const auto &fds, short events, Deadline deadline) mutable {
+            return MonitorQuery(fds, events, deadline, inspect);
+        };
+    }
+
     /**
      * 向整组发送相同命令，按就绪顺序读取，按 rank 返回结果。
      *
@@ -1355,7 +1369,7 @@ struct ProcessGroup::Impl {
      * @param cancelled 由会话过滤过期 ID，命中本请求才转发给全组。
      * @param forwarded 本次是否已转发取消，仅可取消 Begin 提供。
      * @param onValidated 多卡应答通过信封校验后在通信线程内同步调用，回调自行校验消息体。
-     * @param allowQuery 仅普通多卡执行批次允许已回复的连接处理队首的单卡只读查询。
+     * @param allowQuery 仅普通多卡执行批次或抢占归还允许已回复的连接处理队首的单卡只读查询。
      * @return 按 rank 排列的响应；失败包含 rank 信息并抛异常。
      */
     std::vector<Message> Exchange(Kind kind, Kind reply, const std::vector<uint8_t> &payload,
@@ -1414,15 +1428,10 @@ struct ProcessGroup::Impl {
             received = message.kind;
         };
         if (children.size() > 1) {
-            bool inspect = true;
-            std::function<int(const std::vector<pollfd> &, short)> query;
-            if (allowQuery && !options.queryRetry.retries) {
-                query = [&](const auto &fds, short events) { return MonitorQuery(fds, events, deadline, inspect); };
-            }
             return ReceiveGroup(context, deadline, [&](size_t i, const Message &message) {
                 validate(uint32_t(context.workers[i].rank), message);
                 if (onValidated) onValidated(i, message);
-            }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown, nullptr, query);
+            }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown, nullptr, allowQuery ? Queries() : QueryMonitor{});
         }
 
         // 单连接仍须先核对重试尾帧。
@@ -2051,10 +2060,10 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                     if (message.kind == Kind::ExecutorReply) protocol::CheckWarmupCapacity(command, message.payload);
                 };
             }
-            if (command.release && progress && impl->children.size() > 1) {
+            if (command.release && impl->children.size() > 1) {
                 partial = [&](size_t rank, const Message &message) {
                     const auto ack = protocol::DecodeReply(command, message.payload, rank);
-                    if (++received < impl->children.size())
+                    if (progress && ++received < impl->children.size())
                         progress->PublishRelease({command.key, rank, ack.vocab});
                 };
             }
@@ -2063,8 +2072,9 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                 payload = protocol::EncodeScheduledPlans({command}, impl->graphs);
             auto messages = (command.op == ExecutorOp::EndRequest || policy.retries) ?
                 protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload,
-                                               target, progress.get()) :
-                impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline, -1, {}, nullptr, partial);
+                                               target, progress.get(), impl->Queries()) :
+                impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline, -1, {}, nullptr,
+                               partial, command.release.has_value());
             if (!messages.empty() && messages.front().kind == Kind::ExecutorRejected) {
                 if (command.op == ExecutorOp::BeginRequest)
                     throw ConfirmBeginRejection(command, messages, impl->session, impl->sequence, impl->children.size());
@@ -2128,7 +2138,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             impl->Fail(error.what());
             throw;
         } catch (const std::exception &error) {
-            impl->Fail(error.what());
+            if (impl->state != ProcessGroupState::Failed) impl->Fail(error.what());
             throw std::runtime_error(impl->error);
         }
     }, std::move(receipt));
@@ -2443,12 +2453,13 @@ std::future<void> ProcessGroup::ExecuteReleaseBatchAsync(
         protocol::CheckMtpPlans(plans, impl->mtpLimit);
         try {
             protocol::ExchangeReleaseBatch(impl->WatchWorkers(), impl->sequence, impl->options.operationTimeoutMs,
-                                           impl->options.releaseRetry, end, plans, *window, impl->graphs);
+                                           impl->options.releaseRetry, end, plans, *window, impl->graphs,
+                                           impl->Queries());
         } catch (const ExecutorFailure &error) {
             impl->Fail(error.what());
             throw;
         } catch (const std::exception &error) {
-            impl->Fail(error.what());
+            if (impl->state != ProcessGroupState::Failed) impl->Fail(error.what());
             throw std::runtime_error(impl->error);
         }
     }, window->done, window->first);

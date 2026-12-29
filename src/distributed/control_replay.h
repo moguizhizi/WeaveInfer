@@ -3,6 +3,8 @@
 #include "distributed/release_window.h"
 #include "executor_protocol.h"
 
+#include <poll.h>
+
 namespace weaveinfer::distributed::protocol {
 
 /** 仅已开启重试的控制事务携带此标记，随后是首次指令号和原始控制消息体。 */
@@ -162,6 +164,12 @@ struct ControlTail {
 };
 
 /**
+ * 通信线程的定向诊断入口，只借用当前事务的逐卡监听位、就绪事件和截止时间。
+ * 传入零事件时返回需要附加监听的描述符，未启用时留空。
+ */
+using QueryMonitor = std::function<int(const std::vector<pollfd> &, short, Deadline)>;
+
+/**
  * 接收归还进度和最终回执，可选用独立序号重取尚未确认的查询或归还结果。
  * 未启用重试的归还沿用原帧。已明确进行中的卡不再补发，仍按原截止时刻核对最终回执。
  * @param watch 通信线程借用的组内连接和退出监听，逐卡维护未消费的重发应答。
@@ -171,15 +179,18 @@ struct ControlTail {
  * @param body 与首次操作完全一致的原始控制消息体。
  * @param target 只读查询或 EP 独立归还的目标卡。普通 TP 归还传空，覆盖所有参与卡。
  * @param progress 可选的本次归还凭据。仅交付已核实的非末卡回执，查询不发布进度。
+ * @param monitor 仅普通整组归还可在本卡最终确认后处理单卡查询。
  * @return 按 Rank 排列的确认消息，定向查询只返回一条。无法核实安全时抛出异常。
  */
 std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence, int timeoutMs,
                                           ControlRetryPolicy policy, const std::vector<uint8_t> &body,
-                                          std::optional<size_t> target, WorkerReceipt *progress = nullptr);
+                                          std::optional<size_t> target, WorkerReceipt *progress = nullptr,
+                                          const QueryMonitor &monitor = nullptr);
 
 /** 同一通信线程按本卡进度下发一批独立计算，两个事务分别汇总，不把补发应用于计算。 */
 void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, ControlRetryPolicy policy,
                           const ExecutorCommand &end, const std::vector<ExecutorCommand> &plans,
-                          ReleaseBatchWindow &window, DecodeGraphs graphs = DecodeGraphs());
+                          ReleaseBatchWindow &window, DecodeGraphs graphs = DecodeGraphs(),
+                          const QueryMonitor &monitor = nullptr);
 
 } // namespace weaveinfer::distributed::protocol

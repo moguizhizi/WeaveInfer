@@ -68,16 +68,19 @@ void ProcessGeneration::CollectReleases(const GenerationEvents &events, const Wo
                                          RequestLifecycle &request) {
     // 事务完成和单卡进度可能同时到达。先取走进度，即使末卡失败也要保留其他卡的归还事实。
     for (const auto &ack : receipt.TakeReleases()) {
+        if (ack.rank >= backend.ranks) throw std::runtime_error("invalid release rank");
+        if (ack.stage == RankRelease::Stage::Rechecking) {
+            if (ack.vocab) throw std::runtime_error("invalid release recheck");
+            request.RecheckRelease(ack.key, ack.rank);
+            continue;
+        }
         if (ack.stage == RankRelease::Stage::Draining) {
-            if (ack.vocab || ack.rank >= backend.ranks ||
-                request.ResourceAt(ack.rank) != RequestLifecycle::Resource::InUse)
-                throw std::runtime_error("invalid independent release progress");
-            request.Draining(ack.key, ack.rank);
+            if (ack.vocab) throw std::runtime_error("invalid independent release progress");
+            request.ReleaseInProgress(ack.key, ack.rank);
             if (events.rankDraining) events.rankDraining(ack.key, ack.rank);
             continue;
         }
-        if (ack.stage != RankRelease::Stage::Released || ack.vocab != confirmed.vocab ||
-            ack.rank >= backend.ranks || backend.ranks == 1)
+        if (ack.stage != RankRelease::Stage::Released || ack.vocab != confirmed.vocab || backend.ranks == 1)
             throw std::runtime_error("invalid independent release receipt");
         request.PartialRelease(ack.key, ack.rank);
         if (events.rankReleased) events.rankReleased(ack.key, ack.rank);

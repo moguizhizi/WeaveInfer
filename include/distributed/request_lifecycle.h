@@ -334,20 +334,24 @@ public:
     /** 本卡确认已停止新提交且仍有在途访问。核实未知状态时也要求相同证据。 */
     void Draining(const RequestKey &ack, size_t rank) {
         RequireReclaiming();
-        auto &entry = Match(ack, rank).status;
+        auto &card = Match(ack, rank);
+        auto &entry = card.status;
         if (entry == Resource::Draining) return;
         if (entry != Resource::InUse && entry != Resource::Unknown)
             throw std::logic_error("unexpected draining confirmation");
+        card.rechecking = false;
         entry = Resource::Draining;
     }
 
     /** 本卡已确认停止访问。无在途访问时可直接从使用中转入，尚不能恢复预算。 */
     void Quiescent(const RequestKey &ack, size_t rank) {
         RequireReclaiming();
-        auto &entry = Match(ack, rank).status;
+        auto &card = Match(ack, rank);
+        auto &entry = card.status;
         if (entry == Resource::Quiescent) return;
         if (entry != Resource::InUse && entry != Resource::Draining && entry != Resource::Unknown)
             throw std::logic_error("unexpected device completion");
+        card.rechecking = false;
         entry = Resource::Quiescent;
     }
 
@@ -372,8 +376,7 @@ public:
             })) return;
         // 先检查整个集合，防止发现未知占用前已经部分写入。已独立确认的卡不再归还。
         for (const auto &entry : resources)
-            if (entry.pending || (entry.status != Resource::InUse && entry.status != Resource::Draining &&
-                                  entry.status != Resource::Released))
+            if (entry.pending || (!entry.AwaitingRelease() && entry.status != Resource::Released))
                 throw std::logic_error("incomplete group release");
         for (size_t rank = 0; rank < resources.size(); ++rank) {
             if (resources[rank].status == Resource::Released) continue;
@@ -399,6 +402,7 @@ public:
             return;
 
         entry.pending = false;
+        entry.rechecking = false; // 旧会话丢失后，禁止继续依赖本次事务的组级确认。
         entry.status = Resource::Unknown;
         Finish(FinishReason::ERROR);
     }
@@ -407,18 +411,41 @@ private:
     friend class ProcessGeneration; ///< 仅控制线程可依据全组回执裁定首次准入，或在核实旧组退出后建立新代。
 
     /**
+     * 首发未收到任何反馈时，暂时隔离该卡本代占用。只允许当前普通归还事务继续核实。
+     * @param command 原归还的请求 UUID 和代次。不能用于抢占释放或核销新代次。
+     * @param rank 尚未确认且将重取原始回执的卡。
+     */
+    void RecheckRelease(const RequestKey &command, size_t rank) {
+        Require(State::Finishing);
+        auto &card = Match(command, rank);
+        if (card.pending || card.status != Resource::InUse)
+            throw std::logic_error("unexpected release recheck");
+        card.status = Resource::Unknown;
+        card.rechecking = true;
+    }
+
+    /**
+     * 归还事务的在途反馈必须先于最终回执，重取时到达的原进度也须按同一身份核对。
+     * @param ack 原归还的请求键。
+     * @param rank 首次报告仍有在途访问的卡，禁止重复或使用已中断事务。
+     */
+    void ReleaseInProgress(const RequestKey &ack, size_t rank) {
+        const auto &card = Match(ack, rank);
+        if (!card.AwaitingRelease() || card.status == Resource::Draining)
+            throw std::runtime_error("invalid independent release progress");
+        Draining(ack, rank);
+    }
+
+    /**
      * 仅登记整组收尾之前的单卡证据，末卡必须经过整组一致性检查。
      * @param ack 原归还的请求 UUID 与资源代次。
      * @param rank 已确认零占用的卡。拒绝重复、迟到或会提前结束请求的记录。
      */
     void PartialRelease(const RequestKey &ack, size_t rank) {
         const auto &entry = Match(ack, rank);
-        const auto outstanding = [](const WorkerResource &card) {
-            return !card.pending && (card.status == Resource::InUse || card.status == Resource::Draining);
-        };
-        if (!outstanding(entry) ||
+        if (!entry.AwaitingRelease() ||
             std::none_of(resources.begin(), resources.end(), [&](const WorkerResource &other) {
-                return &other != &entry && outstanding(other);
+                return &other != &entry && other.AwaitingRelease();
             }))
             throw std::runtime_error("invalid independent release receipt");
         Quiescent(ack, rank);
@@ -500,6 +527,13 @@ private:
         Resource status{Resource::Unallocated}; ///< 已确认的状态，故障后需核实才能离开 Unknown。
         bool pending{}; ///< 发出初始化前置位，收到分配结果或隔离时清除。期间禁止结束请求。
         bool resumeReady{}; ///< 每次抢占清空，核对原资源仍可使用及进度匹配后置位，仅重新准入时读取。
+        bool rechecking{}; ///< 首次补发置位，收到本卡证据或旧组丢失时清除。其他未知占用不能凭组级结果解除。
+
+        /** 本次有效归还事务能否凭本卡最终零占用应答核销，未取得证据时仍占用额度。 */
+        bool AwaitingRelease() const {
+            return !pending && (status == Resource::InUse || status == Resource::Draining ||
+                                (rechecking && status == Resource::Unknown));
+        }
     };
 
     /**
@@ -617,10 +651,12 @@ private:
 
     /** 区分正常归还和故障后的独立核实，二者共用同一个幂等写入点。 */
     bool ConfirmRelease(const RequestKey &ack, size_t rank, Resource expected) {
-        auto &entry = Match(ack, rank).status;
+        auto &card = Match(ack, rank);
+        auto &entry = card.status;
         if (entry == Resource::Released) return false;
         RequireReclaiming();
         if (entry != expected) throw std::logic_error("unconfirmed device completion");
+        card.rechecking = false;
         entry = Resource::Released;
         CompleteIfReleased();
         return true;

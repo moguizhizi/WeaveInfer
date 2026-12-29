@@ -16,13 +16,13 @@ struct SchedulerWake {
     std::condition_variable available; ///< 只唤醒控制线程，通知本身不承载事件，不能视为资源归还。
 };
 
-/** 通信线程按连接核实的单卡归还事件。进行中和最终确认共用有序队列，不持有请求对象。 */
+/** 单卡归还事件。重取回执、进行中和最终确认共用有序队列，不持有请求对象。 */
 struct RankRelease {
     RequestKey key;  ///< 归还指令对应的请求 UUID 和资源代次，控制线程据此拒绝迟到回执。
     size_t rank;     ///< 已核对连接的组内编号，不依赖回执到达次序。
-    uint32_t vocab;  ///< 最终回执中的词表大小，必须与加载记录相同。在途通知不携带词表，填零。
-    /** 本代归还只允许一次在途报告。确认后才可解除本卡占用。 */
-    enum class Stage { Draining, Released };
+    uint32_t vocab;  ///< 最终回执中的词表大小，必须与加载记录相同。重取及在途通知不携带词表，填零。
+    /** 首次补发前报告一次待核实，随后可收到在途报告。只有最终确认才解除本卡占用。 */
+    enum class Stage { Draining, Released, Rechecking };
     Stage stage = Stage::Released; ///< 通信线程按实际消息类型设置，末卡最终确认仍由整组结果交付。
 };
 

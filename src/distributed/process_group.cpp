@@ -518,6 +518,7 @@ struct ControlAttempts {
     std::vector<size_t> frozen; ///< 各卡反馈进行中时已发出的序号个数，零表示仍允许补发。
 
     bool release = true; ///< 仅归还可接收一次进行中反馈，查询须直接给出最终状态。
+    std::function<void(size_t)> onRecheck{}; ///< 普通归还首次补发前通知该卡结果未明，不代表已回收。
     std::function<void(size_t)> onDraining{}; ///< 仅普通归还设置，在首发身份核实后通知所属事务。
     const std::vector<uint8_t> *owners{}; ///< 部分初始化回滚期间借用已核实的持有卡位图，首发和重发使用同一范围。
 
@@ -579,6 +580,7 @@ struct ControlAttempts {
         next = sent.size() > policy.retries ? end : std::min(end, now + std::chrono::milliseconds(policy.intervalMs));
         for (size_t i = 0; i < watch.workers.size(); ++i) {
             if (fds[i].fd < 0 || frozen[i]) continue;
+            if (sent.size() == 2 && onRecheck) onRecheck(i);
             Send(fds[i].fd, {Kind::ExecutorCommand, watch.session, sequence, body}, end, &watch);
         }
     }
@@ -850,6 +852,10 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
     ControlAttempts attempts{releaseSequence, policy, std::nullopt,
                              policy.retries ? WrapControl(releaseSequence + 1, body) : body,
                              {}, Clock::now(), std::vector<size_t>(size)};
+    attempts.onRecheck = [&](size_t rank) {
+        // 尚未收到该卡首条反馈，独立批次尚未向它下发，首个凭据仍有效。
+        window.first->PublishRelease({end.key, rank, 0, RankRelease::Stage::Rechecking});
+    };
     attempts.onDraining = [&](size_t rank) {
         // 本卡报告在途或归还后才会下发独立计算，故此时两个操作都尚未收齐整组回执。
         window.first->PublishRelease({end.key, rank, 0, RankRelease::Stage::Draining});
@@ -978,7 +984,10 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
     ControlAttempts attempts{sequence, policy, target, policy.retries ? WrapControl(sequence + 1, body) : body,
                              {}, Clock::now(), std::vector<size_t>(watch.workers.size())};
     attempts.release = cmd.op == ExecutorOp::EndRequest;
-    if (!target && progress) {
+    if (!target && progress && attempts.release) {
+        attempts.onRecheck = [&](size_t rank) {
+            progress->PublishRelease({cmd.key, rank, 0, RankRelease::Stage::Rechecking});
+        };
         attempts.onDraining = [&](size_t rank) {
             progress->PublishRelease({cmd.key, rank, 0, RankRelease::Stage::Draining});
         };

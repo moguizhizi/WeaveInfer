@@ -1412,6 +1412,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AR3](#tp-04ar3) | [19.1 进程组自动重建次数限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery) | 已接显式上限与间隔，默认值未定 | 待编译及实机验证 | 未验收 | 重建失败先清理，达到次数上限后保持隔离并上报。次数与间隔留待配置设计 |
 | [TP-04AR4](#tp-04ar4) | [19.1 重建后恢复接单](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery) | 已接新组身份核验和保留请求交接 | 待编译及实机验证 | 未验收 | 确认新组权重、通信和必要资源全部就绪后才恢复调度 |
 | [TP-04AR4a](#tp-04ar4a) | [空闲组恢复与副本路由模拟](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-service) | 已接入 Python 服务与多副本路由 | 31/31 模拟通过 | 验收成功 | 核对新旧成员、事件顺序、负载、隔离与恢复后生成，仅模拟协调器 |
+| [TP-04AR4a1](#tp-04ar4a1) | [空闲副本隔离与恢复通知顺序](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-service) | Python 会话读者先更新提交状态再通知监督线程 | 3/3 模拟通过 | 验收成功 | 仅覆盖隔离校验窗口、单个及全部副本重建的通知时序，设备验收另列 |
 | [TP-04AR4b](#tp-04ar4b) | [空闲组重载后真实生成](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-device) | 已接 TP1 和 TP2 设备用例 | 待编译和 GPU 验证 | 未验收 | 专用进程故障、全组替换与相同输入再生成 |
 | [TP-04AR4c](#tp-04ar4c) | [Qwen3.5 MoE EP2/EP4 重建入口与请求交接](../docs/tp/IMPLEMENTATION_PLAN.md#expert-worker-recovery) | Python 正式入口接模拟组 | 14/14 后台模拟通过 | 验收成功 | 仅限参数、退出与事件校验、换组后逐卡容量、恢复派发和已输出请求保护 |
 | [TP-04AR4d](#tp-04ar4d) | [专家组退出后重载与生成](../docs/tp/IMPLEMENTATION_PLAN.md#expert-worker-recovery) | 已接 C++ 常驻组与两项设备用例 | 待编译及 EP2、EP4 设备验证 | 未验收 | 检查全组替换、设备复查、旧组隔离和恢复前后逐请求输出 |
@@ -6828,6 +6829,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 **TP-04AR4a｜空闲组恢复与副本路由模拟**　2026-12-28 [后台专项](../test/distributed/run_worker_recovery.py)经正式模型工厂验证 TP1、TP2、普通 DP、慢回调、旧成员存活、错误身份、容量变化、重建失败和关停。证据 20261228T055953Z_worker_recovery_ecfe8844，28 项通过。另有 52 组共 1172 项模拟及兼容性回归通过。模拟协调器启动真实子进程，未执行原生编译、权重重载或 GPU 推理，实机见 [TP-04AR4](#tp-04ar4)。
 
 补充三项专用模拟。用进程文件描述符使本用例创建的子进程退出，复用设备专项的身份核验和三级输出比对流程，固定合成输出。证据 20261228T060422Z_worker_recovery_f9b8587d，共 31 项模拟通过，另有 5 组 108 项兼容回归通过。
+
+<a id="tp-04ar4a1"></a>
+
+**TP-04AR4a1｜空闲副本隔离与恢复通知顺序**　2026-12-29 [组恢复模拟](../test/distributed/run_worker_recovery.py)中，修复前单副本故障和全部副本故障两种场景均在恢复通知时读到提交仍暂停。修复后两者均先隔离，再于新组允许提交时收到通知，期间无需额外请求或健康查询促使路由刷新。[提交前改派模拟](../test/distributed/run_dp_presubmit.py)同时验证隔离事件尚未完成校验时，单副本已显示恢复中。两组完整回归分别为 37/37 和 14/14，运行编号 20261229T175200Z_worker_recovery_2e986119、20261229T175200Z_dp_presubmit_663743c9。未编译或运行 GPU。
 
 <a id="tp-04ar4b"></a>
 

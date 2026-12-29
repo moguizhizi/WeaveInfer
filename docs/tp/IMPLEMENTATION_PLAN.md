@@ -2172,7 +2172,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 [原生 C++ 协调器](#idle-worker-rebuild)控制本组重建。常驻稠密 Qwen3.5 的 Python 服务入口在单副本和普通 DP 模式下按原值转交上述两个显式参数。缺一项、值越界或选择不支持的后端时拒绝启动。默认入口和默认重建策略保持原样。
 
-1. [Python 会话读者](../../tools/weaveinfer/tp_session_io.py)按接收顺序处理组事件和生成应答。组事件独立于请求编号。旧组的有效结果可以在重建后交付给慢回调，旧组身份不能用于新结果。
+1. [Python 会话读者](../../tools/weaveinfer/tp_session_io.py)按接收顺序处理组事件和生成应答。组事件独立于请求编号。收到隔离事件先暂停提交，[单副本状态](../../tools/weaveinfer/process_tp.py)也随即显示恢复中。新组通过校验后再解除暂停。两次状态变更都在释放提交表锁后通知副本监督线程，空闲副本无需等待新请求或健康查询即可更新路由。见[通知顺序模拟](../../project/TODO.md#tp-04ar4a1)。旧组的有效结果可以在重建后交付给慢回调，旧组身份不能用于新结果。
 2. [Python 协议校验](../../tools/weaveinfer/worker_recovery.py)核对协调器、累计尝试序号、启动记录和能力。[会话适配器](../../tools/weaveinfer/qwen3_process_session.py)复核旧成员退出、新成员所属进程组及逐卡空闲容量。保留首次握手，后续组事件另存于 worker-events.jsonl。重建失败或协议不符时终止该会话并唤醒监督线程。
 3. [Python 副本选择](../../tools/weaveinfer/process_dp.py)逐副本刷新组身份、前缀和负载，隔离期间只向其他可用副本派发。全部不可用时新请求返回 HTTP 503。协调进程存活且正在重建时不并行启动外层协调器重建。
 4. [Python 后台专项](../../test/distributed/run_worker_recovery.py)使用 --worker-recovery-only --fixtures-only，模拟协调器更换真实子进程。验收范围见 [TP-04AR4a](../../project/TODO.md#tp-04ar4a)。实机加载和在途恢复另验。

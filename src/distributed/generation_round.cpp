@@ -713,6 +713,8 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                         throw std::logic_error("duplicate deferred admission");
                     return false;
                 }
+                // 申请序号只证明已下发。首次申请被拒绝时从未准入，重入失败仍保留此前的准入事实。
+                item.result.admitted = !initial;
                 // 已在等待期间裁定的取消或超时不可改写。同一轮首次发现错误时按最高优先级收尾。
                 request.Finish(FinishReason::ERROR);
                 item.error = request.Reason() == FinishReason::CANCELLED ? GenerationCancelled().what() :

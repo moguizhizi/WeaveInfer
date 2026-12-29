@@ -460,6 +460,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4e23](#tp-04c4e23) | [专家组设备前缀入口](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix) | Python 已接正式配置及逐卡校验 | 42/42 入口模拟通过 | 验收成功 | 仅入口和协议，含 EP 显式快照间隔，设备命中另验 |
 | [TP-04C4e24](#tp-04c4e24) | [归属卡前缀页预算](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix) | C++ 已接逐卡领取上限、共享页去重和回收 | 待编译及主机验证 | 未验收 | 双卡同一输入，一卡两请求共享，另一卡分块重算 |
 | [TP-04C4e25](#tp-04c4e25) | [专家组设备前缀冷暖对照](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix) | 已接本卡快照、按边界组批和整组清空 | 待编译及 GPU 验证 | 未验收 | EP2、EP4 检查冷启动、首卡复用、清空后重算及输出 |
+| [TP-04C4e26](#tp-04c4e26) | [专家组分层缓存配置](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix-tiers) | Python 已接显式写穿、选择性写穿及磁盘参数 | 44/44 入口模拟通过 | 验收成功 | 只检查参数、进程数和逐卡能力，含原入口回归 |
+| [TP-04C4e27](#tp-04c4e27) | [协调进程重建保留分层配置](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix-tiers) | 已补 EP2 模拟组替换 | 11/11 模拟通过 | 验收成功 | 包含原有恢复回归，未验 GPU 进程 |
+| [TP-04C4e28](#tp-04c4e28) | [EP2 主机前缀回载](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix-tiers) | C++ 已接独立主机缓存，复用 CUDA 传输 | 待编译及 GPU 验证 | 未验收 | 实际回载 KV 和混合状态，核对归属及输出 |
+| [TP-04C4e29](#tp-04c4e29) | [EP4 临时磁盘前缀回载](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix-tiers) | C++ 已接逐卡预算及临时文件 | 待编译及 GPU 验证 | 未验收 | 限制主机容量，核实页和快照来自磁盘 |
 | [TP-04C5](#tp-04c5) | [15.5 普通 TP 的归一化层权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#normalization-layout) | 已接双卡实际权重与原始向量对照 | 待 TP2 设备验证 | 未验收 | 逐层核对每卡五类归一化权重的形状和数值，区分 Q、K 各自的权重 |
 | [TP-04C5a](#tp-04c5a) | [15.5 本卡归一化计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-normalization-layout) | 完整隐藏向量和逐头计算已接逐卡对照 | 待设备验证 | 未验收 | 固定输入，对照单卡输出，按头计算时只核对本卡负责的头 |
 | [TP-04C5a1](#tp-04c5a1) | [本卡归一化证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-norm) | Python 合成向量与归约记录 | 26/26 通过 | 验收成功 | 仅验合成数据对照和拒绝规则 |
@@ -2897,6 +2901,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c4e25"></a>
 
 **TP-04C4e25｜专家组设备前缀冷暖对照**　[原生测试](../test/distributed/run_expert_native.py)的 `prefix_ep2`、`prefix_ep4` 分别核对实际绑定与恢复位置，逐请求以首卡冷启动为参考执行三级生成比对。缺少任一卡通信记录、样本、归还或退出证据均失败。此前的模拟判读不覆盖本项。
+
+<a id="tp-04c4e26"></a>
+
+**TP-04C4e26｜专家组分层缓存配置**　[模拟协调器](../test/distributed/qwen35_entry_fixture.py)核对两卡选择性写穿及四卡磁盘配置。运行 `20261229T164334Z_expert_entry_cc1c8f66`。另有单卡分层入口模拟回归 `20261229T164334Z_qwen35_moe_tier_7529696d`，共 10 项。
+
+<a id="tp-04c4e27"></a>
+
+**TP-04C4e27｜协调进程重建保留分层配置**　[本机进程监督](../test/distributed/run_expert_coordinator.py)仅允许首次获取主机预算，模拟协调进程退出后校验新组两卡能力、清空和 HTTP 请求。运行 `20261229T164633Z_expert_coordinator_105c4260`。
+
+<a id="tp-04c4e28"></a>
+
+**TP-04C4e28｜EP2 主机前缀回载**　[设备用例](../test/distributed/run_expert_native.py) `host_ep2` 挤出首个设备快照后须从主机恢复 128 个位置。逐卡核对实际输入、输出及回收，清空后不得再命中。
+
+<a id="tp-04c4e29"></a>
+
+**TP-04C4e29｜EP4 临时磁盘前缀回载**　[设备用例](../test/distributed/run_expert_native.py) `disk_ep4` 逐卡填充独立前缀，要求目标 KV 页和对应线性状态均从磁盘恢复。每次轮转核对各卡输出，清空后冷重算。
 
 <a id="tp-04c5"></a>
 

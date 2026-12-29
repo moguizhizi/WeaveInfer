@@ -23,6 +23,75 @@ FIXTURES = {"accept": "", "reject": "", "middle": "", "successive": "", "limit":
             "bad_config": "configuration", "no_tag": "capability", "changed_output": "sample token"}
 
 
+WORK = {"work_reuse": "", "work_empty": "", "work_short": "coverage", "work_duplicate": "coverage",
+        "work_spurious": "coverage", "work_rank": "binding", "work_owner": "binding",
+        "work_generation": "binding", "work_step": "binding", "work_width": "binding",
+        "work_limit": "binding", "work_bytes": "binding", "work_reset": "binding", "work_resize": "binding"}
+
+
+def work_bytes(text, width):
+    """/**
+     * 按单卡模型维度独立计算一份最大宽度的验证中间张量，不含请求独占的隐状态与投影。
+     * @param text 稠密文本模型原始配置。
+     * @param width 验证上限，含一个真实输入。
+     * @return 归一化、全注意力、线性注意力和 MLP 的 FP16 工作区字节数。
+     */"""
+    q = text["num_attention_heads"] * text["head_dim"]
+    kv = text["num_key_value_heads"] * text["head_dim"]
+    k = text["linear_num_key_heads"] * text["linear_key_head_dim"]
+    v = text["linear_num_value_heads"] * text["linear_value_head_dim"]
+    # 线性投影及卷积前后的两种排列合计五组 QKV，另有 Z、递归输出和两份 BA。
+    linear = 5 * (2 * k + v) + 3 * v + 4 * text["linear_num_value_heads"]
+    dense = 3 * (text["hidden_size"] + text["intermediate_size"])
+    return 2 * width * (dense + 7 * q + 4 * kv + linear)
+
+
+def check_work(log, row):
+    """/** 对照独立重建的候选数、绝对步和模型预算，确认同一卡连续复用工作区。 */"""
+    records = row["work_records"] = [list(map(int, line.split()[1:])) for line in log.splitlines()
+                                     if line.startswith("QWEN35_VERIFY_WORK ")]
+    require(len(records) == len(row["retention"]), "verification work coverage")
+    for use, (actual, entry) in enumerate(zip(records, row["retention"], strict=True), 1):
+        width = 1 + len(entry["candidates"])
+        maximum = min(row["requested"], 5) + 1
+        require(2 <= width <= maximum and
+                actual == [0, 1, 1, entry["step"], width, maximum, row["work_bytes"], use],
+                f"verification work binding at {use}")
+
+
+def work_fixture(directory, name, row):
+    """/** 模拟最大宽度与短尾段共用本卡存储，负例只篡改一处证据。 */"""
+    text = dict(hidden_size=16, intermediate_size=24, num_attention_heads=4, num_key_value_heads=2,
+                head_dim=4, linear_num_key_heads=2, linear_num_value_heads=4,
+                linear_key_head_dim=4, linear_value_head_dim=4)
+    row.update(requested=3, work_bytes=work_bytes(text, 4), retention=[
+        dict(step=2, candidates=[1, 2, 3]), dict(step=5, candidates=[0])])
+    require(row["work_bytes"] == 3904, "workspace byte calculation")
+    records = [[0, 1, 1, 2, 4, 4, 3904, 1], [0, 1, 1, 5, 2, 4, 3904, 2]]
+    if name in ("work_empty", "work_spurious"):
+        row["retention"] = []
+    if name == "work_empty":
+        records.clear()
+    if name == "work_short":
+        records.pop()
+    if name == "work_duplicate":
+        records.append(records[-1])
+    if name == "work_resize":
+        records[-1][6] //= 2
+    for i, kind in enumerate(("rank", "owner", "generation", "step", "width", "limit", "bytes", "reset")):
+        if name == "work_" + kind:
+            records[1][i] += -1 if kind == "reset" else 1
+    log = "\n".join("QWEN35_VERIFY_WORK " + " ".join(map(str, values)) for values in records)
+    (directory / "work.log").write_text(log)
+    try:
+        check_work(log, row)
+    except ValueError as error:
+        require(WORK[name] and WORK[name] in str(error), str(error))
+        row["expected_error"] = str(error)
+    else:
+        require(not WORK[name], "missed verification work fault")
+
+
 def history(logs, request, tokens, limit, vocab, row):
     """/** 依据设备实际候选和采样输出，独立还原每次验证保留的前缀及下一次输入位置。 */"""
     step = 2
@@ -64,12 +133,17 @@ def audit(directory, request, vocab, decode, row, *, replay=None, eos_step=None)
             "unexpected multi-rank or graph evidence")
     require("QWEN35_MTP" not in (directory / "eager/stderr.log").read_text(), "unexpected prediction")
     history(logs, request, mtp["token_ids"], limit, vocab, row)
+    if "work_bytes" in row:
+        check_work(logs, row)
+        require("QWEN35_VERIFY_WORK " not in (directory / "eager/stderr.log").read_text(), "unexpected workspace")
     row["alignment"] = compare_generation_all(mtp, eager, eos_step=eos_step)
     require(row["alignment"]["status"] == "PASS", "alignment")
 
 
 def fixture(directory, name, row):
     """/** 复用真实采样文件的模拟布局，只变更待检查的一项证据。 */"""
+    if name in WORK:
+        return work_fixture(directory, name, row)
     if name in ("middle", "successive", "off"):
         records, tokens = {
             "middle": ("QWEN35_MTP 1 1 2 127 129 2 128 0 1 2", [0, 1, 7, 5]),
@@ -131,6 +205,8 @@ def probe(args, directory, row, *, peer=False, cases=DEVICE, progress=False, wor
     request = dict(token_ids=[3 + i % 23 for i in range(length)], max_new_tokens=count,
                    temperature=0, top_k=0, top_p=1, eos_token_ids=[])
     row["requested"] = requested
+    if world == 1:
+        row["work_bytes"] = work_bytes(config.get("text_config", config), min(requested, 5) + 1)
     for label in ("eager", "mtp"):
         generate(args, directory, row, request, label, world, prefix, graph=graph, progress=progress)
     return request, vocab, decoder
@@ -179,4 +255,5 @@ def generate(args, directory, row, request, label, world, prefix, *, graph=False
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("Qwen3.5 单卡 MTP 与普通 Decode", FIXTURES, (), DEVICE, fixture, audit, probe=probe))
+    raise SystemExit(run_suite("Qwen3.5 单卡 MTP 与普通 Decode", {**FIXTURES, **WORK}, (), DEVICE, fixture, audit,
+                               probe=probe))

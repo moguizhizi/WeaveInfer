@@ -1089,7 +1089,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AD3c](#tp-04ad3c) | [逐笔托管分配的预留保护](../docs/tp/IMPLEMENTATION_PLAN.md#worker-tp-reservation) | 已接 C++ 管理器和主机检查器 | 待编译和运行 0/9 | 未验收 | 覆盖申请前、中途和发布前的一字节不足，另验精确边界与本卡隔离 |
 | [TP-04AD3d](#tp-04ad3d) | [双请求多卡托管显存与状态预留](../docs/tp/IMPLEMENTATION_PLAN.md#worker-tp-reservation) | 已接稠密 TP2、TP4 实际进程组用例 | 待编译和 GPU 运行 0/2 | 未验收 | 按卡核对 FP16 Eager 双槽启动、混排中的分配量、实际输出及退出 |
 | [TP-04AD4](#tp-04ad4) | [混合注意力统一缓存池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-pool) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 评估全注意力 KV 页与线性注意力状态动态共享容量的收益、隔离和回收安全性 |
-| [TP-04AE](#tp-04ae) | [启动时联合规划副本资源上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-plan) | 已接单卡加载前后核算，联合规划待补 | 待验证 | 未验收 | 核对 C++ 公共框架在启动时联合评估[并发上限](#tp-04l10a)、[每轮 Token 上限](#tp-04l11)及缓存容量，运行时只在已验证的上限内调度 |
+| [TP-04AE](#tp-04ae) | [启动时联合规划副本资源上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-plan) | 已接单卡加载前后核算、[副本联合选档](#tp-04ae2)及[多卡逐池复核](#tp-04ae5a)，实测待做 | 待验证 | 未验收 | 核对 C++ 公共框架在启动时联合评估[并发上限](#tp-04l10a)、[每轮 Token 上限](#tp-04l11)及缓存容量，运行时只在已验证的上限内调度 |
 | [TP-04AE1](#tp-04ae1) | [各卡启动显存核算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已接[单卡加载前后核算](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-memory)及[稠密 TP 预留核对](#tp-04ad3d)，其他工作区待验证 | 待编译及 GPU 验证 | 未验收 | 逐卡核对引擎剩余预算和实际空闲显存，常驻资源和预算外安全余量均只扣一次 |
 | [TP-04AE1a](#tp-04ae1a) | 启动显存记录判定 | Python 合成记录交叉核对 | 3/3 通过 | 验收成功 | 只验收外部占用、重复扣减及启动记录与首次快照不符的判定 |
 | [TP-04AE1b](#tp-04ae1b) | 本卡启动预算核算 | 已接 C++ 管理器与 6 项主机用例 | 待编译及验证 | 未验收 | 核对默认比例、外部占用、下限、异常数据、预热超额和重新加载 |
@@ -1098,22 +1098,25 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE2a](#tp-04ae2a) | 副本初值、显式配置和容量收缩 | 已接 C++ 选择器与 17 项主机用例 | 待编译及验证 | 未验收 | 覆盖混合型号、独立副本、预热失败和最低预算冲突 |
 | [TP-04AE2b](#tp-04ae2b) | 副本启动调整回执判定 | Python 调用服务端正式校验 | 29/29 通过 | 验收成功 | 只验收合成应答的逐轮约束、组成员和拒绝路径 |
 | [TP-04AE2c](#tp-04ae2c) | 多卡启动后实际资源与入口 | 已接 4 项 TP2/TP4 在线和离线用例 | 待编译及 GPU 验证 | 未验收 | 逐卡检查显存、槽位和共同页数，核对离线生成与在线就绪 |
-| [TP-04AE3](#tp-04ae3) | [显式上限与自动项的配置冲突](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-options) | 已接[单卡配置与预算下限](../docs/tp/IMPLEMENTATION_PLAN.md#worker-schedule-limits)，资源联合评估待补 | 待编译及 GPU 验证 | 未验收 | 覆盖两项自动、任一项显式、两项显式。无法满足时核对启动错误、冲突原因及建议值 |
+| [TP-04AE3](#tp-04ae3) | [显式上限与自动项的配置冲突](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-options) | 已接[单卡配置与预算下限](../docs/tp/IMPLEMENTATION_PLAN.md#worker-schedule-limits)和[副本联合评估](#tp-04ae2)，实测待做 | 待编译及 GPU 验证 | 未验收 | 覆盖两项自动、任一项显式、两项显式。无法满足时核对启动错误、冲突原因及建议值 |
 | [TP-04AE3a](#tp-04ae3a) | 调度上限传参与应答判定 | Python 模拟、命令行与配置文件 | 25/25 通过 | 验收成功 | 仅验收参数传递、启动限制及异常应答判定 |
 | [TP-04AE3b](#tp-04ae3b) | 并发与 Token 预算下限计算 | 已接 C++ 公共函数与 20 项主机用例 | 待编译及验证 | 未验收 | 核对四种显式与自动组合、最小合法块、数值边界和错误建议 |
 | [TP-04AE3c](#tp-04ae3c) | 单卡每轮预算限制实际 Prefill | 已接正式生成入口与 3 项设备用例 | 待编译及 GPU 验证 | 未验收 | 核对分块与预算谁先限制计算范围，以及末块的唯一采样 |
-| [TP-04AE4](#tp-04ae4) | [候选组合的预热验证与容量不足处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan) | 已接[单卡多槽与预热降档](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)，多卡联合调整待补 | 待编译及 GPU 验证 | 未验收 | 核对实测显存峰值与计划缓存容量能同时满足预算。确认容量不足时仅调低自动项并重新预热，无可行组合或其他故障时报告失败 |
+| [TP-04AE4](#tp-04ae4) | [候选组合的预热验证与容量不足处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan) | 已接[单卡多槽与预热降档](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)和[多卡联合调整](#tp-04ae2)，实测待做 | 待编译及 GPU 验证 | 未验收 | 核对实测显存峰值与计划缓存容量能同时满足预算。确认容量不足时仅调低自动项并重新预热，无可行组合或其他故障时报告失败 |
 | [TP-04AE4a](#tp-04ae4a) | 预热分块记录判定 | Python 合成预热与容量记录 | 15/15 通过 | 验收成功 | 只核对预热分块、上下文、页长与记录顺序的判定 |
 | [TP-04AE4b](#tp-04ae4b) | 预热块长加载协议 | 已接 C++ 帧及 16 项主机用例 | 待编译及验证 | 未验收 | 核对旧帧、自定义比例、槽位和块长组合，拒绝畸形帧及非加载指令 |
 | [TP-04AE4c](#tp-04ae4c) | 稠密 TP1 预热实际块长 | 已接正式单卡入口与 6 项设备用例 | 待编译及 GPU 验证 | 未验收 | 核对 1、1921 和 2048 个位置等预热形状，检查前向、容量与生成输出 |
 | [TP-04AE4d](#tp-04ae4d) | 预热显存记录判定 | Python 合成显存、扩容与发布记录 | 26/26 通过 | 验收成功 | 只覆盖记录顺序、边界、重复扣减、错误扩容与余额判定 |
 | [TP-04AE4e](#tp-04ae4e) | 本卡预热显存上限与托管预算 | 已接 C++ 预算与 17 项主机用例 | 待编译及验证 | 未验收 | 验证容量恰好满足、少一字节、已有缓存与额外槽位、重复采样和最终余额 |
 | [TP-04AE4f](#tp-04ae4f) | 稠密 TP1 Eager 预热显存观测 | 已接正式单卡入口与 3 项设备用例 | 待编译及 GPU 验证 | 未验收 | 核对受检分配和前向采样、页池容量、托管余额及实际生成 |
-| [TP-04AE5](#tp-04ae5) | [多个可行组合的选择规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-parameter-selection) | 已接单槽首个可行组合，真实多槽与多卡待补 | 待编译及 GPU 验证 | 未验收 | 分别核对初始组合直接通过和调整后通过两种情况。通过后停止尝试，不再预热或评分其他组合 |
-| [TP-04AE5a](#tp-04ae5a) | [启动时的缓存容量保障标准](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 逐池下限](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-kv)，多卡待接 | 待编译及 GPU 验证 | 未验收 | 逐卡逐池核对单个请求达到部署承诺长度的驻留需求，覆盖恰好满足和单池少一页，不按并发数倍增 KV 下限 |
+| [TP-04AE5](#tp-04ae5) | [多个可行组合的选择规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-parameter-selection) | 已接[副本首个可行组合](#tp-04ae2)，多槽与多卡实测待做 | 待编译及 GPU 验证 | 未验收 | 分别核对初始组合直接通过和调整后通过两种情况。通过后停止尝试，不再预热或评分其他组合 |
+| [TP-04AE5a](#tp-04ae5a) | [启动时的缓存容量保障标准](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 逐池下限](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-kv)和[稠密多卡逐池复核](../docs/tp/IMPLEMENTATION_PLAN.md#tp-startup-capacity) | 待编译及 GPU 验证 | 未验收 | 逐卡逐池核对单个请求达到部署承诺长度的驻留需求，覆盖恰好满足和单池少一页，不按并发数倍增 KV 下限 |
 | [TP-04AE5a1](#tp-04ae5a1) | 启动页池与末页记录判定 | Python 合成日志及索引 | 16/16 通过 | 验收成功 | 只验收逐池下限、缺失或重复记录、K/V 及层间页序和末次 Decode 输入的判定 |
 | [TP-04AE5a2](#tp-04ae5a2) | 完整历史 KV 池下限计算 | 已接 C++ 计算和 13 项主机用例 | 待编译及验证 | 未验收 | 核对整页与尾页、单池不足、不可用页、字节容量和溢出 |
 | [TP-04AE5a3](#tp-04ae5a3) | 单卡最长请求实际占页 | 已接正式 Worker 和设备用例 | 待编译及 GPU 验证 | 未验收 | 核对启动逐池容量、首次快照和第 2048 个前向位置的真实页表 |
+| [TP-04AE5a4](#tp-04ae5a4) | [多卡启动容量与最长请求证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-startup-capacity) | 已接 Python 合成证据 | 离线 37/37 通过 | 验收成功 | 逐卡核对 K/V 页容量、固定页扣除、回执和第 2048 个位置的输入及页表 |
+| [TP-04AE5a5](#tp-04ae5a5) | [稠密多卡 Eager 最长请求](../docs/tp/IMPLEMENTATION_PLAN.md#tp-startup-capacity) | 已接正式常驻组与逐卡取证 | 待 GPU 实测 0/4 | 未验收 | TP2、TP4 分别限制首卡与末卡的页数，核对每卡的物理容量、可用上限与实际占页 |
+| [TP-04AE5a6](#tp-04ae5a6) | [稠密多卡 Graph 最长请求](../docs/tp/IMPLEMENTATION_PLAN.md#tp-startup-capacity) | 已接固定页保留后逐池复核及回放检查 | 待 GPU 实测 0/6 | 未验收 | TP2、TP4 各测刚好 16 页、17 页并补齐、17 页禁用补齐，核实末次回放与专用页隔离 |
 | [TP-04AE5b](#tp-04ae5b) | [启动时的模型状态池容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 状态预算](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-state)、[常驻池](#tp-04ad2h)、[MTP 快照](#tp-04ad2f)、[普通 TP 核对](#tp-04ad3d)及[工作区转常驻](#tp-04ae5b5)，组合预算待验证 | 待编译及 GPU 验证 | 未验收 | 核对执行器上报的单请求需求、候选并发上限和必要临时状态，分别验证卷积历史和递归状态池 |
 | [TP-04AE5b1](#tp-04ae5b1) | 模型状态启动记录判定 | Python 合成日志 | 9/9 通过 | 验收成功 | 只核对槽数、单槽需求、池间隔离、临时量及剩余额度的判定 |
 | [TP-04AE5b2](#tp-04ae5b2) | 各池状态容量与预留计算 | 已接 C++ 预算及 11 项主机用例 | 待编译及验证 | 未验收 | 核对临时量只计一次、已建池抵扣、各池独立缺口、溢出与双重预算 |
@@ -1133,11 +1136,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE6e](#tp-04ae6e) | [本卡预算整数边界](../docs/tp/IMPLEMENTATION_PLAN.md#tp-gpu-utilization) | 已接 C++ 生产计算与主机检查器 | 待编译和运行 0/4 | 未验收 | 精确向下取整、极小值、接近 1 和不同总容量的加载帧 |
 | [TP-04AE6f](#tp-04ae6f) | [多卡显存比例实机核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-gpu-utilization) | 已接 Python 进程入口和逐卡核对 | 待编译和 GPU 运行 0/5 | 未验收 | 命令行、服务及单次生成，逐卡对照总显存和实际预算，检查生成或健康应答及退出 |
 | [TP-04AE7](#tp-04ae7) | [动态显存安全余量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 对照首版固定比例，评估按实测峰值调整余量对缓存容量及显存溢出风险的影响 |
-| [TP-04AE8](#tp-04ae8) | [在线与离线调度参数初始档位](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-batch-defaults) | 已接[稠密 TP1 自动选档](../docs/tp/IMPLEMENTATION_PLAN.md#worker-schedule-profile)，多卡待接 | 待编译及 GPU 验证 | 未验收 | 仅评估初始候选，实际可用上限另行验证 |
+| [TP-04AE8](#tp-04ae8) | [在线与离线调度参数初始档位](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-batch-defaults) | 已接[稠密 TP1 自动选档](../docs/tp/IMPLEMENTATION_PLAN.md#worker-schedule-profile)和[副本硬件选档](#tp-04ae2) | 待编译及 GPU 验证 | 未验收 | 仅评估初始候选，实际可用上限另行验证 |
 | [TP-04AE8a](#tp-04ae8a) | 使用场景与初值应答判定 | Python 合成应答及入口模拟 | 13/13 和 5 个入口通过 | 验收成功 | 只验收场景传递、字段校验和离线兼容，不含设备选档 |
 | [TP-04AE8b](#tp-04ae8b) | 单卡硬件选档与握手扩展 | 已接 29 项 C++ 主机用例 | 待编译及验证 | 未验收 | 70 和 160 GiB 两侧及边界，A100、GB10 例外和损坏帧 |
 | [TP-04AE8c](#tp-04ae8c) | 正式入口实机初值核对 | 已接 CLI 与服务设备检查 | 待编译及 GPU 验证 | 未验收 | 核对单卡总量、型号、在线与离线场景及启动和退出时的候选 |
-| [TP-04AE9](#tp-04ae9) | [按实际资源调整自动项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan) | 已接[单卡多槽与预热降档](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)，多卡联合调整待补 | 待编译及 GPU 验证 | 未验收 | 区分工作区和状态池不足，按占用来源调整自动项，保留显式值。核对各卡下限与预热后生效值 |
+| [TP-04AE9](#tp-04ae9) | [按实际资源调整自动项](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-startup-memory-plan) | 已接[单卡多槽与预热降档](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)和[多卡联合调整](#tp-04ae2)，实测待做 | 待编译及 GPU 验证 | 未验收 | 区分工作区和状态池不足，按占用来源调整自动项，保留显式值。核对各卡下限与预热后生效值 |
 | [TP-04AE9a](#tp-04ae9a) | 启动尝试记录判定 | Python 模拟应答及常驻会话 | 25/25 通过 | 验收成功 | 只验证应答形状、重试原因、显式值、最终 Worker 身份和会话收尾 |
 | [TP-04AE9b](#tp-04ae9b) | 资源上限、容量帧和选择顺序 | 已接 C++ 选择器及 23 项主机用例 | 待编译及验证 | 未验收 | 验证非档位值、首个可行组合、畸形回执及禁止重试路径 |
 | [TP-04AE9c](#tp-04ae9c) | 稠密 TP1 预热后选择单槽预算 | 已接单卡正式加载及 2 项设备用例 | 待编译及 GPU 验证 | 未验收 | 分别检查首次通过和实际容量不足后换 Worker 重试，核对真实块长、进程退出及最终执行 |
@@ -5532,6 +5535,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ae5a3"></a>
 
 **TP-04AE5a3｜单卡最长请求实际占页**　[实机用例](../test/distributed/run_qwen35_capacity.py)调用 Qwen3.5 稠密 TP1 进程入口，用 2047 个输入和两个输出检查末次 Decode 使用的实际 Token、所有全注意力层的 K/V 页号、收尾与关闭。另从[实机显存快照](#tp-04ae1c)确认建池与首次取样一致。多卡联合验证保留在父项。
+
+<a id="tp-04ae5a4"></a>
+
+**TP-04AE5a4｜多卡启动容量与最长请求证据判读**　离线记录 `20261229T081531Z_tp_startup_capacity_23d1cf42`。10 组完整记录与 27 组错误证据，包含单池少一页、按槽数错误倍增、按卡号错配、误写图专用页、缺末次 Decode 等。单卡容量、逐池协议和副本选档判读分别复查 25、15、29 项。
+
+<a id="tp-04ae5a5"></a>
+
+**TP-04AE5a5｜稠密多卡 Eager 最长请求**　四槽启动后只提交一条请求。最窄卡限制为 16 页，其他卡保留不同的本地容量，逐步检查所有层的物理页和状态槽，末次 Decode 必须使用首个采样结果。
+
+<a id="tp-04ae5a6"></a>
+
+**TP-04AE5a6｜稠密多卡 Graph 最长请求**　图用例将续算限定为只提前准备，确认最终单行 Decode 在每张卡实际回放一次。四槽补齐能力与真实预留页、逐卡可用量和副本共同上限必须一致。
 
 <a id="tp-04ae5b"></a>
 

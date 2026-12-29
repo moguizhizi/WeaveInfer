@@ -3284,3 +3284,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ Worker](../../tools/src/tp_worker.cpp)只在受压卡已提前收到多行续算指令时缩小该连接发送缓冲并逐字节发送原帧。仅实际写满才记录受阻。保持原有 CUDA C++ 计算和 NCCL 通信。此检查只证明主机应答待写期间能够续算，不能说明设备拷贝与计算发生重叠。
 - [主机检查器](../../test/distributed/tp_window_check.cpp)使用两条真实流式连接。[Python 验证](../../test/distributed/run_tp_reply_pressure.py)按组内卡号和相邻指令序号核对受压卡的排队、写满、待写、完成与排空，并要求同一窗口中至少一张其他卡的续算已在目标首帧收齐之前交付。设备用例还要通过逐卡窗口、逐请求生成和停止条件检查。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--tp-reply-pressure-only`。离线判读追加 `--fixtures-only`，双连接检查指定已有的 `--build`，真实 TP2、TP4 再提供 `--model` 与 `--architecture`。仅独立压力会话设置 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1`、`WEAVEINFER_TEST_REPLY_PRESSURE=1` 和 `WEAVEINFER_TEST_REPLY_RANK`。
+
+<a id="tp-startup-capacity"></a>
+
+### 7.193 稠密多卡的单请求最大上下文保障
+
+- [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)在索引诊断开启时为多卡建池记录标明组内卡号。记录反映实际建池容量。四行 Graph 需要专用页时，逐层取得 K、V 末页引用并确认独占，按[完整历史页池规则](../../src/distributed/startup_cache.h)重算扣除固定页后的可用量，才交给 Worker 发布。复用已有 CUDA C++ 前向与 NCCL 通信，未增加逐轮同步。
+- [Python 设备检查](../../test/distributed/run_tp_startup_capacity.py)通过[常驻进程入口](../../tools/weaveinfer/qwen3_process_session.py)加载四槽组，显式收紧各卡上限，使用冷前缀和 2047 个输入位置生成两个 Token。检查每卡完整的层号、局部 KV 头数对应的 FP16 字节数、实际容量和逐步页序，允许各卡有不同的物理页号。每卡最终输入必须是同一请求的第一个采样结果。
+- Eager 分别让首卡、末卡只有 16 页。图用例采用组内共同规格，16 页时全部可供请求使用，17 页时分别验证保留末页和关闭补齐。图专项使用 `prepare` 以便唯一的 Decode 通过正常图选择路径提交，要求每卡一次单行回放。此项验证容量与输入归属，三行补齐的实际执行另行验收。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--tp-startup-capacity-only`，离线追加 `--fixtures-only`，TP2、TP4 设备运行提供 `--build`、`--model` 和 `--architecture`。

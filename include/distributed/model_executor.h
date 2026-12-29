@@ -258,6 +258,20 @@ struct BatchItem {
     std::optional<uint32_t> decodeId{};   ///< 同槽上次采样回执的 ID，仅供本卡登记已计算前缀，前向仍读设备槽。
     uint32_t draftCount{}; ///< 本卡须生成并验证的候选数。正数时 offset 和 count 按主模型验证位置计，仅首个位置来自结果槽。
     bool prepareDraft{}; ///< Worker 在有停止条件和贪心采样的代次中允许维护预测历史，包含尚无采样的 Prefill 段。
+
+    /**
+     * 在本卡提交前检查 Prefill 分块和采样位置，避免无效行写入缓存或占用分数行。
+     * 调用方先核对请求、代次、起点、阶段和已有采样步序号，另行决定是否可以独立拒绝。
+     * @param length 本代输入总长度，包含重新准入时需要重算的历史 Token。
+     * @param limit 该执行器的单块 Token 上限。额外的对齐约束由执行器检查。
+     * @return 合法时为空指针，失败时返回生命周期覆盖整个进程的诊断字面量。
+     */
+    const char *PrefillInputError(uint64_t length, uint32_t limit) const {
+        const uint64_t end = uint64_t(start) + count;
+        if (!count || count > limit || end > length) return "invalid prefill input range";
+        if (sampleStep.has_value() != (end == length)) return "invalid prefill sampling boundary";
+        return nullptr;
+    }
 };
 /** 只在 Worker 内传递的设备内存及其等待依赖。 */
 struct DeviceBuffer {

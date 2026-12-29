@@ -329,19 +329,19 @@ class Executor final : public IModelExecutor {
                 (prefill && (item.decodeToken || item.decodeId)) ||
                 (!prefill && (item.count != 1 || !item.decodeToken ||
                               (item.decodeId && *item.decodeId >= r.info.vocabSize))) ||
-                item.sampleStep.has_value() != (end >= length) ||
+                (!prefill && !item.sampleStep) ||
                 (item.sampleStep && *item.sampleStep != req.step))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid MoE append", item.key};
 
             const auto held = r.cache->Query(req.key, req.context);
-            const bool badRange = prefill ? item.count > r.chunk || end > length : item.start == req.capacity;
-            if (held.busy || held.completed != item.start || (badRange ? !isolateInput : end > req.capacity))
+            const char *message = prefill ? item.PrefillInputError(length, r.chunk) :
+                                  item.start == req.capacity ? "decode exceeds request capacity" : nullptr;
+            if (held.busy || held.completed != item.start || (message ? !isolateInput : end > req.capacity))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid MoE append", item.key};
 
             // 校验原始偏移时计入被拒绝的项。拒绝项保留此前确认的占用，不申请页或分数行。
             offset += item.count;
-            if (badRange) {
-                const auto *message = prefill ? "invalid prefill input range" : "decode exceeds request capacity";
+            if (message) {
                 ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, message, item.key};
                 error.usage = ResourceUsage{held.pages, 1, 0};
                 error.inputRejected = true;

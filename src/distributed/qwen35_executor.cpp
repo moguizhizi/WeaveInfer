@@ -3415,7 +3415,7 @@ public:
                                   parallel.world == 1 && input.items.size() > 1;
         std::vector<Request *> requests;
         std::vector<SampleRow> rows;
-        std::vector<bool> rejected;
+        std::vector<const char *> rejected;
         uint32_t offset = 0;
         const ResidentKVLimit pool{plan.capacity.pages, uint32_t(kvLayout.pageLen)};
         const auto heldPages = Usage().pages;
@@ -3436,27 +3436,31 @@ public:
                 (!prefill && item.count != 1 + item.draftCount) ||
                 (item.draftCount && (!req.draft || !item.prepareDraft || (input.graphRows && !verificationReplay) || !item.decodeId)) ||
                 (req.draft && !item.prepareDraft) ||
-                item.sampleStep.has_value() != (end >= length) || (item.sampleStep && *item.sampleStep != req.nextStep))
+                (!prefill && !item.sampleStep) || (item.sampleStep && *item.sampleStep != req.nextStep))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid step, range or context", item.key};
             if ((prefill && (item.decodeToken || item.decodeId)) || (!prefill && !item.decodeToken) ||
                 (!prefill && prefixes && (!item.decodeId || *item.decodeId >= plan.vocabSize)))
                 return ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "invalid device token source", item.key};
-            const bool badRange = prefill
-                ? end > length || item.count > uint32_t(model->chunkedPrefillSize) ||
-                  plan.prefill.Largest(item.start, uint32_t(length), item.count) != item.count
-                : !item.draftCount && !item.prepareDraft && item.start == req.params.capacityTokens;
-            if ((badRange && !isolateInput) || (!badRange && end > req.params.capacityTokens))
+            const char *reason = nullptr;
+            if (prefill) {
+                reason = item.PrefillInputError(length, uint32_t(model->chunkedPrefillSize));
+                if (!reason && plan.prefill.Largest(item.start, uint32_t(length), item.count) != item.count)
+                    reason = "invalid prefill input range";
+            } else if (!item.draftCount && !item.prepareDraft && item.start == req.params.capacityTokens) {
+                reason = "decode exceeds request capacity";
+            }
+            if ((reason && !isolateInput) || (!reason && end > req.params.capacityTokens))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid step, range or context", item.key};
 
             // 批内原偏移覆盖所有计划，只有合法输入参与页池试算和分数行紧凑排列。
             requests.push_back(&req);
-            rejected.push_back(badRange);
+            rejected.push_back(reason);
             offset += item.count;
             if (!pool.Matches(item.start, req.pages.size(), req.readOnly)) {
                 isolated = true;
                 return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "inconsistent KV append position", item.key};
             }
-            if (badRange) continue;
+            if (reason) continue;
             pages += pool.Additional(item.start, item.count);
             if (pages > pool.pages)
                 return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "batch exceeds KV page budget", item.key};
@@ -3526,9 +3530,7 @@ public:
             for (size_t i = 0; i < requests.size(); ++i) {
                 const auto &item = input.items[i];
                 if (rejected[i]) {
-                    const auto *message = item.phase == Phase::Prefill ? "invalid prefill input range" :
-                                                                         "decode exceeds request capacity";
-                    ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, message, item.key};
+                    ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, rejected[i], item.key};
                     error.usage = ResourceUsage{requests[i]->pages.size(), 1, 0};
                     error.inputRejected = true;
                     report.items.emplace_back(item.key, std::move(error));

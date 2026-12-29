@@ -208,12 +208,14 @@ class FullAttentionBatchExecutor final : public IModelExecutor {
                 item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
                 (prefill && (item.decodeToken || item.decodeId)) ||
                 (!prefill && (item.count != 1 || !item.decodeToken || !item.decodeId || *item.decodeId >= r.info.vocabSize)) ||
-                item.sampleStep.has_value() != (end >= length) || (item.sampleStep && *item.sampleStep != req.nextStep))
+                (!prefill && !item.sampleStep) || (item.sampleStep && *item.sampleStep != req.nextStep))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid TP batch cursor", item.key};
 
             offset += item.count;
-            if (end > req.capacity || (prefill && (end > length || item.count > r.chunk))) {
-                ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, "invalid TP input range", item.key};
+            const auto *message = prefill ? item.PrefillInputError(length, r.chunk) : nullptr;
+            if (end > req.capacity || message) {
+                ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request,
+                                    message ? message : "invalid TP input range", item.key};
                 if (!isolate) return error;
                 error.inputRejected = true;
                 error.usage = ResourceUsage{limit.Required(req.computed), 1, 0};

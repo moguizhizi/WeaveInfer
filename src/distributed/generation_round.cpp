@@ -207,6 +207,7 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
         return priorPages ? *priorPages : ActivePages();
     };
     if (begin) {
+        CheckSnapshotInterval(reply.computed);
         if (reply.sharedPages > reply.usage.pages || reply.usage.pages - reply.sharedPages > cmd.restorePages ||
             (!prefix && (reply.sharedPages || !reply.sharedWith.empty())))
             throw std::runtime_error("invalid restored page accounting");

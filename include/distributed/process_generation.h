@@ -502,6 +502,14 @@ private:
                           Waiting *reclaiming = nullptr);
     /** 按已确认的本卡资源登记实际提交的计算范围。 */
     void SubmitRow(Waiting &item, const ExecutorCommand &cmd);
+    /**
+     * 显式 Token 间隔从首份快照起生效。按页配置允许首份快照只对齐整页。
+     * @param restored 本代实际恢复的位置数，零表示未命中。不能用尝试恢复的上限替代。
+     */
+    void CheckSnapshotInterval(uint32_t restored) const {
+        if (prefix && prefix->tokens && restored % prefix->tokens)
+            throw std::runtime_error("restored prefix outside snapshot interval");
+    }
     /** 校验控制回执后才更新共享页数。交错窗口按控制帧产生时可确认的占用核对余量。 */
     void ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply, const Waiting *reclaiming = nullptr,
                         std::optional<uint64_t> priorPages = std::nullopt);

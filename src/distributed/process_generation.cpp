@@ -533,6 +533,7 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
         if (reply->declinedPrefix || reply->computed > cmd.restoreLimit ||
             reply->computed >= cmd.prompt.size() || cmd.prompt.size() - reply->computed < prefill.tailMinimum)
             throw std::runtime_error("invalid restored prefix");
+        CheckSnapshotInterval(reply->computed);
         if (!expertPrefixes.empty() && cmd.restoreLimit &&
             (!reply->readyPages || reply->usage.pages > cmd.expertRestorePages.at(*reply->expertOwner)))
             throw std::runtime_error("invalid single expert prefix receipt");

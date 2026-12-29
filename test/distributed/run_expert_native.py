@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from generation_alignment import compare_generation_all
 from qwen35_batch import SAMPLE
+from run_expert_group import probe as group_probe
 from run_qwen35_batch import run_suite
 from run_qwen35_moe_forward import weights
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
@@ -20,6 +21,7 @@ DEVICE = {"packed": (2, "load"), "split": (4, "round_robin"), "mixed": (2, "roun
 PREFIX = {"prefix_ep2": (2, "round_robin"), "prefix_ep4": (4, "round_robin")}
 TIERS = {"host_ep2": (2, "round_robin"), "disk_ep4": (4, "round_robin")}
 PREFIX.update(TIERS)
+HOST = ("budget_prefix_restore", "budget_prefix_growth", "budget_prefix_release", "budget_prefix_split")
 RELAXED = ("top5", "top5_near_tie")
 BAD = ("missing_rank", "wrong_width", "duplicate_batch", "wrong_count", "wrong_owner", "extra_owner", "stale",
        "position", "pages", "step", "late_release", "leak", "lost_sample", "foreign_sample", "duplicate_sample",
@@ -159,8 +161,10 @@ def audit(directory, world, log, row):
 
 
 def probe(args, directory, row, *, peer=False):
-    """/** 使用实际设备选择和进程模型工厂。两条并发请求完成后，分别独立重跑，采样记录与负载均须完整。 */"""
+    """/** 主机用例核对逐卡余量。设备用例经正式工厂提交，对照并发与独立输出、采样及负载。 */"""
     name = row["case"]
+    if name in HOST:
+        return group_probe(args, directory, row, peer=peer)
     prefix = name in PREFIX
     world, policy = PREFIX[name] if prefix else DEVICE[name]
     chunk, budget = (256, 256) if prefix else (8, 16)
@@ -334,5 +338,5 @@ def fixture(directory, name, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("专家组并发和按卡采样", (*DEVICE, *RELAXED, *BAD), (), (*DEVICE, *PREFIX), fixture, audit, probe=probe,
+    raise SystemExit(run_suite("专家组并发和按卡采样", (*DEVICE, *RELAXED, *BAD), HOST, (*DEVICE, *PREFIX), fixture, audit, probe=probe,
                                model_free=True, device_backend="C++ 常驻会话 / CUDA C++ / NCCL / EP2、EP4"))

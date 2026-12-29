@@ -158,8 +158,15 @@ void CheckAdmission(const std::string &mode) {
 /**
  * 用同一个输入验证专家组前缀生命周期。前两项在卡 0 共享一页，卡 1 从零分块。
  * 每卡仅最后一行给出余量，按物理占用检验调度、续算、归还以及全组清空。
+ * @param mode 正常组批、逐行诊断，或在恢复、计算、归还时把其他请求的活动页误计入本卡余量。
  */
-void CheckExpertPrefix() {
+void CheckExpertPrefix(const std::string &mode) {
+    const bool split = mode == "budget_prefix_split";
+    const bool restore = mode == "budget_prefix_restore";
+    const bool growth = mode == "budget_prefix_growth";
+    const bool release = mode == "budget_prefix_release";
+    Check(split || restore || growth || release || mode == "budget_prefix", "unknown expert prefix case");
+    uint32_t frames = 0, notices = 0, tokens = 0;
     GenerationBackend backend;
     backend.ranks = 1;
     backend.expertWorld = 2;
@@ -190,11 +197,18 @@ void CheckExpertPrefix() {
             reply.computed = id == 3 ? 0 : 128;
             reply.usage.pages = reply.computed / 128;
             reply.readyPages = reply.safePages = id == 3 ? 4u : 2u;
+            if (restore && id == 2) {
+                // 第二项未命中，第一项已恢复的页不能再算作可回收页。
+                reply.sharedWith.clear();
+                reply.computed = reply.sharedPages = reply.usage.pages = 0;
+                reply.safePages = 3;
+            }
         } else if (cmd.op == ExecutorOp::EndRequest) {
             Check(cmd.reason == FinishReason::LENGTH && (closed == 2) == (id == 3), "bad prefix release");
             reply.expertOwner = id == 3 ? 1 : 0;
             reply.sharedPages = closed == 0 ? 1 : 0;
             reply.readyPages = reply.safePages = closed == 0 ? 1u : closed == 1 ? 3u : 4u;
+            if (release && !closed) reply.safePages = 2;
             ++closed;
         } else {
             Check(closed == 3 && cmd.op == (cleared ? ExecutorOp::UnloadModel : ExecutorOp::ClearCache),
@@ -205,8 +219,9 @@ void CheckExpertPrefix() {
         return reply;
     };
     backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
-        ++rounds;
-        Check(plans.size() == (rounds < 3 ? 3u : 1u), "lost expert prefix row");
+        if (!split || frames % 3 == 0) ++rounds;
+        ++frames;
+        Check(plans.size() == (split || rounds >= 3 ? 1u : 3u), "lost expert prefix row");
         std::vector<ExecutorReply> rows;
         size_t warm = 0;
         for (const auto &plan : plans) {
@@ -221,7 +236,13 @@ void CheckExpertPrefix() {
             reply.usage.pages = first ? 1 : 2;
             reply.usage.slots = 1;
             reply.token = plan.step ? 7 : 0;
-            if (cold || ++warm == 2) reply.readyPages = reply.safePages = cold ? (first ? 3u : 2u) : 0u;
+            if (plan.trace) reply.logits.assign(reply.vocab, 0.f);
+            if (cold || ++warm == 2 || split) {
+                // 第一轮拆帧时，首项刚写入第二页，另一个请求仍只有共享前缀。
+                const bool partial = split && rounds == 1 && frames == 1;
+                reply.readyPages = reply.safePages = cold ? (first ? 3u : 2u) : uint32_t(partial);
+                if (growth && !cold && rounds == 1) reply.safePages = 1;
+            }
             rows.push_back(std::move(reply));
         }
         return rows;
@@ -230,6 +251,12 @@ void CheckExpertPrefix() {
     ProcessGeneration generation(std::move(backend), "host", "qwen3_5_moe", 256, 0.9, {3, 512},
                                  AdmissionPolicy{}, PrefixOptions{128, 0});
     GenerationEvents events;
+    events.trace = [split](uint32_t) { return split; };
+    events.resident = [&](uint32_t) { ++notices; };
+    events.token = [&](uint32_t, uint32_t token, const std::vector<float> &scores) {
+        Check(token == 7 && scores.size() == (split ? 16u : 0u), "incorrect expert sample");
+        ++tokens;
+    };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
         Check(error.empty() && result.restoredTokens == (id == 3 ? 0u : 128u) &&
               result.tokenIds == std::vector<uint32_t>{7, 7}, "incorrect expert prefix output");
@@ -240,11 +267,27 @@ void CheckExpertPrefix() {
     for (uint32_t id = 1; id <= 3; ++id)
         generation.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
                            std::vector<uint32_t>(129, 5), options);
+    if (restore || growth || release) {
+        try {
+            generation.Advance(events);
+            if (release) generation.Advance(events);
+            throw std::runtime_error("accepted excess expert page room");
+        } catch (const std::runtime_error &error) {
+            Check(std::string(error.what()) == "invalid expert prefix page room" &&
+                  opened == (restore ? 2u : 3u) && rounds == (restore ? 0u : release ? 2u : 1u) &&
+                  notices == (release ? 6u : 0u) && tokens == (release ? 5u : 0u) &&
+                  closed == unsigned(release) && !delivered, "unsafe expert page report");
+            Check(bool(generation.CleanupFailure()) == release, "incorrect expert cleanup evidence");
+            Refused([&] { generation.RequireIdle(); });
+            return;
+        }
+    }
     generation.Advance(events);
     Check(generation.WorkerPages(0) == 3 && generation.WorkerPages(1) == 1, "incorrect shared occupancy");
     generation.Advance(events);
     generation.Advance(events);
-    Check(rounds == 3 && delivered == 3 && !generation.WorkerPages(0) && !generation.WorkerPages(1),
+    Check(rounds == 3 && frames == (split ? 7u : 3u) && notices == 7 && tokens == 6 &&
+          delivered == 3 && !generation.WorkerPages(0) && !generation.WorkerPages(1),
           "missed expert prefix release");
     generation.Clear();
     generation.Unload();
@@ -621,7 +664,7 @@ void Host(const std::string &mode) {
         if (mode.rfind("budget_input_", 0) == 0) CheckInputCapacity(mode);
         else if (mode.rfind("budget_guard_", 0) == 0) CheckProtection(mode);
         else if (mode.rfind("budget_peer_", 0) == 0) CheckPeerGrowth(mode);
-        else if (mode == "budget_prefix") CheckExpertPrefix();
+        else if (mode.rfind("budget_prefix", 0) == 0) CheckExpertPrefix(mode);
         else BudgetCase(mode);
         std::cout << "HOST " << mode << " OK\n";
         return;

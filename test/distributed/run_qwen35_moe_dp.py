@@ -11,7 +11,8 @@ from run_qwen35_dp_native import probe as run_pool, verify as verify_pool
 from run_qwen35_moe_forward import weights
 
 CASES = tuple("resident_load_dp_moe_" + kind for kind in (
-    "tp1", "tp1_rr", "four", "text", "stream", "vocab", "restart", "legacy", "missing", "device", "prefix", "cache", "tp2"))
+    "tp1", "tp1_rr", "four", "isolated_rr", "isolated_load",
+    "text", "stream", "vocab", "restart", "legacy", "missing", "device", "prefix", "cache", "tp2"))
 DEVICE = ("batch_packed_tp1", "batch_split_tp1")
 
 

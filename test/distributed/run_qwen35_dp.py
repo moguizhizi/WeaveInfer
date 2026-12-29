@@ -8,7 +8,7 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-from run_dp_isolation import terminate
+from run_dp_isolation import terminate, wait_for
 from run_dp_recovery import wait_replacement
 from run_http_admission import require
 from run_qwen35_batch import run_suite
@@ -25,7 +25,8 @@ ERRORS = {
     "short": "not enough visible CUDA devices",
 }
 CASES = tuple("resident_load_dp_" + kind for kind in (
-    "tp1", "tp2", "four", "tp1_rr", "tp2_rr", "text", "stream", "vocab", "cache", "restart", "single_restart", "moe_single_restart", *ERRORS))
+    "tp1", "tp2", "four", "tp1_rr", "tp2_rr", "isolated_rr", "isolated_load",
+    "text", "stream", "vocab", "cache", "restart", "single_restart", "moe_single_restart", *ERRORS))
 
 
 
@@ -93,13 +94,22 @@ def exercise(directory, model, kind, dp, tp, policy, row, *, moe=False):
                 "recovery moved a TP group")
         check_pool(model, dp, tp, policy, row, moe=moe)
 
+    available = list(range(dp))
+    if kind.startswith("isolated_"):
+        # 排除中间编号，检查跨过缺口及绕回首个副本时都不会重复分发。
+        terminate(model, 1)
+        wait_for(lambda: model.replicas[1].session.process_group_reaped, "failed group not reaped")
+        available.remove(1)
+
     outputs = row["outputs"] = []
-    for i in range(dp * 2):
+    for i in range(len(available) * 2):
         tokens = []
         key = f"00000000000040008000{i:012x}"
         result = model.generate(request(), _uuid=key, on_token=tokens.append if kind == "stream" else None)
         outputs.append(result)
-        rank = i % dp
+        rank = available[i % len(available)]
+        if kind.startswith("isolated_"):
+            require(result["dp_routing"]["isolated_ranks"] == [1], "wrong isolation scope")
         require(result["dp_rank"] == rank and result["token_ids"] == [3] and
                 result["uuid"] == key and result["request"] == request(), "wrong request result")
         require(tokens == ([3] if kind == "stream" else []), "wrong stream")
@@ -122,7 +132,7 @@ def fixture(directory, name, row):
         kind = kind.removeprefix("moe_")
     errors = ERRORS if not moe else dict(ERRORS, tp2="single GPU",
                                          missing="incomplete Qwen3.5 MoE resident capabilities")
-    dp = 1 if kind == "single_restart" else 4 if kind == "four" else 2
+    dp = 1 if kind == "single_restart" else 4 if kind == "four" or kind.startswith("isolated_") else 2
     if dp == 1:
         kind = "restart"
     tp = 3 if kind == "short" else 1 if kind.startswith("tp1") or dp == 4 else 2

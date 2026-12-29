@@ -157,12 +157,14 @@ def fixture(directory, name, row, *, moe=False):
 EP_IDENTITY = ("ep_legacy", "ep_reuse", "ep_missing", "ep_swap", "ep_end")
 EP_SAMPLE = tuple("ep_gpu_" + case for case in (
     "load", "vocab", "begin", "slot", "forced", "host_input", "truncated", "late", "token", "missing_trace", "wrong_id"))
+EP_STATE = tuple("ep_state_" + case for case in (
+    "inline", "limit", "split", "short", "omitted", "stale", "capacity", "end"))
 HOST = ("load_valid", "load_weight", "load_pool", "load_identity", "load_feature")
 
 
 def probe(args, directory, row, *, peer=False, moe=False):
     """/** 调用正式常驻入口。单卡与双卡分别对照同一实例的独立生成和并发生成。 */"""
-    if row["case"] in HOST or (moe and row["case"] in EP_IDENTITY + EP_SAMPLE):
+    if row["case"] in HOST or (moe and row["case"] in EP_IDENTITY + EP_SAMPLE + EP_STATE):
         from qwen_moe_reference import fixture as expert_model
         from run_qwen3_shards import fixture as dense_model
 

@@ -17,6 +17,7 @@ class DeviceTransport(FakeTransport):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.ready["round_device_sampling"] = 1  # 本次服务实例的固定能力。
+        self.state_source = "inline"  # 仅本测试传输使用，模拟随结果返回状态或独立查询。
         self.positions = [0] * len(self.devices)  # 当前槽已执行的生成步，End 后归零。
 
     def exchange(self, op, **fields):
@@ -35,6 +36,7 @@ class DeviceTransport(FakeTransport):
                 self.positions[i] = 0
             if not fields["trace"] or not self.positions[i]:
                 result["logits"][i] = []
+        result["state_source"] = self.state_source
         if any(self.positions):
             result["sample_steps"] = self.positions[:]
         return result
@@ -63,6 +65,7 @@ class DeviceRoundTests(unittest.TestCase):
                 steps = report["steps"]
                 self.assertEqual([s["sample_step"] for s in steps], list(range(1, i + 3)))
                 self.assertTrue(all(s["sampling_backend"] == "gpu" for s in steps))
+                self.assertTrue(all(s["state_source"] == "inline" for s in steps))
                 self.assertTrue(all(s["input_source"] == "device_slot" for s in steps[1:]))
             self.assertEqual(session._transport.positions, [0, 0])
             self.assertTrue(any(s["replays"] for s in session._states))
@@ -119,6 +122,15 @@ class DeviceRoundTests(unittest.TestCase):
                     session.close()
         self.assertEqual(session.state, "failed")
         self.assertFalse(output)
+
+    def test_separate_state(self):
+        with self.session() as session:
+            session._transport.state_source = "query"
+            steps = session.generate(request())["steps"]
+            self.assertEqual([s["state_source"] for s in steps], ["query"] * 4)
+
+    def test_bad_state_source(self):
+        self.reject(lambda r: r.update(state_source="unconfirmed"), "invalid MoE round state source")
 
     def test_missing_step(self):
         self.reject(lambda r: r.pop("sample_steps"), "sampling step mismatch")

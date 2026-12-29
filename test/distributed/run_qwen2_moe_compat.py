@@ -121,6 +121,8 @@ def generate(build, directory, model, devices, mode, inputs, vocab):
         for index, request in enumerate(inputs):
             report = session.generate(request)
             if ep and directory.name == "candidate":
+                require(all(step.get("state_source") == "inline" for step in report["steps"]),
+                        "候选版 EP 小模型状态未随轮次回传")
                 require(session.ready.get("round_device_sampling") == 1 and
                         len(report["steps"]) == len(report["token_ids"]) > 0 and
                         all(step.get("sampling_backend") == "gpu" and step.get("sample_step") == pos and

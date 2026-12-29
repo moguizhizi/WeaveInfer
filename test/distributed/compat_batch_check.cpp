@@ -169,11 +169,70 @@ void CheckDeviceRound(const std::string &mode) {
 }
 
 /**
+ * 核对联合轮次状态与结果的拆分边界，或向动作校验注入一项无效的本卡进度。
+ * @param mode 每次进程只检查一个协议或状态用例，失败抛出异常交给主入口。
+ */
+void CheckRoundState(const std::string &mode) {
+    QwenMoeStep step;
+    step.uuid = ParseRequestUuid("1234567812344abc80121234567890ab");
+    step.action = QwenMoeAction::Decode;
+    step.sampleStep = 2;
+    Qwen3RequestInfo before{true, 3, 5, 7}, after{true, 4, 5, 7};
+    if (mode == "ep_state_stale" || mode == "ep_state_end" || mode == "ep_state_capacity") {
+        if (mode == "ep_state_stale") --after.tokens;
+        if (mode == "ep_state_end") {
+            step.action = QwenMoeAction::End;
+            step.sampleStep = 0;
+        }
+        if (mode == "ep_state_capacity") ++after.capacity;
+        try {
+            protocol::CheckMoeProgress(step, before, after);
+        } catch (const std::runtime_error &) {
+            return;
+        }
+        throw std::logic_error("accepted wrong MoE cursor");
+    }
+
+    std::vector<uint8_t> capability;
+    protocol::Put32(capability, protocol::kMoeRoundDeviceV2);
+    protocol::Put32(capability, 13);
+    QwenMoeResult result;
+    result.vocab = protocol::ConfirmMoeSampling(capability, 0, 13);
+    result.token = 0;
+    auto row = protocol::EncodeMoeResult(step, result);
+    const auto limit = protocol::kMaxPayload - protocol::kMoeStateTail - row.size();
+    const bool split = mode == "ep_state_split";
+    const bool exact = mode == "ep_state_limit";
+    std::vector<uint8_t> state(split || exact ? limit + size_t(split) : 256, 0x5a);
+    protocol::AppendMoeState(row, state);
+    if (row.size() > protocol::kMaxPayload || (exact && row.size() != protocol::kMaxPayload))
+        throw std::logic_error("incorrect MoE frame limit");
+    std::vector<uint8_t> extracted;
+    if (mode == "ep_state_short" || mode == "ep_state_omitted") {
+        if (mode == "ep_state_short") row.pop_back();
+        else row.erase(row.end() - protocol::kMoeStateTail - state.size(), row.end() - protocol::kMoeStateTail);
+        try {
+            protocol::TakeMoeState(row, extracted);
+        } catch (const std::runtime_error &) {
+            return;
+        }
+        throw std::logic_error("accepted incomplete state");
+    }
+    if (!split && !exact && mode != "ep_state_inline") throw std::invalid_argument("unknown MoE state case");
+    if (protocol::TakeMoeState(row, extracted) != state.size() ||
+        (split ? !extracted.empty() : extracted != state) ||
+        protocol::DecodeMoeResult(step, row).token != result.token)
+        throw std::logic_error("incorrect MoE state split");
+    protocol::CheckMoeProgress(step, before, after);
+}
+
+/**
  * 使用正式联合轮次的请求绑定检查，验证无标识旧帧、合法连续动作及跨请求误用。
  * @param mode 只执行一个独立主机用例，意外接受或拒绝均以非零状态退出。
  */
 void CheckRound(const std::string &mode) {
     if (mode.rfind("ep_gpu_", 0) == 0) return CheckDeviceRound(mode);
+    if (mode.rfind("ep_state_", 0) == 0) return CheckRoundState(mode);
     const auto a = ParseRequestUuid("1234567812344abc80121234567890ab");
     const auto b = ParseRequestUuid("1234567812344abc80121234567890ac");
     QwenMoeStep step;

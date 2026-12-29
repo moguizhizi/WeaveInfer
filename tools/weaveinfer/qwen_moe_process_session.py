@@ -214,10 +214,11 @@ class QwenMoeProcessSession:
         validate_request(request, self.config['vocab_size'])
         if teacher_forced_tokens is not None:
             if (not self.trace or request['eos_token_ids'] or request.get('stop_token_ids') or
+                    request.get('repeat_penalty', 1) != 1 or
                     not isinstance(teacher_forced_tokens, list) or
                     len(teacher_forced_tokens) != request['max_new_tokens'] - 1 or
                     any(type(x) is not int or not 0 <= x < self.config['vocab_size'] for x in teacher_forced_tokens)):
-                raise ValueError('teacher forcing requires trace, no EOS or stop IDs and exactly max_new_tokens-1 valid IDs')
+                raise ValueError('teacher forcing requires trace, no EOS, stop IDs or penalty and exactly max_new_tokens-1 valid IDs')
             teacher_forced_tokens = list(teacher_forced_tokens)
         if on_token is not None and not callable(on_token):
             raise ValueError('on_token must be callable')
@@ -357,6 +358,8 @@ class QwenMoeProcessSession:
                 steps[rank] = dict(action=1, token_ids=r['token_ids'], position_begin=0,
                                    capacity=len(r['token_ids']) + r['max_new_tokens'] - 1,
                                    sampling={k: r[k] for k in ('seed', 'top_k', 'top_p', 'temperature')})
+                if 'repeat_penalty' in r:
+                    steps[rank]['sampling']['repeat_penalty'] = r['repeat_penalty']
             round_trace, schedule = self.trace, None
             if self.trace_token_positions is not None:
                 positions = [len(job['tokens']) + 1 if job is not None and step['action'] in (1, 2) else None

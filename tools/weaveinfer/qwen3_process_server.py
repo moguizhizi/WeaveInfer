@@ -27,7 +27,8 @@ from . import process_admission
 from .process_dp import ReplicaUnavailable
 from .worker_recovery import RequestRecoveryFailed, WorkerUnavailable
 from .qwen3_limits import MAX_CONTEXT_TOKENS
-from .qwen3_process_chat import ROOT, QWEN35_EXECUTORS, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request, visible_tokens
+from .qwen3_process_chat import (ROOT, QWEN35_EXECUTORS, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend,
+                                 prepare_request, valid_repeat_penalty, visible_tokens)
 from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationInterrupted, GenerationObserverError,
                                     GenerationRejected, GenerationTimedOut, Qwen3ProcessSession)
 
@@ -55,11 +56,13 @@ def validate_payload(payload, model_name):
     if not isinstance(payload, dict):
         raise HTTPError(400, "request must be a JSON object")
     fields = {"model", "messages", "max_tokens", "temperature", "top_p", "top_k", "seed", "stream", "stream_options",
-              "priority", "stop_token_ids"}
+              "priority", "stop_token_ids", "repeat_penalty"}
     if set(payload) - fields:
         raise HTTPError(400, "unsupported fields: " + ", ".join(sorted(set(payload) - fields)))
     if payload.get("model") != model_name:
         raise HTTPError(404, "unknown model")
+    if not valid_repeat_penalty(payload.get("repeat_penalty", 1.0)):
+        raise HTTPError(400, "invalid repeat_penalty")
     stops = payload.get("stop_token_ids", [])
     if not isinstance(stops, list) or any(type(t) is not int or not 0 <= t <= 4294967295 for t in stops):
         raise HTTPError(400, "stop_token_ids must be a list of nonnegative integer IDs")
@@ -446,7 +449,7 @@ class ChatService:
             request = prepare_request(self.model, self.tokenizer, None, messages=payload["messages"],
                 max_new_tokens=payload.get("max_tokens", 32), temperature=payload.get("temperature", 0.0),
                 top_k=payload.get("top_k", 0), top_p=payload.get("top_p", 1.0), seed=payload.get("seed", 0),
-                stop_token_ids=payload.get("stop_token_ids"),
+                stop_token_ids=payload.get("stop_token_ids"), repeat_penalty=payload.get("repeat_penalty", 1.0),
                 coordinator_length_check=self._direct and (self._dp_identity or "kv_capacity" in self.session.ready))
         if job.cancel.is_set() or time.monotonic() >= job.deadline:
             raise HTTPError(job.cancel_status if job.cancel.is_set() else 504,

@@ -174,8 +174,8 @@ struct GenerationBackend {
     std::function<std::optional<ExecutorReply>(const ExecutorCommand &, const GenerationInput &)> submit;
     /** 提交前检查长度、采样参数及可用的词表信息。旧协议首次计算前词表大小为零。 */
     std::function<void(const std::vector<uint32_t> &, const GenerationOptions &, uint32_t)> validate;
-    /** 可选的主机采样函数，接收完整 FP32 词表和本步均匀随机数。空时沿用 Worker 采样 ID。 */
-    std::function<uint32_t(const std::vector<float> &, const GenerationOptions &, double)> sample;
+    /** 可选的主机采样函数，接收完整 FP32 词表、本步均匀随机数和当前请求的历史。空时沿用 Worker 采样 ID。 */
+    std::function<uint32_t(const std::vector<float> &, const GenerationOptions &, double, const RepeatHistory &)> sample;
     uint32_t residentPageTokens{}; ///< 已知完整历史常驻协议的页长，单位 Token。旧协议无上报时为零。
     /** 一次提交同一副本的一轮计划。传输层按 UUID、代次和步号核对并按原顺序返回。 */
     std::function<std::vector<ExecutorReply>(const std::vector<ExecutorCommand> &)> batch;

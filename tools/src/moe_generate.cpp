@@ -121,6 +121,7 @@ Json::array States(ProcessGroup &group) {
  */
 void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int timeout) {
     std::vector<GenerationOptions> sampling(world);
+    std::vector<RepeatHistory> histories(world); // 每个独立 Attention 槽位仅在本请求内累积。
     std::vector<std::mt19937> random(world);
     std::map<std::string, std::mt19937> pdRandom;
     Json message;
@@ -168,6 +169,8 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
                 auto &s = sampling[rank];
                 s.topK = Integer(params["top_k"]);
                 s.seed = Integer(params["seed"]);
+                s.repeatPenalty = params.object_items().count("repeat_penalty") ? params["repeat_penalty"].number_value() : 1;
+                histories[rank] = {};
                 if (!params["temperature"].is_number() || !params["top_p"].is_number()) throw std::runtime_error("invalid sampling types");
                 s.temperature = params["temperature"].number_value();
                 s.topP = params["top_p"].number_value();
@@ -186,7 +189,9 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
         for (size_t rank = 0; rank < world; ++rank) {
             if (logits[rank].empty()) { tokens.push_back(Json()); traces.push_back(Json::array{}); continue; }
             const double uniform = double(random[rank]()) / 4294967296.0;
-            tokens.push_back(static_cast<long long>(SampleCpuReference(logits[rank], sampling[rank], uniform)));
+            const auto token = SampleCpuReference(logits[rank], sampling[rank], uniform, histories[rank]);
+            if (sampling[rank].Sampling().Penalizes()) histories[rank].Push(token);
+            tokens.push_back(static_cast<long long>(token));
             Json::array values;
             if (message["trace"].bool_value()) for (float x : logits[rank]) values.push_back(x);
             traces.push_back(values);

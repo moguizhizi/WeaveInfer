@@ -802,6 +802,7 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
     input.cancelFd = cancelFd;
     if (cancelled) input.cancelled = std::cref(cancelled);
     std::optional<RequestSamplingStream> random;
+    RepeatHistory history;
     if (backend.sample) random.emplace(options.seed);
     auto check = [&] { if (cancelled && cancelled()) throw GenerationCancelled(); };
     GenerationResult result;
@@ -883,8 +884,9 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
             uint32_t finalToken = confirmed.token;
             if (backend.sample) {
                 const double uniform = random->Draw(compute.step);
-                finalToken = backend.sample(confirmed.logits, options, uniform);
+                finalToken = backend.sample(confirmed.logits, options, uniform, history);
                 if (finalToken >= confirmed.vocab) throw std::runtime_error("sample outside vocabulary");
+                if (options.Sampling().Penalizes()) history.Push(finalToken);
                 input.previous = finalToken;
             }
             const auto lastIndex = confirmed.verified ? confirmed.verified->prefix.size() : 0;

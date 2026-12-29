@@ -104,7 +104,7 @@ inline Json::array UnallocatedCache(size_t ranks = 1) {
 inline void ParseGeneration(const Json &request, std::vector<uint32_t> &prompt, GenerationOptions &sampling) {
     if (!request.is_object()) throw std::runtime_error("generation request must be object");
     const std::set<std::string> fields{"token_ids", "max_new_tokens", "temperature", "top_k", "top_p", "seed",
-                                       "eos_token_ids", "stop_token_ids", "trace_top5"};
+                                       "eos_token_ids", "stop_token_ids", "repeat_penalty", "trace_top5"};
     for (const auto &item : request.object_items()) {
         if (!fields.count(item.first)) throw std::runtime_error("unknown generation field: " + item.first);
     }
@@ -115,6 +115,7 @@ inline void ParseGeneration(const Json &request, std::vector<uint32_t> &prompt, 
     if (object.count("top_k")) sampling.topK = Integer(request["top_k"]);
     if (object.count("top_p")) sampling.topP = Number(request["top_p"]);
     if (object.count("seed")) sampling.seed = Integer(request["seed"]);
+    if (object.count("repeat_penalty")) sampling.repeatPenalty = Number(request["repeat_penalty"]);
     if (object.count("eos_token_ids")) sampling.eosTokenIds = Ids(request["eos_token_ids"]);
     if (object.count("stop_token_ids")) sampling.stopTokenIds = Ids(request["stop_token_ids"]);
 }

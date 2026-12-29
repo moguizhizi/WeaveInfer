@@ -24,6 +24,7 @@ struct ActiveRequest {
     bool outputInvalid{}; ///< 本代所在批次的采样失败。槽位仍独占，禁止续算和抢占重用，普通归还后移除。
     uint32_t nextDraftLimit{}; ///< 本卡上次确认的本代预测能力。缺失、未对齐或未启用时为零。
     uint32_t capacityTokens{}; ///< 初始化时确认的本代最大前向位置数。恢复前缀不重置，零表示缺少上限证据。
+    RepeatHistory history{}; ///< 本代启用惩罚时独占，重入取已接受输出的末段，只在整批核对后追加。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
@@ -53,10 +54,11 @@ inline uint32_t FirstFreeSlot(const ActiveRequests &active, uint32_t capacity) {
  * @param slot 初始化前选定的本卡采样槽号。
  * @param info 执行器完成后返回的实际占用及进度。
  * @param draw 仅本卡负责非贪心抽样时建立请求的随机流。
+ * @param history 移交模型输入前从已接受输出恢复。前缀重试保留原来的历史。
  * @return 本卡完整回执。身份、活动记录或资源不一致时隔离。
  */
 inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model, ExecutorCommand &cmd,
-                                 uint32_t slot, BeginInfo info, bool draw) {
+                                 uint32_t slot, BeginInfo info, bool draw, const RepeatHistory &history = RepeatHistory{}) {
     ExecutorReply reply{model.vocabSize};
     if (!(info.key == cmd.key) || !info.context || info.contextPool.empty() ||
         info.restoredTokens > cmd.restoreLimit || info.restoredTokens % 128 ||
@@ -117,6 +119,11 @@ inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model,
     ActiveRequest request{info, info.restoredTokens, std::nullopt, cmd.step, slot,
                                        std::move(cmd.guard), cmd.sampling};
     request.capacityTokens = cmd.capacity;
+    if (cmd.sampling.Penalizes()) {
+        if (history.count != std::min<uint64_t>(cmd.step, RepeatHistory::window))
+            throw std::runtime_error("missing replay sampling history");
+        request.history = history;
+    }
     if (draw)
         request.random.emplace(cmd.sampling.seed, uint32_t(cmd.step));
     if (slot >= model.capacity.slots || slot != FirstFreeSlot(active, model.capacity.slots) ||
@@ -655,6 +662,11 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             continue;
         }
         if (items[i].sampleStep) {
+            if (req.sampling.Penalizes()) {
+                if (replies[i].verified)
+                    for (auto token : replies[i].verified->prefix) req.history.Push(token);
+                req.history.Push(replies[i].token);
+            }
             req.sample = replies[i].token;
             req.accepted = *items[i].sampleStep;
             if (replies[i].verified) req.accepted += replies[i].verified->prefix.size();

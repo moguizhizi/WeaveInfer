@@ -2,6 +2,7 @@
 
 #include <cmath>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace weaveinfer::distributed {
@@ -21,14 +22,38 @@ struct SamplingParameters {
     double topP{1};       ///< Top-K 后的累计概率阈值，范围为 (0,1]。
     uint32_t seed{};      ///< 原请求的种子，重新分配时不随资源代次变化。
 
+    double repeatPenalty{1}; ///< 用户指定的正系数，按 FP32 生效。1 表示不修改分数。
+
+    /** 沿用原始生成路径中 FP32 系数与 1 的容差。 */
+    bool Penalizes() const { return std::fabs(double(float(repeatPenalty)) - 1.0) > 1e-6; }
+
     /** 仅检查参数值域，实际执行能力由使用方核对。 */
     bool Valid() const {
-        return std::isfinite(temperature) && temperature >= 0 && topP > 0 && topP <= 1 && std::isfinite(topP);
+        return std::isfinite(temperature) && temperature >= 0 && topP > 0 && topP <= 1 && std::isfinite(topP) &&
+               repeatPenalty > 0 && repeatPenalty <= std::numeric_limits<float>::max() && float(repeatPenalty) > 0;
     }
 
     /** 默认参数可复用原初始化帧。 */
     bool IsDefault() const {
-        return temperature == 0 && topK == 0 && topP == 1 && seed == 0;
+        return temperature == 0 && topK == 0 && topP == 1 && seed == 0 && repeatPenalty == 1;
+    }
+};
+
+/**
+ * 单请求最近 64 个已接受输出的环形记录。按值复制给候选验证与设备核，独占当前分配。
+ * 固定窗口对应原生成参数 last_n 的默认值，重复 ID 按出现次数处理，不计入提示词。
+ */
+struct RepeatHistory {
+    static constexpr uint32_t window = 64; ///< 最大保留的生成步数。
+    uint32_t ids[window]{}; ///< 前 count 个位置有效，槽位顺序不影响每个 ID 的出现次数。
+    uint32_t count{}; ///< 当前有效位置数，达到窗口上限后不再增长。
+    uint32_t next{}; ///< 下一次写入位置，窗口已满时覆盖最早输出。
+
+    /** 追加一次有效生成，未命中的候选与中间 Prefill 不得调用。 */
+    void Push(uint32_t token) {
+        ids[next] = token;
+        next = (next + 1) % window;
+        if (count < window) ++count;
     }
 };
 

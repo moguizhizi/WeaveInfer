@@ -399,8 +399,6 @@ class ProcessTPModel:
 
     def _request(self, query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed,
                  stop_token_ids=None):
-        if repeat_penalty != 1.0:
-            raise ValueError('process TP currently requires repeat_penalty=1.0')
         if not isinstance(query, str) or not query.strip():
             raise ValueError('query must be nonempty text')
         messages = []
@@ -411,7 +409,7 @@ class ProcessTPModel:
         messages.append(dict(role='user', content=query))
         return prepare_request(self.model_path, self.hf_tokenizer, None, messages=messages,
                                max_new_tokens=max_length, top_k=top_k, top_p=top_p, temperature=temperature, seed=seed,
-                               stop_token_ids=stop_token_ids,
+                               stop_token_ids=stop_token_ids, repeat_penalty=repeat_penalty,
                                coordinator_length_check=self._uses_executor and "kv_capacity" in self.ready)
 
     def _text_submission(self):

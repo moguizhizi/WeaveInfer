@@ -458,6 +458,11 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
             tiers = (prefix, host, disk)
 
 
+def valid_repeat_penalty(value):
+    """/** 请求使用 FP32 重复惩罚，排除布尔值、溢出及舍入后为零的值。 */"""
+    return type(value) in (int, float) and 2.0**-150 < value <= float.fromhex("0x1.fffffep+127")
+
+
 def validate_request(request, vocab, *, coordinator_length_check=False):
     """拒绝越界输入；不截断 Prompt，不改变 EOS 或采样参数。"""
     for name in ("max_new_tokens", "top_k", "seed"):
@@ -477,6 +482,8 @@ def validate_request(request, vocab, *, coordinator_length_check=False):
     for token in ids + request["eos_token_ids"] + stops:
         if type(token) is not int or not 0 <= token < vocab:
             raise ValueError(f"token ID outside model vocabulary: {token}")
+    if not valid_repeat_penalty(request.get("repeat_penalty", 1.0)):
+        raise ValueError("repeat_penalty must be a finite positive FP32 value")
     temperature, top_p = request["temperature"], request["top_p"]
     if (type(temperature) not in (float, int) or type(top_p) not in (float, int) or
             not 0 <= temperature <= sys.float_info.max or not 0 < top_p <= 1):
@@ -485,7 +492,7 @@ def validate_request(request, vocab, *, coordinator_length_check=False):
 
 def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_new_tokens=32,
                     temperature=0.0, top_k=0, top_p=1.0, seed=0, eos_ids=None, ignore_eos=False,
-                    messages=None, coordinator_length_check=False, stop_token_ids=None):
+                    messages=None, coordinator_length_check=False, stop_token_ids=None, repeat_penalty=1.0):
     """复用本地模型的聊天模板和 EOS 配置，保存实际送入模型的完整 token ID。"""
     config = json.loads((model / "config.json").read_text())
     if config.get("model_type") not in ('qwen3', 'qwen2_moe', 'qwen3_5', *MOE_TYPES):
@@ -530,6 +537,10 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
                 raise ValueError("model has no EOS ID; specify --eos-token-id or --ignore-eos")
     request = dict(token_ids=list(ids), max_new_tokens=max_new_tokens, temperature=temperature,
         top_k=top_k, top_p=top_p, seed=seed, eos_token_ids=list(dict.fromkeys(eos)))
+    if not valid_repeat_penalty(repeat_penalty):
+        raise ValueError("repeat_penalty must be a finite positive FP32 value")
+    if repeat_penalty != 1:
+        request["repeat_penalty"] = repeat_penalty
     if stop_token_ids is not None:
         if not isinstance(stop_token_ids, (tuple, list)):
             raise ValueError("stop_token_ids must be a list")
@@ -652,7 +663,8 @@ def run_interactive(args, tokenizer, output):
                 request = prepare_request(args.model.resolve(), tokenizer, prompt, raw=args.raw,
                     thinking=args.thinking, max_new_tokens=args.max_new_tokens, temperature=args.temperature,
                     top_k=args.top_k, top_p=args.top_p, seed=args.seed, eos_ids=args.eos_token_id,
-                    ignore_eos=args.ignore_eos, stop_token_ids=getattr(args, "stop_token_id", None))
+                    ignore_eos=args.ignore_eos, stop_token_ids=getattr(args, "stop_token_id", None),
+                    repeat_penalty=getattr(args, "repeat_penalty", 1.0))
                 report = session.generate(request)
                 text = tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True,
                                         clean_up_tokenization_spaces=False)
@@ -696,6 +708,7 @@ def main():
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-k", type=int, default=0)
     parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--repeat-penalty", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--raw", action="store_true")
     parser.add_argument("--thinking", action="store_true")
@@ -724,7 +737,7 @@ def main():
         request = prepare_request(args.model.resolve(), tokenizer, args.prompt, raw=args.raw,
             thinking=args.thinking, max_new_tokens=args.max_new_tokens, temperature=args.temperature,
             top_k=args.top_k, top_p=args.top_p, seed=args.seed, eos_ids=args.eos_token_id, ignore_eos=args.ignore_eos,
-            stop_token_ids=args.stop_token_id)
+            stop_token_ids=args.stop_token_id, repeat_penalty=args.repeat_penalty)
         report = run_native(args.binary.resolve(), args.worker.resolve(), args.model.resolve(), request, args.devices, output,
                             utilization=args.gpu_memory_utilization, max_batch=args.max_batch,
                             max_batched_tokens=args.max_batched_tokens, cuda_graph=args.cuda_graph,

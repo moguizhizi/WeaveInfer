@@ -100,6 +100,7 @@ static void TraceVocabulary(const std::string &dir, uint32_t rank, const BatchIt
  * @param token 本行实际采样结果。
  * @param scores 本行连续 FP32 有效词表，与采样共用一次设备完成确认。
  * @param sampling 当前请求初始化时保存的固定采样参数。
+ * @param history 本行实际采样前的已接受输出，包含同轮已匹配候选。
  * @param uniform 本步已使用的随机数，贪心时为零。复核不能再次推进随机流。
  * @param source 本次 Decode 借用的设备位置，Prefill 记为 -1。
  * @param slot 本步实际写入的设备位置，不记录设备地址。
@@ -107,7 +108,7 @@ static void TraceVocabulary(const std::string &dir, uint32_t rank, const BatchIt
  */
 static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t token,
                         const std::vector<float> &scores, const SamplingParameters &sampling,
-                        double uniform, int source, uint32_t slot, std::optional<uint32_t> expertRank) {
+                        const RepeatHistory &history, double uniform, int source, uint32_t slot, std::optional<uint32_t> expertRank) {
     const auto prefix = expertRank ? "rank" + std::to_string(*expertRank) + "_" : std::string{};
     const auto stem = prefix + std::to_string(item.context) + "_" + std::to_string(item.key.generation) + "_" +
                       std::to_string(*item.sampleStep);
@@ -131,6 +132,7 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
     protocol::Put64(record, item.context);
     protocol::Put64(record, *item.sampleStep);
     protocol::PutSamplingValues(record, sampling);
+    if (sampling.repeatPenalty != 1) protocol::PutSamplingDouble(record, sampling.repeatPenalty);
     const auto params = dir + "/sampling_" + stem + ".bin";
     file.reset(std::fopen(params.c_str(), "wbx"));
     if (!file || std::fwrite(record.data(), 1, record.size(), file.get()) != record.size() ||
@@ -151,7 +153,7 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
             throw std::runtime_error("cannot record worker sampling draw");
     }
 
-    const auto reference = SampleCpuRow(scores, sampling, uniform);
+    const auto reference = SampleCpuRow(scores, sampling, uniform, history);
     const auto cpu = dir + "/reference_" + stem + ".bin";
     file.reset(std::fopen(cpu.c_str(), "wbx"));
     if (!file || std::fwrite(item.key.uuid.data(), 1, item.key.uuid.size(), file.get()) != item.key.uuid.size() ||
@@ -335,8 +337,13 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
             auto *trace = !vocabularyGroup.rank && plans[index].trace ? &reply.logits :
                           (sampleTraceDir.empty() ? nullptr : &local);
             const double uniform = request.random ? request.random->Draw(*item.sampleStep) : 0.0;
+            // 验证行只借用本轮已匹配的前缀。任何一行失败都不能将暂存的历史写回其他请求。
+            auto history = request.history;
+            if (request.sampling.Penalizes() && reply.verified)
+                for (auto accepted : reply.verified->prefix) history.Push(accepted);
+            const bool needsScratch = group.Samples() && (request.random || history.count);
             const auto token = SampleDeviceRow(group, single, results + slot, request.sampling, uniform,
-                                               sampling, request.random ? memory.Address(scratch) : nullptr, trace);
+                                               sampling, needsScratch ? memory.Address(scratch) : nullptr, trace, history);
             if (auditSampling) {
                 // 采样已同步读取本行所有分数。仅诊断组可在下一行汇总前短时复用该工作区。
                 const uint64_t draw = request.random ? uint64_t(uniform * 9007199254740992.0) : UINT64_MAX;
@@ -362,7 +369,7 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
                 const int source = item.decodeToken ? int(item.decodeToken - results) : -1;
                 auto sampled = item;
                 sampled.sampleStep = view.rows[row].step;
-                TraceSample(sampleTraceDir, sampled, token, *trace, request.sampling, uniform, source, slot,
+                TraceSample(sampleTraceDir, sampled, token, *trace, request.sampling, history, uniform, source, slot,
                             expertParallel ? std::optional<uint32_t>{parallel.rank} : std::nullopt);
             }
             return token;
@@ -449,6 +456,16 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
 
     const auto key = cmd.key;
     const bool initial = !cmd.retryPrefix && key.generation == 1;
+    // 重新准入时 prompt 末尾的 step 项才是已接受输出。只取窗口内的部分，与恢复页数无关。
+    RepeatHistory history;
+    if (!cmd.retryPrefix && cmd.sampling.Penalizes() && cmd.step) {
+        if (cmd.step >= cmd.prompt.size()) throw std::runtime_error("invalid replay history size");
+        const auto count = std::min<uint64_t>(cmd.step, RepeatHistory::window);
+        for (size_t i = cmd.prompt.size() - count; i < cmd.prompt.size(); ++i) {
+            if (cmd.prompt[i] >= model.vocabSize) throw std::runtime_error("replay history outside vocabulary");
+            history.Push(cmd.prompt[i]);
+        }
+    }
     BeginParams params{key, {}, 0, cmd.capacity, std::nullopt};
     if (!cmd.retryPrefix) {
         try {
@@ -463,10 +480,10 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
     params.accepted = cmd.step;
     if (cmd.restoreLimit) params.restore = RestorePlan{cmd.restoreLimit, {}, cmd.restorePages};
     auto begin = executor->BeginRequest(std::move(params));
-    return pending.Start(std::move(begin), [this, cmd = std::move(cmd), slot](BeginInfo info) mutable {
+    return pending.Start(std::move(begin), [this, cmd = std::move(cmd), slot, history](BeginInfo info) mutable {
         prefixVote.Confirm();
         auto response = sync_worker::FinishBegin(active, model, cmd, slot, std::move(info),
-                                                  group.NeedsDraw(cmd.sampling));
+                                                  group.NeedsDraw(cmd.sampling), history);
         return protocol::EncodeReply(cmd, response);
     }, nullptr, initial ? &key : nullptr);
 }

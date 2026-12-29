@@ -242,6 +242,8 @@ inline ReleasePoint ReadReleasePoint(BodyReader &in) {
 inline constexpr uint32_t kContinuationGuard = 0x31445247; // GRD1
 /** 固定采样参数位于步数和可选停止条件之后，标签及载荷共 28 字节。 */
 inline constexpr uint32_t kSamplingParameters = 0x31504d53; // SMP1
+/** 非默认重复惩罚专用版本。固定四项之后追加 FP64 系数，旧帧长度及旧诊断不变。 */
+inline constexpr uint32_t kPenaltySampling = 0x32504d53; // SMP2
 inline constexpr uint32_t kPrefixOptions = 0x31584650; // PFX1，加载时声明快照间隔。
 inline constexpr uint32_t kReadyPages = 0x3152564b; // KVR1，批末或归还后可直接领取的本卡页数。
 inline constexpr uint32_t kPageRoom = 0x3252564b; // KVR2，空闲页和回收后总量同帧，不允许截断为旧回执。
@@ -309,6 +311,7 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     Put32(out, uint32_t(cmd.op));
     const bool customMemory = cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization;
     const bool withSampling = !cmd.sampling.IsDefault();
+    const bool withPenalty = cmd.sampling.repeatPenalty != 1;
     if (cmd.draftCount) throw std::invalid_argument("mtp verification requires batch submission");
     if (cmd.mtp && cmd.op != ExecutorOp::LoadModel)
         throw std::invalid_argument("mtp limit requires model load");
@@ -402,7 +405,7 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 Put32(out, cmd.restorePages);
             }
             if (cmd.guard) {
-                if (cmd.guard->eos.size() > (kMaxPayload - out.size() - 16 - (withSampling ? 28 : 0)) / 4)
+                if (cmd.guard->eos.size() > (kMaxPayload - out.size() - 16 - (withPenalty ? 36 : withSampling ? 28 : 0)) / 4)
                     throw std::invalid_argument("oversized continuation guard");
                 Put32(out, kContinuationGuard);
                 Put64(out, cmd.guard->deadlineNs);
@@ -410,8 +413,9 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 for (auto token : cmd.guard->eos) Put32(out, token);
             }
             if (withSampling) {
-                Put32(out, kSamplingParameters);
+                Put32(out, withPenalty ? kPenaltySampling : kSamplingParameters);
                 PutSamplingValues(out, cmd.sampling);
+                if (withPenalty) PutSamplingDouble(out, cmd.sampling.repeatPenalty);
             }
             break;
         case ExecutorOp::ExecuteBatch:
@@ -532,8 +536,12 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                             throw std::runtime_error("invalid prefix restore limit");
                         continue;
                     }
-                    if (tag == kSamplingParameters) {
+                    if (tag == kSamplingParameters || tag == kPenaltySampling) {
                         cmd.sampling = {ReadSamplingDouble(in), in.U32(), ReadSamplingDouble(in), in.U32()};
+                        if (tag == kPenaltySampling) {
+                            cmd.sampling.repeatPenalty = ReadSamplingDouble(in);
+                            if (cmd.sampling.repeatPenalty == 1) throw std::runtime_error("redundant sampling penalty");
+                        }
                         if (!cmd.sampling.Valid() || cmd.sampling.IsDefault())
                             throw std::runtime_error("invalid sampling extension");
                         break; // 采样参数必须是最后一段，Finish 拒绝重复段或尾部残留。

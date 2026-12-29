@@ -9,7 +9,7 @@ from run_qwen35_moe_routes import group
 
 DEVICES = {"packed": 2, "split": 2, "mixed": 2, "ep4": 4}
 BAD = ("missing", "duplicate", "wrong_rank", "rounds", "capacity", "pages", "slots",
-       "warmup", "short", "idle_logits", "nan")
+       "warmup", "short", "idle_logits", "nan", "no_gate", "wrong_limit", "wrong_source", "no_retry")
 THRESHOLD = 0.005
 
 
@@ -43,6 +43,9 @@ def audit(directory, name, row):
         completed = [line for line in logs if line.startswith("complete ")]
         if completed != [f"complete {rank} {world} 5 executor"]:
             raise ValueError(f"rank {rank} invalid group or round confirmation")
+        decisions = [line for line in logs if line.startswith("MOE_PREFLIGHT ")]
+        if decisions != [f"MOE_PREFLIGHT {rank} {world - 1} slots workspace slots ready"]:
+            raise ValueError(f"rank {rank} invalid EP warmup decision or retry")
         stats = [line.split() for line in logs if line.startswith("MOE_EXECUTOR_OK ")]
         if len(stats) != 1 or len(stats[0]) != 5:
             raise ValueError(f"rank {rank} invalid executor completion")
@@ -61,6 +64,7 @@ def audit(directory, name, row):
             raise ValueError(f"rank {rank} nonfinite scores")
         failed = sum(d > THRESHOLD for d in delta)
         row["ranks"].append(dict(rank=rank, rows=count, warmup_samples=samples, capacity=pages,
+                                 preflight=decisions[0],
                                  used_pages=used, slots=slots, max_abs=max(delta),
                                  mean_abs=sum(delta) / len(delta), failed_elements=failed,
                                  numeric_status="WARNING" if failed else "PASS"))
@@ -91,7 +95,17 @@ def fixture(directory, case, row):
         receipt = "MOE_EXECUTOR_OK " + " ".join(map(str, stats)) + "\n"
         if rank == world - 1 and case in ("missing", "duplicate"):
             receipt *= 0 if case == "missing" else 2
-        (directory / f"{rank}.stdout.log").write_text(receipt + log)
+        gate = f"MOE_PREFLIGHT {rank} {world - 1} slots workspace slots ready\n"
+        if rank == 0:
+            if case == "no_gate":
+                gate = ""
+            elif case == "wrong_limit":
+                gate = gate.replace("slots ready", "workspace ready")
+            elif case == "wrong_source":
+                gate = gate.replace(f"0 {world - 1}", "0 0")
+            elif case == "no_retry":
+                gate = gate.replace(" ready", "")
+        (directory / f"{rank}.stdout.log").write_text(gate + receipt + log)
         (directory / f"{rank}.logits").write_bytes(data)
     try:
         audit(directory, case, row)

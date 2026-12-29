@@ -341,6 +341,31 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm, boo
           !final.usage->pages && !final.usage->slots, "MoE resource leak");
     Take(model->UnloadModel());
     Check(!Take(model->QueryState({QueryScope::Model})).loaded, "still loaded");
+    if (comm) {
+        // 先用成功预热的实际字节数收紧末卡上限，其他卡仍能完成准备。
+        // 每轮都必须在首次前向之前拒绝，不能留下半加载模型或混入下一轮集合通信。
+        for (int scenario = 0; scenario < 3; ++scenario) {
+            auto limited = params;
+            const auto base = memory.weights + memory.states + memory.kv;
+            const auto workspace = base + params.limits.slots * info.vocabCount * sizeof(float) + sizeof(uint32_t);
+            if (rank == world - 1) limited.options.modelStorageLimit = scenario == 1 ? workspace : base - 1;
+            if (scenario == 2 && rank == 0) limited.options.modelStorageLimit = workspace;
+            const auto result = model->LoadModel(limited);
+            Rejected(result, scenario == 1 ? ExecutorCode::WARMUP_CAPACITY : ExecutorCode::SLOT_CAPACITY);
+            const auto &error = std::get<ExecutorError>(result);
+            Check(error.scope == ErrorScope::Worker &&
+                  error.message.find("expert rank " + std::to_string(world - 1) + ":") != std::string::npos,
+                  "wrong MoE preflight rank");
+            Check(!Take(model->QueryState({QueryScope::Model})).loaded, "partial EP model published");
+        }
+        const auto previous = memory;
+        memory = {};
+        const auto retry = Take(model->LoadModel(params));
+        Check(retry.capacity.pages == info.capacity.pages && memory.samples && previous.kv == memory.kv,
+              "EP warmup did not recover with sufficient capacity");
+        Take(model->UnloadModel());
+        std::cout << "MOE_PREFLIGHT " << rank << " " << world - 1 << " slots workspace slots ready\n";
+    }
     output.close();
     Check(bool(output), "MoE output truncated");
     std::cout << "MOE_EXECUTOR_OK " << memory.samples << " " << info.capacity.pages << " "

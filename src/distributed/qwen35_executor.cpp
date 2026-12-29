@@ -2114,6 +2114,34 @@ private:
     }
 
     /**
+     * 在主模型验证前推进该请求的预测层，只保留真实输入对应的预测层历史。
+     * @param req 已撤销旧缓存确认资格、持有独立预测层状态的请求。
+     * @param item 已校验设备输入和预测上限的 Decode 项，零候选时只对齐历史。
+     * @return 按预测顺序排列的全局词表 ID。数量或范围不符时抛出异常，由调用方隔离。
+     */
+    std::vector<uint32_t> Predict(Request &req, const BatchItem &item) {
+        auto ids = model->PredictProcessTokens(*req.draft, item.start, item.decodeToken, item.draftCount);
+        if (ids.size() != item.draftCount ||
+            std::any_of(ids.begin(), ids.end(), [&](auto id) { return id >= plan.vocabSize; }))
+            throw std::runtime_error("invalid Qwen3.5 process predictions");
+        return ids;
+    }
+
+    /**
+     * 仅在显式诊断时记录本卡等长验证的阶段边界。
+     * @param stage predict 表示候选就绪，verify 表示将要提交主模型前向。
+     * @param item 用请求上下文、资源代次和采样步关联的验证项。
+     * @param batch 本轮实际参与验证的请求数。
+     */
+    void TraceVerificationStage(const char *stage, const BatchItem &item, size_t batch) const {
+        if (!std::getenv("WEAVEINFER_QWEN35_MTP_TRACE")) return;
+        std::fprintf(stderr, "QWEN35_VERIFY_STAGE %u %s %llu %llu %llu %u %zu\n", parallel.rank, stage,
+                     static_cast<unsigned long long>(item.context),
+                     static_cast<unsigned long long>(item.key.generation),
+                     static_cast<unsigned long long>(*item.sampleStep), item.count, batch);
+    }
+
+    /**
      * 使用该请求独占的逐层缓存执行一个连续区间，保留原有单卡前向与诊断路径。
      * @param req 全批通过身份、容量校验后借用的上下文，不随批次行号移动。
      * @param item 当前请求的计算范围和可选的采样步。
@@ -2122,17 +2150,20 @@ private:
      * @param rows 本批总采样行数，可为零。
      * @param pending 仅最后一段可借用执行器保留的缓冲区。诊断和中间段须在本次调用内完成。
      * @param verification 预测验证时独占的本卡存储，普通前向为空。
+     * @param batchWrites 等长批次内借用的本行逐层进度，由外层统一登记待确认区间。
+     * @param ids 等长批次已生成的本行候选，随结果移交给回退回调。其他路径在本行内准备。
      * @return 已完成范围及新增页数，空表示交由原线程跟踪完成。提交后出错时隔离本卡。
      */
     std::optional<Result<ItemProgress>> RunItem(Request &req, const BatchItem &item, Data &scores,
                                                 uint32_t row, uint32_t rows, ForwardTail *pending,
-                                                const std::shared_ptr<Verification> &verification) {
+                                                const std::shared_ptr<Verification> &verification,
+                                                Qwen35CacheProgress *batchWrites = nullptr,
+                                                std::vector<uint32_t> ids = std::vector<uint32_t>()) {
         const bool prefill = item.phase == Phase::Prefill;
         const uint32_t end = item.start + item.count;
         const bool sample = item.sampleStep.has_value();
         const auto before = req.pages.size();
         const auto &prompt = *req.params.input;
-        std::vector<uint32_t> ids;
         if (prefill) ids.assign(prompt.begin() + item.start, prompt.begin() + end);
         std::optional<Data> ordinaryHidden;
 
@@ -2200,14 +2231,15 @@ private:
                 trace.hidden = verification ? &verification->hidden : &ordinaryHidden.emplace();
                 trace.verification = verification.get();
             }
-            req.position.Submit(item.start, item.count, plan.layerPlanId, [&](Qwen35CacheProgress &updates) {
-                if (req.draft && !prefill) {
-                    ids = model->PredictProcessTokens(*req.draft, item.start, item.decodeToken, item.draftCount);
-                    if (ids.size() != item.draftCount ||
-                        std::any_of(ids.begin(), ids.end(), [&](auto id) { return id >= plan.vocabSize; }))
-                        throw std::runtime_error("invalid Qwen3.5 process predictions");
+            auto execute = [&](Qwen35CacheProgress &updates) {
+                if (batchWrites) {
+                    if (!verification || pending || prefill || !req.draft || ids.size() != item.draftCount)
+                        throw std::logic_error("invalid Qwen3.5 staged verification");
+                } else if (req.draft && !prefill) {
+                    ids = Predict(req, item);
                 }
                 if (verification) PrepareVerificationPages(req, item, *verification);
+                if (batchWrites) TraceVerificationStage("verify", item, rows / item.count);
                 trace.progress = &updates;
                 auto forward = [&] {
                     model->ForwardProcessTokens(ids, item.start, req.cache->layers, logits, !sample, &trace,
@@ -2312,7 +2344,9 @@ private:
                 } else TraceItem(req, item, ids);
                 if (!releaseTraceDir.empty() && !item.start)
                     TraceProgress(ItemPath(req, item, releaseTraceDir, "initial"), req, ids);
-            }, bool(verification));
+            };
+            if (batchWrites) execute(*batchWrites);
+            else req.position.Submit(item.start, item.count, plan.layerPlanId, execute, bool(verification));
             if (pending) return std::nullopt;
             if (verification) {
                 if (prefixes && before != req.pages.size()) prefixes->Prune();
@@ -2355,6 +2389,66 @@ private:
             ++req.nextStep;
         }
         return progress;
+    }
+
+    /**
+     * 等长多请求先按计划顺序完成所有预测，再逐请求执行主模型验证。
+     * 任一行失败均丢弃整批结果并隔离本卡。只有全部行写入完成才登记各自的待确认区间。
+     * @param requests 按提交顺序借用的独立请求上下文。
+     * @param input 已校验的纯验证批次，每请求占相同的 K+1 个位置。
+     * @param leases 对应各请求独占的验证槽，成功后由各自的回退回调续持。
+     * @param scores 本卡 FP32 词表分片，逻辑行号为请求下标乘以 K+1 再加位置下标。
+     * @param report 调用方的临时报告，失败时不交给采样器。
+     * @return 整批成功时为空，失败时返回关联出错行的隔离信息。
+     */
+    std::optional<ExecutorError> RunVerificationBatch(
+            const std::vector<Request *> &requests, const BatchInput &input,
+            const std::vector<std::shared_ptr<Verification>> &leases, Data &scores, BatchReport &report) {
+        const auto width = input.items.front().count;
+        const auto rows = uint32_t(requests.size() * width);
+        size_t current = 0;
+        Code failure = Code::RESOURCE_UNKNOWN;
+        try {
+            std::vector<qwen35::CachePosition *> positions;
+            std::vector<std::vector<uint32_t>> candidates(requests.size());
+            for (size_t i = 0; i < requests.size(); ++i) {
+                current = i;
+                if (!CacheReady(*requests[i], input.items[i].start))
+                    throw std::runtime_error("invalid Qwen3.5 verification input cache");
+                positions.push_back(&requests[i]->position);
+            }
+
+            qwen35::CachePosition::UpdateDecodeBatch(positions, plan.layerPlanId, [&](Qwen35CacheProgress &first) {
+                failure = Code::COMPUTE_FAILED;
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    current = i;
+                    candidates[i] = Predict(*requests[i], input.items[i]);
+                    TraceVerificationStage("predict", input.items[i], requests.size());
+                }
+
+                // 首行由批次位置管理器复核。其余各行独立计数，RunItem 逐行核验后才可返回。
+                for (size_t i = 0; i < requests.size(); ++i) {
+                    current = i;
+                    const auto &item = input.items[i];
+                    std::optional<Qwen35CacheProgress> other;
+                    auto &writes = i ? other.emplace(plan.layerPlanId, width) : first;
+                    auto result = RunItem(*requests[i], item, scores, uint32_t(i * width), rows, nullptr,
+                                          leases[i], &writes, std::move(candidates[i]));
+                    if (!result) throw std::logic_error("unexpected deferred verification");
+                    if (auto *error = std::get_if<ExecutorError>(&*result)) throw ExecutorFailure(*error);
+                    report.items.emplace_back(item.key, std::move(*result));
+                }
+            }, width);
+        } catch (const ExecutorFailure &e) {
+            if (isolated) return e.detail;
+            return Isolate(*requests[current], input.items[current], e.detail);
+        } catch (const std::exception &e) {
+            return Isolate(*requests[current], input.items[current], {failure, Scope::Worker, e.what()});
+        } catch (...) {
+            return Isolate(*requests[current], input.items[current],
+                           {failure, Scope::Worker, "unknown Qwen3.5 verification failure"});
+        }
+        return std::nullopt;
     }
 
     /**
@@ -2688,8 +2782,15 @@ public:
         BatchReport report;
         report.items.reserve(requests.size());
         const bool traceOrder = !graphTraceDir.empty() && parallel.world > 1 && requests.size() > 1;
+        const bool equalVerification = requests.size() > 1 &&
+            std::all_of(input.items.begin(), input.items.end(), [&](const auto &item) {
+                return item.draftCount && item.count == input.items.front().count;
+            });
         if (input.graphRows) {
             if (auto error = RunGraphBatch(requests, input, *scores, report))
+                return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
+        } else if (equalVerification) {
+            if (auto error = RunVerificationBatch(requests, input, leases, *scores, report))
                 return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
         } else {
             // 诊断回调可能借用栈对象并读回设备数据。前序项还要复用工作区和查表错误标记。

@@ -99,6 +99,14 @@ class RoundTransport(Qwen3ProcessSession):
             identity = self.ready.get('round_request_identity', 0)
             if type(identity) is not int or ('round_request_identity' in self.ready and identity != 1):
                 raise RuntimeError('invalid MoE request identity capability')
+            if 'round_device_sampling' in self.ready:
+                mode = self.ready['round_device_sampling']
+                if type(mode) is not int or mode != 1 or identity != 1:
+                    raise RuntimeError('invalid MoE device sampling capability')
+            if 'round_sampling_backend' in self.ready:
+                expected = 'gpu' if self.ready.get('round_device_sampling') == 1 else 'cpu_reference'
+                if self.ready['round_sampling_backend'] != expected:
+                    raise RuntimeError('inconsistent MoE sampling backend')
             validate_batch_invariant_ready(self.ready, self.batch_invariant)
             states = self.ready.get('states')
             if not isinstance(states, list) or len(states) != len(workers):
@@ -346,13 +354,21 @@ class QwenMoeProcessSession:
          * 活动轮次的联合动作和请求位置；未选择的位置不伪造logits，默认行为保持不变。
          */"""
         with self._condition:
+            device_sampling = self.ready.get('round_device_sampling') == 1
             steps = [dict(action=0, token_ids=[]) for _ in self._slots]
             for rank, job in enumerate(self._slots):
                 if job is None:
                     continue
                 end = self._cancelled(job) or job['finish'] is not None
-                token = None if end else (job['forced'][len(job['tokens'])-1] if job['forced'] is not None else job['tokens'][-1])
-                steps[rank] = dict(action=3 if end else 2, token_ids=[] if end else [token])
+                if end:
+                    steps[rank] = dict(action=3, token_ids=[])
+                elif job['forced'] is not None:
+                    steps[rank] = dict(action=2, token_ids=[job['forced'][len(job['tokens']) - 1]])
+                    if device_sampling:
+                        steps[rank]['teacher_forced'] = True
+                else:
+                    # 已下发设备采样的请求，后续只传生成步，输入由本卡上一轮的槽提供。
+                    steps[rank] = dict(action=2, token_ids=[] if device_sampling else [job['tokens'][-1]])
             for job in list(self._pending):
                 if self._cancelled(job):
                     self._pending.remove(job)
@@ -384,6 +400,15 @@ class QwenMoeProcessSession:
                 for step, key in zip(steps, identities):
                     if key is not None:
                         step['uuid'] = key
+            sample_steps = None
+            if device_sampling:
+                expected = [len(job['tokens']) + 1 if step['action'] in (1, 2) else 0
+                            for job, step in zip(self._slots, steps)]
+                if any(expected):
+                    sample_steps = expected
+                    for step, position in zip(steps, expected):
+                        if position:
+                            step['sample_step'] = position
             round_trace, schedule = self.trace, None
             if self.trace_token_positions is not None:
                 positions = [len(job['tokens']) + 1 if job is not None and step['action'] in (1, 2) else None
@@ -399,6 +424,9 @@ class QwenMoeProcessSession:
         result = self._transport.exchange('step', steps=steps, trace=round_trace)
         if result.get('request_uuids') != identities:
             raise RuntimeError('MoE round request UUID mismatch')
+        received = result.get('sample_steps')
+        if received != sample_steps or (received is not None and any(type(i) is not int for i in received)):
+            raise RuntimeError('MoE device sampling step mismatch')
         states, tokens = result['states'], result['token_ids']
         if len(states) != self.concurrency or len(tokens) != self.concurrency:
             raise RuntimeError('MoE round rank count mismatch')
@@ -406,7 +434,10 @@ class QwenMoeProcessSession:
         if result['execution'] != ('decode_cuda_graph' if graph else 'eager'):
             raise RuntimeError('MoE round silently changed execution backend')
         with self._condition:
-            previous, self._states = self._states, states
+            # 整轮验证完成前不能交付前几张卡的结果，也不能提前确认某个请求已结束。
+            previous = self._states
+            if device_sampling and len(result.get('logits', ())) != self.concurrency:
+                raise RuntimeError('missing MoE sampling evidence')
             for rank, step in enumerate(steps):
                 active = step['action'] in (1, 2)
                 state, token = states[rank], tokens[rank]
@@ -414,27 +445,39 @@ class QwenMoeProcessSession:
                         not 0 <= token < self.config['vocab_size'])) or (not active and token is not None) or
                         state['replays'] - previous[rank]['replays'] != int(graph)):
                     raise RuntimeError(f'invalid MoE rank {rank} output or Graph evidence')
+                if step['action'] == 3 and (state['request_kv_bytes'] or state['request_tokens'] or state['request_capacity']):
+                    raise RuntimeError('MoE finished rank still has active KV')
+                if active and round_trace:
+                    values = result['logits'][rank]
+                    if (not isinstance(values, list) or len(values) != self.config['vocab_size'] or
+                            not all(type(x) in (int, float) and math.isfinite(x) for x in values)):
+                        raise RuntimeError('invalid MoE trace logits')
+                elif device_sampling and result['logits'][rank] != []:
+                    raise RuntimeError('unexpected MoE device scores')
+
+            self._states = states
+            for rank, step in enumerate(steps):
                 job = self._slots[rank]
+                state, token = states[rank], tokens[rank]
                 if step['action'] == 3:
-                    if state['request_kv_bytes'] or state['request_tokens'] or state['request_capacity']:
-                        raise RuntimeError('MoE finished rank still has active KV')
                     self._finish(job)
                     self._slots[rank] = None
-                elif active:
+                elif step['action'] in (1, 2):
                     job['tokens'].append(token)
                     item = dict(token_id=token, round_ms=result['round_ms'], execution=result['execution'],
                                 attention_backend=state['prefix_cache']['attention_backend'],
                                 elapsed_ms=(time.monotonic() - job['start']) * 1000)
                     if round_trace and (self.trace_token_positions is None or len(job['tokens']) in self.trace_token_positions):
-                        values = result['logits'][rank]
-                        if len(values) != self.config['vocab_size'] or not all(math.isfinite(x) for x in values):
-                            raise RuntimeError('invalid MoE trace logits')
-                        item['logits'] = values
+                        item['logits'] = result['logits'][rank]
+                    if device_sampling:
+                        item.update(sampling_backend='gpu', sample_step=step['sample_step'],
+                                    input_source='prompt' if step['action'] == 1 else
+                                    ('teacher_forced' if step.get('teacher_forced') else 'device_slot'))
                     if self.trace:
                         # 记录正式调度提交的联合轮次；Begin长度尚未扣除原生Prefix命中。
                         item['joint_round'] = dict(
                             actions=[s['action'] for s in steps],
-                            submitted_token_counts=[len(s['token_ids']) for s in steps])
+                            submitted_token_counts=[1 if s['action'] == 2 else len(s['token_ids']) for s in steps])
                         if schedule is not None:
                             item['trace_schedule'] = schedule
                     job['steps'].append(item)

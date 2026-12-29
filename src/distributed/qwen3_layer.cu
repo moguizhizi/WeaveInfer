@@ -60,6 +60,11 @@ __global__ void Embed(const uint32_t *ids, const half *embedding, half *x, int c
     }
 }
 
+/** 图回放前把已验证的本卡 FP32[1] 采样槽转换到固定 uint32[1] 输入，避免捕获临时地址。 */
+__global__ void PrepareMoeGraphId(uint32_t *input, const float *sampled) {
+    *input = uint32_t(*sampled);
+}
+
 void Cuda(cudaError_t result) {
     RequireWorkerCuda(result, "Qwen3 layer CUDA");
 }
@@ -234,6 +239,7 @@ struct Qwen3LayerExecutor::Impl {
     uint64_t blockTraceRound = 0;
     std::vector<void*> buffers;
     size_t allocated = 0;
+    size_t moeSamplingBytes = 0; ///< EP 采样槽与排序区由 Worker 持有，加载时一次性计入本卡 512 MiB 工作区。
     size_t batchWorkspaceLimit = 0; ///< 仅显式普通 TP 常驻路径设置。最大分块预热和在线分配均受本卡预算约束。
     // 执行器独占本 rank 所有层的物理页与目录。EP 结束请求后保留图和页池。
     std::unique_ptr<detail::ProcessPagedKV> paged;
@@ -272,7 +278,7 @@ struct Qwen3LayerExecutor::Impl {
         auto &used = persistent ? graphAllocated : allocated;
         const size_t budget = batchWorkspaceLimit ? batchWorkspaceLimit :
                               (weights.Plan().model == ShardModel::Qwen2Moe ? 512ULL : 256ULL) * 1024 * 1024;
-        const size_t total = weights.Plan().model == ShardModel::Qwen2Moe ? graphAllocated + allocated : used;
+        const size_t total = weights.Plan().model == ShardModel::Qwen2Moe ? graphAllocated + allocated + moeSamplingBytes : used;
         if (total > budget || bytes > budget - total) {
             if (batchWorkspaceLimit) throw std::runtime_error("scheduled TP layer exceeds worker memory budget");
             throw std::runtime_error(weights.Plan().model == ShardModel::Qwen2Moe ?
@@ -894,15 +900,16 @@ struct Qwen3LayerExecutor::Impl {
      * @param position 本轮绝对位置。
      * @param meta 可空的 GPU [past,position,active]。
      * @param trace 可空的独立数值诊断快照；仅 Eager Begin 允许，逐阶段同 stream 复制。
+     * @param sampled 普通 Eager 续算借用的本卡 FP32[1] 槽，图回放使用预先转换的固定输入。
      */
     void EnqueueMoe(const uint32_t *ids, half *x, const Workspace &attention,
                     const MoeWorkspace &experts, float *logits, int t, int capacity,
                     uint32_t position, const uint32_t *meta = nullptr,
-                    detail::MoeForwardTrace *trace = nullptr) {
+                    detail::MoeForwardTrace *trace = nullptr, const float *sampled = nullptr) {
         const auto &p = weights.Plan();
         const int h = p.hiddenSize;
         if (t) Embed<<<(t*h+255)/256,256,0,stream>>>(ids,
-            Weight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize}), x, t*h, h, nullptr);
+            Weight("model.embed_tokens.weight", {p.vocabSize, p.hiddenSize}), x, t*h, h, sampled);
         if (trace) trace->Capture(x, size_t(t)*h, stream);
         weights.FinishLayer(-1);
         for (uint32_t layer = 0; layer < p.layerCount; ++layer) {
@@ -1089,6 +1096,13 @@ Qwen3LayerExecutor::Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaSt
             }
         }
     }
+}
+
+void Qwen3LayerExecutor::ReserveMoeSampling(size_t bytes) {
+    if (impl->weights.Plan().model != ShardModel::Qwen2Moe || impl->request.active ||
+        impl->moeSamplingBytes || impl->graphAllocated || impl->allocated || !bytes || bytes >= (512ULL << 20))
+        throw std::runtime_error("invalid MoE sampling reservation");
+    impl->moeSamplingBytes = bytes;
 }
 
 /** 正常卸载由Clear释放；异常析构不调用可能阻塞的CUDA清理，由worker退出回收上下文。 */
@@ -1431,12 +1445,17 @@ std::vector<float> Qwen3LayerExecutor::DecodeGraph(uint32_t tokenId, std::shared
     return result;
 }
 
-std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool graph) {
+std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool graph,
+                                               std::shared_ptr<const void> *scores, const float *decodeToken) {
     auto &r = *impl;
     const auto &p = r.weights.Plan();
     const bool begin = step.action == QwenMoeAction::Begin;
     const bool decode = step.action == QwenMoeAction::Decode;
     const bool prepared = step.action == QwenMoeAction::Prepared;
+    Cuda(*r.scoreStatus);
+    if (bool(scores) != bool(step.sampleStep) || bool(decodeToken) != (scores && decode && !step.forced) ||
+        (scores && !begin && !decode) || p.vocabBegin || p.vocabCount != p.vocabSize)
+        throw std::runtime_error("invalid MoE sampling slot or vocabulary");
     if ((!r.forwardTraceDirectory.empty() || !r.blockTraceDirectory.empty()) &&
         (decode || graph || (begin && step.positionBegin != 0))) {
         throw std::runtime_error("MoE forward trace supports only fresh Eager Begin at position zero");
@@ -1504,7 +1523,7 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
         throw std::runtime_error("invalid joint MoE capacity");
     }
     const uint32_t position = local ? r.request.positionBegin + r.request.tokens : 0;
-    std::vector<float> result(local ? p.vocabSize : 0);
+    std::vector<float> result(local && !scores ? p.vocabSize : 0);
 
     if (graph) {
         // 捕获、预热及首次回放共用一次分配。Hold 可能持有在途接收页，不能推进。
@@ -1516,13 +1535,18 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
             r.graphIds = static_cast<uint32_t*>(r.Allocate(sizeof(token), true));
             r.graphMeta = static_cast<uint32_t*>(r.Allocate(sizeof(meta), true));
             r.graphX = static_cast<half*>(r.Allocate(p.hiddenSize * sizeof(half), true));
-            r.graphLogits = static_cast<float*>(r.Allocate(p.vocabSize * sizeof(float), true));
+            r.graphLogits = r.AllocateScores(true, &r.graphScores);
             r.graphWorkspace = r.Prepare(1, p.hiddenSize, Qwen3LayerStage::Attention, true);
             r.graphMoe = r.PrepareMoe(1, true);
             constexpr size_t bytes = 4 * 1024 * 1024;
             Blas(cublasSetWorkspace(r.blas, r.Allocate(bytes, true), bytes));
         }
-        Cuda(cudaMemcpyAsync(r.graphIds, &token, sizeof(token), cudaMemcpyHostToDevice, r.stream));
+        if (decodeToken) {
+            PrepareMoeGraphId<<<1, 1, 0, r.stream>>>(r.graphIds, decodeToken);
+            Cuda(cudaGetLastError());
+        } else {
+            Cuda(cudaMemcpyAsync(r.graphIds, &token, sizeof(token), cudaMemcpyHostToDevice, r.stream));
+        }
         Cuda(cudaMemcpyAsync(r.graphMeta, meta, sizeof(meta), cudaMemcpyHostToDevice, r.stream));
         auto enqueue = [&]() {
             r.EnqueueMoe(r.graphIds, r.graphX, r.graphWorkspace, r.graphMoe,
@@ -1534,15 +1558,17 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
             ++r.graphInfo.captures;
         }
         r.decodeGraph.Launch(r.stream);
-        if (local) Cuda(cudaMemcpyAsync(result.data(), r.graphLogits, result.size() * sizeof(float), cudaMemcpyDeviceToHost, r.stream));
+        if (!result.empty()) Cuda(cudaMemcpyAsync(result.data(), r.graphLogits, result.size() * sizeof(float),
+                                                  cudaMemcpyDeviceToHost, r.stream));
         r.Synchronize();
         r.decodeGraph.Confirm();
+        if (scores) *scores = r.decodeGraph.Borrow(r.graphScores);
         ++r.graphInfo.replays;
     } else {
         const size_t rows = std::max<uint32_t>(1, local);
-        auto input = static_cast<uint32_t*>(r.Allocate(rows * sizeof(uint32_t)));
+        auto input = decodeToken ? nullptr : static_cast<uint32_t*>(r.Allocate(rows * sizeof(uint32_t)));
         auto x = static_cast<half*>(r.Allocate(rows * p.hiddenSize * sizeof(half)));
-        auto logits = static_cast<float*>(r.Allocate(p.vocabSize * sizeof(float)));
+        auto logits = r.AllocateScores(false, scores);
         auto attention = r.Prepare(rows, p.hiddenSize, Qwen3LayerStage::Attention);
         auto experts = r.PrepareMoe(capacity);
         if (local && !r.forwardTraceDirectory.empty()) {
@@ -1550,9 +1576,12 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
                                                            p.hiddenSize, p.layerCount, p.rank));
             r.forwardTrace->Attach(r.Allocate(r.forwardTrace->Bytes()));
         }
-        if (local) Cuda(cudaMemcpyAsync(input, ids.data(), ids.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, r.stream));
-        r.EnqueueMoe(input, x, attention, experts, logits, local, capacity, position, nullptr, r.forwardTrace.get());
-        if (local) Cuda(cudaMemcpyAsync(result.data(), logits, result.size() * sizeof(float), cudaMemcpyDeviceToHost, r.stream));
+        if (local && !decodeToken)
+            Cuda(cudaMemcpyAsync(input, ids.data(), ids.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, r.stream));
+        r.EnqueueMoe(input, x, attention, experts, logits, local, capacity, position, nullptr,
+                     r.forwardTrace.get(), decodeToken);
+        if (!result.empty()) Cuda(cudaMemcpyAsync(result.data(), logits, result.size() * sizeof(float),
+                                                  cudaMemcpyDeviceToHost, r.stream));
         if (r.forwardTrace) r.forwardTrace->Readback(r.stream);
         if (r.blockTrace) r.blockTrace->Readback(r.stream);
         r.Synchronize();

@@ -5,6 +5,7 @@
 #include "process_protocol.h"
 #include "executor_protocol.h"
 #include "qwen3_request_protocol.h"
+#include "moe_round_protocol.h"
 #include "executor_failure.h"
 #include "control_replay.h"
 #include "executor_window.h"
@@ -1330,6 +1331,7 @@ struct ProcessGroup::Impl {
     std::vector<Child> children;              ///< 按 Rank 排列，回收未确认时保留所有权。
     uint64_t session = 0;                    ///< 每次启动生成非零会话号，整组共用。
     uint64_t sequence = 0;                   ///< 仅在实际下发事务前递增，重启清零。
+    uint32_t moeSamplingVocab = 0; ///< 联合 EP 全组加载核对后的完整词表宽度，卸载或组重建后清零。
     bool moeModel = false;                   ///< 成功加载 MoE 后置位，卸载或重新启动时清除。
 
     ~Impl() {
@@ -2303,8 +2305,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
             options.customAllReduce || options.batchInvariant || options.devices.size() < 2 ||
             options.startupModelType != "qwen3_5_moe" || (options.pageSize && options.pageSize != 128) ||
             (options.cacheTokens && options.cacheTokens != 2048))) ||
-        (options.reportCompatFeatures && (options.controlOnly || options.batchInvariant ||
-            !options.startupModelType.empty())) ||
+        (options.reportCompatFeatures && (options.controlOnly || !options.startupModelType.empty())) ||
         options.startupModelType.empty() != options.startupModelDir.empty() ||
         (!options.startupModelDir.empty() && options.startupModelDir.front() != '/') ||
         options.startupModelDir.find('\0') != std::string::npos ||
@@ -2327,6 +2328,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
     impl->error.clear();
     impl->sequence = 0;
     impl->moeModel = false;
+    impl->moeSamplingVocab = 0;
     impl->Publish();
 
     std::promise<void> started;
@@ -3014,16 +3016,20 @@ std::vector<ProcessModelInfo> ProcessGroup::LoadModel(const std::string &directo
             auto replies = impl->Exchange(moe ? Kind::LoadQwenMoe : Kind::LoadQwen3, Kind::ModelLoaded, payload,
                                           Clock::now() + std::chrono::milliseconds(timeoutMs));
             const bool features = impl->options.reportCompatFeatures && !moe;
+            const bool epSampling = impl->options.reportCompatFeatures && moe;
+            uint32_t moeVocab = 0;
             std::vector<ProcessModelInfo> results;
             for (const auto &reply : replies) {
                 const auto expectedConfig = MoeBatchInvariantConfig();
                 const size_t expectedSize = impl->options.batchInvariant ? 24 + 4 * expectedConfig.size() : 20;
-                if ((features ? reply.payload.size() <= expectedSize : reply.payload.size() != expectedSize) ||
+                if (epSampling) moeVocab = ConfirmMoeSampling(reply.payload, expectedSize, moeVocab);
+                if ((features ? reply.payload.size() <= expectedSize : reply.payload.size() != expectedSize + (epSampling ? 8 : 0)) ||
                     !Get32(reply.payload, 0) || (!Get64(reply.payload, 4) &&
                     (!std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") || !Get64(reply.payload, 12)))) {
                     throw std::runtime_error("invalid Qwen3 loading result");
                 }
                 results.push_back({Get32(reply.payload, 0), Get64(reply.payload, 4), Get64(reply.payload, 12)});
+                if (epSampling && moeVocab <= 250000) results.back().enabled = {"gpu_sampling", "random_sampling"};
                 if (features) {
                     try {
                         auto local = ReadCompatFeatures(reply.payload, impl->options.cudaGraph, impl->options.prefixCache);
@@ -3049,6 +3055,7 @@ std::vector<ProcessModelInfo> ProcessGroup::LoadModel(const std::string &directo
                 }
             }
             impl->moeModel = moe;
+            impl->moeSamplingVocab = moeVocab;
             return results;
         } catch (const std::exception &e) {
             impl->Fail(e.what());
@@ -3102,6 +3109,7 @@ void ProcessGroup::UnloadQwen3() {
                 }
             }
             impl->moeModel = false;
+            impl->moeSamplingVocab = 0;
         } catch (const std::exception &e) {
             impl->Fail(e.what());
             throw std::runtime_error(impl->error);
@@ -3234,7 +3242,17 @@ std::vector<QwenMoeLayerResult> ProcessGroup::ForwardQwenMoeLayer(uint32_t layer
 
 std::vector<std::vector<float>> ProcessGroup::StepQwenMoe(const std::vector<QwenMoeStep> &steps,
                                                        bool graph, int timeoutMs) {
-    return impl->Submit([&]() -> std::vector<std::vector<float>> {
+    for (const auto &step : steps)
+        if (step.sampleStep) throw std::invalid_argument("device samples require a typed MoE round result");
+    auto replies = RunQwenMoeRound(steps, graph, timeoutMs);
+    std::vector<std::vector<float>> scores;
+    for (auto &reply : replies) scores.push_back(std::move(reply.logits));
+    return scores;
+}
+
+std::vector<QwenMoeResult> ProcessGroup::RunQwenMoeRound(const std::vector<QwenMoeStep> &steps,
+                                                         bool graph, int timeoutMs) {
+    return impl->Submit([&]() -> std::vector<QwenMoeResult> {
         if (impl->state != ProcessGroupState::Ready || !impl->moeModel || steps.size() != impl->children.size() ||
             timeoutMs <= 0 || (graph && !impl->options.cudaGraph)) {
             throw std::invalid_argument("invalid joint MoE round state");
@@ -3245,57 +3263,35 @@ std::vector<std::vector<float>> ProcessGroup::StepQwenMoe(const std::vector<Qwen
         Put32(payload, timeoutMs);
         std::set<RequestId> roundIds;
         for (const auto &step : steps) {
-            const bool begin = step.action == QwenMoeAction::Begin, decode = step.action == QwenMoeAction::Decode;
-            const bool prepared = step.action == QwenMoeAction::Prepared;
-            if (uint32_t(step.action) > 5 || step.tokenIds.size() > kQwen3MaxPromptTokens ||
-                (begin && (graph || step.tokenIds.empty() || !step.capacity || step.capacity > kQwen3MaxContextTokens ||
-                           step.tokenIds.size() > step.capacity || step.positionBegin > 1048576 ||
-                           step.capacity - 1 > 1048576 - step.positionBegin)) ||
-                (decode && step.tokenIds.size() != 1) || (!begin && !decode && !prepared && !step.tokenIds.empty()) ||
-                (!begin && (step.capacity || step.positionBegin)) ||
-                (prepared && (graph || step.tokenIds.empty() || !step.transferKey || step.notifyPath.empty() || step.notifyPath.size() > 107)) ||
-                (!prepared && (step.transferKey || !step.notifyPath.empty()))) {
-                throw std::invalid_argument("invalid joint MoE rank operation");
-            }
+            ValidateMoeStep(step, graph);
+            if (step.sampleStep && (!impl->moeSamplingVocab || impl->moeSamplingVocab > 250000))
+                throw std::runtime_error("missing MoE sampling capability");
             const bool identified = step.uuid != RequestId{};
-            if (identified) {
-                if (!roundIds.insert(step.uuid).second) throw std::invalid_argument("duplicate MoE request UUID");
-                CheckMoeIdentityField(step);
-            }
-            Put32(payload, uint32_t(step.action) | (identified ? kMoeStepUuid : 0u));
+            if (identified && !roundIds.insert(step.uuid).second) throw std::invalid_argument("duplicate MoE request UUID");
+            Put32(payload, uint32_t(step.action) | (identified ? kMoeStepUuid : 0u) |
+                           (step.sampleStep ? kMoeStepSample : 0u));
             for (uint32_t value : {step.capacity, step.positionBegin, uint32_t(step.tokenIds.size())}) Put32(payload, value);
             for (auto id : step.tokenIds) Put32(payload, id);
             Put64(payload, step.transferKey);
             Put32(payload, step.notifyPath.size());
             payload.insert(payload.end(), step.notifyPath.begin(), step.notifyPath.end());
             if (identified) payload.insert(payload.end(), step.uuid.begin(), step.uuid.end());
+            PutMoeSampling(payload, step);
         }
         if (payload.size() > kMaxPayload) throw std::invalid_argument("MoE round exceeds protocol limit");
         try {
             auto replies = impl->Exchange(Kind::StepMoe, Kind::MoeLogits, payload,
                 Clock::now() + std::chrono::milliseconds(timeoutMs));
-            std::vector<std::vector<float>> result;
+            std::vector<QwenMoeResult> result;
             uint32_t vocabulary = 0;
+            if (replies.size() != steps.size()) throw std::runtime_error("incomplete MoE round");
             for (size_t rank = 0; rank < replies.size(); ++rank) {
-                const auto &bytes = replies[rank].payload;
-                const uint32_t count = Get32(bytes, 0);
-                const bool active = steps[rank].action == QwenMoeAction::Begin || steps[rank].action == QwenMoeAction::Decode ||
-                                    steps[rank].action == QwenMoeAction::Prepared;
-                const auto &key = steps[rank].uuid;
-                const size_t suffix = key == RequestId{} ? 0 : key.size();
-                if (bool(count) != active || count > (kMaxPayload - 4 - suffix)/4 ||
-                    bytes.size() != 4ULL + count*4ULL + suffix || (count && vocabulary && vocabulary != count))
-                    throw std::runtime_error("invalid MoE logits response");
-                if (suffix && !std::equal(key.begin(), key.end(), bytes.end() - suffix))
-                    throw std::runtime_error("MoE worker reply UUID mismatch");
-                if (count) vocabulary = count;
-                std::vector<float> logits(count);
-                for (size_t i = 0; i < count; ++i) {
-                    uint32_t bits = Get32(bytes, 4 + i*4);
-                    memcpy(&logits[i], &bits, sizeof(bits));
-                    if (!std::isfinite(logits[i])) throw std::runtime_error("nonfinite joint MoE logits");
-                }
-                result.push_back(std::move(logits));
+                auto row = DecodeMoeResult(steps[rank], replies[rank].payload);
+                if (row.vocab && ((vocabulary && row.vocab != vocabulary) ||
+                                  (impl->moeSamplingVocab && row.vocab != impl->moeSamplingVocab)))
+                    throw std::runtime_error("inconsistent MoE vocabulary");
+                if (row.vocab) vocabulary = row.vocab;
+                result.push_back(std::move(row));
             }
             return result;
         } catch (const std::exception &error) {

@@ -47,7 +47,7 @@ struct ProcessGroupOptions {
     bool expertParallel = false; ///< 显式创建 Attention TP=1 的专家组，普通 TP 和独立 DP 副本保持关闭。
     bool expertRoundRobin = false; ///< EP 默认按已分配请求数选择归属卡，同分轮转。显式轮转时忽略负载。
     bool auditSampling = false; ///< 仅显式多卡诊断时由协调器固定。各卡独立采样并在提交结果前核对一致性。
-    bool reportCompatFeatures = false; ///< 普通兼容生成组启动时固定，要求加载回执携带本次模型能力。权重诊断沿用旧帧。
+    bool reportCompatFeatures = false; ///< 普通 TP 或联合 EP 生成组启动时固定，要求加载回执携带本次模型能力。权重诊断沿用旧帧。
 };
 
 /** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */
@@ -83,7 +83,7 @@ struct ProcessModelInfo {
     uint64_t sourceBytesRead = 0; ///< 本卡本次读取的源权重字节数。
     bool batchInvariant = false; ///< 仅收到专家批次不变性确认后为真。
     std::vector<uint32_t> batchInvariantConfig; ///< 已逐项核对的专家矩阵乘配置，未启用时为空。
-    FeatureSet enabled{}; ///< 本次普通 TP 加载确认的能力，无协商的独立检查和 EP 入口为空。
+    FeatureSet enabled{}; ///< 兼容生成入口的加载能力，独立权重检查不协商。EP 仅在已建本卡采样槽后报告 GPU 采样。
 };
 
 /** 最紧张的单层K/V页池；尚未建立页池时两项均为0，不包含可回收前缀页。 */
@@ -143,6 +143,17 @@ struct QwenMoeStep {
     uint64_t transferKey = 0; ///< 仅 P/D 预备动作携带传输键，独立于服务请求身份。
     std::string notifyPath; ///< 预备动作完成时的本机通知地址。
     RequestId uuid{}; ///< 由服务分配，首次计算到收尾均不变。旧帧、空闲和 P/D 路径置零。
+    uint32_t sampleStep{}; ///< 本请求从 1 开始的设备采样步，旧帧、P/D 及不生成的动作置零。
+    SamplingParameters sampling{}; ///< 仅在设备采样首步发送，后续由本卡独占到 End。
+    bool trace{}; ///< 设备采样同时读回未经重复惩罚的分数，诊断时按轮开启。
+    bool forced{}; ///< 诊断 Decode 显式给定输入 ID，不读取上一步设备槽。
+};
+
+/** 单卡执行回执。协调器核对整轮 UUID、步号和词表后才交付任何请求结果。 */
+struct QwenMoeResult {
+    uint32_t vocab{}; ///< 设备采样回报本卡完整词表宽度，旧帧由分数数量确定。
+    std::optional<uint32_t> token; ///< 仅设备采样的 Begin 和 Decode 持有结果，零也是有效 ID。
+    std::vector<float> logits; ///< 完整 FP32 [vocab]，仅诊断、旧帧或 P/D 计算返回。
 };
 
 /** 仅允许三种非空请求动作携带服务 UUID，旧帧不调用此校验。 */
@@ -380,6 +391,16 @@ public:
      */
     std::vector<QwenMoeLayerResult> ForwardQwenMoeLayer(uint32_t layer, uint32_t hidden,
         Qwen3LayerStage stage, const std::vector<QwenMoeLayerInput> &inputs, int timeoutMs = 60000);
+
+    /**
+     * 下发完整 MoE 联合轮次，按动作返回设备采样结果或兼容路径分数。
+     * @param steps 有序的每卡操作，设备续算仅传步号和请求身份。
+     * @param graph 是否整组使用 Decode Graph。
+     * @param timeoutMs 整轮截止毫秒数。
+     * @return 逐卡核验后的结果，任一确认失败即隔离整组。
+     */
+    std::vector<QwenMoeResult> RunQwenMoeRound(const std::vector<QwenMoeStep> &steps,
+                                              bool graph, int timeoutMs);
 
     /**
      * 按共同轮次执行完整 MoE 模型，各 Attention rank 独立持有请求及 KV。

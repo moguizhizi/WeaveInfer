@@ -40,6 +40,8 @@
 #include "distributed/control_replay.h"
 #include "distributed/qwen3_compat.h"
 #include "distributed/compat_sampling.h"
+#include "distributed/moe_round_protocol.h"
+#include "distributed/moe_round_sampling.h"
 #include "distributed/qwen3_executor.h"
 #endif
 
@@ -131,13 +133,14 @@ struct DeviceRuntime {
     bool customAllReduce;   ///< 进程组初始化时选择归约后端。
     bool prefixCache;       ///< 允许跨请求复用完整前缀页。
     bool batchInvariant = false; ///< 仅用于现有 MoE 专用模式。
-    bool reportCompatFeatures = false; ///< 启动时由普通生成入口确定，仅向该连接返回兼容能力段。
+    bool reportCompatFeatures = false; ///< 启动时由兼容生成入口确定，仅向该连接返回兼容能力段。
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
     cudaStream_t stream = nullptr; ///< 本线程默认流，模型卸载后仍可复用。
     ncclComm_t comm = nullptr;     ///< 进程组通信句柄，最后一个模型卸载后才可销毁。
     std::unique_ptr<weaveinfer::distributed::ProcessAllReduce> allReduce; ///< 本组归约服务。
     std::unique_ptr<weaveinfer::hicache::Runtime> hierarchicalCache; // 本 Rank 预算，生命周期覆盖执行器与权重。
     std::unique_ptr<weaveinfer::distributed::Qwen3DeviceWeights> weights; ///< 本卡权重，后于层实例释放。
+    std::unique_ptr<weaveinfer::distributed::MoeRoundSampling> moeSampler; ///< EP 加载权重时创建，本卡请求按轮复用。
     std::unique_ptr<weaveinfer::distributed::CompatSampling> sampler; ///< 普通 TP 设备采样及本卡结果槽，晚于层和图释放。
     std::unique_ptr<weaveinfer::distributed::Qwen3LayerExecutor> layerExecutor; ///< 诊断及 PD 共用本卡唯一层实例。
     std::unique_ptr<weaveinfer::distributed::Qwen3Compat> dense; ///< 仅普通稠密 Qwen3 加载后持有。
@@ -369,6 +372,20 @@ struct DeviceRuntime {
             Put32(result, 1);
             for (auto value : weaveinfer::distributed::MoeBatchInvariantConfig()) Put32(result, value);
         }
+        if (reportCompatFeatures && moe) {
+            const auto &plan = weights->Plan();
+            if (!plan.vocabSize || plan.vocabSize > (kMaxPayload - 20) / 4 || plan.vocabBegin ||
+                plan.vocabCount != plan.vocabSize)
+                throw std::runtime_error("MoE sampling requires full local vocabulary");
+            if (plan.vocabSize <= 250000) {
+                int device = -1;
+                CheckCuda(cudaGetDevice(&device));
+                moeSampler = std::make_unique<MoeRoundSampling>(device, uint32_t(plan.vocabSize));
+                layerExecutor->ReserveMoeSampling(moeSampler->Bytes());
+            }
+            Put32(result, kMoeRoundDeviceV1);
+            Put32(result, uint32_t(plan.vocabSize));
+        }
         return result;
 #else
         throw std::runtime_error("worker built without CUDA");
@@ -405,7 +422,8 @@ struct DeviceRuntime {
             throw std::runtime_error("Qwen3 weights require CUDA");
         }
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
-        if (sampler && sampler->Active()) throw std::runtime_error("unreleased sampling request");
+        if ((sampler && sampler->Active()) || (moeSampler && moeSampler->Active()))
+            throw std::runtime_error("unreleased sampling request");
         if (dense) {
             dense->Unload();
             dense.reset();
@@ -419,6 +437,10 @@ struct DeviceRuntime {
                 weights->Clear();
                 weights.reset();
             }
+        }
+        if (moeSampler) {
+            moeSampler->Close();
+            moeSampler.reset();
         }
         if (sampler) {
             sampler->Close();
@@ -505,7 +527,7 @@ struct DeviceRuntime {
      * @param rank 当前 Attention/EP rank。
      * @param world 共同通信组大小。
      * @param payload 轮次头及逐 rank 的动作、容量、位置和 Token ID。
-     * @return 本 rank FP32 logits；空闲为零长度，失败终止 worker。
+     * @return 本卡的设备采样结果或兼容路径分数，空闲时无结果，失败终止 Worker。
      */
     std::vector<uint8_t> StepMoe(int rank, int world, const std::vector<uint8_t> &payload) {
         if (controlOnly || payload.size() < 12 || Get32(payload, 0) != uint32_t(world) ||
@@ -521,7 +543,7 @@ struct DeviceRuntime {
         for (int peer = 0; peer < world; ++peer) {
             QwenMoeStep step;
             const uint32_t action = Get32(payload, offset);
-            step.action = static_cast<QwenMoeAction>(action & ~kMoeStepUuid);
+            step.action = static_cast<QwenMoeAction>(action & ~(kMoeStepUuid | kMoeStepSample));
             step.capacity = Get32(payload, offset + 4);
             step.positionBegin = Get32(payload, offset + 8);
             const uint32_t count = Get32(payload, offset + 12);
@@ -544,21 +566,25 @@ struct DeviceRuntime {
                 offset += step.uuid.size();
                 CheckMoeIdentityField(step);
             }
+            if (action & kMoeStepSample) ReadMoeSampling(payload, offset, step);
+            ValidateMoeStep(step, graph);
             if (peer == rank) local = std::move(step);
         }
         if (offset != payload.size()) throw std::runtime_error("trailing joint MoE payload");
         if (!layerExecutor) layerExecutor = std::make_unique<Qwen3LayerExecutor>(
             *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
-        auto logits = layerExecutor->StepMoe(local, graph);
-        std::vector<uint8_t> result;
-        Put32(result, logits.size());
-        for (float value : logits) {
-            uint32_t bits;
-            memcpy(&bits, &value, sizeof(bits));
-            Put32(result, bits);
+        QwenMoeResult result;
+        if (local.sampleStep) {
+            if (!moeSampler) throw std::runtime_error("MoE sampler not negotiated");
+            result = moeSampler->Execute(local, *layerExecutor, graph);
+            layerExecutor->CheckScoreRelease();
+        } else {
+            if (moeSampler && moeSampler->Active() && local.action != QwenMoeAction::End)
+                throw std::runtime_error("unexpected change of MoE sampling mode");
+            result.logits = layerExecutor->StepMoe(local, graph);
+            if (local.action == QwenMoeAction::End && moeSampler) moeSampler->End();
         }
-        if (local.uuid != RequestId{}) result.insert(result.end(), local.uuid.begin(), local.uuid.end());
-        return result;
+        return EncodeMoeResult(local, result);
 #else
         throw std::runtime_error("worker built without CUDA");
 #endif
@@ -807,6 +833,7 @@ struct DeviceRuntime {
                 if (dense && !pdRequest) dense->End(payload);
                 else if (layerExecutor) layerExecutor->EndRequest();
             }
+            if (moeSampler) moeSampler->End();
             pdRequest = false;
         }
         if (clearPrefix) {
@@ -982,7 +1009,7 @@ int main(int argc, char **argv) {
             args.at("--control-fd") != uint64_t(kWorkerFd) ||
             (args.count("--cuda-graph-padding") && (!args.at("--cuda-graph") || args.at("--cuda-graph-padding") > 1)) ||
             (args.count("--report-compat-features") && (args.at("--report-compat-features") != 1 ||
-                args.at("--control-only") || args.count("--batch-invariant") || !modelType.empty())) ||
+                args.at("--control-only") || !modelType.empty())) ||
             (args.count("--report-device-memory") && (args.at("--report-device-memory") != 1 || args.at("--control-only"))) ||
             args.at("--world-size") == 0 || args.at("--world-size") > 1024 ||
             args.at("--rank") >= args.at("--world-size") || args.at("--device") > INT_MAX ||

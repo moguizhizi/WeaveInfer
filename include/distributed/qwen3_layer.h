@@ -32,6 +32,8 @@ public:
                        ProcessAllReduce &allReduce, bool cudaGraph = false, bool prefixCache = false,
                        bool batchInvariant = false, const hicache::Runtime *cache = nullptr,
                        int pages = -1, size_t workspaceLimit = 0);
+    /** 联合 EP 加载时从本卡工作区上限中一次性扣除 Worker 持有的设备采样空间，单位字节。 */
+    void ReserveMoeSampling(size_t bytes);
     /** 返回本 Rank 的分层缓存统计，未开启指标时为空。 */
     std::map<std::string, uint64_t> CacheStats() const;
     ~Qwen3LayerExecutor();
@@ -72,9 +74,12 @@ public:
      * 执行完整 MoE 联合轮次；所有 rank 必须共同调用，包括空闲 rank。
      * @param step 本 rank 的准入、Decode、结束或空闲操作。
      * @param graph 使用整组固定地址 Graph，动态位置与活动掩码在设备更新。
-     * @return 活动请求的 FP32 完整 logits；空闲返回空，失败后必须终止 worker。
+     * @param scores 非空时移交本卡已就绪的设备 FP32 [vocab]，图输出在采样结束前不可覆盖。
+     * @param decodeToken 普通设备续算时借用本卡已确认的 FP32[1]，主机 ID 仅更新缓存历史。
+     * @return 兼容路径返回完整分数，设备采样及空闲时返回空，失败后必须终止 Worker。
      */
-    std::vector<float> StepMoe(const QwenMoeStep &step, bool graph);
+    std::vector<float> StepMoe(const QwenMoeStep &step, bool graph, std::shared_ptr<const void> *scores = nullptr,
+                               const float *decodeToken = nullptr);
 
     /**
      * 运行完整无 KV prefill，复用单层执行路径和同一 stream，仅读回本 rank 的末 token logits。

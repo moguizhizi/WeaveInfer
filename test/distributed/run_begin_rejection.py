@@ -13,7 +13,7 @@ CASES = {
     "slots": "CONFIRMED 4", "tp1": "CONFIRMED 1", "tp4": "CONFIRMED 4", "partial": INCOMPLETE, "success": FRAME,
     "terminal": FRAME, "worker": SOURCE, "session": FRAME, "sequence": FRAME, "uuid": CONFLICT,
     "generation": CONFLICT, "scope": CONFLICT, "changed_reason": CONFLICT, "transient": CONFLICT,
-    "retry": INCOMPLETE, "recompute": INCOMPLETE, "usage": CONFLICT,
+    "retry": INCOMPLETE, "recompute": CONFLICT, "usage": CONFLICT,
 }
 HOST = {**CASES, "defer": "DEFERRED 4", "defer_cancel": "DEFERRED 3", "defer_wait": "DEFERRED 3",
         "untracked": "UNKNOWN", **dict.fromkeys(("direct", "round", "async", "cancel", "tie"), "PRESERVED 1 3")}
@@ -28,17 +28,18 @@ def inspect(request, ranks, replies):
      * @param replies 各连接的合成确认，保留模拟的损坏字段。
      * @return 预检拒绝可用的确认数或不可信的具体理由。
      */"""
-    if len(replies) != ranks or request != "begin":
+    if len(replies) != ranks or request == "retry":
         return INCOMPLETE
+    generation = 2 if request == "recompute" else 1
     reasons = set()
     for rank, item in enumerate(replies):
         if (item["kind"], item["session"], item["sequence"]) != ("reject", 19, 8):
             return FRAME
         if item["worker"] != rank:
             return SOURCE
-        if (item["uuid"], item["generation"], item["scope"]) != (1, 1, "request"):
+        if (item["uuid"], item["generation"], item["scope"]) != (1, generation, "request"):
             return CONFLICT
-        if item["code"] not in ("invalid", "exists", "stale", "slots") or "usage" in item:
+        if generation != 1 or item["code"] not in ("invalid", "exists", "stale", "slots") or "usage" in item:
             return CONFLICT
         reasons.add(item["code"])
     return f"CONFIRMED {ranks}" if len(reasons) == 1 else CONFLICT

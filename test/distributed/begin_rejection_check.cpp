@@ -69,11 +69,12 @@ void VerifyReceipts(const std::string &mode) {
 }
 
 /**
- * 核对首次初始化的私有分配失败。先检查 Worker 对即时和延迟回执的处置，再独立核对协议证据。
+ * 核对每代首次初始化的私有分配失败。先检查 Worker 对即时和延迟回执的处置，再独立核对协议证据。
  * @param mode 每次仅注入一个异常条件。错误的拒绝回执必须扩大隔离范围。
  */
 void VerifyAllocation(const std::string &mode) {
     ExecutorCommand cmd{ExecutorOp::BeginRequest, {{1}, 1}};
+    if (mode == "reentry" || mode == "old_generation") cmd.key.generation = 2;
     const size_t ranks = mode == "single" || mode == "owner" ? 1 : 4;
     const uint32_t owner = mode == "owner" ? 3 : 0;
     std::vector<Message> replies;
@@ -90,6 +91,7 @@ void VerifyAllocation(const std::string &mode) {
             if (mode == "native") failure.nativeCode = 1;
             if (mode == "scope") failure.scope = ErrorScope::Worker;
             if (mode == "generation") ++failure.key->generation;
+            if (mode == "old_generation") --failure.key->generation;
             if (mode == "uuid") ++failure.key->uuid[0];
             if (mode == "retry") cmd.retryPrefix = 128;
             if (mode == "late") failure.inputRejected = true;
@@ -98,7 +100,7 @@ void VerifyAllocation(const std::string &mode) {
         sync_worker::PendingExecution pending;
         const bool delayed = last && mode == "pending";
         const bool untrusted = last && (mode == "absent" || mode == "pages" || mode == "slots" ||
-            mode == "bytes" || mode == "native" || mode == "scope" || mode == "generation" || mode == "uuid" ||
+            mode == "bytes" || mode == "native" || mode == "scope" || mode == "generation" || mode == "old_generation" || mode == "uuid" ||
             mode == "retry" || mode == "late" || delayed);
         Completion<BeginInfo> value([failure, wait = delayed]() mutable -> std::optional<Result<BeginInfo>> {
             if (std::exchange(wait, false)) return std::nullopt;
@@ -131,7 +133,7 @@ void VerifyAllocation(const std::string &mode) {
     if (mode == "different")
         replies.back() = EncodeBeginRejection(BeginRejected(cmd.key, ExecutorCode::BUSY, "busy"), {19, 8, 3, cmd.op});
 
-    const bool valid = mode == "single" || mode == "group" || mode == "owner";
+    const bool valid = mode == "single" || mode == "group" || mode == "owner" || mode == "reentry";
     try {
         const auto confirmed = ConfirmBeginRejection(cmd, replies, 19, 8, ranks, owner);
         Check(valid && confirmed.Confirmed(cmd.key, ranks) && confirmed.usage && !confirmed.SlotsBusy() &&
@@ -438,16 +440,16 @@ void FailedVote(const std::string &mode) {
             }
             return pending.Start(std::move(operation), [](BeginInfo) -> std::vector<uint8_t> {
                 throw std::logic_error("unexpected allocation");
-            }, nullptr, initial ? &key : nullptr);
+            }, nullptr, (initial || mode == "vote_fail_resume") ? &key : nullptr);
         }, intersect);
         Check(later && pending.Pending() && !calls, "vote before completion");
         vote.Guard([&] { return pending.Poll(); }, intersect);
         Check(false, "lost failure");
     } catch (const BeginRejected &error) {
-        Check(initial && error.key == key && error.code == fault.code, "unsafe downgrade");
+        Check((initial || mode == "vote_fail_resume") && error.key == key && error.code == fault.code, "unsafe downgrade");
     } catch (const ExecutorFailure &failure) {
         const auto &error = failure.detail;
-        Check(!initial && !memory && error.key && *error.key == key && error.code == fault.code &&
+        Check(!initial && mode != "vote_fail_resume" && !memory && error.key && *error.key == key && error.code == fault.code &&
               error.scope == fault.scope && error.nativeCode == fault.nativeCode, "changed failure");
     } catch (const std::bad_alloc &) {
         Check(memory, "unexpected host error");
@@ -524,7 +526,8 @@ void Vote(const std::string &mode) {
  */
 void Partial(const std::string &name, const std::string &worker) {
     const auto mode = name.substr(0, name.find('_'));
-    const bool valid = mode == "rollok" || mode == "rollretry" || mode == "rollpending" || mode == "rollxok";
+    const bool valid = mode == "rollok" || mode == "rollretry" || mode == "rollpending" ||
+                       mode == "rollxok" || mode == "rollxresume";
     ProcessGroupOptions options;
     options.workerPath = worker;
     options.devices = {0, 1};
@@ -537,6 +540,7 @@ void Partial(const std::string &name, const std::string &worker) {
     ExecutorCommand begin{ExecutorOp::BeginRequest, {{1}, 1}};
     begin.capacity = 3;
     begin.prompt = {1};
+    if (mode == "rollxresume") begin.key.generation = 2;
     if (mode.rfind("rollx", 0) == 0) {
         begin.capacity = 130;
         begin.prompt.assign(129, 1);

@@ -169,7 +169,7 @@ def heartbeat_peer(conn, root, mode, slow, session, rank, payload):
 
 def partial_begin(conn, root, mode, owner, session, rank):
     """/**
-     * 模拟双卡分配结果不同的首次准入，拒绝卡始终禁止收到归还。
+     * 模拟双卡分配结果不同的首次准入或抢占重入，拒绝卡始终禁止收到归还。
      * @param conn 本卡控制连接，首条业务指令序号为 3。
      * @param root 独立的证据目录，保留本卡实际收到的归还帧。
      * @param mode 每个异常模式仅损坏一个条件。
@@ -179,14 +179,15 @@ def partial_begin(conn, root, mode, owner, session, rank):
      */"""
     key = bytes([1]) + bytes(15)
     prefix = mode.startswith("rollx")
+    generation = 2 if mode == "rollxresume" else 1
     begin = struct.pack("<I16sQIII", 2, key, 1, 3, 1, 1)
     if prefix:
-        begin = struct.pack("<I16sQII129IQ4sII", 2, key, 1, 130, 129, *([1] * 129), 0, b"RST1", 128, 1)
+        begin = struct.pack("<I16sQII129IQ4sII", 2, key, generation, 130, 129, *([1] * 129), 0, b"RST1", 128, 1)
     if receive(conn) != (EXECUTE, session, 3, begin):
         raise ValueError("unexpected initial request")
     if owner:
         pages = int(mode == "rollxclaim")
-        reply_body = struct.pack("<I16sQQIIIQQQI", 2, key, 1, 0, 8, pages * 128, 0, pages,
+        reply_body = struct.pack("<I16sQQIIIQQQI", 2, key, generation, 0, 8, pages * 128, 0, pages,
                                  int(mode != "rollslot"), int(mode == "rollxbytes"), 0)
         if mode == "rollxdecline":
             reply_body += struct.pack("<4sI", b"DCL1", 128)
@@ -198,7 +199,7 @@ def partial_begin(conn, root, mode, owner, session, rank):
     else:
         busy = mode == "rollbusy"
         rejection = struct.pack("<4s5I16sQ", b"EFR1", rank ^ int(mode == "rollrank"), 2, 9 if busy else 10,
-                                2, 1 if busy else 5, key, 1 + int(mode == "rollkey"))
+                                2, 1 if busy else 5, key, generation + int(mode == "rollkey"))
         if not busy:
             rejection += struct.pack("<3Q", 0, 0, int(mode == "rollusage"))
         conn.sendall(frame(50, session, 3, rejection + struct.pack("<I", 4) + b"test"))
@@ -206,7 +207,7 @@ def partial_begin(conn, root, mode, owner, session, rank):
     invalid = mode in ("rollslot", "rollbusy", "rollrank", "rollkey", "rollusage", "rollxclaim",
                        "rollxbytes", "rollxdecline", "rollxmissing")
     if owner and not invalid:
-        end = struct.pack("<I16sQI", 4, key, 1, 6)
+        end = struct.pack("<I16sQI", 4, key, generation, 6)
         if mode == "rollretry":
             end = struct.pack("<4sQ", b"RTY1", 4) + end
         for seq in range(4, 6 if mode == "rollretry" else 5):
@@ -216,7 +217,7 @@ def partial_begin(conn, root, mode, owner, session, rank):
                 raise ValueError("unexpected rollback")
         if mode == "rollpending":
             conn.sendall(frame(48, session, 4, end))
-        ack = struct.pack("<I16sQQIIIQQQI", 4, key, 1, 0, 8 + int(mode == "rollvocab"), 0, 0,
+        ack = struct.pack("<I16sQQIIIQQQI", 4, key, generation, 0, 8 + int(mode == "rollvocab"), 0, 0,
                           int(mode == "rollresidual"), 0, 0, 0)
         if prefix and mode != "rollxabsent":
             ack += struct.pack("<4sII", b"KVR2", 9 - int(mode == "rollxready"), 12 - int(mode == "rollxsafe"))

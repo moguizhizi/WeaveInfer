@@ -10,6 +10,7 @@ from run_qwen35_batch import run_suite
 
 A, B = (str(i) + "0112233445546778899aabbccddeeff" for i in (1, 2))
 HOST = {"host_cold": 0, "host_one": 128, "host_partial": 896, "host_full": 1024}
+REFUSED = ("host_refused", "host_rollback")
 DEVICE = {"plain": 0, "both": 1024, "one_rank": 1024}
 FIXTURES = (*HOST, *DEVICE, "wrong_generation", "wrong_history", "double_reentry", "wrong_step",
             "over_budget", "wrong_suffix", "missing_reentry", "extra_forward", "repeat_sample",
@@ -127,7 +128,7 @@ def probe(args, directory, row, *, peer=False):
     name = row["case"]
     build = args.build.resolve()
     command = [str(build / "weaveinfer_prefix_budget_check"), "reenter_" + name,
-               "2", str((HOST | DEVICE)[name]), "0"]
+               "2", str(0 if name in REFUSED else (HOST | DEVICE)[name]), "0"]
     env = dict(os.environ, WEAVEINFER_GENERATION_PROGRESS_TRACE="1")
     if name in DEVICE:
         from weaveinfer import hicache
@@ -156,6 +157,12 @@ def probe(args, directory, row, *, peer=False):
     output = (directory / f"{name}.stdout.log").read_text()
     if name in DEVICE:
         return name, output
+    if name in REFUSED:
+        lines = output.splitlines()
+        if (len(lines) != 3 or sorted(lines[:2]) != ["REENTER 1 0 9 10", "REFUSED 2 17"] or
+                lines[2] != f"CHECKED reenter_{name} 2"):
+            raise ValueError("changed output after failed reentry")
+        return
     audit(directory, name, output, row)
 
 
@@ -240,5 +247,5 @@ def fixture(directory, name, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("稠密 TP2 抢占后的分层前缀恢复与输出交付", FIXTURES, HOST, DEVICE,
+    raise SystemExit(run_suite("稠密 TP2 抢占后的分层前缀恢复与输出交付", FIXTURES, tuple(HOST) + REFUSED, DEVICE,
                                fixture, audit, probe=probe, world=2))

@@ -132,16 +132,17 @@ void Request(ProcessGeneration &session, bool warm, bool device, bool cancel) {
  * 两个请求各占 8 个整页，在下一次追加时由调度器选择一个请求抢占。
  * @param restored 第二代实际可恢复的前缀长度，单位 Token。
  * @param released 记录旧代归还，生命周期覆盖整个会话。
+ * @param rejection 测试模式。指定拒绝时模拟新代全卡未分配或一张卡已定向归还。
  * @return 逐卡编解码正式回执的主机适配层，不模拟 GPU 缓存内容。
  */
-GenerationBackend ReentryHost(uint32_t restored, bool &released) {
+GenerationBackend ReentryHost(uint32_t restored, bool &released, const std::string &rejection) {
     GenerationBackend backend;
     backend.ranks = 2;
     backend.residentPageTokens = 128;
     backend.validate = [](const auto &, const auto &, uint32_t) {};
     // 只镜像第二代的首次绑定。设备结果值由 TP2 设备用例另外核对。
     auto active = std::make_shared<sync_worker::ActiveRequests>();
-    backend.submit = [restored, &released, active](const ExecutorCommand &cmd, const GenerationInput &) {
+    backend.submit = [restored, &released, active, rejection](const ExecutorCommand &cmd, const GenerationInput &) {
         ExecutorReply row{32};
         if (cmd.op == ExecutorOp::LoadModel) {
             row.kvPages = 16;
@@ -162,6 +163,12 @@ GenerationBackend ReentryHost(uint32_t restored, bool &released) {
                     cmd.restorePages != 8 || !std::all_of(cmd.prompt.begin(), cmd.prompt.end() - 1,
                                                          [](uint32_t token) { return token == 6; }))
                     throw std::runtime_error("wrong generation history or restore budget");
+                if (!rejection.empty()) {
+                    std::vector<uint8_t> returned;
+                    if (rejection == "reenter_host_rollback") returned = {0, 1};
+                    throw BeginRejected(cmd.key, ExecutorCode::RESOURCE_EXHAUSTED, "registration refused",
+                                        2, ResourceUsage{}, std::move(returned));
+                }
                 ModelInfo model{};
                 model.vocabSize = 32;
                 model.capacity.slots = 1;
@@ -184,6 +191,8 @@ GenerationBackend ReentryHost(uint32_t restored, bool &released) {
             }
         } else if (cmd.op != ExecutorOp::EndRequest && cmd.op != ExecutorOp::UnloadModel) {
             throw std::runtime_error("unexpected reentry control");
+        } else if (!rejection.empty() && cmd.op == ExecutorOp::EndRequest && cmd.key.generation == 2) {
+            throw std::runtime_error("duplicate release of rejected generation");
         }
 
         std::vector<protocol::Message> frames(2);
@@ -226,8 +235,9 @@ GenerationBackend ReentryHost(uint32_t restored, bool &released) {
  * @param session 容量为 16 个公共逻辑页的 TP2 会话。
  * @param device 设备模式用每一步实际返回的完整词表复核贪心采样。
  * @param expected 第二个请求重新准入时应恢复的位置。
+ * @param rejected 第二代初始化失败时只保留第一代已经交付的 Token。
  */
-void Reentry(ProcessGeneration &session, bool device, uint32_t expected) {
+void Reentry(ProcessGeneration &session, bool device, uint32_t expected, bool rejected = false) {
     GenerationOptions options;
     options.maxNewTokens = 2;
     std::vector<std::vector<uint32_t>> delivered(3);
@@ -242,6 +252,14 @@ void Reentry(ProcessGeneration &session, bool device, uint32_t expected) {
         delivered[id].push_back(token);
     };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        if (rejected && id == 2) {
+            if (done[id] || error != "registration refused" || result.finishReason != "error" ||
+                delivered[id] != std::vector<uint32_t>{17} || result.tokenIds != delivered[id] || result.restoredTokens)
+                throw std::runtime_error("lost earlier delivery on allocation failure");
+            done[id] = true;
+            std::cout << "REFUSED 2 17\n";
+            return;
+        }
         if (!id || id > 2 || done[id] || !error.empty() || result.finishReason != "length" ||
             delivered[id].size() != 2 || result.tokenIds != delivered[id] ||
             result.restoredTokens != (id == 2 ? expected : 0))
@@ -299,9 +317,11 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("unclean shutdown");
         } else if (reenter) {
             bool released = false;
-            ProcessGeneration session(ReentryHost(restored, released), "host", "text", 128, 0.9,
+            const std::string mode = argv[1];
+            const bool reject = mode == "reenter_host_refused" || mode == "reenter_host_rollback";
+            ProcessGeneration session(ReentryHost(restored, released, reject ? mode : ""), "host", "text", 128, 0.9,
                                       {2, 256}, {}, PrefixOptions{1024, 0});
-            Reentry(session, false, restored);
+            Reentry(session, false, restored, reject);
             if (!released) throw std::runtime_error("missing preemption");
             session.Unload();
         } else {

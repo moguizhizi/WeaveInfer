@@ -30,9 +30,10 @@ def fixture(directory, name, row):
     mode, target = name.split("_")
     owner = int(target)
     prefix = mode.startswith("rollx")
+    expected_generation = 2 if mode == "rollxresume" else 1
     begin = struct.pack("<I16sQIII", 2, KEY, 1, 3, 1, 1)
     if prefix:
-        begin = struct.pack("<I16sQII", 2, KEY, 1, 130, 129) + struct.pack("<I", 1) * 129
+        begin = struct.pack("<I16sQII", 2, KEY, expected_generation, 130, 129) + struct.pack("<I", 1) * 129
         begin += bytes(8) + b"RST1" + struct.pack("<II", 128, 1)
     with workers(name, evidence=directory, batch=True) as (sockets, peers):
         row.update(pids=[p.pid for p in peers], owner=owner, release_sequences=[])
@@ -55,7 +56,7 @@ def fixture(directory, name, row):
             if rank == owner:
                 claim = int(mode == "rollxclaim")
                 require(kind == 46 and RESULT.unpack_from(data) ==
-                        (2, KEY, 1, 0, 8, 128 * claim, 0, claim, int(mode != "rollslot"),
+                        (2, KEY, expected_generation, 0, 8, 128 * claim, 0, claim, int(mode != "rollslot"),
                          int(mode == "rollxbytes"), 0), "invalid owner evidence")
                 extra = b""
                 if prefix:
@@ -69,13 +70,13 @@ def fixture(directory, name, row):
             tag, sender, op, code, scope, flags, uuid, generation = struct.unpack_from("<4s5I16sQ", data)
             busy = mode == "rollbusy"
             require((kind, tag, sender, op, scope, uuid, generation) ==
-                    (50, b"EFR1", rank ^ int(mode == "rollrank"), 2, 2, KEY, 1 + int(mode == "rollkey")) and
+                    (50, b"EFR1", rank ^ int(mode == "rollrank"), 2, 2, KEY, expected_generation + int(mode == "rollkey")) and
                     (code, flags) == ((9, 1) if busy else (10, 5)), "invalid rejection")
             require(data[48:-8] == (b"" if busy else struct.pack("<3Q", 0, 0, int(mode == "rollusage"))) and
                     data[-8:] == struct.pack("<I", 4) + b"test", "wrong usage proof")
 
         if mode not in NO_RELEASE + PREFIX_REJECT:
-            end = struct.pack("<I16sQI", 4, KEY, 1, 6)
+            end = struct.pack("<I16sQI", 4, KEY, expected_generation, 6)
             if mode == "rollretry":
                 end = struct.pack("<4sQ", b"RTY1", 4) + end
             row["release_sequences"] = [4, 5] if mode == "rollretry" else [4]
@@ -87,7 +88,7 @@ def fixture(directory, name, row):
                 packet = receive(sockets[owner])
                 (directory / f"release{seq}.bin").write_bytes(frame(*packet))
                 require(packet[:3] == (46, 123, seq - int(mode == "rollstale")) and
-                        RESULT.unpack_from(packet[3]) == (4, KEY, 1, 0, 8 + int(mode == "rollvocab"), 0, 0,
+                        RESULT.unpack_from(packet[3]) == (4, KEY, expected_generation, 0, 8 + int(mode == "rollvocab"), 0, 0,
                                                      int(mode == "rollresidual"), 0, 0, 0), "wrong release receipt")
                 extra = b""
                 if prefix and mode != "rollxabsent":
@@ -97,7 +98,7 @@ def fixture(directory, name, row):
 
         ping = 6 if mode == "rollretry" else 5
         for rank, sock in enumerate(sockets):
-            if mode in RECOVER + ("rollxok",):
+            if mode in RECOVER + ("rollxok", "rollxresume"):
                 sock.sendall(frame(6, 123, ping))
                 require(receive(sock) == (7, 123, ping, b""), "lost heartbeat")
                 sock.sendall(frame(8, 123, ping + 1))
@@ -153,7 +154,7 @@ def probe(args, directory, row, *, peer=False):
         require(output.strip() == f"CHECKED {name}", "missing vote evidence")
     elif name not in devices:
         mode, target = name.split("_")
-        verdict = "RECOVERED" if mode in RECOVER + ("rollxok",) else "ISOLATED"
+        verdict = "RECOVERED" if mode in RECOVER + ("rollxok", "rollxresume") else "ISOLATED"
         require(output.strip() == f"{verdict} {name}", "unexpected group disposition")
         check_scope(directory, mode, int(target))
     return name, output

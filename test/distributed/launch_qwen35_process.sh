@@ -590,6 +590,10 @@ elif [[ ${1:-} == --session-json-only ]]; then
     shift
     name=session_json
     runner=run_session_json.py
+elif [[ ${1:-} == --session-rebuild-only ]]; then
+    shift
+    name=session_rebuild
+    runner=run_session_rebuild.py
 elif [[ ${1:-} == --session-io-only ]]; then
     shift
     name=session_io

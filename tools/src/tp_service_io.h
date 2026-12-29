@@ -389,24 +389,26 @@ public:
     }
 
     /**
-     * 交付一个响应，生成的最终结果入队时一并解除取消关联。
+     * 交付一个响应。生成事件入队前核对活动提交，只有最终结果入队后才解除取消关联。
      * @param response 已由控制线程确定的结果、错误、Token 或控制应答。
      */
     void Write(Json response) {
         std::lock_guard<std::mutex> lock(mutex);
         Check();
         if (eof || draining) throw std::runtime_error("session client disconnected");
+        const auto &event = response["event"].string_value();
+        const bool complete = event == "result";
         auto it = active.end();
-        if (response["event"].string_value() == "result") {
+        if (complete || event == "token" || event == "load") {
             it = active.find(Sequence(response));
             if (it == active.end() || it->second.uuid != response["uuid"].string_value())
-                throw std::runtime_error("unknown session completion");
+                throw std::runtime_error(complete ? "unknown session completion" : "unknown session event");
         }
 
         // 入队成功才算完成移交。入队异常时保留原请求身份，不能提前接受重复 UUID。
         const bool notify = outgoing.empty();
         outgoing.push_back(std::move(response));
-        if (it != active.end()) {
+        if (complete) {
             uuids.erase(it->second.uuid);
             cancellations.erase(it->first);
             active.erase(it);

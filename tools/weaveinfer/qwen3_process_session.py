@@ -425,6 +425,9 @@ class Qwen3ProcessSession:
             result = self._read(deadline)
             if type(result.get("id")) is not int or result["id"] != message["id"]:
                 raise RuntimeError("session response ID mismatch")
+            # 同步会话也必须在更新负载、输出 Token 或交付终帧前核对本次提交。
+            if "uuid" in message and result.get("uuid") != message["uuid"]:
+                raise RuntimeError("executor response UUID mismatch")
             if result.get('event') == 'load':
                 if on_load is None:
                     raise RuntimeError('unexpected KV load event')
@@ -769,8 +772,8 @@ class Qwen3ProcessSession:
             try:
                 self.ready = self._read(time.monotonic() + self.timeout)
                 if (self.ready.get("event") != "ready" or self.ready.get("status") != "PASS" or
-                    self.ready.get("protocol") != 1 or self.ready.get("backend") != self.backend or
-                    self.ready.get("model_load_count") != 1):
+                        self.ready.get("backend") != self.backend or
+                        not worker_recovery.same([self.ready.get("protocol"), self.ready.get("model_load_count")], [1, 1])):
                     raise RuntimeError("invalid session startup response")
                 if self._expert_routing is not None and self.ready.get("load_stats") != 2:
                     raise RuntimeError("expert group requires resident load telemetry")

@@ -47,6 +47,7 @@ namespace distributed {
 namespace protocol {
 namespace {
 constexpr uint32_t kMagic = 0x46545031;
+constexpr size_t kHeaderBytes = 32; ///< 四个 32 位字段及两个 64 位标识，按小端逐字段编码。
 
 /**
  * 报告实际退出的 worker，并尽力保留 socket 中已经完整到达的错误回复。
@@ -79,7 +80,7 @@ constexpr uint32_t kMagic = 0x46545031;
         reason += "; exit_status_unavailable=unexpected si_code " + std::to_string(info.si_code);
     }
 
-    std::vector<uint8_t> header(32);
+    std::vector<uint8_t> header(kHeaderBytes);
     ssize_t count = recv(worker.fd, header.data(), header.size(), MSG_PEEK | MSG_DONTWAIT);
     if (count == static_cast<ssize_t>(header.size()) && Get32(header, 0) == kMagic &&
         Get32(header, 4) == kVersion &&
@@ -88,21 +89,21 @@ constexpr uint32_t kMagic = 0x46545031;
         uint32_t length = Get32(header, 12);
         // 正式 worker 的错误文本上限为 4096 字节；诊断路径不得分配任意大小的帧。
         if (length <= 4096) {
-            std::vector<uint8_t> frame(32 + length);
+            std::vector<uint8_t> frame(kHeaderBytes + length);
             count = recv(worker.fd, frame.data(), frame.size(), MSG_PEEK | MSG_DONTWAIT);
             if (count == static_cast<ssize_t>(frame.size())) {
                 if (Get32(header, 8) == uint32_t(Kind::ExecutorFailure)) {
                     // 此处只掌握退出事件，无法复核指令正文。仅保留可信的诊断，不能作为业务回执。
                     try {
                         Message failure{Kind::ExecutorFailure, context.session, context.sequence,
-                                        {frame.begin() + 32, frame.end()}};
+                                        {frame.begin() + kHeaderBytes, frame.end()}};
                         reason += "; worker: " + std::string(DecodeExecutorFailure(
                             failure, context.session, context.sequence, worker.rank).what());
                     } catch (const std::exception &) {
                         reason += "; invalid executor failure";
                     }
                 } else {
-                    reason += "; worker: " + std::string(frame.begin() + 32, frame.end());
+                    reason += "; worker: " + std::string(frame.begin() + kHeaderBytes, frame.end());
                 }
             }
         }
@@ -236,18 +237,36 @@ uint64_t Get64(const std::vector<uint8_t> &bytes, size_t offset) {
     return uint64_t(Get32(bytes, offset)) | (uint64_t(Get32(bytes, offset + 4)) << 32);
 }
 
+/**
+ * 在发送和接收端执行同一套与模型无关的帧头检查。连接和在途事务仍由收件方单独核对。
+ * @param message 仅使用消息类型、会话及指令序号。启动失败可先于 Hello 上报。
+ * @param length 待发送或头部声明的字节数，发送时尚未窄化为 32 位。
+ * @param limit 本次收发阶段允许的消息体上限，不能放宽全局限制。
+ */
+static void CheckFrameFields(const Message &message, size_t length, uint32_t limit) {
+    if (message.kind < Kind::Hello || message.kind > Kind::ExecutorUnload)
+        throw std::runtime_error("unknown process TP frame kind");
+    const bool validSequence = message.kind == Kind::Hello ? message.sequence == 0 :
+                               message.kind == Kind::Error || message.sequence != 0;
+    if (!message.session || !validSequence)
+        throw std::runtime_error("process TP session/sequence mismatch");
+    if (length > kMaxPayload || length > limit)
+        throw std::runtime_error("process TP payload exceeds limit");
+    if (message.kind == Kind::ExecutorUnload && length)
+        throw std::runtime_error("unexpected process TP unload payload");
+}
+
 /** 构造统一小端控制头。普通发送和可延后写完的结果共用格式和长度检查。 */
 static std::vector<uint8_t> Header(const Message &message) {
-    if (message.payload.size() > kMaxPayload) {
-        throw std::runtime_error("process TP payload exceeds limit");
-    }
+    CheckFrameFields(message, message.payload.size(), kMaxPayload);
     std::vector<uint8_t> header;
-    for (uint32_t value : {kMagic, kVersion, static_cast<uint32_t>(message.kind),
-                          static_cast<uint32_t>(message.payload.size()),
-                          static_cast<uint32_t>(message.session), static_cast<uint32_t>(message.session >> 32),
-                          static_cast<uint32_t>(message.sequence), static_cast<uint32_t>(message.sequence >> 32)}) {
-        Put32(header, value);
-    }
+    header.reserve(kHeaderBytes);
+    Put32(header, kMagic);
+    Put32(header, kVersion);
+    Put32(header, static_cast<uint32_t>(message.kind));
+    Put32(header, static_cast<uint32_t>(message.payload.size()));
+    Put64(header, message.session);
+    Put64(header, message.sequence);
     return header;
 }
 
@@ -321,18 +340,27 @@ void Send(int fd, const Message &message, Deadline deadline, const WaitContext *
     }
 }
 
-/** 两种接收方式共用帧头检查，先限制长度再分配消息体。 */
-static Message ParseHeader(const std::vector<uint8_t> &header) {
-    if (Get32(header, 0) != kMagic || Get32(header, 4) != kVersion) {
+/**
+ * 只解析完整消息头，调用者可在等待正文或分配缓冲区前拒绝非法帧。
+ * @param header 单条连接上收齐的六字段消息头。
+ * @param limit 当前阶段的消息体上限，单位为字节。
+ * @param length 返回通过校验的正文长度。
+ * @return 仅填充信封的消息。校验失败时抛错，不消费后续字节。
+ */
+static Message DecodeHeader(const std::vector<uint8_t> &header, uint32_t limit, uint32_t &length) {
+    if (header.size() != kHeaderBytes || Get32(header, 0) != kMagic || Get32(header, 4) != kVersion)
         throw std::runtime_error("process TP protocol magic/version mismatch");
-    }
-    uint32_t length = Get32(header, 12);
-    if (length > kMaxPayload) {
-        throw std::runtime_error("process TP payload exceeds limit");
-    }
-    Message message{static_cast<Kind>(Get32(header, 8)),
-                    Get32(header, 16) | (uint64_t(Get32(header, 20)) << 32),
-                    Get32(header, 24) | (uint64_t(Get32(header, 28)) << 32), {}};
+    Message message{static_cast<Kind>(Get32(header, 8)), Get64(header, 16), Get64(header, 24), {}};
+    const auto bytes = Get32(header, 12);
+    CheckFrameFields(message, bytes, limit);
+    length = bytes;
+    return message;
+}
+
+/** 收到合法消息头后才为正文分配空间，握手阶段同时遵守更小的阶段限制。 */
+static Message ParseHeader(const std::vector<uint8_t> &header, uint32_t limit = kMaxPayload) {
+    uint32_t length;
+    auto message = DecodeHeader(header, limit, length);
     message.payload.resize(length);
     return message;
 }
@@ -346,16 +374,17 @@ static Message ParseHeader(const std::vector<uint8_t> &header) {
 bool TryReceive(int fd, Message &message) {
     int bytes = 0;
     if (ioctl(fd, FIONREAD, &bytes) < 0) throw std::runtime_error("worker inbox size failed");
-    if (bytes < 32) return false;
+    if (bytes < static_cast<int>(kHeaderBytes)) return false;
 
-    std::vector<uint8_t> header(32);
+    std::vector<uint8_t> header(kHeaderBytes);
     const auto n = recv(fd, header.data(), header.size(), MSG_PEEK | MSG_DONTWAIT);
     if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK)
         throw std::runtime_error("worker peek failed");
-    if (n != 32) return false;
-    const auto length = Get32(header, 12);
-    if (length > kMaxPayload) throw std::runtime_error("oversized worker inbox frame");
-    if (uint32_t(bytes) < 32 + length) return false;
+    if (n != static_cast<ssize_t>(kHeaderBytes)) return false;
+
+    uint32_t length;
+    DecodeHeader(header, kMaxPayload, length);
+    if (size_t(bytes) < kHeaderBytes + length) return false;
 
     message = Receive(fd, Deadline::max());
     return true;
@@ -363,7 +392,7 @@ bool TryReceive(int fd, Message &message) {
 
 /** 读取一条新应答。关闭阶段允许进程退出，仍须核对已发送的重试帧。 */
 static Message ReceiveCurrent(int fd, Deadline deadline, const WaitContext *context, ControlTail *tail) {
-    std::vector<uint8_t> header(32);
+    std::vector<uint8_t> header(kHeaderBytes);
     for (;;) {
         Transfer(fd, header.data(), header.size(), false, deadline, context);
         auto message = ParseHeader(header);
@@ -426,7 +455,7 @@ void Validate(const Message &message, Kind kind, uint64_t session, uint64_t sequ
 namespace {
 /** 连接唯一读者在一次收包期间持有的帧头和分段进度。消息体由调用者保管至收齐或断连。 */
 struct PendingFrame {
-    std::vector<uint8_t> header = std::vector<uint8_t>(32); ///< 定长控制头，解析后清空。
+    std::vector<uint8_t> header = std::vector<uint8_t>(kHeaderBytes); ///< 定长控制头，解析后清空。
     size_t received{}; ///< 当前段累计已读字节数，切换到消息体时归零。
 
     /**
@@ -467,8 +496,7 @@ struct PendingFrame {
             received += size_t(n);
             if (received < part.size()) return false;
             if (header.empty()) return true;
-            if (Get32(header, 12) > limit) throw std::runtime_error("process TP payload exceeds limit");
-            result = ParseHeader(header);
+            result = ParseHeader(header, limit);
             header.clear();
             received = 0;
             if (result.payload.empty()) return true;

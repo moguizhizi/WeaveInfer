@@ -38,11 +38,12 @@ enum class Kind : uint32_t {
     ExecutorRejected, ///< 执行前拒绝，未修改已有执行器或请求资源。各操作独立核对拒绝依据。
     ExecutorUnload   ///< 独立的公共模型卸载，操作由帧头标识，线上消息体必须为空。
 };
+/** 协调器与单个 Worker 连接上的一帧消息。来源由已核验的连接确定，批次内请求共享信封。 */
 struct Message {
-    Kind kind;
-    uint64_t session;
-    uint64_t sequence;
-    std::vector<uint8_t> payload;
+    Kind kind; ///< 当前协议版本的指令或应答编号，线上按 32 位小端整数编码。
+    uint64_t session; ///< 本次进程组启动生成的非零会话，重建后不可沿用。
+    uint64_t sequence; ///< 会话内的指令序号，关联应答及附属通知。零仅用于启动握手及启动错误。
+    std::vector<uint8_t> payload; ///< 本帧独占的消息体，长度从字节数生成。请求标识、代次与进度按条目编码。
 };
 
 struct ControlTail;

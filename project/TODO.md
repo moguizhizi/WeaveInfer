@@ -1246,12 +1246,15 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AK1d](#tp-04ak1d) | 整批解码位置确认 | C++ 主机检查已编写 | 待编译运行 7 例 | 未验收 | 非法输入不改进度，提交后任一行失败使整批失效 |
 | [TP-04AK1e](#tp-04ak1e) | [稠密 TP1 双行图回放](../docs/tp/IMPLEMENTATION_PLAN.md#dense-pair-graph) | C++ 与已有 CUDA C++ 算子已接入 | 待编译及设备运行 1 例 | 未验收 | 两次换序分别跨页，退出后缩至单行，逐请求对照 Eager |
 | [TP-04AL1a](#tp-04al1a) | 两卡加载应答中的补齐能力交集 | C++ 加载校验已补用例 | 待编译运行 | 未验收 | 只有根卡允许补齐时仍保留共同精确规格 |
-| [TP-04AK2](#tp-04ak2) | [17.2 填充位置的状态隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | [稠密 TP1 四行图](../docs/tp/IMPLEMENTATION_PLAN.md#dense-four-graph)已接入，待设备检查 | 待验证 | 未验收 | 批次缩小再补入新请求，逐请求核对三类缓存、采样状态、输出和进度 |
+| [TP-04AK2](#tp-04ak2) | [17.2 填充位置的状态隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | 已接[稠密 TP1 四行图](../docs/tp/IMPLEMENTATION_PLAN.md#dense-four-graph)和[MoE 单卡补齐](../docs/tp/IMPLEMENTATION_PLAN.md#moe-decode-padding) | 待验证 | 未验收 | 批次缩小再补入新请求，逐请求核对三类缓存、采样状态、输出和进度 |
 | [TP-04AK2a](#tp-04ak2a) | 四行图补齐隔离的证据检查 | Python 模拟 | 27/27 | 验收成功 | 核对专用页、历史缓存、空行元数据、换序、补入新请求及告警 |
 | [TP-04AK2b](#tp-04ak2b) | 可选补齐页的预留条件 | C++ 主机检查已编写 | 待编译运行 5 例 | 未验收 | 未开启、槽数不足、最低容量、额外一页和越界 |
 | [TP-04AK2c](#tp-04ak2c) | 4 → 3 → 4 贪心解码隔离 | 已接入 C++ 正式进程组 | 待编译及设备运行 1 例 | 未验收 | 真实页、补齐页、三类缓存、生成轨迹、退出与槽位复用 |
 | [TP-04AK2d](#tp-04ak2d) | 补齐行不消耗随机数 | C++ 进程组与 Python 验收已接入 | 待编译及设备运行 1 例 | 未验收 | 同一请求换序、缩批及新请求补入后核对逐步抽样流 |
 | [TP-04AK2e](#tp-04ak2e) | 补齐行随机流证据检查 | Python 模拟 | 12/12 | 验收成功 | 核对多抽、漏抽、贪心、复用旧流及身份和结果错误 |
+| [TP-04AK2f](#tp-04ak2f) | [MoE 单卡图补齐证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#moe-decode-padding) | Python 执行器合成记录 | 19/19 含 5 项新增 | 验收成功 | 仅验证报告、分数维度和回放次数，不含设备计算 |
+| [TP-04AK2g](#tp-04ak2g) | MoE 单卡八行图补齐与请求隔离 | 已接 C++ 选图、映射与 CUDA C++ 前向 | 0/1 待编译及 GPU 验证 | 未验收 | 八个请求轮换，补齐行不更新缓存或交付分数 |
+| [TP-04AK2h](#tp-04ak2h) | MoE 单卡关闭补齐后精确回放 | 已接公共配置和执行器检查 | 0/1 待编译及 GPU 验证 | 未验收 | 保留八行回放，五至七行执行 Eager |
 | [TP-04AK3](#tp-04ak3) | [17.2 关闭 Padding](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-batch-selection) | [服务和协调器配置](../docs/tp/IMPLEMENTATION_PLAN.md#graph-exact-entry)已接入，待多行设备验证 | 待验证 | 未验收 | 关闭填充后仍可回放精确匹配的图，无法精确匹配时在执行前回退到 Eager |
 | [TP-04AK3a](#tp-04ak3a) | 关闭图补齐的入口与应答 | Python 模拟 | 10/10 | 验收成功 | 五种入口及选项冲突、回执缺失或变化 |
 | [TP-04AK3b](#tp-04ak3b) | 关闭补齐的原生参数传递 | Python 入口与 C++ 协调器 | 待编译及设备运行 5 例 | 未验收 | 检查真实原生回执和单行图生命周期 |
@@ -6170,6 +6173,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ak3b"></a>
 
 **TP-04AK3b｜关闭补齐的原生参数**　从[五个入口](../docs/tp/IMPLEMENTATION_PLAN.md#graph-exact-entry)显式关闭补齐，检查协调器回执、捕获及正常卸载，不将参数核对等同于多行补齐隔离。
+
+<a id="tp-04ak2f"></a>
+
+**TP-04AK2f｜MoE 图补齐记录**　2026-12-29 的 `20261229T152350Z_qwen35_moe_executor_9424f8b3` 通过[执行器判读](../test/distributed/run_qwen35_moe_executor.py)。新增两种开关、错误回放次数的两个反例及额外分数行反例。仅使用合成记录。
+
+<a id="tp-04ak2g"></a>
+
+**TP-04AK2g｜MoE 补齐隔离**　[设备用例](../test/distributed/qwen35_moe_executor_check.cpp)在八个槽全部占用时回放五轮八行图。真实行数为 8、5、6、7、8，逐轮换序和更新输入。只交付 34 行 Decode 分数，加上 8 行 Prefill 逐请求核对全部词表、进度与归还。
+
+<a id="tp-04ak2h"></a>
+
+**TP-04AK2h｜MoE 精确模式**　沿用上述批次和输入，关闭补齐后先核对能力与非法补齐提交拒绝。只有首尾两轮回放，其他三轮使用 Eager，按相同方式检查输出及状态。
 
 <a id="tp-04ak3"></a>
 

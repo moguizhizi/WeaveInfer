@@ -2901,7 +2901,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [Worker 工厂](../../src/distributed/executor_worker.cpp)以精确模型类型选择专用读取器和执行器。[C++ 执行器](../../src/distributed/qwen35_moe_executor.cpp)先绑定权重、KV 页池和每槽状态，再执行真实的短前向。公共预算只抵回已建 KV 数据，扩容时扣除新增页映射并先销毁旧池。
 - C++ 在提交前检查每行的请求代次、输入区间、资源需求和采样步。CUDA C++ 与 cuBLAS 复用整模型前向，设备事件完成后才能确认追加。公共 Worker 持有 FP32 分数视图期间禁止下一批覆盖。抢占只在已计算位置和已接受步数均匹配时执行，历史回执不能释放新代次。
-- 当前注册范围为单卡文本、FP16 Eager、每页 128 个位置、每请求至多 2048 个位置。单卡可分别或同时开启[贪心 MTP](#moe-mtp)和 [GPU 前缀缓存](#moe-prefix)。单卡可显式启用[普通 Decode 图](#moe-graph)和 [MTP 验证图](#moe-verification-graph)，暂不注册分层缓存。
+- 当前注册范围为单卡文本、FP16 Eager、每页 128 个位置、每请求至多 2048 个位置。单卡可分别或同时开启[贪心 MTP](#moe-mtp)和 [GPU 前缀缓存](#moe-prefix)。单卡可显式启用[普通 Decode 图](#moe-graph)和 [MTP 验证图](#moe-verification-graph)，分层缓存见[本卡分层备份](#moe-prefix-tiers)。
 - [Python 判读](../../test/distributed/run_qwen35_moe_executor.py)使用独立逐请求参考。后台启动参数 `--qwen35-moe-executor-only --fixtures-only` 仅检查报告逻辑。设备验收使用预先构建的 `weaveinfer_qwen35_moe_executor_check`，同时检查 C++ 回收行为和四行原始分数，图模式还检查五行追加分数。
 
 <a id="tp-moe-native"></a>
@@ -2926,10 +2926,19 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 #### Qwen3.5 MoE 单卡 Decode 图
 
-- **配置与选择**。Python [模型工厂](../../tools/weaveinfer/process_tp.py)和[会话入口](../../tools/weaveinfer/qwen3_process_chat.py)支持 `--tp-backend process --tp 1 --cuda-graph`。启动时核对 `qwen35_moe_process_tp1_decode_graph` 和逐卡能力。当前 MoE 执行器只上报精确规格，按已确认槽数捕获 1 至 4 行，未声明填充规格。C++ 调度器对混排、Prefill 和未命中规格在执行前选择 Eager。EP 仍拒绝图模式。
+- **配置与选择**。Python [模型工厂](../../tools/weaveinfer/process_tp.py)和[会话入口](../../tools/weaveinfer/qwen3_process_chat.py)支持 `--tp-backend process --tp 1 --cuda-graph`。启动时核对 `qwen35_moe_process_tp1_decode_graph` 和逐卡能力。MoE 执行器按已确认槽数捕获 1 至 4 行精确规格，槽数超过 4 时再捕获一档[普通 Decode 图](#moe-decode-padding)。C++ 调度器对混排、Prefill 和未命中规格在执行前选择 Eager。EP 仍拒绝图模式。
 - **设备执行**。C++ [MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)用[公共图管理](../../src/distributed/worker_cuda_graph.h)捕获 [CUDA C++ 前向和 cuBLAS 投影](../../src/distributed/qwen35_moe_forward.cu)。临时请求槽归还后记录启动显存。C++ [批次映射](../../src/distributed/qwen35_moe_cache.cpp)为每个图规格固定每层页表跨度。扩物理页池时保留映射地址，每批重新填入实际 Token 槽、位置、KV 页以及卷积和递归状态指针。状态上传和采样均在图外执行。
 - **确认与卸载**。设备事件和状态回读均成功后才累计回放。未消费的分数视图继续持有本卡实例。拒绝在途覆盖和提前卸载，正常退出先销毁所有图，再释放本卡工作区。已提交的回放失败时隔离本卡。
 - **验收**。[单卡生成](../../test/distributed/run_qwen35_moe_graph.py)使用 `--qwen35-moe-graph-only`。模拟只验证图生命周期记录。设备模式在相同输入下分别检查 Eager 与 Graph 的回放次数、完整输出、独立参考与三级对照。[执行器检查](../../test/distributed/qwen35_moe_executor_check.cpp)使用扩池后的同一实例，验证两行换序、更新输入、转为单行和错误规格拒绝。[Python 判读](../../test/distributed/run_qwen35_moe_executor.py)逐行重算完整词表分数。
+
+<a id="moe-decode-padding"></a>
+
+#### MoE 单卡普通 Decode 的批次补齐
+
+- [C++ 执行器](../../src/distributed/qwen35_moe_executor.cpp)预热时新增一档普通图，取请求槽数和 8 的较小值。至少有 6 个槽且允许补齐时，才公布该档的补齐能力。[公共选择器](../../src/distributed/decode_graph_plan.h)优先匹配真实行数。例如 8 个槽下，5 至 7 行可使用 8 行图，关闭补齐时这三种批次走 Eager，8 行仍精确回放。此档位沿用已有映射和分数区，性能与预热成本待实测。MTP 验证仍只允许精确规格。
+- [C++ 映射表](../../src/distributed/qwen35_moe_cache.cpp)按图的物理行数布置位置、页表跨度和线性区间。真实行紧凑排在前面。尾部填入无页标记与空区间，既不领取请求槽也不借用其他请求的页。进入下一轮前仍等待本批完成事件和分数借用解除。
+- CUDA C++ 的[输入嵌入](../../src/distributed/qwen35_moe_forward.cu)将补齐行置零。[全注意力](../../src/distributed/qwen35_moe_full.cu)在访问页表前跳过补齐行并清零上下文。[线性注意力](../../src/distributed/qwen35_moe_linear.cu)在构造状态地址前清零临时卷积和递归输出。图内保留物理分数行，图外只向公共采样器交付真实行。补齐不产生采样、进度或归还记录。
+- [设备检查](../../test/distributed/qwen35_moe_executor_check.cpp)通过公共选图器和同一个模型实例执行 8 → 5 → 6 → 7 → 8 行换序，核对未参批请求进度、有效分数行与最终归还。[Python 判读](../../test/distributed/run_qwen35_moe_executor.py)按各请求自己的历史重算 42 行分数，独立核对开启与关闭补齐时的实际回放次数。后台参数为 `--qwen35-moe-executor-only`。离线加 `--fixtures-only` 仅检查[报告判读](../../project/TODO.md#tp-04ak2f)，[补齐执行](../../project/TODO.md#tp-04ak2g)与[关闭补齐](../../project/TODO.md#tp-04ak2h)须用已编译产物在 GPU 上验证。
 
 <a id="moe-verification-graph"></a>
 

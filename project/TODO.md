@@ -1038,9 +1038,12 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S27b](#tp-04s27b) | 本卡工作区租约与容量 | C++ 主机检查已编写 | 待编译运行 10 例 | 未验收 | 核对末段、输出借用、区域隔离和扩容 |
 | [TP-04S27c](#tp-04s27c) | 单卡混排工作区复用与输出 | 已接单卡进程用例 | 待编译运行 | 未验收 | 两次多行拼接复用已确认的设备区域，各请求与单独执行对照 |
 | [TP-04S28](#tp-04s28) | [13.7 CUDA Graph 固定缓冲区的生命周期](../docs/tp/QWEN35_PROCESS_MIGRATION.md#graph-buffers) | 已接[回放和输出持有保护](../docs/tp/IMPLEMENTATION_PLAN.md#worker-graph) | 待验证 | 未验收 | Qwen3.5 跨请求固定地址、重建和并发回放隔离待接入验证 |
-| [TP-04T](#tp-04t) | [全项目统一请求 ID](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-id) | 已接稠密 TP1 和普通 DP 选择副本前的 UUID 交接，旧协议仍需核对 | 待验证 | 未验收 | 核对同一请求从入口到各卡再到资源回收始终使用同一内部 ID，外部 ID 复用后新旧请求互不影响 |
+| [TP-04T](#tp-04t) | [全项目统一请求 ID](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-id) | 已接普通 TP、普通 DP 预约和 [Qwen2 MoE 联合轮次](#tp-04tc)，旧帧保留局部身份 | 待验证 | 未验收 | 核对同一请求从入口到各卡再到资源回收始终使用同一内部 ID，外部 ID 复用后新旧请求互不影响 |
 | [TP-04Ta](#tp-04ta) | [普通 DP 预约到会话的身份传递](../docs/tp/IMPLEMENTATION_PLAN.md#dp-identity) | 入口、选卡、排队与并发会话已接入 | 20/20 后台模拟通过 | 验收成功 | Python 正式工厂及套接字模拟，含撤销、取消、外部 ID 复用和日志，不含设备 |
 | [TP-04Tb](#tp-04tb) | 普通 DP 空闲副本与路由兼容 | 轮转和前缀优先空闲，保留负载评分 | 51 个测试方法后台通过 | 验收成功 | 仅原有普通副本池的 Python 工厂、队列、路由回归，后续故障隔离另行验收 |
+| [TP-04Tc](#tp-04tc) | [Qwen2 MoE 联合轮次身份与取消](../docs/tp/IMPLEMENTATION_PLAN.md#moe-round-identity) | Python 服务及会话接入 | 7/7 身份专项通过 | 验收成功 | 使用模拟轮次核对 UUID、取消后复用和错配隔离，另复跑 22 个既有测试方法 |
+| [TP-04Td](#tp-04td) | Qwen2 MoE 本卡请求绑定 | 已接 C++ 请求动作及主机用例 | 待编译运行 5 例 | 未验收 | 核对新旧帧、收尾后复用、缺失或换错 UUID |
+| [TP-04Te](#tp-04te) | Qwen2 MoE 联合轮次逐卡回执 | 已接 C++ 协调器与 Worker 及 CUDA C++ 层执行器 | 待编译与 GPU 验证 | 未验收 | 核对首次计算、Decode、取消收尾及同槽复用期间请求身份无串用 |
 | [TP-04U](#tp-04u) | [全项目统一请求状态定义](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state) | 已接四维记录与常驻调度的抢占、归还和重新准入调用 | 待编译及验证 | 未验收 | 核对同一请求的主状态、执行阶段、结束原因及各卡资源回收状态能否同时准确表达 |
 | [TP-04V](#tp-04v) | [公共请求状态修改权限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-authority) | 已确认仅请求生命周期管理模块可修改公共请求状态，已接单卡生命周期模块 | 待验证 | 未验收 | 核对四个维度的更新是否都由该模块执行，其他模块仅报告事件或结果 |
 | [TP-04W](#tp-04w) | [正式抢占与重新准入的主状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-preemption) | 已接安全暂停、原序排队、逐卡确认后重入及输出交付 | 待编译及主机与设备验证 | 未验收 | 对照跳过一轮和正式抢占，核对请求 ID、已生成 Token 和恢复后输出的连续性 |
@@ -5244,6 +5247,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04tb"></a>
 
 **TP-04Tb｜普通 DP 选卡兼容**　2026-12-28 按[路由约定](../docs/dp/README.md)核对已登记的预约与执行位。修复持有前缀的忙卡阻塞空闲卡的问题。修正配置回归误写命令行私有字段的测试输入，保留生产入口的拒绝规则。后台复跑副本池 24、策略 15、负载 12 个测试方法，分别见 `20261228T044643Z_dpModelFinal_static_658de82b`、`20261228T044642Z_dpRouteFinal_static_aa02c619`、`20261228T044642Z_dpLoadFinal_static_08d8c92d`。此轮只验证当时版本的兼容性。
+
+<a id="tp-04tc"></a>
+
+**TP-04Tc｜联合轮次请求身份**　2026-12-29 后台记录 `20261229T111938Z_moe_uuid2_static_468725f4`，退出码 0。7 个[身份测试](../test/distributed/test_moe_request_identity.py)与 22 个[会话测试](../test/distributed/test_qwen_moe_session.py)通过。模型工厂和服务原有测试还核对提交 UUID 在首次计算、三轮解码和结束动作中保持一致。模拟应答交换位置时不交付受影响的 Token，收尾错配不得确认成功。
+
+<a id="tp-04td"></a>
+
+**TP-04Td｜本卡身份转换**　[主机用例](../test/distributed/compat_batch_check.cpp)复用正式请求绑定逻辑，分别覆盖无标识帧、同槽再次准入、丢失标识、解码指向其他请求、收尾指向其他请求。仅执行主机代码，不加载模型。
+
+<a id="tp-04te"></a>
+
+**TP-04Te｜联合轮次实际回执**　实机在两卡及四卡对照 Eager 和 Decode Graph，检查各轮动作、槽位、内部 UUID、返回 Token 及页归还。取消其中一个请求后，同卡下一请求不得被旧取消影响，其他卡未取消请求应正常结束。旧协调器只验证帧兼容，不能作为逐卡回执证据。
 
 <a id="tp-04u"></a>
 

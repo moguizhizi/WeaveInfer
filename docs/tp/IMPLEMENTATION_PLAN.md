@@ -1990,6 +1990,19 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python TP 适配](../../tools/weaveinfer/process_tp.py)把预约标识传给普通生成和流式生成。[并发会话](../../tools/weaveinfer/tp_session_io.py)把同一标识交给 [C++ 协调器](../../tools/src/tp_service_io.h)，取消按会话序号与 UUID 一起匹配。旧版不支持复用协议的会话仍按原数据报路径执行。
 - [Python 模拟协调进程](../../test/distributed/test_qwen3_session.py)记录真实套接字中的生成与取消请求。使用 `--dp-identity-only --fixtures-only` 运行[身份回归](../../project/TODO.md#tp-04ta)，[空闲副本和旧入口](../../project/TODO.md#tp-04tb)另测。未更改 GPU 前向或采样。
 
+<a id="moe-round-identity"></a>
+
+#### Qwen2 MoE 联合轮次的请求身份
+
+[Python 入口](../../tools/weaveinfer/qwen3_process_server.py)把本次提交的 UUID 交给 [Attention DP/EP 会话](../../tools/weaveinfer/qwen_moe_process_session.py)。直接调用时由会话分配。活动槽和排队请求共同去重，取消仍在轮次边界执行。卡号用于定位本卡 KV，轮次序号用于关联通信，同一卡先后处理的请求各有自己的 UUID。
+
+1. [C++ 协调器](../../tools/src/moe_generate.cpp)通过 `round_request_identity=1` 声明支持。Begin 绑定，Decode、End 必须沿用原标识。带标识请求不能与无标识的活动动作混排。同轮重复标识在下发前拒绝。
+2. [C++ 进程组](../../src/distributed/process_group.cpp)使用动作高位标记附加的 16 字节 UUID。[Worker](../../tools/src/tp_worker.cpp)解码后由 [CUDA C++ 层执行器](../../src/distributed/qwen3_layer.cu)在本卡主机侧校验，收尾同步并归还页后清除绑定。原有 Eager、图回放和专家通信顺序保持不变。
+3. Worker 应答携带相同 UUID，包含无分数的 End。协调器先校验所有卡再采样，Python 再按卡核对整轮身份，错配时隔离进程组，禁止交付该轮 Token 或确认回收。
+4. 未声明能力的旧协调器保留原帧，UUID 仅在 Python 侧保留。P/D 传输键继续独立使用。兼容协议不提供端到端身份确认。
+
+[Python 回归](../../test/distributed/test_moe_request_identity.py)覆盖取消、复用、重复、非法标识、错位回执和旧帧。[C++ 主机检查](../../test/distributed/compat_batch_check.cpp)由 `--qwen2-moe-batch-only` 的构建目录模式调度，另有 5 个 EP 槽绑定用例。主机检查、模拟轮次与实际设备执行分开验收，见 [TP-04Tc](../../project/TODO.md#tp-04tc)～[TP-04Te](../../project/TODO.md#tp-04te)。
+
 <a id="dp-isolation"></a>
 
 ### 7.33 普通 DP 协调进程失联与请求隔离

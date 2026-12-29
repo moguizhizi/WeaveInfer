@@ -412,8 +412,7 @@ void ProcessGeneration::DiagnoseKVBlockage() {
         auto check = [&] {
             if (!backend.expertWorld) return pools.CheckNext(counts.computed, logical - sharedPages, count);
             const auto owner = item.expertOwner.value();
-            ResidentKVPools local(1, {ResidentCapacity(owner), ResidentLimit().pageTokens}, {});
-            return local.CheckNext(counts.computed, WorkerPages(owner), count);
+            return pools.CheckNext(counts.computed, WorkerPages(owner), count, owner);
         };
         const auto status = check();
         if (status == KVStepAvailability::Busy) continue;

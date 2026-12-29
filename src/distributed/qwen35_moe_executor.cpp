@@ -362,6 +362,8 @@ public:
             if (!loader) loader = std::make_unique<Qwen35MoeShardLoader>(p.modelDir, group.rank, group.world);
             auto next = std::make_shared<Runtime>(p, *loader, experts);
             next->Warmup(p, *loader);
+            // 扩池可能更换整个缓存实例，只公布预热结束时仍在所有者手中的物理页池。
+            next->info.kvPools = next->cache->PoolReport(loader->Plan());
             ModelInfo response = next->info;
             runtime = std::move(next);
             return response;

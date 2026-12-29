@@ -260,7 +260,7 @@ public:
 
     /** 获取指定参与卡启动时确认的单池容量。只用于负载比例，不合并不同卡或不同层的页数。 */
     uint64_t ResidentCapacity(size_t rank) const {
-        return expertPages.empty() ? pools.Capacity(rank) : expertPages.at(rank);
+        return pools.Capacity(rank);
     }
     /** 当前副本已确认的每个同布局页池的活动占用。共享前缀只计一次，不扣除下一轮增长预算。 */
     uint64_t ActivePages() const;
@@ -340,7 +340,6 @@ private:
     ResidentKVPools pools;         ///< 仅加载成功后建立逐卡上限，卸载成功后失效。计算回执不覆盖。
     PrefillLimits prefill{};      ///< 已确认的分块能力，独立保存，后续控制和计算应答不会覆盖。
     FeatureSet features;                  ///< 仅在加载时写入的组内能力交集，不被后续的计算回执覆盖。
-    std::vector<uint64_t> expertPages; ///< EP 每卡独立的驻留上限，重建后按新组回执更新。
     std::vector<FeatureSet> rankFeatures;  ///< 本次加载的逐卡能力，与进程组顺序一致。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
@@ -371,8 +370,9 @@ private:
     void ObserveReadyPages(const ExecutorReply &reply, uint64_t restored = 0);
     /** 加载时各卡已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
+        static const std::vector<uint64_t> noExperts;
         return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize,
-                sharedPages, readyPages, prefill, safePages, expertPages};
+                sharedPages, readyPages, prefill, safePages, backend.expertWorld ? pools.Capacities() : noExperts};
     }
     /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
     std::vector<uint64_t> ContinuationOrder(bool projected) const;

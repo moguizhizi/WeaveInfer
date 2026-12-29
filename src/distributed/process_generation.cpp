@@ -206,15 +206,13 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     }
     if (backend.expertWorld) {
         const auto &pages = confirmed.rankKVPages;
-        if (backend.expertWorld < 2 || backend.ranks != 1 || pages.size() != backend.expertWorld ||
-            rankFeatures.size() != pages.size() || !confirmed.kvPages ||
-            *std::min_element(pages.begin(), pages.end()) != confirmed.kvPages)
+        if (backend.expertWorld < 2 || backend.ranks != 1 || !backend.residentPageTokens ||
+            pages.size() != backend.expertWorld || rankFeatures.size() != pages.size() || !confirmed.kvPages)
             throw std::runtime_error("incomplete expert capacity");
-        // 静态长度下限不变。组批按归属卡独立扣页，无需让空闲卡保留其他请求的 KV。
-        expertPages.swap(confirmed.rankKVPages);
     }
-    if (backend.residentPageTokens && (confirmed.kvPages || backend.ranks > 1))
-        pools = ResidentKVPools(backend.ranks, {confirmed.kvPages, backend.residentPageTokens},
+    // EP 请求仅有一个归属上下文，但加载快照按物理参与卡保存，供选卡和后续单卡核算。
+    if (backend.residentPageTokens && (confirmed.kvPages || Participants() > 1))
+        pools = ResidentKVPools(Participants(), {confirmed.kvPages, backend.residentPageTokens},
                                 std::move(confirmed.rankKVPages), std::move(confirmed.rankKVPools));
     if ((mtp || budget.maxBatch > 1) && ResidentLimit().pages < budget.maxBatch)
         throw std::runtime_error("unconfirmed batch KV capacity");
@@ -507,7 +505,7 @@ void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply, uint64_t r
  */
 uint64_t ProcessGeneration::WorkerPages(size_t rank) const {
     if (!backend.expertWorld) return ActivePages();
-    const auto total = expertPages.at(rank);
+    const auto total = pools.Capacity(rank);
     uint64_t used = 0;
     for (const auto &entry : running) {
         const auto &item = entry.second;
@@ -589,7 +587,6 @@ void ProcessGeneration::Unload() {
     loaded = false;
     features.clear();
     rankFeatures.clear();
-    expertPages.clear();
     mtpLimit = 0;
     pools = {};
     readyPages.reset();

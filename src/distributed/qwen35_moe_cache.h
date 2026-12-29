@@ -60,6 +60,12 @@ public:
     bool Complete(const BatchItem &item, bool success);
     /** 只在没有在途设备访问时归还本代次所持的槽和页面。 */
     void Release(const RequestKey &key, ContextRef context);
+    /**
+     * 在预热和扩池完成后读取本卡各层物理上限。
+     * @param config 构建本实例的文本层计划，只为全注意力层报告页池。
+     * @return 与实际分配顺序对应的独立快照，层数或容量不一致时抛出异常。
+     */
+    KVPoolReport PoolReport(const Qwen35MoeText &config) const;
     /** 读取本卡当前可直接领取的最小页数。 */
     uint32_t ReadyPages() const;
     /** 核实代次和上下文再读取占用。 */

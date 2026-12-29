@@ -57,27 +57,41 @@ public:
     /** 返回同等需求的共同上限，不包含当前动态占用。 */
     ResidentKVLimit Common() const { return common; }
 
+    /** 借用加载期确认的每卡上限。仅 EP 组批将它们视为可独立分配的容量。 */
+    const std::vector<uint64_t> &Capacities() const { return capacities; }
+
     /** 本卡所有同布局必需池的单池上限。编号越界表示缺少容量证据。 */
     uint64_t Capacity(size_t rank) const { return capacities.at(rank); }
 
+private:
+    /** 核对单卡全部必需池。旧格式只保留各池共同上限。 */
+    bool Exceeds(size_t rank, uint64_t need) const {
+        if (layers.empty()) return need > capacities.at(rank);
+        for (const auto &pool : layers.at(rank))
+            if (need > pool.keys || need > pool.values) return true;
+        return false;
+    }
+
+public:
     /**
      * 抢占试算无解时分别核对下一位置的最低驻留量和实际增量，不扩大首次准入的检查范围。
      * @param computed 当前分配已确认的输入长度，包含已恢复的前缀。
      * @param occupied 副本内每个等价池的已占用物理页数，已扣除重复引用，不含逻辑预留。
      * @param count 最小可执行的实际输入数，普通 Decode 默认为一步。
+     * @param owner EP 的实际归属卡。普通 TP 留空，要求整个副本都能容纳。
      * @return 单步可执行性。未加载或账目矛盾时抛出异常，不能误报为容量超限。
      */
-    KVStepAvailability CheckNext(uint32_t computed, uint64_t occupied, uint32_t count = 1) const {
+    KVStepAvailability CheckNext(uint32_t computed, uint64_t occupied, uint32_t count = 1,
+                                 std::optional<size_t> owner = std::nullopt) const {
         if (!count) throw std::logic_error("missing minimum KV step");
         const auto held = common.Required(computed);
         const auto next = common.Required(uint64_t(computed) + count);
-        if (occupied < held || occupied > common.pages)
+        const auto limit = owner ? Capacity(*owner) : common.pages;
+        if (occupied < held || occupied > limit)
             throw std::logic_error("inconsistent KV occupancy");
-        if (FirstExceeded([next](size_t) { return next; })) return KVStepAvailability::Exceeded;
-        const auto additional = next - held;
-        for (const auto pages : capacities)
-            if (pages - occupied < additional) return KVStepAvailability::Busy;
-        return KVStepAvailability::Writable;
+        if (owner ? Exceeds(*owner, next) : FirstExceeded([next](size_t) { return next; }).has_value())
+            return KVStepAvailability::Exceeded;
+        return limit - occupied < next - held ? KVStepAvailability::Busy : KVStepAvailability::Writable;
     }
 
     /**
@@ -88,15 +102,8 @@ public:
     template<class Required>
     std::optional<size_t> FirstExceeded(Required required) const {
         if (capacities.empty()) throw std::logic_error("missing per-rank KV capacity");
-        for (size_t rank = 0; rank < capacities.size(); ++rank) {
-            const auto need = required(rank);
-            if (layers.empty()) {
-                if (need > capacities[rank]) return rank;
-                continue;
-            }
-            for (const auto &pool : layers[rank])
-                if (need > pool.keys || need > pool.values) return rank;
-        }
+        for (size_t rank = 0; rank < capacities.size(); ++rank)
+            if (Exceeds(rank, required(rank))) return rank;
         return std::nullopt;
     }
 };

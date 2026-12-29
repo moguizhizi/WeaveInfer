@@ -84,6 +84,7 @@ struct Cache::Impl {
             std::unique_ptr<PagedCacheManager> pool(CreatePagedCacheManager(
                 PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, int(pageTokens), int(pages)));
             if (!pool || !pool->cudaData || pool->dataDevice != DataDevice::CUDA ||
+                pool->maxPages != int(pages) || pool->pageLen != int(pageTokens) ||
                 pool->dataDeviceIds != desc.dataDeviceIds || pool->GetBytes() != storage.kvPool / c.fullLayers / 2 ||
                 pool->dims != std::vector<int>{int(pages), int(pageTokens), int(c.kv), int(c.headDim)})
                 throw std::runtime_error("invalid MoE KV allocation");
@@ -162,6 +163,23 @@ ContextRef Cache::Acquire(const RequestKey &key, uint32_t capacity) {
     empty->context = ++impl->next;
     empty->capacity = capacity;
     return empty->context;
+}
+
+KVPoolReport Cache::PoolReport(const Qwen35MoeText &config) const {
+    KVPoolReport report;
+    report.reserve(config.fullLayers);
+    for (size_t layer = 0; layer < config.layers.size(); ++layer) {
+        if (!config.layers[layer].full) continue;
+        const auto index = 2 * report.size();
+        if (layer > UINT32_MAX || index + 1 >= impl->pools.size())
+            throw std::logic_error("missing MoE KV layer");
+        report.push_back({uint32_t(layer), uint64_t(impl->pools[index]->maxPages),
+                          uint64_t(impl->pools[index + 1]->maxPages)});
+    }
+
+    if (2 * report.size() != impl->pools.size() || !ValidKVPoolReport(report, impl->limit.pages))
+        throw std::logic_error("inconsistent MoE KV pools");
+    return report;
 }
 
 uint32_t Cache::ReadyPages() const {

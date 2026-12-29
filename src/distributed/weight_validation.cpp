@@ -36,6 +36,19 @@ void ValidateMoe(const ExecutorCommand &cmd, const std::vector<int> &devices,
         if (!reply.prefill || reply.kvPages < 16 || reply.kvPages > 16ull * cmd.requestSlots)
             throw std::runtime_error(where + "invalid MoE cache or Prefill limits");
 
+        if (!reply.rankKVPools.empty()) {
+            const auto &pools = reply.rankKVPools.front();
+            const auto &plan = expected.Plan();
+            if (pools.size() != plan.fullLayers)
+                throw std::runtime_error(where + "unexpected MoE KV pool count");
+            for (const auto &pool : pools) {
+                if (pool.layer >= plan.layers.size() || !plan.layers[pool.layer].full)
+                    throw std::runtime_error(where + "invalid MoE KV layer=" + std::to_string(pool.layer));
+                if (std::max(pool.keys, pool.values) > 16ull * cmd.requestSlots)
+                    throw std::runtime_error(where + "oversized MoE KV pool");
+            }
+        }
+
         const auto slices = expected.WeightReport(rank, world);
         const auto describe = [](const ShardSlice &s) {
             return s.source + " rows=[" + std::to_string(s.rowBegin) + "," + std::to_string(s.rowEnd) +

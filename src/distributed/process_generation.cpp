@@ -735,16 +735,17 @@ void ProcessGeneration::FinishWaiting(uint64_t order, FinishReason reason, const
     const bool cancelled = reason == FinishReason::TIMEOUT && events && events->cancelled &&
                            events->cancelled(item.sequence);
     request.FinishIfNeeded({reason, cancelled ? FinishReason::CANCELLED : FinishReason::NONE});
-    if (request.Status() != RequestLifecycle::State::Finished)
+    const auto outcome = request.ReadOutcome();
+    if (outcome.state != RequestLifecycle::State::Finished)
         throw std::logic_error("waiting request still owns resources");
     // 首次准入前没有设备分配。抢占重排仍须带回已交付的 Token 和原准入事实。
     item.result.admitted = item.admission != 0;
-    if (request.Reason() == FinishReason::ERROR) {
+    if (outcome.reason == FinishReason::ERROR) {
         if (!item.result.kvRejection) throw std::logic_error("missing waiting rejection");
         item.error = item.result.kvRejection->what();
         if (item.result.admitted) item.result.rejectedGeneration = request.Key().generation;
     } else {
-        item.error = request.Reason() == FinishReason::TIMEOUT ? "request deadline exceeded" : GenerationCancelled().what();
+        item.error = outcome.reason == FinishReason::TIMEOUT ? "request deadline exceeded" : GenerationCancelled().what();
     }
     queue.Remove(item.ticket, AdmissionTicket::Clock::now());
     positions.erase(item.sequence);
@@ -760,11 +761,14 @@ void ProcessGeneration::FinishWaiting(uint64_t order, FinishReason reason, const
  */
 void ProcessGeneration::Deliver(Requests &source, uint64_t order, const GenerationEvents *events) {
     auto it = source.find(order);
-    if (delivery || it == source.end() || it->second.request.Status() != RequestLifecycle::State::Finished)
+    if (delivery || it == source.end())
+        throw std::logic_error("premature or recursive request delivery");
+    const auto outcome = it->second.request.ReadOutcome();
+    if (outcome.state != RequestLifecycle::State::Finished || outcome.reason == FinishReason::NONE)
         throw std::logic_error("premature or recursive request delivery");
     delivery.emplace(source.extract(it));
     auto &item = delivery->mapped();
-    item.result.finishReason = ReasonText(item.request.Reason());
+    item.result.finishReason = ReasonText(outcome.reason);
     if (events && events->measureContinuation)
         item.result.continuation.queuedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(item.ticket.elapsed).count();
     if (events && events->done) events->done(item.sequence, item.result, item.error);
@@ -903,8 +907,9 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
                     TokenReason(options, token),
                     cancel ? FinishReason::CANCELLED : FinishReason::NONE
                 });
-                if (request.Reason() == FinishReason::CANCELLED) throw GenerationCancelled();
-                if (request.Status() != RequestLifecycle::State::Running) break;
+                const auto outcome = request.ReadOutcome();
+                if (outcome.reason == FinishReason::CANCELLED) throw GenerationCancelled();
+                if (outcome.state != RequestLifecycle::State::Running) break;
             }
         }
     } catch (const GenerationCancelled &) {
@@ -918,9 +923,10 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
     }
 
     // 组级收尾只有所有参与卡都确认才成功，失联或无效应答不能重发。
-    if (request.Status() == RequestLifecycle::State::Finishing && !uncertain) {
+    const auto beforeRelease = request.ReadOutcome();
+    if (beforeRelease.state == RequestLifecycle::State::Finishing && !uncertain) {
         ExecutorCommand end{ExecutorOp::EndRequest, key};
-        end.reason = request.Reason();
+        end.reason = beforeRelease.reason;
         try {
             Run(end);
             for (size_t rank = 0; rank < backend.ranks; ++rank) {
@@ -934,8 +940,9 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
         }
     }
     // 同步接口以独立的结果值或原始异常交付，不保留已确认结束的请求正文。
-    if (!uncertain && request.Status() == RequestLifecycle::State::Finished) {
-        if (!error) result.finishReason = ReasonText(request.Reason());
+    const auto afterRelease = request.ReadOutcome();
+    if (!uncertain && afterRelease.state == RequestLifecycle::State::Finished) {
+        if (!error) result.finishReason = ReasonText(afterRelease.reason);
         last.reset();
     }
     if (error) std::rethrow_exception(error);

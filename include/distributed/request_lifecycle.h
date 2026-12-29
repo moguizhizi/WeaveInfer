@@ -2,6 +2,7 @@
 
 #include "distributed/executor_command.h"
 #include <algorithm>
+#include <atomic>
 #include <initializer_list>
 #include <limits>
 
@@ -11,7 +12,14 @@ namespace weaveinfer::distributed {
 class RequestLifecycle {
 public:
     /** 请求的调度归属。进入收尾即停止接受新批次。 */
-    enum class State { Created, Waiting, Running, Finishing, Finished };
+    enum class State : uint32_t { Created, Waiting, Running, Finishing, Finished };
+
+    /** 协调进程内一次读取的主状态和首次结束原因。快照按值交接，不引用请求或设备。 */
+    struct Outcome {
+        State state;          ///< 本次发布的调度状态，只有全部确认归还或无占用时才可为 Finished。
+        FinishReason reason;  ///< 进入 Finishing 前恒为 NONE，之后沿用第一次裁决，包括清理失败时。
+    };
+
     /** 单次分配在一个 Worker 上的状态，断连不能当作归还。 */
     enum class Resource { Unallocated, InUse, Draining, Quiescent, Released, Unknown };
 
@@ -36,8 +44,14 @@ public:
     }
 
     RequestKey Key() const { return key; }
-    State Status() const { return state; }
-    FinishReason Reason() const { return reason; }
+    /**
+     * 一次读出状态与结束原因。跨线程读取期间由持有方保证请求不被移走或销毁。
+     * 读取不授予访问其他可变字段的权限。需要同时判断两个字段时须使用同一份快照。
+     * @return 变更前或变更后的完整组合。
+     */
+    Outcome ReadOutcome() const noexcept { return outcome.value.load(std::memory_order_relaxed); }
+    State Status() const noexcept { return ReadOutcome().state; }
+    FinishReason Reason() const noexcept { return ReadOutcome().reason; }
     std::optional<Phase> CurrentPhase() const { return phase; }
     Resource ResourceAt(size_t rank) const { return resources.at(rank).status; }
     /** 请求在创建时绑定的参与卡数，抢占后重新分配也保持不变。 */
@@ -56,6 +70,7 @@ public:
     bool HasPendingStep() const { return current.has_value() || ahead.has_value(); }
     /** 仅全新分配可以提交整份输入。单卡分配已发出后不再允许重复构造组级初始化。 */
     bool CanInitialize() const {
+        const auto state = Status();
         return (state == State::Running || (state == State::Waiting && admitting)) &&
                !progress.planned && !phase &&
                std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
@@ -66,7 +81,7 @@ public:
     /** 请求校验通过后登记排队。 */
     void Enqueue() {
         Require(State::Created);
-        state = State::Waiting;
+        Publish(State::Waiting, FinishReason::NONE);
     }
 
     /**
@@ -95,12 +110,13 @@ public:
             progress.planned = progress.computed = 0;
             std::fill(resources.begin(), resources.end(), WorkerResource{});
         }
-        state = State::Running;
+        Publish(State::Running, FinishReason::NONE);
     }
 
     /** 只读核对本代暂停条件。重算要求仍能分配下一代，完整的 Token 历史由调度器另行核实。 */
     bool CanRecompute() const {
-        return state == State::Running && reason == FinishReason::NONE && !HasPendingStep() &&
+        const auto currentOutcome = ReadOutcome();
+        return currentOutcome.state == State::Running && currentOutcome.reason == FinishReason::NONE && !HasPendingStep() &&
                progress.planned == progress.computed && key.generation < std::numeric_limits<uint64_t>::max() &&
                progress.generated <= std::numeric_limits<uint32_t>::max() - promptLength && AllInUse();
     }
@@ -119,7 +135,7 @@ public:
 
         for (auto &entry : resources) entry.resumeReady = false;
         phase.reset();
-        state = State::Waiting;
+        Publish(State::Waiting, FinishReason::NONE);
     }
 
     /**
@@ -247,7 +263,7 @@ public:
         if (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || !cmd.count || end <= cmd.start ||
             (cmd.draftCount ? end > submitted : end != submitted))
             throw std::logic_error("invalid completed range");
-        if (state != State::Running || end <= progress.computed) return false;
+        if (Status() != State::Running || end <= progress.computed) return false;
         // 重算首块允许先登记在途范围。各卡占用未齐时，不能把本卡完成当作整组进度。
         if (key.generation > 1 && !cmd.start && (!phase || !AllInUse()))
             throw std::logic_error("unconfirmed recompute allocation");
@@ -274,7 +290,7 @@ public:
     bool Sampled(const RequestKey &ack, uint64_t step) {
         CheckKey(ack);
         if (!step) throw std::logic_error("no sample for intermediate prefill");
-        if (state != State::Running || step <= progress.generated) return false;
+        if (Status() != State::Running || step <= progress.generated) return false;
         if (!current || current->end != progress.computed || current->step != step || phase != current->phase)
             throw std::logic_error("unmatched generation sample");
 
@@ -292,6 +308,7 @@ public:
      * @return 首次进入收尾返回 true。无有效候选或已收尾返回 false，非法枚举在写入前拒绝。
      */
     bool FinishIfNeeded(std::initializer_list<FinishReason> events) {
+        const auto state = Status();
         if (state == State::Finishing || state == State::Finished) return false;
         FinishReason selected = FinishReason::NONE;
         for (const auto event : events) {
@@ -299,8 +316,7 @@ public:
         }
         if (selected == FinishReason::NONE) return false;
 
-        reason = selected;
-        state = State::Finishing;
+        Publish(State::Finishing, selected);
         phase.reset();
         current.reset();
         ahead.reset();
@@ -451,6 +467,7 @@ private:
      * @param allocated 全部参与卡已确认占用为真，全部未分配或结束且完成回滚为假。
      */
     void ResolveInitialAdmission(bool allocated) {
+        const auto state = Status();
         if (!admitting || std::any_of(resources.begin(), resources.end(), [&](const WorkerResource &entry) {
                 if (allocated) return entry.pending || entry.status != Resource::InUse;
                 return entry.pending || (entry.status != Resource::Unallocated &&
@@ -458,7 +475,7 @@ private:
             }))
             throw std::logic_error("unconfirmed initial admission");
         admitting = false;
-        if (allocated && state == State::Waiting) state = State::Running;
+        if (allocated && state == State::Waiting) Publish(State::Running, FinishReason::NONE);
     }
 
     /**
@@ -469,7 +486,7 @@ private:
      */
     RequestLifecycle RestartPrompt(size_t input) const {
         Require(State::Finished);
-        if (reason != FinishReason::ERROR || input != promptLength || progress.generated ||
+        if (Reason() != FinishReason::ERROR || input != promptLength || progress.generated ||
             key.generation == std::numeric_limits<uint64_t>::max())
             throw std::logic_error("unsafe prompt recovery");
         RequestLifecycle replacement(key.uuid, resources.size(), input);
@@ -541,17 +558,33 @@ private:
     std::optional<Range> ahead;           ///< 可选的下一段，仅在当前段完成后转为当前段。
     RequestKey key;                       ///< 本请求当前有效分配身份。
     bool admitting{};                    ///< 首次准入预检期间置位，全组明确分配或无占用后清除，等待期间禁止重复准入。
-    State state{State::Created};           ///< 调度归属与收尾进度。
     std::optional<Phase> phase;           ///< 空表示当前无计算阶段。
-    FinishReason reason{FinishReason::NONE}; ///< 在首次进入收尾时确定。
+    /** 状态与原因使用一次原子读写。调度器试算复制请求时只保留当时的值，副本独立变化。 */
+    struct PublishedOutcome {
+        std::atomic<Outcome> value{Outcome{State::Created, FinishReason::NONE}}; ///< 控制线程唯一写入的组合。
+        PublishedOutcome() = default;
+        PublishedOutcome(const PublishedOutcome &other) noexcept
+            : value(other.value.load(std::memory_order_relaxed)) {}
+    };
+    PublishedOutcome outcome;            ///< 随当前执行记录存续，故障重算创建独立记录。
     std::vector<WorkerResource> resources;      ///< 按副本内的 Worker 编号索引。
 
+    /**
+     * 仅控制线程发布这两个字段，不通过它们同步资源表、执行阶段或进度。
+     * @param state 已核对前置条件的目标状态。
+     * @param reason 进入收尾时的裁决，结束时原样保留。
+     */
+    void Publish(State state, FinishReason reason) noexcept {
+        outcome.value.store(Outcome{state, reason}, std::memory_order_relaxed);
+    }
+
     void Require(State expected) const {
-        if (state != expected) throw std::logic_error("invalid lifecycle transition");
+        if (Status() != expected) throw std::logic_error("invalid lifecycle transition");
     }
 
     /** 允许已抢占的请求在排队期间归还本代资源，不把归还当作请求结束。 */
     void RequireReclaiming() const {
+        const auto state = Status();
         if (state != State::Waiting && state != State::Finishing)
             throw std::logic_error("request still executing or already finished");
     }
@@ -595,10 +628,11 @@ private:
 
     /** 仅收尾中的请求可结束。尚未确认的分配、在途访问和未知状态都不能通过。 */
     void CompleteIfReleased() {
-        if (state != State::Finishing) return;
+        const auto previous = ReadOutcome();
+        if (previous.state != State::Finishing) return;
         if (std::all_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
                 return !entry.pending && (entry.status == Resource::Unallocated || entry.status == Resource::Released);
-            })) state = State::Finished;
+            })) Publish(State::Finished, previous.reason);
     }
 };
 }

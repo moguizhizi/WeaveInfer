@@ -463,9 +463,10 @@ void ProcessGeneration::PreemptOne(uint64_t order, const GenerationEvents &event
     item.nextDraftLimit = 0;
     if (Stopped(item, events)) {
         // 归还期间被取消或到期，已确认本代无占用，既不重排也不重复发 EndRequest。
-        if (request.Status() != RequestLifecycle::State::Finished)
+        const auto outcome = request.ReadOutcome();
+        if (outcome.state != RequestLifecycle::State::Finished)
             throw std::logic_error("preempted request still owns resources");
-        item.error = request.Reason() == FinishReason::TIMEOUT ? "request deadline exceeded" : GenerationCancelled().what();
+        item.error = outcome.reason == FinishReason::TIMEOUT ? "request deadline exceeded" : GenerationCancelled().what();
         Deliver(running, order, &events);
         return;
     }
@@ -820,10 +821,11 @@ bool ProcessGeneration::FinishRound(const GenerationEvents &events, bool allowBa
         if (it == running.end()) return advanced;
         auto &item = it->second;
         auto &request = item.request;
-        if (request.Reason() == FinishReason::CANCELLED) item.error = GenerationCancelled().what();
-        if (request.Reason() == FinishReason::TIMEOUT) item.error = "request deadline exceeded";
+        const auto outcome = request.ReadOutcome();
+        if (outcome.reason == FinishReason::CANCELLED) item.error = GenerationCancelled().what();
+        if (outcome.reason == FinishReason::TIMEOUT) item.error = "request deadline exceeded";
         ExecutorCommand end{ExecutorOp::EndRequest, request.Key()};
-        end.reason = request.Reason();
+        end.reason = outcome.reason;
         bool released = false;
         try {
             if (allowBatch && !advanced && ReleaseAndAdvance(it->first, end, events, released)) {

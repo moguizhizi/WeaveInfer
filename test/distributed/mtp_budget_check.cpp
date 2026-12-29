@@ -60,6 +60,67 @@ std::string Peers(const std::string &name) {
 }
 
 /**
+ * 核对加载确认与协调器采用容量之间的失败清理，所有回执均在主机端构造。
+ * @param name 每个用例只选一处失败边界，检查发出的指令、归还确认和可重试异常类型。
+ * @return 指令与错误原因均符合预期时返回 rejected，其他情况抛出检查错误。
+ */
+std::string Rollback(const std::string &name) {
+    const bool expert = name == "rollback_expert";
+    const bool lost = name == "rollback_missing_ack";
+    const bool timeout = name == "rollback_timeout";
+    const size_t world = expert || lost || name == "rollback_rank" ? 2 : 1;
+    const std::string budget = PrefillBudgetError(2).what();
+    const std::map<std::string, std::string> errors{
+        {"rollback_load", "load unconfirmed"},
+        {"rollback_kv", "unconfirmed batch KV capacity"},
+        {"rollback_rank", "unconfirmed per-rank KV capacity"},
+        {"rollback_expert", "incomplete expert capacity"},
+        {"rollback_mtp", "incomplete mtp rank reports"},
+        {"rollback_missing_ack", budget + "; unload unconfirmed: missing worker resource receipts"},
+        {"rollback_timeout", budget + "; unload unconfirmed: cleanup timeout"},
+    };
+    const auto &expected = errors.at(name);
+    size_t loads = 0, unloads = 0;
+    GenerationBackend backend;
+    backend.ranks = expert ? 1 : world;
+    backend.expertWorld = expert ? world : 0;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.batch = [](const auto &) -> std::vector<ExecutorReply> {
+        throw std::logic_error("executed batch before model ready");
+    };
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{64};
+        if (cmd.op == ExecutorOp::LoadModel) {
+            Check(++loads == 1 && !unloads && cmd.requestSlots == 2);
+            if (name == "rollback_load") throw std::runtime_error("load unconfirmed");
+            if (name != "rollback_kv") reply.kvPages = 16;
+            if (name == "rollback_rank" || expert) reply.rankKVPages = {16};
+            if (expert) reply.rankFeatures.resize(world);
+            if (lost || timeout) reply.prefill = PrefillLimits{2, 1, 1};
+        } else {
+            Check(cmd.op == ExecutorOp::UnloadModel && loads == 1 && ++unloads == 1);
+            if (timeout) throw WarmupCapacityError("cleanup timeout");
+            if (world > 1) reply.rankUsage.resize(lost ? 1 : world);
+        }
+        return reply;
+    };
+
+    try {
+        ProcessGeneration invalid(std::move(backend), "host", "budget", 2, 0.9, {2, 2}, {}, {},
+                                  name == "rollback_mtp" ? 4 : 0);
+    } catch (const PrefillBudgetError &) {
+        throw std::logic_error("retried budget without confirmed cleanup");
+    } catch (const WarmupCapacityError &) {
+        throw std::logic_error("retried warmup after cleanup timeout");
+    } catch (const std::runtime_error &error) {
+        Check(error.what() == expected && loads == 1 && unloads == (name == "rollback_load" ? 0u : 1u));
+        return "rejected";
+    }
+    throw std::logic_error("accepted invalid load");
+}
+
+/**
  * 用确定的执行回执驱动正式单请求和连续批处理入口。
  * @param name 测试场景。每个请求输出为从一开始递增的 ID，可核对重排及回退后的连续性。
  * @return 每轮实际验证位置数。另检查真实交付、每步进度以及释放顺序。
@@ -101,7 +162,7 @@ std::string Generate(const std::string &name) {
         } else if (cmd.op == ExecutorOp::EndRequest) {
             Check(held.erase(id) == 1);
         } else if (cmd.op == ExecutorOp::UnloadModel) {
-            Check(held.empty());
+            Check(held.empty() && !unloaded);
             unloaded = true;
         } else {
             Check(cmd.op == ExecutorOp::ExecuteBatch && cmd.start == held.at(id) && cmd.step == cmd.start + 1 &&
@@ -239,6 +300,7 @@ int main(int argc, char **argv) {
         std::string result;
         if (name.substr(0, 5) == "peer_") result = Peers(name);
         else if (name.substr(0, 3) == "kv_") result = Allocation(name.substr(3));
+        else if (name.rfind("rollback_", 0) == 0) result = Rollback(name);
         else result = Generate(name);
         std::cout << "BUDGET " << name << ' ' << result << '\n';
     } catch (const std::exception &error) {

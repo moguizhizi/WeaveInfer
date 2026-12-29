@@ -4,9 +4,12 @@
 #include "distributed/request_lifecycle.h"
 #include "distributed/qwen35_checkpoint.h"
 #include "distributed/qwen3_compat.h"
+#include <chrono>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <random>
+#include <thread>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -644,6 +647,34 @@ void CheckFinish(const std::string &name) {
         {"finish_timeout", Reason::TIMEOUT}, {"finish_eos", Reason::EOS},
         {"finish_stop", Reason::STOP}, {"finish_length", Reason::LENGTH}};
     const auto selected = expected.at(name);
+    // 独立试算记录不得收到原请求的后续发布。读取期间原请求地址保持稳定。
+    const auto original = request;
+    std::promise<void> observing, finishing;
+    auto started = observing.get_future();
+    auto confirmed = finishing.get_future();
+    auto reader = std::async(std::launch::async, [&] {
+        const auto before = request.ReadOutcome();
+        observing.set_value();
+        Require(before.state == State::Running && before.reason == Reason::NONE);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool seen = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto value = request.ReadOutcome();
+            if (value.state == State::Running) {
+                Require(!seen && value.reason == Reason::NONE);
+            } else {
+                Require(value.reason == selected);
+                if (value.state == State::Finished) return seen;
+                Require(value.state == State::Finishing);
+                if (!seen) finishing.set_value();
+                seen = true;
+            }
+            std::this_thread::yield();
+        }
+        return false;
+    });
+    started.wait();
+
     bool changed = false;
     if (name == "finish_error")
         changed = request.FinishIfNeeded({Reason::CANCELLED, Reason::ERROR, Reason::TIMEOUT});
@@ -659,11 +690,15 @@ void CheckFinish(const std::string &name) {
         changed = request.FinishIfNeeded({Reason::NONE, Reason::LENGTH});
 
     Require(changed && request.Status() == State::Finishing && request.Reason() == selected);
+    Require(confirmed.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     Require(!request.CurrentPhase() && !request.FinishIfNeeded({Reason::ERROR}));
     request.Quiescent(key, 0);
     request.Released(key, 0);
     request.Finish(Reason::CANCELLED);
     Require(request.Status() == State::Finished && request.Reason() == selected);
+    Require(reader.get());
+    const auto copy = original.ReadOutcome();
+    Require(copy.state == State::Running && copy.reason == Reason::NONE);
 }
 
 /**

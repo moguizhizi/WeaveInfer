@@ -112,7 +112,8 @@ def fixture(directory, name, row):
     require(valid, "accepted invalid admission limits")
 
 
-def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=False, mtp=0, budget=17):
+def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=False, mtp=0, budget=17,
+                   trace_scores=False):
     """/**
      * 使用同一常驻实例先独立生成，再并发提交相同输入。保留原始采样行及实际批次证据。
      * @param args 已有程序、模型目录和架构参数。
@@ -123,6 +124,7 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
      * @param stop_first 是否校准 A 的首步 EOS，其他请求继续执行。
      * @param mtp 同一会话独立与并发请求共用的预测数量上限，零关闭。
      * @param budget 每轮 Token 的显式上限，预测专项用紧预算制造竞争。
+     * @param trace_scores 仅投影检查启用，首个三请求验证批次另存每卡原始分数。
      * @return 本次模型的有效词表和本地分词器。
      */"""
     from threading import Barrier
@@ -154,8 +156,11 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
             peer["max_new_tokens"] = 12
     env = dict(os.environ, WEAVEINFER_GENERATION_PROGRESS_TRACE="1",
                WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(directory))
+    env.pop("WEAVEINFER_QWEN35_VERIFY_SCORES_DIR", None)
     if mtp:
         env["WEAVEINFER_QWEN35_MTP_TRACE"] = "1"
+        if trace_scores:
+            env["WEAVEINFER_QWEN35_VERIFY_SCORES_DIR"] = str(directory)
     # 压力用例单独创建会话，正常对照禁止继承外部的套接字故障注入。
     env.pop("WEAVEINFER_TEST_REPLY_PRESSURE", None)
     env.pop("WEAVEINFER_TEST_LATE_REPLY_UUID", None)

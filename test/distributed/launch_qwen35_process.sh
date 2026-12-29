@@ -205,6 +205,10 @@ elif [[ ${1:-} == --mtp-output-only ]]; then
     shift
     name=mtp_output
     runner=run_mtp_output.py
+elif [[ ${1:-} == --mtp-scores-only ]]; then
+    shift
+    name=mtp_scores
+    runner=run_mtp_scores.py
 elif [[ ${1:-} == --mtp-rounds-only ]]; then
     shift
     name=mtp_rounds

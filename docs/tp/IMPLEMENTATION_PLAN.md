@@ -1938,13 +1938,15 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 <a id="dp-recovery"></a>
 
-### 7.34 普通 DP 新会话重建和恢复路由
+### 7.34 单副本 HTTP 与普通 DP 新会话重建和恢复路由
 
 [第 19.3 节](QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)的自动重启次数和间隔尚未指定项目默认值。[Python 入口](../../tools/weaveinfer/util.py)和[并行配置校验](../../tools/weaveinfer/parallel_config.py)要求成对显式设置，见[使用说明](../dp/README.md)。不影响首次启动失败的整体清理规则。
 
+- [单副本 HTTP](../../tools/weaveinfer/qwen3_process_server.py)与正式服务工厂在显式启用协调器重建时复用同一 Python 副本池，只有一个目标。独立入口按逻辑卡号规划，常规命令沿用 TP 卡数和列表语义。未配置时保留原始单会话路径。控制进程仍在时的 Worker 重建由 C++ 负责，两个层级的尝试次数独立。
 - [Python 副本池](../../tools/weaveinfer/process_dp.py)在独立任务中检查旧进程组和登记的 Worker 均已退出。每次尝试先计数，复用原配置和每副本设备映射创建新的 [TP 适配器](../../tools/weaveinfer/process_tp.py)及会话。等待间隔、清理、加载与握手在调度锁外完成，其他副本可以继续服务。
 - [Python 会话](../../tools/weaveinfer/qwen3_process_session.py)复用正式 C++ 启动和就绪协议。握手后核对模型配置、设备、进程组、能力、缓存和负载，再原子更新路由与就绪记录。负载回调按会话实例核验。失败时先清理候选组，清理不明或次数耗尽则保持隔离。停服解除启动等待，禁止再发布新会话。
 - [HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)在全部副本重建时拒绝新请求，保留可确认未交付的原请求、UUID、时限和取消关系。已提交且结果未知的请求报告中断，已完成结果保持不变。
+- [单副本专项](../../project/TODO.md#tp-04at3c)覆盖保留、取消、超时、重建失败、已提交、流式中断、已完成和独立入口选卡。[常驻会话模拟](../../test/distributed/run_qwen35_dp.py)核对 Qwen3.5 稠密 TP2 和 MoE 单卡在新会话中再次生成。
 - [重建测试](../../test/distributed/run_dp_recovery.py)使用 `--dp-recovery-only --fixtures-only`，以真实子进程和模拟握手核对[重建流程](../../project/TODO.md#tp-04at3a)、[配置约束](../../project/TODO.md#tp-04at5a)。没有变更 C++ 模型执行和 CUDA 算子。原生多卡就绪、权重、通信、预热与显存释放仍待实机验收。
 
 <a id="resident-load"></a>

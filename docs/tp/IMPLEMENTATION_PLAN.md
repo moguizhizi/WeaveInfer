@@ -612,6 +612,10 @@ test/distributed/launch_qwen35_process.sh --entry-only --build "$BUILD" --model 
 | [常驻会话](../../tools/weaveinfer/qwen3_process_session.py) | Python 校验报告身份、故障与不可复用标记。归还失败时关闭进程组，异常保留完整报告，关闭请求日志时也可取得。旧协议只在协调器生成内部 UUID |
 | [检查入口](../../test/distributed/run_request_lifecycle.py) | Bash 后台启动，Python 分开汇总模拟应答和已有 C++ [主机契约](../../test/distributed/executor_contract.cpp)。模拟模式只检查接收、隔离和错误证据，不代替原生裁决及 GPU 回收验收 |
 
+**初始化帧中的停止 ID。** 直接提交的 JSON 请求可能只含 EOS，且同一 ID 出现多次。每个 ID 在 Worker 协议中占 4 字节，原样发送 262144 个 ID 就会用完 1 MiB，无法再容纳请求身份和输入。C++ 协调器只对下发给 Worker 的停止集合排序去重，保留原请求和两类停止条件，重入时沿用同一规则。消息大小与词表范围检查保持不变。
+
+[提前续算主机用例](../../tools/src/tp_ahead_check.h)在同批两行中让首行携带 262143 个 ID 1 和一个 ID 11，经正式编解码后仅保留 1 和 11。首行命中 EOS 后跳过续算，另一行继续输出。[单请求 MTP 用例](../../test/distributed/mtp_budget_check.cpp)检查乱序重复 EOS 的下发集合与验证截断位置。两者均待编译运行，见 [TP-04AA3](../../project/TODO.md#tp-04aa3)。
+
 ```bash
 test/distributed/launch_qwen35_process.sh --lifecycle-only --fixtures-only
 test/distributed/launch_qwen35_process.sh --lifecycle-only --build "$BUILD"

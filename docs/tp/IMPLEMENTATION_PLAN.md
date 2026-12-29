@@ -120,7 +120,7 @@ flowchart TD
 | 推理协调进程 | C++ 通过 JSON 接收请求，统一组织加载、Prefill 和 Decode 计划、采样结果交付、取消与各卡结束确认。通信适配层负责二进制控制帧 | 单卡请求初始化传一次输入。每个分块报告进度，只有末块和 Decode 采样。常驻会话按请求标识处理并发生成与取消，见[多槽调度](#generation-rounds) |
 | 进程组与 Worker | C++ 校验会话和指令序号，匹配请求、代次和生成步。多卡控制事务按就绪顺序收帧，按 Rank 交付 | 独立通信线程管理连接，[首轮与续算交错接收](#tp-paired-receipts)和无关任务并发推进需单独验收 |
 | 权重文件 | C++ 公共模块核对 safetensors 单文件、分片索引、数据区间和类型。Qwen3.5 稠密执行器独立检查文本各层形状和三维卷积，按 TP 规模和 Rank 规划切片 | 首轮支持 HF 标准分开存放的投影。先校验文件头，再按计划读取本卡需要的区间。文件内预合并投影另行适配 |
-| Qwen3 普通 TP 兼容入口 | C++ Worker 根据已解析的稠密分片选择工厂，将旧指令交给七个公共接口。用会话和启动序号在组内关联各卡请求，校验上下文、进度、生成步与分片范围 | 单次和常驻生成均使用公共协调器。旧帧合并请求建立与首轮 Prefill，不传 UUID 和结束原因。CPU 保留逐请求随机流，后续 Decode 只发送上一步选中的 ID。仍限单活动请求 |
+| Qwen3 普通 TP 兼容入口 | C++ 协调器按[加载能力](#tp-model-features)选择[带身份的执行计划](../../src/distributed/qwen3_request_protocol.h)。稠密 Worker 用公共请求键创建上下文，校验资源代次、进度、生成步和分片范围 | 单次和常驻生成仍为单活动请求，CPU 保留逐请求随机流。首批合并初始化与 Prefill。旧组和借用已加载组时沿用会话及启动序号 |
 | Qwen3 收尾和诊断 | C++ 进程组验证各卡应答，协调器用同一批收尾状态生成 KV 和 Graph 报告。取消及观察回调异常也要收尾 | 借用已加载组和 PD 操作后重新核对活动请求。无法确认的执行或收尾结果隔离，禁止复用或重发 |
 | Qwen3 稠密执行器 | C++ 按需创建本卡层实例，管理加载、恢复、前向计划、查询、清理及卸载。CUDA C++ 沿用分页 KV、集合通信及 Eager 和 Graph 前向，设备分数按引用交付 | 只计算未命中后缀或单步 Decode。无状态诊断使用独立输入。旧协议复用已校验的 FP32 主机副本，仍由协调器拼接和采样。PD 接收上下文与 Qwen2 MoE 专用操作单独保留 |
 | Qwen3.5 稠密执行器 | C++ 校验配置和权重，将公共读取器的结果写入同版本单卡前向使用的权重表。CUDA C++ 执行两类注意力和词表投影 | 模型对象、专用页池及逐层状态仍依赖现有核心库。保留旧线程生成入口作为独立对照。其他版本和 MoE 另行注册 |
@@ -1808,9 +1808,11 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [二进制编解码](../../src/distributed/executor_protocol.h)，C++ | 加载回执的分片、容量和分块约束之后追加 CAP1。用小端 uint32 编码数量和每个名字的字节长度。每卡 1 至 64 个不同名称，每个 1 至 64 字节，小写字母开头，后续允许小写字母、数字和下划线。帧总长仍受 1 MiB 限制。低层可解析省略该段的旧帧 |
 | [整组核对](../../src/distributed/weight_validation.cpp)与[公共生成会话](../../src/distributed/process_generation.cpp)，C++ | 稠密公共加载要求所有卡报告基础能力，有分块限制时检查分块能力，多槽检查抢占归还。前缀开关与指令一致，主机前缀要求全组一致。缺报或矛盾时定位 Rank 和设备，沿用加载失败卸载或隔离流程。仅正温度请求需要随机采样，缺少时在入队或执行前单独拒绝。卸载后清除能力 |
 | [协调器](../../tools/src/tp_generate.cpp)，C++ 与[会话适配](../../tools/weaveinfer/qwen3_process_session.py)，Python | 单次和常驻报告携带 model_features，含 ranks 和 common。Python 核对每卡配置、交集和卸载前后快照。未请求主机缓存且旧版会话始终省略该段时仍可连接。兼容模型的专有协议保持独立 |
-| [兼容执行器](../../src/distributed/qwen3_executor.cpp)、[Worker](../../tools/src/tp_worker.cpp) 与[进程组](../../src/distributed/process_group.cpp)，C++ | Qwen3 和 Qwen2 MoE 普通生成在启动时约定加载回执追加 CAP1。每卡报告文本、单请求及主机端分数，按实际模型和开关追加 MoE、单请求 Decode 图和前缀缓存。各卡集合须一致，名称可乱序。兼容入口继续由协调器在 CPU 采样，专用专家组和独立权重检查沿用各自原有回执 |
+| [兼容执行器](../../src/distributed/qwen3_executor.cpp)、[Worker](../../tools/src/tp_worker.cpp) 与[进程组](../../src/distributed/process_group.cpp)，C++ | Qwen3 和 Qwen2 MoE 普通生成在启动时约定加载回执追加 CAP1。每卡报告文本、单请求及主机端分数，按实际模型和开关追加稠密请求身份、MoE、单请求 Decode 图和前缀缓存。各卡集合须一致，名称可乱序。兼容入口继续由协调器在 CPU 采样，专用专家组和独立权重检查沿用各自原有回执 |
 | [兼容入口](../../tools/weaveinfer/qwen3_process_chat.py)和[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | 按本地配置核对模型类型与卡数，检查根卡顺序和卸载前后逐卡快照。允许旧协调器从始至终省略报告，拒绝显式空值和中途丢失。用[模拟会话](../../test/distributed/test_qwen3_session.py)检查两种模型、错误模型、错卡和卸载丢失 |
 | [文本请求准备](../../tools/weaveinfer/qwen3_process_chat.py)，Python | 在调用模板或分词器前检查输入，避免模板忽略图片后仍产生正常文本。HTTP 已在消息校验时拒绝非文本输入。新增模型能力须在对应请求入口明确检查，未知可选名称不会自动开放新输入形式 |
+
+当稠密 Qwen3 全组报告 `request_identity` 时，[C++ 协调器](../../src/distributed/qwen3_generation.cpp)通过公共计算行传递请求 UUID、资源代次、计算区间和生成步。首帧另带容量及提示词，Decode 仅追加上一步选中的 Token。[Worker 适配器](../../src/distributed/qwen3_compat.h)在模型执行前核对本地进度，回载取消后保留身份直至收尾。公共结束帧传递已经裁决的原因，迟到的错误代次不得释放当前资源。无活动请求时允许重复确认最近一次相同的带身份收尾。旧指令与新指令不能在同一活动请求上混用。PD、无状态诊断及 Qwen2 MoE 保留各自路径，CUDA C++ 前向不变。
 
 [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 Bash。用 `--model-features-only --fixtures-only` 运行 [Python 检查](../../test/distributed/run_model_features.py)，分别检查 20 个会话场景和 7 个文本入口场景。使用 `--model-features-only --build <已有产物目录>` 运行 [C++ 主机检查](../../test/distributed/qwen35_validation.cpp)，其中 20 例检查分片、能力帧、磁盘依赖、交集和回滚，2 例检查拒绝及继续准入。设备验收沿用 [C++ 多卡执行](../../test/distributed/qwen35_group_check.cpp)和 [Python 主机缓存回载](../../test/distributed/run_host_prefix.py)，分别核对前缀关闭和主机缓存启用时的真实应答。
 

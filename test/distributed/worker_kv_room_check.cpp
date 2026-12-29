@@ -25,6 +25,105 @@ std::vector<int> Seed(PagedCacheManager &pool, int count, int token = 7) {
 }
 
 /**
+ * 以实际主机目录和两个物理池验证回载分配，不发送设备传输。
+ * @param mode 初始有 6 个缓存页和 2 个空闲页，按场景保护不同的驻留段或传输页。
+ * @return 选中长度、保留长度、回载页、最小输入长度、准入结果、各池实际淘汰数及持有页数。
+ */
+std::vector<size_t> ReloadRoom(const std::string &mode) {
+    constexpr int page = 128;
+    PagedCacheManager k, v;
+    std::vector<int> ids;
+    for (auto *pool : {&k, &v}) {
+        pool->type = PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
+        pool->pageLen = page;
+        pool->dims = {8, page, 1, 1};
+        pool->SetMaxPages(8);
+        auto local = Take(*pool, 6);
+        if (!ids.empty() && ids != local) throw std::runtime_error("different seed page order");
+        ids = local;
+        pool->Record(std::vector<int>(6 * page, 7), local);
+        pool->ReleasePageIndices(local);
+    }
+
+    auto fence = std::make_shared<hicache::Fence>([] { throw std::runtime_error("waited on protected page"); });
+    size_t count = 5, kept = 2, capacity = 8;
+    uint32_t minimum = 1;
+    if (mode == "all") {
+        count = 4;
+        kept = 0;
+    } else if (mode == "state" || mode == "state_short") {
+        count = kept;
+        if (mode == "state_short") minimum = 6 * page + 1;
+    } else if (mode == "exact" || mode == "cross") {
+        count = 7;
+        minimum = mode == "exact" ? page : page + 1;
+    } else if (mode == "short") {
+        count = 8;
+    } else if (mode == "two") {
+        count = 6;
+        minimum = page + 1;
+    } else if (mode == "key_busy" || mode == "value_busy") {
+        count = 4;
+        (mode == "key_busy" ? k : v).transfers[ids.back()] = fence;
+    } else if (mode == "free_busy") {
+        for (auto *pool : {&k, &v}) pool->transfers[pool->freePages.back()] = fence;
+    } else if (mode == "logical") {
+        capacity = 5;
+    } else if (mode == "immediate") {
+        count = 4;
+    } else if (mode != "partial") {
+        throw std::invalid_argument("unknown host reload scenario");
+    }
+
+    hicache::Config config;
+    config.enabled = true;
+    config.processBytes = 64;
+    auto store = std::make_shared<hicache::Cache>(hicache::Runtime(config), [](size_t bytes) {
+        return std::shared_ptr<uint8_t>(new uint8_t[bytes], std::default_delete<uint8_t[]>());
+    });
+    distributed::WorkerHostPrefix host(store, {&k, &v}, page);
+    distributed::WorkerHostPrefix::Plan plan;
+    plan.resident.assign(ids.begin(), ids.begin() + kept);
+    plan.snapshots.resize(count);
+    plan.pages.resize(count);
+    plan.snapshots.back().slot = store->Stage({1});
+    for (size_t i = kept; i < count; ++i) {
+        plan.pages[i].slot = store->Stage({1});
+        if (!plan.pages[i].slot) throw std::runtime_error("missing host page source");
+    }
+
+    Cache index({&k, &v}, page, 4, 4);
+    Data key, value;
+    size_t calls = 0;
+    const bool ok = host.Claim(plan, count, {&key, &value}, [&](size_t reload) {
+        if (++calls != 1 || reload != count - kept) throw std::runtime_error("incorrect reload demand");
+        for (size_t i = 0; i < kept; ++i)
+            if (k.pageRefCount.at(ids[i]) != 1 || v.pageRefCount.at(ids[i]) != 1)
+                throw std::runtime_error("unprotected prefix");
+        return index.PrepareReload(reload, minimum, capacity);
+    });
+    if (!calls || key.pageIndex != value.pageIndex || key.pageIndex.size() != (ok ? count : 0) ||
+        (ok && !std::equal(plan.resident.begin(), plan.resident.end(), key.pageIndex.begin())))
+        throw std::runtime_error("inconsistent host reload ownership");
+    const auto held = key.pageIndex.size();
+    for (auto *pool : {&k, &v}) {
+        std::vector<int> owners(8);
+        for (int id : key.pageIndex)
+            if (++owners.at(id) != 1) throw std::runtime_error("duplicate reload page");
+        if (pool->pageRefCount != owners) throw std::runtime_error("wrong reload page ownership");
+    }
+    for (int id : key.pageIndex)
+        if (k.transfers.count(id) || v.transfers.count(id)) throw std::runtime_error("claimed protected page");
+    for (auto *target : {&key, &value}) ReleasePagedCacheReferences(*target, true);
+    for (auto *pool : {&k, &v}) {
+        if (std::any_of(pool->pageRefCount.begin(), pool->pageRefCount.end(), [](int refs) { return refs != 0; }))
+            throw std::runtime_error("leaked host reload reference");
+        pool->transfers.clear();
+    }
+    return {count, kept, count - kept, minimum, size_t(ok), size_t(k.evictedPages), size_t(v.evictedPages), held};
+}
+
+/**
  * 对照本卡新增页数和各必需池的分配顺序，独占模式不能从另一层借页。
  * @param mode 对应独立的尾页、前缀、分层回载或物理池预检用例。
  * @return 增量或按逻辑层 K、V 排列的实际空闲页数，交由外部核对。
@@ -216,7 +315,8 @@ int main(int argc, char **argv) {
     if (argc != 2) return 2;
     try {
         const std::string name(argv[1]);
-        const auto counts = name.rfind("demand_", 0) == 0 ? Demand(name.substr(7)) : Observe(name);
+        const auto counts = name.rfind("reload_", 0) == 0 ? ReloadRoom(name.substr(7)) :
+                            name.rfind("demand_", 0) == 0 ? Demand(name.substr(7)) : Observe(name);
         std::cout << R"({"backend":"worker/host","status":"PASS","scenario":")" << argv[1] << R"(","pages":[)";
         for (size_t i = 0; i < counts.size(); ++i) std::cout << (i ? "," : "") << counts[i];
         std::cout << "]}" << std::endl;

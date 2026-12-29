@@ -48,6 +48,7 @@ size_t Layout(const Qwen35MoeShardPlan &plan, uint64_t sourceLimit, uint64_t lim
             shape.erase(shape.begin());
         }
         const bool fp32 = Ends(name, "norm.weight") || Ends(name, ".conv1d.weight") ||
+                          name == "mtp.pre_fc_norm_embedding.weight" || name == "mtp.pre_fc_norm_hidden.weight" ||
                           Ends(name, ".A_log") || Ends(name, ".dt_bias");
         if (!up) {
             if (total > SIZE_MAX - 255) throw std::overflow_error("MoE weight alignment");

@@ -53,9 +53,7 @@ def mtp_arguments(family, mtp):
     """/** 旧协议不能传递本轮候选上限。零值不改变启动参数，能力由加载时逐卡确认。 */"""
     if type(mtp) is not int or not 0 <= mtp <= 0xffffffff:
         raise ValueError("--mtp must be a nonnegative uint32")
-    if mtp and family == QWEN35_MOE_BACKEND:
-        raise ValueError("Qwen3.5 MoE does not support MTP")
-    if mtp and family != QWEN35_BACKEND:
+    if mtp and family not in QWEN35_EXECUTORS:
         raise ValueError("--mtp requires the public GPU executor")
     return ["--mtp", str(mtp)] if mtp else []
 
@@ -466,7 +464,7 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
             "model_features" not in report or "prefix_cache" in report or mtp):
         raise RuntimeError(f"incomplete scheduled {BATCH_EXECUTORS[family]} startup report")
     if family == QWEN35_MOE_BACKEND and ("startup_attempts" not in report or "model_features" not in report or
-                                       "prefix_cache" in report or mtp):
+                                       "prefix_cache" in report or (mtp and expert_routing is not None)):
         raise RuntimeError("incomplete or unsupported Qwen3.5 MoE startup report")
     if cuda_graph or mtp or "mtp" in report or "mtp_limit" in report or "model_features" in report:
         slots = report["startup_attempts"][-1]["max_batch"] if "startup_attempts" in report else 1

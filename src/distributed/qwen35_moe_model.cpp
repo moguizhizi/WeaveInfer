@@ -16,12 +16,7 @@ Model::Model(const Qwen35MoeShardLoader &loader, int device, ncclComm_t comm, si
     norm = static_cast<const float *>(address(plan.prefix + "norm.weight", true));
     output = address("lm_head.weight", false);
 
-    layers.reserve(config.layers.size());
-    size_t kv = 0, linear = 0;
-    for (size_t i = 0; i < config.layers.size(); ++i) {
-        const auto &spec = config.layers[i];
-        if (spec.state != (spec.full ? kv++ : linear++)) throw std::logic_error("invalid MoE state index");
-        const auto root = plan.prefix + "layers." + std::to_string(i) + ".";
+    auto bind = [&](const std::string &root, const Qwen35MoeLayer &spec, size_t i, bool draft) {
         auto matrix = [&](const char *suffix) { return address(root + suffix, false); };
         auto param = [&](const char *suffix) { return static_cast<const float *>(address(root + suffix, true)); };
         Layer layer{};
@@ -43,9 +38,24 @@ Model::Model(const Qwen35MoeShardLoader &loader, int device, ncclComm_t comm, si
             layer.feedForward = LocalMlp{matrix("mlp.gate_proj.weight"), matrix("mlp.up_proj.weight"),
                                          matrix("mlp.down_proj.weight")};
         } else {
-            layer.feedForward.emplace<Block>(plan, weights, i, device, comm);
+            layer.feedForward.emplace<Block>(plan, weights, i, device, comm, draft);
         }
-        layers.push_back(std::move(layer));
+        return layer;
+    };
+    if (config.draftLimit) {
+        prediction.emplace(Prediction{address("mtp.fc.weight", false),
+            static_cast<const float *>(address("mtp.pre_fc_norm_embedding.weight", true)),
+            static_cast<const float *>(address("mtp.pre_fc_norm_hidden.weight", true)),
+            static_cast<const float *>(address("mtp.norm.weight", true)),
+            bind("mtp.layers.0.", {true, 0, 0}, 0, true)});
+    }
+
+    layers.reserve(config.layers.size());
+    size_t kv = 0, linear = 0;
+    for (size_t i = 0; i < config.layers.size(); ++i) {
+        const auto &spec = config.layers[i];
+        if (spec.state != (spec.full ? kv++ : linear++)) throw std::logic_error("invalid MoE state index");
+        layers.push_back(bind(plan.prefix + "layers." + std::to_string(i) + ".", spec, i, false));
     }
     if (kv != config.fullLayers || linear != config.linearLayers)
         throw std::logic_error("invalid MoE layer counts");

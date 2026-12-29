@@ -109,12 +109,19 @@ void FullForward(const Model &model, size_t layer, const BatchIndex &batch, cubl
     const auto &c = model.Config();
     const auto &bound = model.At(layer);
     const auto &w = std::get<Full>(bound.attention);
-    const auto *pages = batch.Pages(bound.plan.state);
-    const auto rows = batch.Rows();
+    if (!batch.Compatible(c)) throw std::invalid_argument("invalid MoE full attention layout");
+    RunFull(c, w, {batch.Positions(), batch.Pages(bound.plan.state), batch.PageSize(), batch.Rows(), batch.Stream()},
+            blas, input, output, scratch, bytes, failure, false);
+}
+
+void RunFull(const Qwen35MoeText &c, const Full &w, FullInput batch, cublasHandle_t blas,
+             const void *input, void *output, void *scratch, size_t bytes, uint32_t *failure, bool cacheOnly) {
+    const auto rows = batch.rows;
     if (!rows) return;
-    if (!input || !output || !scratch || !failure || !batch.Compatible(c) || bytes < FullBytes(c, rows))
+    if (!input || !output || !scratch || !failure || !batch.positions || !batch.pages ||
+        !batch.pageSize || bytes < FullBytes(c, rows))
         throw std::invalid_argument("invalid MoE full attention buffers");
-    const auto stream = batch.Stream();
+    const auto stream = batch.stream;
     CheckBlas(blas, stream);
     const auto q = c.queries * c.headDim, k = c.kv * c.headDim;
     auto *query = static_cast<half *>(scratch);
@@ -127,10 +134,11 @@ void FullForward(const Model &model, size_t layer, const BatchIndex &batch, cubl
     Multiply(blas, rows, k, c.hidden, input, w.value, value);
     const auto blocks = [rows](unsigned heads) { return (rows * heads + 7) / 8; };
     Append<<<blocks(c.queries + c.kv), 256, 0, stream>>>(query, key, value, w.queryNorm, w.keyNorm,
-        batch.Positions(), pages, batch.PageSize(), rows, c.queries, c.kv, c.headDim, c.rotary, c.theta,
+        batch.positions, batch.pages, batch.pageSize, rows, c.queries, c.kv, c.headDim, c.rotary, c.theta,
         c.ropeType == "linear" ? c.ropeScale : 1.f, c.epsilon, failure);
     RequireWorkerCuda(cudaGetLastError(), "MoE QK norm and KV append");
-    Attend<<<blocks(c.queries), 256, 0, stream>>>(query, context, batch.Positions(), pages, batch.PageSize(),
+    if (cacheOnly) return;
+    Attend<<<blocks(c.queries), 256, 0, stream>>>(query, context, batch.positions, batch.pages, batch.pageSize,
         rows, c.queries, c.kv, c.headDim, failure);
     RequireWorkerCuda(cudaGetLastError(), "MoE causal attention");
     Multiply(blas, rows, c.hidden, q, context, w.output, output);

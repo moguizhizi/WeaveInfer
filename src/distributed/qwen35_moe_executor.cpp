@@ -2,6 +2,7 @@
 #include "qwen35_moe_forward.h"
 #include "distributed/startup_schedule.h"
 #include "distributed/kv_page_demand.h"
+#include "startup_cache.h"
 #include "worker_cuda.h"
 #include "worker_nccl.h"
 #include "release_history.h"
@@ -10,7 +11,9 @@
 #include <algorithm>
 #include <charconv>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
+#include <sstream>
 #include <string_view>
 #include <limits>
 #include <new>
@@ -32,6 +35,8 @@ struct Request {
     TokenBufferRef prompt;   ///< 含抢占前已接受的历史，重算期仍按 Prefill 输入。
     uint32_t capacity;       ///< 当前代次允许写入的位置数上限。
     uint64_t step;           ///< 下一次应交给采样器的生成步，从一开始。
+    std::optional<uint32_t> draftLength{}; ///< 本代预测 KV 有效长度，空表示未维护，零表示仅保留首个隐藏行。
+    uint32_t tail{};         ///< 槽内最后一个已保留的主模型隐藏行，下一轮与真实输入配对。
 };
 
 /** 仅在显式生成进度诊断下，对指定卡的第二个并存请求模拟一次主机登记失败。 */
@@ -82,6 +87,10 @@ struct Runtime {
     size_t scratch = 0;                     ///< 预检通过的前向最大字节数，向上对齐至 256。
     size_t scores = 0;                      ///< 本卡分数缓冲区可容纳的 FP32 元素总数。
     uint32_t chunk = 0;                     ///< 单请求每次追加的最大输入长度。
+    std::function<uint32_t(const float *, uint32_t)> selectDraft; ///< 借用 Worker 公共采样入口，只在模型发布后调用。
+    uint8_t *draft = nullptr;               ///< 本卡独立的预测 KV、尾部隐藏行和本批主模型隐藏行。
+    size_t kvBytes = 0;                     ///< 每槽单个预测 K 或 V 连续区的字节数。
+    size_t slotBytes = 0;                   ///< 每槽预测 KV 与各验证位置隐藏行的合计字节数。
     bool pending = false;                   ///< 从进入设备写入期到完成回执消费期间禁止复用。
     bool isolated = false;                  ///< 未能确认设备访问或运算失败时隔离本实例。
     RegistrationProbe registration = RegistrationProbe::None; ///< 本次加载独有，仅在指定的首次登记失败时消费。
@@ -113,6 +122,7 @@ struct Runtime {
         if (pending || isolated) cudaStreamSynchronize(stream);
         if (done) cudaEventDestroy(done);
         if (blas) cublasDestroy(blas);
+        if (draft) cudaFree(draft);
         if (workspace) cudaFree(workspace);
         if (status) cudaFreeHost(status);
     }
@@ -120,21 +130,117 @@ struct Runtime {
     float *Logits() const { return reinterpret_cast<float *>(workspace + scratch); }
     uint32_t *Failure() const { return reinterpret_cast<uint32_t *>(Logits() + scores); }
 
+    /** 设备预测区按固定槽号归属，主模型临时输出按本轮有效行紧凑排列。 */
+    uint8_t *Targets() const { return draft ? draft + slotBytes * info.capacity.slots : nullptr; }
+
+    /**
+     * 以本槽已保留的末行及下一位置真实输入补齐历史，再按预算链式预测。
+     * @param item 已领页的合法输入。跨块 Prefill 和普通 Decode 只追加一个真实输入。
+     * @param tokens 本批待验证输入，候选写到 X 之后，真实 X 保持设备引用。
+     */
+    void Predict(const BatchItem &item, std::vector<uint32_t> &tokens) {
+        if (!item.prepareDraft || !item.start) return;
+        const auto &c = model.Config();
+        const auto &req = active.at(item.key.uuid);
+        auto *base = draft + slotBytes * cache->Query(item.key, item.context).slot;
+        auto *last = base + 2 * kvBytes + 2ull * req.tail * c.hidden;
+        Position token{0, 0, tokens.at(item.offset), UINT32_MAX, item.decodeToken};
+        for (uint32_t i = 0; i < std::max(1u, item.draftCount); ++i) {
+            DraftInput input{{base, base + kvBytes}, positions, item.start - 1 + i, 1, last, nullptr, token};
+            DraftForward(model, input, blas, stream, workspace, scratch, item.draftCount ? Logits() : nullptr,
+                         i + 1 < item.draftCount ? last : nullptr, Failure());
+            if (!item.draftCount) return;
+
+            const auto id = selectDraft(Logits(), c.vocab);
+            if (id >= c.vocab) throw std::runtime_error("invalid MoE prediction token");
+            tokens.at(item.offset + 1 + i) = id;
+            token = {0, 0, id, UINT32_MAX, nullptr};
+        }
+    }
+
+    /**
+     * 用主网络实际输出覆盖推测的 KV。后续只读取已接受边界之前的连续前缀。
+     * @param item 主模型刚验证的输入 X 和候选，或当前 Prefill 块。
+     * @param warmup 预热时执行预测网络全路径，不访问尚未发布的公共采样器。
+     */
+    void Align(const BatchItem &item, bool warmup) {
+        if (!item.prepareDraft && !warmup) return;
+        const size_t width = 2ull * model.Config().hidden;
+        auto *base = draft + slotBytes * cache->Query(item.key, item.context).slot;
+        auto *target = Targets() + width * item.offset;
+        const Page kv{base, base + kvBytes};
+        if (warmup) {
+            DraftForward(model, {kv, positions, 0, 1, target, nullptr, {}}, blas, stream,
+                         workspace, scratch, Logits(), nullptr, Failure());
+            return;
+        }
+        if (item.count > 1) {
+            const auto *shifted = index->Positions() + item.offset + 1;
+            DraftForward(model, {kv, positions, item.start, item.count - 1, target, shifted, {}},
+                         blas, stream, workspace, scratch, nullptr, nullptr, Failure());
+        }
+
+        // 先保留所有可能的尾行。采样确认后只切换索引，无设备回拷或额外跨卡等待。
+        const auto keep = item.draftCount + 1;
+        RequireWorkerCuda(cudaMemcpyAsync(base + 2 * kvBytes, target + width * (item.count - keep),
+                                         width * keep, cudaMemcpyDeviceToDevice, stream), "save MoE target tails");
+    }
+
+    /**
+     * 在公共采样器确定最终输出后，按同一边界提交主网络、预测网络和生成步。
+     * @param item 本次验证的原始身份和位置。
+     * @param ids 主模型已验证的实际候选，用于核对宽度和按需回报提交证据。
+     * @param end 采样确认后的下一个输入位置，包含已验证的 X。
+     * @return 该请求实际仍占用的页和槽。失效回执或回退异常须隔离模型。
+     */
+    ResourceUsage Retain(const BatchItem &item, const std::vector<uint32_t> &ids, uint32_t end) {
+        try {
+            auto &req = active.at(item.key.uuid);
+            if (isolated || pending || !item.sampleStep || *item.sampleStep != req.step ||
+                req.context != item.context || !(req.key == item.key) || !req.draftLength ||
+                *req.draftLength + 1 != item.start || ids.size() != item.draftCount)
+                throw std::logic_error("stale MoE verification");
+            const auto pages = cache->Retain(item, end);
+            req.tail = end - item.start - 1;
+            req.draftLength = end - 1;
+            if (std::getenv("WEAVEINFER_QWEN35_MTP_TRACE") && item.decodeId) {
+                std::ostringstream line;
+                line << "QWEN35_MTP " << req.context << ' ' << req.key.generation << ' ' << req.step
+                     << ' ' << item.start << ' ' << end << ' ' << pages << ' ' << *req.draftLength
+                     << ' ' << *item.decodeId;
+                for (auto id : ids) line << ' ' << id;
+                std::fprintf(stderr, "%s\n", line.str().c_str());
+            }
+            req.step += end - item.start;
+            return {pages, 1, 0};
+        } catch (...) {
+            isolated = true;
+            throw;
+        }
+    }
+
     /**
      * 本卡各层均通过独占页检查后才进入设备访问阶段。
      * @param items 本卡需要计算的有效行。
      * @param tokens 按有效行排列的输入位置，Decode 由设备取值。
      * @param expertRows 专家通信使用的统一行数，零表示本卡独立执行。
+     * @param warmup 只在启动时置真，不能对外发布模拟输入生成的分数。
      * @return 缺页时返回假且未写入请求状态。设备提交异常仍由外层隔离。
      */
-    bool Start(const std::vector<BatchItem> &items, const std::vector<uint32_t> &tokens, uint32_t expertRows) {
+    bool Start(const std::vector<BatchItem> &items, std::vector<uint32_t> &tokens, uint32_t expertRows,
+               bool warmup = false) {
         driver.CheckDevice();
         if (!cache->TryReserve(items)) return false;
         pending = true;
         for (const auto &item : items) cache->Start(item, stream);
+        if (draft) {
+            RequireWorkerCuda(cudaMemsetAsync(Failure(), 0, sizeof(uint32_t), stream), "reset MoE prediction status");
+            for (const auto &item : items) Predict(item, tokens);
+        }
         index->Prepare(items, stream, &tokens);
         Forward(model, *index, expertRows ? expertRows : index->Rows(), blas, workspace, scratch,
-                Logits(), scores, Failure());
+                Logits(), scores, Failure(), Targets());
+        if (draft) for (const auto &item : items) Align(item, warmup);
         RequireWorkerCuda(cudaMemcpyAsync(status, Failure(), sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
                           "read MoE batch status");
         for (const auto &item : items) cache->Record(item);
@@ -163,12 +269,17 @@ struct Runtime {
             throw std::invalid_argument("unsupported MoE positions or vocabulary");
         chunk = p.options.prefillLimit ? p.options.prefillLimit : positions;
         const auto slots = uint32_t(p.limits.slots);
-        const auto rows = slots * chunk;
+        const auto rows = slots * std::max(chunk, 1u + c.draftLimit);
         info.modelType = p.modelType;
         info.vocabSize = info.vocabCount = c.vocab;
         info.capacity = p.limits;
         info.enabled = {"text", "greedy", "chunked_prefill", "preempt_release"};
         if (experts) info.enabled.push_back("expert_parallel");
+        if (c.draftLimit) {
+            selectDraft = p.options.selectDraft;
+            info.enabled.push_back("mtp");
+            info.enabled.push_back("mtp_max_" + std::to_string(c.draftLimit));
+        }
         info.weightBytes = model.WeightBytes();
         info.layerPlanId = "qwen3_5_moe:";
         for (const auto &layer : c.layers) {
@@ -191,10 +302,21 @@ struct Runtime {
         charge(storage.convolution, true);
         charge(storage.recurrent, true);
         charge(storage.kvPool, true);
-        const auto need = ForwardBytes(model, rows);
+        auto need = ForwardBytes(model, rows);
+        uint64_t draftBytes = 0;
+        if (c.draftLimit) {
+            need = std::max(need, DraftBytes(model, std::max(chunk, 1u + c.draftLimit)));
+            kvBytes = CacheBytes(2ull * positions * c.kv, c.headDim);
+            slotBytes = 2 * kvBytes + CacheBytes(2ull * c.hidden, 1u + c.draftLimit);
+            const auto history = CacheBytes(slotBytes, slots);
+            const auto targets = CacheBytes(2ull * c.hidden, rows);
+            charge(history, true);
+            charge(targets, false);
+            draftBytes = history + targets;
+        }
         if (need > SIZE_MAX - 255) throw std::overflow_error("MoE scratch alignment");
         scratch = (need + 255) & ~size_t(255);
-        scores = size_t(slots) * c.vocab;
+        scores = size_t(slots) * c.vocab * (1u + c.draftLimit);
         const auto io = scores * sizeof(float) + sizeof(uint32_t);
         charge(io, true);
         charge(scratch, false);
@@ -203,6 +325,7 @@ struct Runtime {
             throw std::runtime_error("MoE BLAS initialization failed");
         RequireWorkerCuda(cudaEventCreateWithFlags(&done, cudaEventDisableTiming), "MoE batch event");
         RequireWorkerCuda(cudaMallocHost(reinterpret_cast<void **>(&status), sizeof(uint32_t)), "MoE status");
+        if (draftBytes) draft = static_cast<uint8_t *>(driver.Allocate(draftBytes));
         workspace = static_cast<uint8_t *>(driver.Allocate(scratch + io));
         cache = std::make_unique<Cache>(c, p.parallel.device, pageSize, minimumPages, slots, budget);
         index = std::make_unique<BatchIndex>(*cache, rows);
@@ -210,6 +333,8 @@ struct Runtime {
         WarmupMemory sample{};
         sample.weights = model.WeightBytes();
         sample.activeState = sample.states = storage.convolution + storage.recurrent;
+        // 预测 KV 和所有尾行在预热前已经实际分配。与驱动观测取最大值，禁止二次预留。
+        sample.residentScratch = info.residentScratch = draftBytes + scratch + io;
         sample.kv = storage.kvPool;
         sample.vocab = c.vocab;
         auto observe = [&] {
@@ -226,7 +351,8 @@ struct Runtime {
         item.count = 1;
         item.sampleStep = 1;
         observe();
-        if (!Start({item}, {0}, experts ? 1 : 0)) throw std::length_error("no MoE warmup pages");
+        std::vector<uint32_t> warmup{0};
+        if (!Start({item}, warmup, experts ? 1 : 0, true)) throw std::length_error("no MoE warmup pages");
         observe();
         RequireWorkerCuda(cudaEventSynchronize(done), "warm up MoE forward");
         if (!Poll({item})) throw std::logic_error("missing MoE warmup");
@@ -312,7 +438,10 @@ class Executor final : public IModelExecutor {
         BatchReport report;
         const ResidentKVLimit limit{r.info.capacity.pages, pageSize};
         const bool isolateInput = input.allowInputRejection && !input.graphRows && !input.expertRows &&
-                                  !experts && input.items.size() > 1;
+                                  !experts && input.items.size() > 1 &&
+                                  std::none_of(input.items.begin(), input.items.end(), [](const auto &item) {
+                                      return item.draftCount != 0;
+                                  });
         uint32_t offset = 0;
         size_t valid = 0;
         for (auto &item : input.items) {
@@ -325,9 +454,12 @@ class Executor final : public IModelExecutor {
             const bool prefill = item.start < length;
             if (!(req.key == item.key) || req.context != item.context || !owners.insert(item.context).second ||
                 item.offset != offset || !item.count || item.count > UINT32_MAX - offset || !item.pageMap.empty() ||
-                item.draftCount || item.prepareDraft || item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
-                (prefill && (item.decodeToken || item.decodeId)) ||
-                (!prefill && (item.count != 1 || !item.decodeToken ||
+                (item.prepareDraft && !r.draft) || (item.start && item.prepareDraft != bool(req.draftLength)) ||
+                (req.draftLength && *req.draftLength + 1 != item.start) ||
+                item.draftCount > r.model.Config().draftLimit || (item.draftCount && !item.prepareDraft) ||
+                item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
+                (prefill && (item.decodeToken || item.decodeId || item.draftCount)) ||
+                (!prefill && (item.count != 1u + item.draftCount || !item.decodeToken ||
                               (item.decodeId && *item.decodeId >= r.info.vocabSize))) ||
                 (!prefill && !item.sampleStep) ||
                 (item.sampleStep && *item.sampleStep != req.step))
@@ -336,7 +468,7 @@ class Executor final : public IModelExecutor {
             const auto held = r.cache->Query(req.key, req.context);
             const char *message = prefill ? item.PrefillInputError(length, r.chunk) :
                                   item.start == req.capacity ? "decode exceeds request capacity" : nullptr;
-            if (held.busy || held.completed != item.start || (message ? !isolateInput : end > req.capacity))
+            if (held.busy || held.completed != item.start || (message ? (!isolateInput || (!prefill && item.prepareDraft)) : end > req.capacity))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid MoE append", item.key};
 
             // 校验原始偏移时计入被拒绝的项。拒绝项保留此前确认的占用，不申请页或分数行。
@@ -351,14 +483,16 @@ class Executor final : public IModelExecutor {
 
             item.offset = uint32_t(tokens.size());
             if (prefill) tokens.insert(tokens.end(), req.prompt->begin() + item.start, req.prompt->begin() + end);
-            else tokens.push_back(UINT32_MAX);
+            else tokens.insert(tokens.end(), item.count, UINT32_MAX);
             ItemProgress progress{};
             progress.start = item.start;
             progress.count = item.count;
             progress.allocated.pages = limit.Additional(item.start, item.count);
             if (item.sampleStep) {
                 progress.logitsRow = uint32_t(scores.rows.size());
-                scores.rows.push_back({item.key, *item.sampleStep});
+                if (item.prepareDraft) progress.nextDraftLimit = r.model.Config().draftLimit;
+                for (uint32_t n = 0; n <= item.draftCount; ++n)
+                    scores.rows.push_back({item.key, *item.sampleStep + n});
             }
             report.items.emplace_back(item.key, std::move(progress));
             if (&input.items[valid] != &item) input.items[valid] = std::move(item);
@@ -378,12 +512,28 @@ class Executor final : public IModelExecutor {
         }
         if (!r.Start(input.items, tokens, input.expertRows))
             return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "insufficient MoE pages"};
+        size_t row = 0;
+        for (auto &entry : report.items) {
+            auto *progress = std::get_if<ItemProgress>(&entry.second);
+            if (!progress) continue;
+            const auto &item = input.items.at(row++);
+            if (!item.draftCount) continue;
+            const auto first = tokens.begin() + item.offset + 1;
+            const std::vector<uint32_t> ids(first, first + item.draftCount);
+            progress->verification.emplace(MtpVerification{ids,
+                [held = runtime, item, ids](uint32_t end) { return held->Retain(item, ids, end); }});
+        }
         Completion<BatchReport> complete([held = runtime, items = std::move(input.items), report = std::move(report)]()
             mutable -> std::optional<Result<BatchReport>> {
             try {
                 if (!held->Poll(items)) return std::nullopt;
-                for (const auto &item : items)
-                    if (item.sampleStep) ++held->active.at(item.key.uuid).step;
+                for (const auto &item : items) {
+                    auto &req = held->active.at(item.key.uuid);
+                    if (item.draftCount) continue;
+                    if (item.prepareDraft) req.draftLength = item.start + item.count - 1;
+                    req.tail = 0;
+                    if (item.sampleStep) ++req.step;
+                }
                 return std::move(report);
             } catch (const ExecutorFailure &e) {
                 held->isolated = true;
@@ -406,20 +556,25 @@ public:
             bool(experts) != (group.world > 1) || group.device < 0 ||
             p.modelDir.empty() || p.limits.pages != minimumPages || !p.limits.slots || p.limits.slots > minimumPages ||
             p.limits.bytes || p.options.graph || p.options.precision != "float16" || p.options.prefixCache ||
-            p.options.snapshotPages || p.options.snapshotTokens || p.options.mtp || p.options.pageSize != pageSize ||
+            p.options.snapshotPages || p.options.snapshotTokens || p.options.pageSize != pageSize ||
+            (p.options.mtp && (experts || !p.options.selectDraft)) ||
             p.options.prefillLimit > positions || (p.options.kvBudget && !p.options.recordWarmup))
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires Qwen3.5 MoE FP16 eager with a matching expert group"};
         for (const auto &feature : p.required)
             if (feature != "text" && feature != "greedy" && feature != "chunked_prefill" &&
-                feature != "preempt_release" && !(experts && feature == "expert_parallel"))
+                feature != "preempt_release" && !(experts && feature == "expert_parallel") &&
+                !(p.options.mtp && feature == "mtp"))
                 return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported MoE feature " + feature};
         try {
             const auto diagnostic = RegistrationDiagnostic(group);
             std::unique_ptr<Qwen35MoeShardLoader> loader;
             if (prepared && prepared->loader && prepared->directory == p.modelDir &&
-                prepared->loader->Plan().rank == int(group.rank) && prepared->loader->Plan().world == int(group.world))
+                prepared->loader->Plan().rank == int(group.rank) && prepared->loader->Plan().world == int(group.world)) {
+                // 启动预读只包含主网络。开启预测时须校验额外源，不能复用缺少预测层的计划。
                 loader = std::move(prepared->loader);
-            if (!loader) loader = std::make_unique<Qwen35MoeShardLoader>(p.modelDir, group.rank, group.world);
+                if (p.options.mtp) loader.reset();
+            }
+            if (!loader) loader = std::make_unique<Qwen35MoeShardLoader>(p.modelDir, group.rank, group.world, p.options.mtp);
             auto next = std::make_shared<Runtime>(p, *loader, experts);
             next->Warmup(p, *loader);
             next->registration = diagnostic;

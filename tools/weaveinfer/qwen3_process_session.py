@@ -246,6 +246,8 @@ class Qwen3ProcessSession:
             raise ValueError("expert routing requires the Qwen3.5 MoE executor")
         self.backend = (qwen35_backend(device_ids, cuda_graph=cuda_graph, family=family,
                                        expert_routing=expert_routing) if self._uses_executor else family)
+        if expert_routing is not None and mtp:
+            raise ValueError("Qwen3.5 MoE MTP requires a single GPU")
         if family == QWEN35_MOE_BACKEND and prefix_cache:
             raise ValueError("Qwen3.5 MoE does not support prefix cache")
         self._release_retry = {}  # 显式设置时保存原生握手必须回显的两个整数。空字典沿用首次归还协议。

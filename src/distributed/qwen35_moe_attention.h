@@ -25,6 +25,19 @@ size_t FullBytes(const Qwen35MoeText &config, uint32_t rows);
 void FullForward(const Model &model, size_t layer, const BatchIndex &batch, cublasHandle_t blas,
                  const void *input, void *output, void *scratch, size_t bytes, uint32_t *failure);
 
+/** 已核对模型布局的全注意力执行视图，主网络借用分页索引，预测层使用槽内独立的连续 KV。 */
+struct FullInput {
+    const Position *positions; ///< 本流上已就绪的设备位置表，每个有效行一条。
+    const Page *pages;         ///< 仅当前层可访问的本卡设备页表。
+    uint32_t pageSize;         ///< 每页位置数，预测层用单个连续区。
+    uint32_t rows;             ///< 本次追加的连续位置总数。
+    cudaStream_t stream;       ///< 映射和计算共同使用的流。
+};
+
+/** 共享本版本 MoE 全注意力的计算语义。预测历史对齐时只写 KV，跳过注意力输出。 */
+void RunFull(const Qwen35MoeText &config, const Full &weights, FullInput batch, cublasHandle_t blas,
+             const void *input, void *output, void *scratch, size_t bytes, uint32_t *failure, bool cacheOnly);
+
 /** 按有效行计算线性注意力临时区字节上限，不包含请求跨轮持有的卷积窗口和递归矩阵。 */
 size_t LinearBytes(const Qwen35MoeText &config, uint32_t rows);
 

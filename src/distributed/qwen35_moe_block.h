@@ -26,9 +26,10 @@ public:
      * @param layer 稀疏层的零起始编号。
      * @param device 当前可见的设备号。
      * @param comm EP 组句柄，单卡可为空。
+     * @param prediction 绑定预测层专有专家，仅允许单卡和层号零。
      */
     Block(const Qwen35MoeShardPlan &plan, const Qwen35MoeDeviceWeights &weights,
-          size_t layer, int device, ncclComm_t comm);
+          size_t layer, int device, ncclComm_t comm, bool prediction = false);
 
     /** @return 每卡按相同容量规划的本地临时字节数。非法行数或维度溢出时抛异常。 */
     size_t Workspace(size_t capacity) const;

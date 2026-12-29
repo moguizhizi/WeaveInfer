@@ -60,6 +60,13 @@ public:
     void Record(const BatchItem &item);
     /** 事件完成后才能确认进度。失败时冻结该代次，仍可安全收尾。 */
     bool Complete(const BatchItem &item, bool success);
+    /**
+     * 等待设备确认后，按主模型接受长度选择线性状态快照并归还多余的整页。
+     * @param item 完成验证的原始请求，必须匹配身份、代次、起点和验证宽度。
+     * @param end 首个未保留的绝对位置，至少保留输入 X。
+     * @return 各主模型 KV 池在本请求下实际持有的页数，重复确认抛异常。
+     */
+    uint32_t Retain(const BatchItem &item, uint32_t end);
     /** 只在没有在途设备访问时归还本代次所持的槽和页面。 */
     void Release(const RequestKey &key, ContextRef context);
     /**
@@ -112,6 +119,9 @@ struct Span {
     LinearView state;  ///< 借用当前请求所属槽的卷积历史和递归矩阵。
     uint32_t offset;   ///< 首个有效行的零起始下标。
     uint32_t count;    ///< 连续追加的行数，大于零。
+    uint32_t bank;     ///< 起始状态所在的快照编号，全接受时原地更新该份。
+    uint32_t banks;    ///< 仅验证时非零，包含活动状态和所有可回退快照。
+    size_t stride;     ///< 同一槽相邻快照的 FP16 元素间距，跨过全部线性层。
 };
 
 /**

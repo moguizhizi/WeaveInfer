@@ -1,5 +1,6 @@
 #include "distributed/qwen35_moe_shard_loader.h"
 #include "checkpoint_index.h"
+#include <algorithm>
 #include <initializer_list>
 
 namespace weaveinfer::distributed {
@@ -258,22 +259,40 @@ struct Planner {
             sparse = true;
         }
         Require(sparse, "missing MoE sparse layer");
+
+        // 预测层使用专有的全注意力和专家，不占用主模型层号或公共 KV 页。
+        if (p.draftLimit) {
+            Require(p.hidden <= INT32_MAX / 2, "invalid MoE prediction input width");
+            Whole("mtp.fc.weight", {p.hidden, 2ull * p.hidden});
+            Whole("mtp.pre_fc_norm_embedding.weight", {p.hidden});
+            Whole("mtp.pre_fc_norm_hidden.weight", {p.hidden});
+            Whole("mtp.norm.weight", {p.hidden});
+            Attention("mtp.layers.0.", true);
+            Sparse("mtp.layers.0.mlp.", false);
+        }
         for (const auto &[name, source] : sources) {
             if (seen.count(name) || name.rfind("model.visual.", 0) == 0 || name.rfind("visual.", 0) == 0 ||
-                name.rfind("mtp.", 0) == 0) continue;
+                (!p.draftLimit && name.rfind("mtp.", 0) == 0)) continue;
             throw std::runtime_error("unexpected MoE tensor: " + name);
         }
     }
 };
 } // namespace
 
-Qwen35MoeShardLoader::Qwen35MoeShardLoader(const std::string &directory, int rank, int world) {
+Qwen35MoeShardLoader::Qwen35MoeShardLoader(const std::string &directory, int rank, int world, uint32_t mtp) {
     Require(!directory.empty() && rank >= 0 && rank < world, "invalid MoE rank/world");
     plan.rank = rank;
     plan.world = world;
     const auto path = std::filesystem::absolute(directory);
     const auto config = checkpoint::ReadModelConfig(path);
     const auto &text = ParseModel(config, plan);
+    if (mtp) {
+        const auto depth = Unique("mtp_num_hidden_layers", {config["mtp_num_hidden_layers"],
+                                                            text["mtp_num_hidden_layers"]});
+        Require(world == 1 && depth.is_number() && checkpoint::Integer(depth, "mtp_num_hidden_layers") == 1,
+                "Qwen3.5 MoE MTP requires one sparse prediction layer on a single GPU");
+        plan.draftLimit = std::min(mtp, Qwen35MoeText::maxDrafts);
+    }
     const auto &tie = text["tie_word_embeddings"].is_null() ? config["tie_word_embeddings"] : text["tie_word_embeddings"];
     Require(tie.is_null() || tie.is_bool(), "invalid MoE tie_word_embeddings");
 

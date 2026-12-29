@@ -166,13 +166,15 @@ __global__ void Combine(const half *returned, const float *scores, const half *s
 } // namespace
 
 Block::Block(const Qwen35MoeShardPlan &plan, const Qwen35MoeDeviceWeights &weights,
-             size_t layer, int device, ncclComm_t comm)
+             size_t layer, int device, ncclComm_t comm, bool prediction)
     : group(WorkerCollective(device, plan.rank, plan.world, comm)), rank(plan.rank), world(plan.world),
       hidden(plan.hidden), experts(plan.experts), topK(plan.topK), width(plan.expertWidth),
       sharedWidth(plan.sharedWidth), normalize(plan.normalize) {
     if (hidden <= 0 || experts <= 0 || topK <= 0 || topK > experts || width <= 0 || width > INT_MAX / 2 || sharedWidth < 0)
         throw std::invalid_argument("invalid MoE block dimensions");
-    const auto base = plan.prefix + "layers." + std::to_string(layer) + ".mlp.";
+    if (prediction && (!plan.draftLimit || layer || world != 1))
+        throw std::invalid_argument("invalid MoE prediction layer");
+    const auto base = prediction ? "mtp.layers.0.mlp." : plan.prefix + "layers." + std::to_string(layer) + ".mlp.";
     auto matrix = [&](const std::string &suffix, uint64_t rows, uint64_t cols) {
         const auto &w = weights.At(base + suffix);
         if (w.fp32 || !w.data || w.shape != std::vector<uint64_t>{rows, cols})

@@ -121,6 +121,32 @@ std::vector<size_t> ReloadRoom(const std::string &mode, bool direct = false) {
     }
     for (int id : claimed)
         if (k.transfers.count(id) || v.transfers.count(id)) throw std::runtime_error("claimed protected page");
+
+    if (!ok && !direct) {
+        for (auto *target : {&key, &value}) {
+            if (target->isPagedKVCache || target->pagedKVCacheData || !target->pageIndex.empty() ||
+                target->lastPageLen || !target->dims.empty() || !target->strides.empty() ||
+                !target->expansionDims.empty() || target->cudaData)
+                throw std::runtime_error("declined reload left a bound descriptor");
+        }
+
+        // 首次回载 5 页后无法追加 129 个 Token，改在驻留段末尾恢复，复用原描述符和追加预算。
+        if (mode == "cross") {
+            plan.snapshots.at(kept - 1).slot = store->Stage({1});
+            const bool retried = host.Claim(plan, kept, {&key, &value}, [&](size_t reload) {
+                return !reload && index.PrepareReload(reload, minimum, capacity);
+            });
+            if (!retried || !key.isPagedKVCache || !value.isPagedKVCache ||
+                key.pagedKVCacheData != &k || value.pagedKVCacheData != &v ||
+                key.pageIndex != plan.resident || value.pageIndex != plan.resident ||
+                key.lastPageLen != page || value.lastPageLen != page)
+                throw std::runtime_error("failed to retry with a shorter resident prefix");
+            for (int id : plan.resident)
+                if (k.pageRefCount.at(id) != 1 || v.pageRefCount.at(id) != 1)
+                    throw std::runtime_error("incorrect retry reference count");
+        }
+    }
+
     if (direct) {
         k.ReleasePageIndices(maps.front());
         v.ReleasePageIndices(maps.back());

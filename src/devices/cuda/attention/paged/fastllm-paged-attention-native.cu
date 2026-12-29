@@ -1932,7 +1932,7 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
     weaveinfer::Data &output,
     int group,
     float scale,
-    bool hostPageTableCurrent) {
+    bool hostPageTableCurrent, bool graphWarmup) {
     if (hostPageTableCurrent && !FastllmCurrentSinglePageTable(
             q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens))
         return false;
@@ -1958,7 +1958,8 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
         }
     }
     bool isDecode = (q.dims.size() >= 2 && (int)q.dims[1] == (int)batch_size);
-    if ((capturing || isDecode) &&
+    // 多位置验证图预热与捕获走同一设备页表路径，避免预热了另一套 cuBLAS 工作区。
+    if ((capturing || isDecode || graphWarmup) &&
         kCaches.pagedKVCacheData != nullptr && vCaches.pagedKVCacheData != nullptr &&
         (q.dataType == weaveinfer::DataType::FLOAT16 || q.dataType == weaveinfer::DataType::BFLOAT16)) {
         return FastllmCudaHalfPagedAttentionBatchCapturable(

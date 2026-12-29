@@ -3368,14 +3368,14 @@ bool FastllmCudaHalfPagedAttentionBatch(
     if (q0 % num_qo_heads_per_batch != 0) {
         printf("FastllmCudaHalfPagedAttentionBatch: q0 (%d) is not divisible by num_qo_heads_per_batch (%u)\n", 
                q0, num_qo_heads_per_batch);
-        exit(0);
+        return false;
     }
     
     // 从 qSizes 获取 batch size
     int32_t *qSizesData = (int32_t*)qSizes.cudaData;
     if (qSizesData == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatch: qSizes.cudaData is nullptr\n");
-        exit(0);
+        return false;
     }
     
     if (qSizes.dims.empty() || qSizes.dims[0] <= 1) {
@@ -3387,7 +3387,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
     uint32_t batch_size = qSizes.dims[0] - 1;
     if (batch_size == 0) {
         printf("FastllmCudaHalfPagedAttentionBatch: batch_size is 0\n");
-        exit(0);
+        return false;
     }
     
     // 获取 paged KV cache 信息
@@ -3395,7 +3395,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
     weaveinfer::Data *pagedKVCacheV = vCaches.pagedKVCacheData;
     if (pagedKVCacheK == nullptr || pagedKVCacheV == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatch: pagedKVCacheData is nullptr\n");
-        exit(0);
+        return false;
     }
     
     int pageLen = kCaches.pageLen;
@@ -3425,18 +3425,18 @@ bool FastllmCudaHalfPagedAttentionBatch(
     if (q2 != headDim || v2 != valueHeadDim || headDim != valueHeadDim) {
         printf("FastllmCudaHalfPagedAttentionBatch: head_dim mismatch, got q2=%d, v2=%d, kHeadDim=%d, vHeadDim=%d\n",
                q2, v2, headDim, valueHeadDim);
-        exit(0);
+        return false;
     }
     
     // 检查指针有效性
     if (q.cudaData == nullptr || output.cudaData == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatch: q or output cudaData is nullptr\n");
-        exit(0);
+        return false;
     }
     
     if (pagedKVCacheK->cudaData == nullptr || pagedKVCacheV->cudaData == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatch: pagedKVCacheData cudaData is nullptr\n");
-        exit(0);
+        return false;
     }
     
     // 从 pageSizes 和 pageIndexs 构造 indptr 和 indices
@@ -3446,7 +3446,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
     
     if (pageSizesData == nullptr || pageIndexsData == nullptr || lastPageLensData == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatch: pageSizes, pageIndexs or lastPageLens cudaData is nullptr\n");
-        exit(0);
+        return false;
     }
 
     cudaError_t status = cudaSuccess;
@@ -3492,6 +3492,18 @@ bool FastllmCudaHalfPagedAttentionBatch(
         static std::mutex plan_cache_mutex;
         int current_device_id = -1;
         cudaGetDevice(&current_device_id);
+
+        // 验证图固定单条请求的查询数，历史页数和尾长随回放变化。复用设备端
+        // split-KV 计划生成器，按所有查询位置生成合并边界，不沿用预热时的页数。
+        if (graphResourceOwner && enableCudaGraph && batch_size == 1 && q1 > 1) {
+            if (!useFlashInferCudaGraph || windowLeft >= 0 || q0 != num_qo_heads_per_batch ||
+                qSizes.cpuIntDatas[0] != 0 || total_num_rows != uint32_t(q1) ||
+                pageSizes.cpuIntDatas[0] != 0 || pageSizes.cpuIntDatas[1] <= 0) {
+                status = cudaErrorInvalidValue;
+                return;
+            }
+            dynamic_decode_plan = true;
+        }
 
         std::vector<uint32_t> plan_key;
         plan_key.reserve(18 + (batch_size + 1) * 2);
@@ -3637,7 +3649,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
 
             if (plan_status != cudaSuccess) {
                 printf("FastllmCudaHalfPagedAttentionBatch: PrefillPlan failed: %s\n", cudaGetErrorString(plan_status));
-                exit(0);
+                status = plan_status;
+                return nullptr;
             }
             if (entry == nullptr) {
                 entry = std::make_shared<PrefillPlanCacheEntry>();
@@ -3653,7 +3666,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
                     if (prior_status != cudaSuccess) {
                         printf("FastllmCudaHalfPagedAttentionBatch: plan resize synchronization failed: %s\n",
                                cudaGetErrorString(prior_status));
-                        exit(0);
+                        status = prior_status;
+                        return nullptr;
                     }
                     FastllmCudaFree(entry->d_int_plan);
                 }
@@ -3663,7 +3677,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
             if (entry->d_int_plan == nullptr) {
                 printf("FastllmCudaHalfPagedAttentionBatch: plan allocation failed (%zu bytes)\n",
                        required_bytes);
-                exit(0);
+                status = cudaErrorMemoryAllocation;
+                return nullptr;
             }
             cudaError_t copy_status = cudaMemcpyAsync(
                 entry->d_int_plan, workspace.d_int_workspace,
@@ -3671,7 +3686,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
             if (copy_status != cudaSuccess) {
                 printf("FastllmCudaHalfPagedAttentionBatch: plan copy failed: %s\n",
                        cudaGetErrorString(copy_status));
-                exit(0);
+                status = copy_status;
+                return nullptr;
             }
             if (dynamic_decode_plan) {
                 int num_sm = 0;
@@ -3680,7 +3696,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
                 if (attribute_status != cudaSuccess || num_sm <= 0 || numHeads <= 0) {
                     printf("FastllmCudaHalfPagedAttentionBatch: failed to get dynamic plan capacity: %s\n",
                            cudaGetErrorString(attribute_status));
-                    exit(0);
+                    status = cudaErrorInvalidValue;
+                    return nullptr;
                 }
                 entry->max_batch_size_if_split =
                     uint32_t((2 * num_sm) / numHeads);
@@ -3691,14 +3708,16 @@ bool FastllmCudaHalfPagedAttentionBatch(
                     created_plan_info.padded_batch_size <
                         entry->max_batch_size_if_split) {
                     printf("FastllmCudaHalfPagedAttentionBatch: unsupported dynamic graph plan layout.\n");
-                    exit(0);
+                    status = cudaErrorNotSupported;
+                    return nullptr;
                 }
                 if (entry->d_dynamic_status == nullptr) {
                     entry->d_dynamic_status = FastllmCudaMalloc(sizeof(uint32_t));
                 }
                 if (entry->d_dynamic_status == nullptr) {
                     printf("FastllmCudaHalfPagedAttentionBatch: dynamic plan status allocation failed.\n");
-                    exit(0);
+                    status = cudaErrorMemoryAllocation;
+                    return nullptr;
                 }
             }
             // Keep the workspace mutex until both its staging copy and the
@@ -3708,7 +3727,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
             if (ready_status != cudaSuccess) {
                 printf("FastllmCudaHalfPagedAttentionBatch: plan synchronization failed: %s\n",
                        cudaGetErrorString(ready_status));
-                exit(0);
+                status = ready_status;
+                return nullptr;
             }
             return entry;
         };
@@ -3915,7 +3935,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
     
     if (status != cudaSuccess) {
         printf("FastllmCudaHalfPagedAttentionBatch: FlashInfer error: %s\n", cudaGetErrorString(status));
-        exit(0);
+        return false;
     }
     
 // 仅更新 output 的 shape 为 [seqlen, num_heads_total, head_dim]，与 FlashInfer 输出布局一致，

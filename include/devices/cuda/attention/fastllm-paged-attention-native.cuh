@@ -10,4 +10,4 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
     weaveinfer::Data &q, weaveinfer::Data &kCaches, weaveinfer::Data &vCaches,
     weaveinfer::Data &qSizes, weaveinfer::Data &pageSizes, weaveinfer::Data &pageIndexs,
     weaveinfer::Data &lastPageLens, weaveinfer::Data &output, int group, float scale,
-    bool hostPageTableCurrent = false);
+    bool hostPageTableCurrent = false, bool graphWarmup = false);

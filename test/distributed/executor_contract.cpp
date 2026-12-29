@@ -194,7 +194,7 @@ public:
     }
 
     Completion<BeginInfo> BeginRequest(BeginParams p) override {
-        Require(!live && p.positionBegin == 7 && p.capacityTokens == 8 && p.input && p.input->size() == 5 &&
+        Require(!live && p.positionBegin == (test == "qwen3_lifecycle" ? 0u : 7u) && p.capacityTokens == 8 && p.input && p.input->size() == 5 &&
                 p.restore && p.restore->tokens == 4 && p.restore->sources.empty());
         key = p.key;
         live = true;
@@ -242,7 +242,9 @@ public:
     }
 
     Completion<ReleaseInfo> EndRequest(EndParams p) override {
-        Require(live && p.key == key && p.reason == (cancelled ? FinishReason::CANCELLED : FinishReason::STOP));
+        const auto expected = test == "qwen3_lifecycle" ? FinishReason::LENGTH :
+                              cancelled ? FinishReason::CANCELLED : FinishReason::STOP;
+        Require(live && p.key == key && p.reason == expected);
         calls.push_back(cancelled ? "cancel" : "end");
         live = false;
         if (test == "qwen3_stale_release") ++p.key.generation;
@@ -289,13 +291,59 @@ void CheckQwen3(const std::string &name) {
     };
 
     if (name == "qwen3_lifecycle") {
-        Require(begin(1, false) == std::vector<float>({1, 2, 3, 4}));
-        Require(worker.Query().value().tokens == 5);
+        const RequestKey key{{13, 6, 71}, 9};
+        ExecutorCommand first{ExecutorOp::ExecuteBatch, key};
+        first.prompt = {1, 2, 3, 4, 5};
+        first.capacity = 8;
+        first.count = 5;
+        first.step = 1;
+        auto wire = EncodeQwen3Plan(first, std::nullopt, 300000);
+        Require(Get32(wire, 4) == 300000);
+        Reject([&] { worker.ExecutePlan(wire, false); });
+        auto truncated = wire;
+        truncated.pop_back();
+        Reject([&] { worker.ExecutePlan(truncated, true); });
+        auto extra = wire;
+        extra.push_back(0);
+        Reject([&] { worker.ExecutePlan(extra, true); });
+        Require(worker.ExecutePlan(wire, true) == std::vector<float>({1, 2, 3, 4}));
+        const auto started = worker.Query().value();
+        Require(started.key == key && started.tokens == 5);
         worker.Clear(1);
-        Require(worker.Decode(6) == std::vector<float>({1, 2, 3, 4}));
+
+        ExecutorCommand decode{ExecutorOp::ExecuteBatch, key};
+        decode.phase = Phase::Decode;
+        decode.start = 5;
+        decode.step = 2;
+        decode.count = 1;
+        auto run = [&](const ExecutorCommand &plan) {
+            return worker.ExecutePlan(EncodeQwen3Plan(plan, 6, 300000), false);
+        };
+        auto stale = decode;
+        --stale.key.generation;
+        Reject([&] { run(stale); });
+        stale = decode;
+        ++stale.key.uuid[0];
+        Reject([&] { run(stale); });
+        stale = decode;
+        ++stale.start;
+        Reject([&] { run(stale); });
+        Reject([&] { worker.Decode(6); });
+        Require(run(decode) == std::vector<float>({1, 2, 3, 4}));
+        ++decode.start;
+        Reject([&] { run(decode); });
         Require(worker.Query().value().tokens == 6 && worker.Usage(true).freePages == 5);
-        worker.End();
-        worker.End();
+
+        ExecutorCommand end{ExecutorOp::EndRequest, key};
+        end.reason = FinishReason::LENGTH;
+        Reject([&] { worker.End(); });
+        --end.key.generation;
+        Reject([&] { worker.End(EncodeCommand(end)); });
+        end.key = key;
+        worker.End(EncodeCommand(end));
+        worker.End(EncodeCommand(end));
+        end.reason = FinishReason::STOP;
+        Reject([&] { worker.End(EncodeCommand(end)); });
         worker.Clear(-1);
         worker.Unload();
         Require(calls == std::vector<std::string>({"load", "begin", "prefill", "query", "layer", "decode",

@@ -102,6 +102,8 @@ def fixture():
             names = ["text", "single_request", "host_logits"]
             if mode == "compat_caps_moe":
                 names.append("moe")
+            elif mode != "compat_caps_previous":
+                names.append("request_identity")
             if graph_enabled:
                 names.append("legacy_decode_graph")
             if prefix_enabled:
@@ -109,6 +111,8 @@ def fixture():
             ranks = [names[:], names[::-1]]
             if mode == "compat_caps_wrong_rank":
                 ranks[1][-1] = "gpu_sampling"
+            if mode == "compat_caps_partial_identity":
+                ranks[1].remove("request_identity")
             if mode != "compat_caps_lost" or value["event"] == "ready":
                 value["model_features"] = dict(common=names, ranks=ranks)
         if mode == 'dp_routing_uuid':
@@ -401,9 +405,19 @@ class SessionTests(unittest.TestCase):
         with self.compat_session("dense", cuda_graph=True, prefix_cache=True) as session:
             info = session.ready["model_features"]
             self.assertIn("legacy_decode_graph", info["common"])
+            self.assertIn("request_identity", info["common"])
             self.assertIn("prefix_cache", info["common"])
             self.assertEqual(session.generate(self.request)["token_ids"], [1])
         self.assertEqual(session.shutdown["model_features"], info)
+
+    def test_compat_previous_identity(self):
+        with self.compat_session("previous") as session:
+            self.assertNotIn("request_identity", session.ready["model_features"]["common"])
+            self.assertEqual(session.generate(self.request)["token_ids"], [1])
+
+    def test_compat_partial_identity(self):
+        with self.assertRaisesRegex(RuntimeError, "compatibility features at rank 1"):
+            self.compat_session("partial_identity").start().wait_ready()
 
     def test_compat_moe(self):
         with self.compat_session("moe", "qwen2_moe") as session:

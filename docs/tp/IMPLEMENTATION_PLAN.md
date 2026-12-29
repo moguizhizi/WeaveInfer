@@ -120,7 +120,7 @@ flowchart TD
 | 推理协调进程 | C++ 通过 JSON 接收请求，统一组织加载、Prefill 和 Decode 计划、采样结果交付、取消与各卡结束确认。通信适配层负责二进制控制帧 | 单卡请求初始化传一次输入。每个分块报告进度，只有末块和 Decode 采样。常驻会话按请求标识处理并发生成与取消，见[多槽调度](#generation-rounds) |
 | 进程组与 Worker | C++ 校验会话和指令序号，匹配请求、代次和生成步。多卡控制事务按就绪顺序收帧，按 Rank 交付 | 独立通信线程管理连接，[首轮与续算交错接收](#tp-paired-receipts)和无关任务并发推进需单独验收 |
 | 权重文件 | C++ 公共模块核对 safetensors 单文件、分片索引、数据区间和类型。Qwen3.5 稠密执行器独立检查文本各层形状和三维卷积，按 TP 规模和 Rank 规划切片 | 首轮支持 HF 标准分开存放的投影。先校验文件头，再按计划读取本卡需要的区间。文件内预合并投影另行适配 |
-| Qwen3 普通 TP 兼容入口 | C++ 协调器按[加载能力](#tp-model-features)选择[带身份的执行计划](../../src/distributed/qwen3_request_protocol.h)。稠密 Worker 用公共请求键创建上下文，校验资源代次、进度、生成步和分片范围 | 单次和常驻生成仍为单活动请求，按全组能力启用[设备采样](#compat-device-sampling)。首批合并初始化与 Prefill。旧组和借用已加载组时沿用会话及启动序号 |
+| Qwen3 普通 TP 兼容入口 | C++ 协调器按[加载能力](#tp-model-features)选择[带身份的执行计划](../../src/distributed/qwen3_request_protocol.h)。稠密 Worker 用公共请求键创建上下文，校验资源代次、进度、生成步和分片范围 | 旧兼容入口保留单活动请求，[显式常驻组批](#qwen3-resident-batch)单独验证。兼容入口按全组能力启用[设备采样](#compat-device-sampling)。首批合并初始化与 Prefill。旧组和借用已加载组时沿用会话及启动序号 |
 | Qwen3 收尾和诊断 | C++ 进程组验证各卡应答，协调器用同一批收尾状态生成 KV 和 Graph 报告。取消及观察回调异常也要收尾 | 借用已加载组和 PD 操作后重新核对活动请求。无法确认的执行或收尾结果隔离，禁止复用或重发 |
 | Qwen3 稠密执行器 | C++ 按需创建本卡层实例，管理加载、恢复、前向计划、查询、清理及卸载。CUDA C++ 沿用分页 KV、集合通信及 Eager 和 Graph 前向，设备分数按引用交付 | 只计算未命中后缀或单步 Decode。无状态诊断使用独立输入。旧协议复用已校验的 FP32 主机副本，仍由协调器拼接和采样。PD 接收上下文与 Qwen2 MoE 专用操作单独保留 |
 | Qwen3.5 稠密执行器 | C++ 校验配置和权重，将公共读取器的结果写入同版本单卡前向使用的权重表。CUDA C++ 执行两类注意力和词表投影 | 模型对象、专用页池及逐层状态仍依赖现有核心库。保留旧线程生成入口作为独立对照。其他版本和 MoE 另行注册 |
@@ -1828,6 +1828,20 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [Worker](../../tools/src/tp_worker.cpp)与[采样适配](../../src/distributed/compat_sampling.h)，C++ | Qwen3 稠密使用注册的执行器，Qwen2 MoE 普通 TP 使用原有专家前向。两者在本卡复用词表汇总、采样和结果广播。每次请求独立维护随机流及已接受历史。回载取消也要按原身份收尾，解除图引用后才能释放固定缓冲区 |
 | [词表汇总](../../src/distributed/vocabulary_logits.h)、[采样](../../src/distributed/executor_sampling.cu)与[嵌入](../../src/distributed/qwen3_layer.cu)，C++、CUDA C++、NCCL | C++ 按实际分片组织 NCCL 汇总及结果广播。CUDA C++ 在 Rank 0 执行重复惩罚、贪心或随机采样。每卡回读单个 ID 供校验和历史登记，Eager 与 Graph 的下一次嵌入直接读取本卡 FP32 槽。此路径仍逐步同步确认，不含提前提交或多请求混排 |
 | [服务核对](../../tools/weaveinfer/qwen3_process_chat.py)与回归，Python | 模拟会话核对模型族、能力缺失及卸载快照。[Qwen3 常驻](../../test/distributed/run_qwen3_session.py)和 [Qwen2 MoE 候选版](../../test/distributed/run_qwen2_moe_compat.py)在支持范围内同时核对加载能力和每个成功请求的 `gpu_sampling_steps`。该值仅在收到并核验整组设备应答后增加，仍须验证实际输出和取消后的复用 |
+
+<a id="qwen3-resident-batch"></a>
+
+#### Qwen3 稠密常驻多请求
+
+[协调进程](../../tools/src/tp_generate.cpp)在显式指定 `--model-type qwen3 --devices 0,1 --max-batch 2` 时使用公共调度和批次协议。单卡相应指定 `--devices 0`。[Python 会话](../../tools/weaveinfer/qwen3_process_session.py)通过 `qwen3_batch=True` 选择该路径，按设备数、模型身份、逐卡能力和预热结果核对启动应答。原有单活动请求入口保留，服务默认选择不变。
+
+| 模块及实现 | 运行约束 |
+| --- | --- |
+| [Worker](../../src/distributed/executor_worker.cpp)和[稠密执行器](../../src/distributed/qwen3_batch_executor.cpp)，C++ | 各卡预读本地分片，借用本卡归约器。以最大分块预热，按本卡预算扩展页池。请求按 UUID、代次和上下文绑定，整批先核对区间、步号和增量页。抢占按提交点归还，新代次重算已接受历史。解除引用后验证页数，重复回收返回原回执 |
+| [页表](../../src/distributed/qwen3_paged_cache.cuh)与[层执行](../../src/distributed/qwen3_layer.cu)，C++、CUDA C++ | 每请求各层独立持有 K/V 页引用。允许分块 Prefill 与 Decode 混排，当前按行调用 Eager 前向，逐行同步后复用工作区。中间块只追加 KV。需要采样的行紧凑写入设备端 FP32 分片，交公共 Worker 汇总和采样，下一步从本卡结果槽读取 Token |
+| [后台入口](../../test/distributed/launch_qwen35_process.sh)与[回归](../../test/distributed/run_qwen3_batch.py)，Bash、Python | `--qwen3-batch-only --fixtures-only` 只检查会话和模拟协调器。实机用同一套件指定构建目录、模型目录和架构，分别核对 TP1 三请求生成及 TP2 跨页混排，逐请求比较单独与并发运行的输出和调度证据 |
+
+当前显式路径限普通 TP、常驻 FP16、Eager、每页 128 个 Token、单请求最多 2048 个位置、词表不超过 250000、并发上限 16。实际额度取决于启动规划。未开放前缀复用、权重卸载、PD、MTP 或图回放。调度器可同时持有多个请求，尚未融合多行 GPU 前向，吞吐收益待测。验收范围见 [TP-04B18b～d](../../project/TODO.md#tp-04b18b)。
 
 <a id="tp-control-retry"></a>
 

@@ -289,7 +289,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 [逐章核对与开发顺序](../docs/tp/IMPLEMENTATION_CHECKLIST.md#migration-audit) · [模型、格式、平台及入口依赖](../docs/tp/IMPLEMENTATION_CHECKLIST.md#process-entry-inventory) · [TP 功能实现清单](../docs/tp/IMPLEMENTATION_CHECKLIST.md)
 
-**当前阶段**　按[两阶段交付范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#delivery-scope)开发和验收公共进程框架、Qwen3.5 稠密与 MoE、Qwen3 和 Qwen2 MoE 现有兼容路径。[逐卡能力上报](#tp-04q11)、[指定停止条件](#tp-04aa3)和[重复惩罚](#tp-04ob7)已接入，仍待编译和实机验证。[单副本协调进程重建](#tp-04at3b)已接入，继续核对 [Worker 组重建](#tp-04ar1)前的资源安全。
+**当前阶段**　按[两阶段交付范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#delivery-scope)开发和验收公共进程框架、Qwen3.5 稠密与 MoE、Qwen3 和 Qwen2 MoE 现有兼容路径。[逐卡能力上报](#tp-04q11)、[指定停止条件](#tp-04aa3)和[重复惩罚](#tp-04ob7)已接入，仍待编译和实机验证。[单副本协调进程重建](#tp-04at3b)已接入。[Worker 组重建](#tp-04ar1)和[协调进程重建](#tp-04at2)已接逐卡检查，待编译和实机验证。
 
 **后续阶段暂不开发**　其他模型、平台及其余存量能力迁移、[默认入口切换](#tp-04j)和[旧后端移除](#tp-04)保留原验收要求，不计入当前交付缺口。当前阶段结束或等待外部验证时，不自动启动后续阶段。本节是当前状态的唯一入口，任务依赖见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#rollout-inventory)。
 
@@ -1317,7 +1317,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ8](#tp-04aq8) | [18.5 MTP 变长验证图评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 评估同一批次各请求验证长度不同时的图回放 |
 | [TP-04AQ9](#tp-04aq9) | [18.5 MTP 验证图的填充隔离评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 评估 Padding 对候选、采样及缓存状态的影响 |
 | [TP-04AQ10](#tp-04aq10) | [18.5 MTP 验证图的捕获规格评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 按请求数和验证长度评估预热成本、显存占用、覆盖率与实际性能 |
-| [TP-04AR1](#tp-04ar1) | [19.1 故障组回收与资源隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery) | C++ 已接强制回收超时保护，设备安全性待核实 | 待编译和故障注入 | 未验收 | 旧组未全部回收或资源安全性不明时，阻止重建并上报 |
+| [TP-04AR1](#tp-04ar1) | [19.1 故障组回收与资源隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery) | C++ 已接退出状态、设备身份和显存读写检查 | 待编译和故障注入 | 未验收 | 旧组未全部回收或资源安全性不明时，阻止重建并上报 |
 | [TP-04AR1a](#tp-04ar1a) | [空闲会话的故障交接](../docs/tp/IMPLEMENTATION_PLAN.md#idle-group-failure) | 已接 C++ 隔离唤醒与独立退出核对 | 待编译和主机控制模式验证 | 未验收 | 首尾卡退出、心跳超时和健康组隔离 |
 | [TP-04AR2](#tp-04ar2) | [19.1 受影响 TP 组的自动重建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery) | 已接空闲和在途故障的整组重建 | 待编译及实机验证 | 未验收 | 由存活的 C++ 协调进程重建整组 Worker，隔离新旧会话 |
 | [TP-04AR2a](#tp-04ar2a) | [空闲组重建控制流程](../docs/tp/IMPLEMENTATION_PLAN.md#idle-worker-rebuild) | 已接入六项主机用例 | 待编译和主机验证 | 未验收 | 验证有限重建、连续故障、主动关停与健康组保护 |
@@ -1344,11 +1344,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AS8](#tp-04as8) | [19.2 运行中请求的透明恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 后续讨论如何从中断位置继续生成，首版不承诺恢复 Decode |
 | [TP-04AS9](#tp-04as9) | [19.2 已接收请求的跨副本迁移](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 后续讨论故障组已有请求能否转交健康副本 |
 | [TP-04AT1](#tp-04at1) | [19.3 协调进程故障检测与副本隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 普通 DP 已监听连接和组长退出 | [模拟通过](#tp-04s10a) | 未验收 | 现有 Python 服务监督协调进程，失联副本立即停止接单 |
-| [TP-04AT2](#tp-04at2) | [19.3 协调进程故障后的整组回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已检查旧组和登记的 Worker，待 TP4 及设备验证 | [模拟通过](#tp-04at3a) | 未验收 | 旧协调进程及 Worker 全部退出且所需资源安全后才允许重建 |
+| [TP-04AT2](#tp-04at2) | [19.3 协调进程故障后的整组回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已接旧组回收和重建前逐卡检查，待 TP4 实机验证 | [模拟通过](#tp-04at3a) | 未验收 | 旧协调进程及 Worker 全部退出且所需资源安全后才允许重建 |
 | [TP-04AT3](#tp-04at3) | [19.3 新会话与副本重建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 普通 DP 已按原配置创建新会话 | [模拟通过](#tp-04at3a) | 未验收 | Python 服务创建新会话和协调进程，新协调进程按原配置创建全部 Worker |
 | [TP-04AT3a](#tp-04at3a) | [普通 DP 新会话重建模拟](../docs/tp/IMPLEMENTATION_PLAN.md#dp-recovery) | 进程回收、启动与接单恢复已接入 | 25/25 后台模拟通过 | 验收成功 | 三种路由、整池恢复、失败清理和停服，仅 Python 正式入口与模拟执行端 |
 | [TP-04AT3b](#tp-04at3b) | 单副本 HTTP 协调进程故障重建 | 已接正式服务与独立 HTTP 入口的单副本重建 | [模拟通过](#tp-04at3c)，待设备验证 | 未验收 | 旧进程组安全退出后按限额重建并重新确认就绪，禁止重发已提交或结果不明的请求 |
-| [TP-04AT3c](#tp-04at3c) | [单副本 HTTP 重建模拟](../docs/tp/IMPLEMENTATION_PLAN.md#dp-recovery) | Python 单副本重建与请求交接 | 10/10 后台模拟通过 | 验收成功 | 仅本机模拟子进程与 HTTP，含稠密 TP2 和 MoE 单卡新会话 |
+| [TP-04AT3c](#tp-04at3c) | [单副本 HTTP 重建模拟](../docs/tp/IMPLEMENTATION_PLAN.md#dp-recovery) | Python 单副本重建与请求交接 | 13/13 后台模拟通过 | 验收成功 | 仅本机模拟子进程与 HTTP，含重建前隔离、稠密 TP2 和 MoE 单卡新会话 |
 | [TP-04AT4](#tp-04at4) | [19.3 副本就绪后恢复路由](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 普通 DP 已按新组就绪回执恢复路由 | [模拟通过](#tp-04at3a) | 未验收 | 新协调进程确认全组就绪，Python 服务核对新会话应答后恢复路由 |
 | [TP-04AT5](#tp-04at5) | [19.3 协调进程自动重启上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已接显式上限与间隔，项目默认值未定 | [模拟通过](#tp-04at3a) | 未验收 | 每次失败先清理，达到上限后停止重启、保持隔离并上报 |
 | [TP-04AT5a](#tp-04at5a) | [普通 DP 重建配置拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#dp-recovery) | 已接并行配置校验 | 11/11 后台参数用例通过 | 验收成功 | 缺项、非法数值与不支持的并行模式 |
@@ -6355,6 +6355,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 **TP-04AR1｜故障组回收与资源隔离**　2026-12-26 用户确认[第 19.1 节设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery)。从正式进程入口触发[组级故障](#tp-04s7)，分别覆盖旧 Worker 未全部退出、超时仍未收齐退出状态和进程已回收但资源安全性不明。核对协调器未创建替代组，未将[隔离资源](#tp-04ab1)计入可用容量，并报告失败原因。
 
+2026-12-29　[重建前检查](../docs/tp/IMPLEMENTATION_PLAN.md#idle-group-failure)要求旧组退出状态齐全。控制模式增加拿不到退出状态时禁止重建的用例。实机检查复用 C++ Worker 和 CUDA Runtime，按原组 UUID 验卡并读回新显存，检查失败保持隔离。控制模式和实机均未编译运行。
+
 <a id="tp-04ar1a"></a>
 
 **TP-04AR1a｜空闲会话的故障交接**　[常驻会话专项](../test/distributed/run_session_io.py)增加四项主机控制用例。直接在服务读取处等待，核对没有新请求时能收到故障、迟登记仍能观察失败、正常退出不误报、重建不继承旧通知，并检查子进程、描述符和健康组身份。2026-12-28 的 9 组 206 项 Python 模拟仅覆盖既有会话与入口兼容性，未启动 C++ 进程。
@@ -6465,6 +6467,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 **TP-04AT2｜协调进程故障后的整组回收**　2026-12-26 用户确认[第 19.3 节设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery)。以 TP4 为例，记录故障前的进程组和四个 Worker 身份。覆盖 Worker 自行退出、残留 Worker 被回收、回收超时和资源安全性不明。核对 Python 服务只处理所属进程组，无法安全回收时停止重建并上报。客户端收到错误不能代替回收确认。
 
+2026-12-29　[Python 监督流程](../docs/tp/IMPLEMENTATION_PLAN.md#dp-recovery)在新协调器启动前复用逐卡检查，失败或超时停止重建。新增模拟范围见 [TP-04AT3c](#tp-04at3c)。仍需验证真实 GPU 上的身份、显存读写及组重建。
+
 <a id="tp-04at3"></a>
 
 **TP-04AT3｜新会话与副本重建**　2026-12-26 用户确认[第 19.3 节设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery)。核对新旧会话、协调进程和 Worker 的身份及设备、Rank、模型与并行配置。检查重建期间未复用失效连接，旧消息无法改变新会话的请求、结果和资源记录。
@@ -6480,6 +6484,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04at3c"></a>
 
 **TP-04AT3c｜单副本 HTTP 重建模拟**　2026-12-29 的 `20261229T094522Z_rec_v1_static_b822ebba` 中，[HTTP 模拟](../test/distributed/run_dp_recovery.py)的八个 http_ 用例核对原 UUID 与期限、取消、超时、耗尽、未决提交、SSE 中断、已完成保护与非零卡号。[常驻模拟](../test/distributed/run_qwen35_dp.py)两个 single_restart 用例核对 Qwen3.5 稠密与 MoE 组身份和新会话输出。使用本机 Python 模拟协调器和 Worker，未验证真实设备。
+
+2026-12-29　其后在 `20261229T095849Z_coordinator_safe_v2_static_2d0ab3da` 复跑上述十项，另覆盖设备身份不符、检查超时、检查中停服三项。检查未通过时不启动新协调器，停服或超时后临时子进程已退出。仅为 Python 模拟。
 
 <a id="tp-04at4"></a>
 

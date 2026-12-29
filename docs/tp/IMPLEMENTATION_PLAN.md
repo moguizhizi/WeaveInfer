@@ -3093,11 +3093,23 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 [入口模拟](../../test/distributed/run_expert_entry.py)和[协调进程重建](../../test/distributed/run_expert_coordinator.py)分别核实选项与替换组能力。[设备用例](../../test/distributed/run_expert_native.py)在每张卡写入 36 个不同整页，再回到首卡，检查 EP2 的主机回载和 EP4 的磁盘回载。实际 KV 和状态来源、清空后冷启动、逐请求输出及资源归还缺一不可。见 [TP-04C4e26](../../project/TODO.md#tp-04c4e26) 至 [TP-04C4e29](../../project/TODO.md#tp-04c4e29)。
 
+<a id="expert-prefix-room"></a>
+
+#### 专家卡的可用页回执校验
+
+[进程协调器](../../src/distributed/generation_round.cpp)用 C++ 核对每张归属卡的在用物理页与可用页之和。两者不得超过本卡加载时确认的容量。未参与本批的请求仍占用页，处于传输保护中的页可以暂不可用。无需逐轮查询其他卡。
+
+- 恢复时，在本卡原有占用上只加本次新增的独占页。批次执行时按各请求实际跨过的页边界累加。正常组批核对每卡最后一行，分帧诊断逐次核对。
+- 归还时扣掉该请求的页数，再加回仍被其他请求引用的页。例如两项各用两页且共享一页，总占用三页。释放第一项后仍占两页。
+- [单请求入口](../../src/distributed/process_generation.cpp)同样按实际进度核对增长。余量矛盾时拒绝该回执，禁止交付未确认批次的输出或复用未确认的归还额度。
+
+[Python 专项](../../test/distributed/run_expert_native.py)通过 `--expert-native-only` 的主机模式调用 [C++ 调度用例](../../test/distributed/expert_group_check.cpp)。覆盖三个边界的错误余量和正常逐帧执行。离线模拟只检查记录判读，详见 [TP-04C4e30](../../project/TODO.md#tp-04c4e30)。
+
 <a id="tp-moe-ep-budget"></a>
 
 ### 7.134 Qwen3.5 MoE 专家组逐卡准入预算
 
-- C++ [调度预算](../../include/distributed/generation_budget.h) 由每卡加载容量和已确认的活动占用重建，续算按归属卡扣页，下一步增长只保护本卡。队列以最大的单卡余量试算一个候选，组内仍共用并发、状态槽上限和每轮 Token 额度。单请求初始长度检查保留最小卡的静态安全上限。
+- C++ [调度预算](../../include/distributed/generation_budget.h) 由每卡加载容量和已确认的活动占用重建，续算按归属卡扣页，下一步增长只保护本卡。队列以最大的单卡余量试算一个候选，组内仍共用并发、状态槽上限和每轮 Token 额度。单请求初始长度按可独立容纳完整输入的最大单卡容量检查，选卡时再核对每张候选卡。
 - C++ [请求调度](../../src/distributed/generation_round.cpp) 生成能容纳最小合法首块的卡列表，[通信线程](../../src/distributed/process_group.cpp) 仅在其中按负载或轮转选取。控制线程核对归属回执再按实际卡容量缩小首块。撤回仅退还未提交的计算，抢占试算只对同卡缺口记入可用页，确认归还后重新建账。选卡列表留在协调进程内。
 - Python [负载校验](../../tools/weaveinfer/tp_load.py) 对照每卡初始容量检查空闲页，允许专家组总占用超过最小单卡容量。普通 TP 仍核对等量占用。CUDA C++ 模型前向及 NCCL 专家通信不变。
 - [Python 检查入口](../../test/distributed/run_expert_group.py) 沿用 `--expert-group-only`，主机增加 13 个 C++ 预算和调度用例，设备路径验证候选选卡。用 `--expert-entry-only` 单独验证 Python 入口与报告。

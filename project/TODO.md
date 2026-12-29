@@ -464,6 +464,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4e27](#tp-04c4e27) | [协调进程重建保留分层配置](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix-tiers) | 已补 EP2 模拟组替换 | 11/11 模拟通过 | 验收成功 | 包含原有恢复回归，未验 GPU 进程 |
 | [TP-04C4e28](#tp-04c4e28) | [EP2 主机前缀回载](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix-tiers) | C++ 已接独立主机缓存，复用 CUDA 传输 | 待编译及 GPU 验证 | 未验收 | 实际回载 KV 和混合状态，核对归属及输出 |
 | [TP-04C4e29](#tp-04c4e29) | [EP4 临时磁盘前缀回载](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix-tiers) | C++ 已接逐卡预算及临时文件 | 待编译及 GPU 验证 | 未验收 | 限制主机容量，核实页和快照来自磁盘 |
+| [TP-04C4e30](#tp-04c4e30) | [专家卡可用页回执与实际占用](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix-room) | C++ 已接恢复、计算和归还核对 | 待编译及主机验证 | 未验收 | 核对共享页去重、虚报余量拒绝与分帧逐次确认 |
 | [TP-04C5](#tp-04c5) | [15.5 普通 TP 的归一化层权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#normalization-layout) | 已接双卡实际权重与原始向量对照 | 待 TP2 设备验证 | 未验收 | 逐层核对每卡五类归一化权重的形状和数值，区分 Q、K 各自的权重 |
 | [TP-04C5a](#tp-04c5a) | [15.5 本卡归一化计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-normalization-layout) | 完整隐藏向量和逐头计算已接逐卡对照 | 待设备验证 | 未验收 | 固定输入，对照单卡输出，按头计算时只核对本卡负责的头 |
 | [TP-04C5a1](#tp-04c5a1) | [本卡归一化证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#dense-norm) | Python 合成向量与归约记录 | 26/26 通过 | 验收成功 | 仅验合成数据对照和拒绝规则 |
@@ -2917,6 +2918,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04c4e29"></a>
 
 **TP-04C4e29｜EP4 临时磁盘前缀回载**　[设备用例](../test/distributed/run_expert_native.py) `disk_ep4` 逐卡填充独立前缀，要求目标 KV 页和对应线性状态均从磁盘恢复。每次轮转核对各卡输出，清空后冷重算。
+
+<a id="tp-04c4e30"></a>
+
+**TP-04C4e30｜专家卡可用页回执与实际占用**　[主机用例](../test/distributed/expert_group_check.cpp)通过[专家组专项](../test/distributed/run_expert_native.py)执行。恢复未命中、同卡两行增长、解除一份共享引用后，虚报的余量均应被拒绝。已确认输出不撤销，未核实的输出及归还不发布。正常拆帧应完整交付并清空占用。
 
 <a id="tp-04c5"></a>
 

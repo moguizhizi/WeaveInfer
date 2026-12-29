@@ -986,7 +986,7 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
     ControlAttempts attempts{sequence, policy, target, policy.retries ? WrapControl(sequence + 1, body) : body,
                              {}, Clock::now(), std::vector<size_t>(watch.workers.size())};
     attempts.release = cmd.op == ExecutorOp::EndRequest;
-    if (!target && progress && attempts.release) {
+    if (progress && attempts.release) {
         attempts.onRecheck = [&](size_t rank) {
             progress->PublishRelease({cmd.key, rank, 0, RankRelease::Stage::Rechecking});
         };
@@ -2634,7 +2634,8 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
         command.retryPrefix || command.restoreLimit || command.restorePages)
         throw std::invalid_argument("expected request-local expert control");
     auto body = protocol::EncodeCommand(command);
-    return impl->Submit([this, target, begin, cmd = std::move(command), body = std::move(body)] {
+    const auto progress = receipt;
+    return impl->Submit([this, target, begin, cmd = std::move(command), body = std::move(body), progress] {
         const auto world = impl->children.size();
         if (impl->state != ProcessGroupState::Ready || !impl->options.expertParallel || !impl->expertVocab ||
             world < 2 || (target && *target >= world) || impl->sequence == UINT64_MAX)
@@ -2671,7 +2672,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
             Message reply{};
             if (cmd.op == ExecutorOp::EndRequest) {
                 auto results = protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout,
-                                                              impl->options.releaseRetry, body, rank);
+                                                              impl->options.releaseRetry, body, rank, progress.get());
                 reply = std::move(results.front());
             } else {
                 const auto deadline = Clock::now() + std::chrono::milliseconds(timeout);

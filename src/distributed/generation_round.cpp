@@ -62,27 +62,34 @@ AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const Gen
  * 逐卡核实归还进度，只消费本次凭据已收到的事件。
  * @param events 由控制线程执行的资源通知。
  * @param receipt 归还事务的首项或收尾凭据。
- * @param request 尚未向调用方交付终态的原请求。
+ * @param item 尚未交付的原请求及本代归属。EP 的生命周期只跟踪持有本请求的那张卡。
  */
 void ProcessGeneration::CollectReleases(const GenerationEvents &events, const WorkerReceipt &receipt,
-                                         RequestLifecycle &request) {
+                                         Waiting &item) {
+    auto &request = item.request;
+
     // 事务完成和单卡进度可能同时到达。先取走进度，即使末卡失败也要保留其他卡的归还事实。
     for (const auto &ack : receipt.TakeReleases()) {
-        if (ack.rank >= backend.ranks) throw std::runtime_error("invalid release rank");
+        if (ack.rank >= Participants()) throw std::runtime_error("invalid release rank");
+        if (backend.expertWorld && item.expertOwner != ack.rank)
+            throw std::runtime_error("incorrect expert release owner");
+
+        // 仅生命周期按本请求的参与槽索引。对外进度始终报告实际收到回执的物理 Rank。
+        const size_t participant = backend.expertWorld ? 0 : ack.rank;
         if (ack.stage == RankRelease::Stage::Rechecking) {
             if (ack.vocab) throw std::runtime_error("invalid release recheck");
-            request.RecheckRelease(ack.key, ack.rank);
+            request.RecheckRelease(ack.key, participant);
             continue;
         }
         if (ack.stage == RankRelease::Stage::Draining) {
             if (ack.vocab) throw std::runtime_error("invalid independent release progress");
-            request.ReleaseInProgress(ack.key, ack.rank);
+            request.ReleaseInProgress(ack.key, participant);
             if (events.rankDraining) events.rankDraining(ack.key, ack.rank);
             continue;
         }
         if (ack.stage != RankRelease::Stage::Released || ack.vocab != confirmed.vocab || backend.ranks == 1)
             throw std::runtime_error("invalid independent release receipt");
-        request.PartialRelease(ack.key, ack.rank);
+        request.PartialRelease(ack.key, participant);
         if (events.rankReleased) events.rankReleased(ack.key, ack.rank);
     }
 }
@@ -95,7 +102,7 @@ void ProcessGeneration::CollectReleases(const GenerationEvents &events, const Wo
  * @param reclaiming 当前等待归还的请求，控制线程在等待期间独占。整组确认前不解除副本占用。
  */
 void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window,
-                              RequestLifecycle *reclaiming) {
+                              Waiting *reclaiming) {
     using Clock = AdmissionTicket::Clock;
     bool checkActive = window != nullptr;
     for (;;) {
@@ -147,7 +154,7 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
  * @param reclaiming 普通归还或抢占释放的所属请求，初始化时为空。
  */
 ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const GenerationEvents &events,
-                                         RequestLifecycle *reclaiming) {
+                                         Waiting *reclaiming) {
     const bool begin = cmd.op == ExecutorOp::BeginRequest;
     std::optional<ExecutorReply> reply;
     const auto &submitAsync = begin ? backend.beginAsync : backend.releaseAsync;
@@ -459,7 +466,7 @@ void ProcessGeneration::PreemptOne(uint64_t order, const GenerationEvents &event
         throw std::logic_error("unrecoverable preemption history");
 
     request.Preempt(key);
-    Control(request.PlanPreemptRelease(), events, &request);
+    Control(request.PlanPreemptRelease(), events, &item);
     request.GroupReleased(key);
     item.residentTokens = 0;
     item.expertOwner.reset();
@@ -777,7 +784,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
         Deliver(running, order, &events);
     };
     auto advance = [&] { AcceptRound(events, plans, orders, window->batch, false, false); };
-    Await(events, *window->first, nullptr, &running.at(order).request);
+    Await(events, *window->first, nullptr, &running.at(order));
     const auto first = window->published;
     if (first == ReleaseBatchWindow::First::Release) deliver();
     else if (first == ReleaseBatchWindow::First::Batch) {
@@ -790,7 +797,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
                 break;
             }
             Await(events, *slot->first);
-            CollectReleases(events, *window->done, running.at(order).request);
+            CollectReleases(events, *window->done, running.at(order));
             if (slot->releaseFirst) deliver();
             Await(events, *slot->done);
             if (slot->replies.empty()) break; // 故障唤醒，原事务会交付具体原因。
@@ -799,7 +806,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
             previous = std::move(slot);
         }
     }
-    Await(events, *window->done, nullptr, released ? nullptr : &running.at(order).request);
+    Await(events, *window->done, nullptr, released ? nullptr : &running.at(order));
     pending.get();
     if (first == ReleaseBatchWindow::First::None || window->batchLast.size() != backend.ranks)
         throw std::runtime_error("incomplete release batch");
@@ -835,7 +842,7 @@ bool ProcessGeneration::FinishRound(const GenerationEvents &events, bool allowBa
                 advanced = true;
                 continue;
             }
-            Control(end, events, &request);
+            Control(end, events, &item);
             request.GroupReleased(end.key);
         } catch (...) {
             if (released) throw;

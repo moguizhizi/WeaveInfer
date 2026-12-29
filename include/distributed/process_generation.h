@@ -447,11 +447,11 @@ private:
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
     static bool Stopped(Waiting &item, const GenerationEvents &events,
                         FinishReason reason = FinishReason::NONE, bool length = false);
-    /** 交接已确认的非末卡归还。多个独立批次共用一份归还记录，整组交付前必须排空。 */
-    void CollectReleases(const GenerationEvents &events, const WorkerReceipt &receipt, RequestLifecycle &request);
+    /** 核对本代归还进度。EP 逐条核对物理归属后映射到唯一参与槽，TP 保留逐卡槽位。 */
+    void CollectReleases(const GenerationEvents &events, const WorkerReceipt &receipt, Waiting &item);
     /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */
     void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr,
-               RequestLifecycle *reclaiming = nullptr);
+               Waiting *reclaiming = nullptr);
     /** 提前一轮需复核整批身份、未决范围、各卡占用和副本预算。 */
     bool SubmitNext(const GenerationEvents &events, BatchWindow &window);
     /** 验证整批回执与提交计划一致，不推进请求也不交付 Token。 */
@@ -470,7 +470,7 @@ private:
     void Deliver(Requests &source, uint64_t order, const GenerationEvents *events);
     /** 按同一套资源条件检查初始化和归还，常驻服务等待期间可处理排队与取消。 */
     ExecutorReply Control(const ExecutorCommand &cmd, const GenerationEvents &events,
-                          RequestLifecycle *reclaiming = nullptr);
+                          Waiting *reclaiming = nullptr);
     /** 按已确认的本卡资源登记实际提交的计算范围。 */
     void SubmitRow(Waiting &item, const ExecutorCommand &cmd);
     /** 校验整组控制回执，成功后才更新公共共享页数。 */

@@ -178,7 +178,8 @@ using QueryMonitor = std::function<int(const std::vector<pollfd> &, short, Deadl
  * @param policy 本次操作的重试配置。普通归还允许关闭。
  * @param body 与首次操作完全一致的原始控制消息体。
  * @param target 只读查询或 EP 独立归还的目标卡。普通 TP 归还传空，覆盖所有参与卡。
- * @param progress 可选的本次归还凭据。仅交付已核实的非末卡回执，查询不发布进度。
+ * @param progress 可选的本次归还凭据。普通及定向归还均以物理 Rank 报告重取和在途。
+ *                 仅普通 TP 可单独报告非末卡归还，查询不发布进度。
  * @param monitor 仅普通整组归还可在本卡最终确认后处理单卡查询。
  * @return 按 Rank 排列的确认消息，定向查询只返回一条。无法核实安全时抛出异常。
  */

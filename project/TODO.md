@@ -317,14 +317,14 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B7](#tp-04b7) | [11.3 执行器的本卡批次输入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已接本卡多请求的输入映射与采样槽位 | 待验证 | 未验收 | 逐请求核对实际 Token、位置、KV 页映射、上下文与采样位置，防止批次换序后错用其他请求的输入 |
 | [TP-04B8](#tp-04b8) | [11.3 采样位置与 GPU 端 Logits](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-batch-io) | 已接各卡有效词表分片和按行采样 | 待验证 | 未验收 | 核对中间 Prefill 分块无采样输出，需要生成的末块和 Decode 步分别提供对应的词表分片 |
 | [TP-04B9](#tp-04b9) | [11.3 执行器逐请求反馈进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已按完成回执核对逐请求进度，保留提交时的映射 | 待验证 | 未验收 | 对照计划与实际完成范围，核对 Worker 收到的进度和必要资源变化，未完成部分不得计入 |
-| [TP-04B10](#tp-04b10) | [11.3 执行器异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已接本地分类、跨进程终止错误与故障隔离，单卡 Prefill 越界和普通 Decode 容量耗尽可保留其他行，其他局部错误待补 | 待验证 | 未验收 | 核对错误原因、受影响的请求、批次或通信组及结果有效性，禁止使用不完整的分数采样 |
+| [TP-04B10](#tp-04b10) | [11.3 执行器异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已接本地分类、跨进程终止错误与故障隔离，单卡 Prefill 越界、采样位置错误和普通 Decode 容量耗尽可保留其他行，请求独占状态缺失待补 | 待验证 | 未验收 | 核对错误原因、受影响的请求、批次或通信组及结果有效性，禁止使用不完整的分数采样 |
 | [TP-04B10a](#tp-04b10a) | 真实进程执行终止错误 | 已接工作进程和协调器 | 待进程验证 | 未验收 | 核对来源、交错归还序号、异步异常和故障隔离 |
 | [TP-04B10b](#tp-04b10b) | 单卡批内拒绝合成帧 | 已提供独立证据检查 | 合成 24/24 | 验收成功 | 仅覆盖合成消息，原生另验 |
 | [TP-04B10c](#tp-04b10c) | 单卡拒绝行的完成与编解码 | 已接正式处理与主机检查 | 待编译及主机验证 | 未验收 | 核对紧凑行映射、原有占用及异常隔离 |
 | [TP-04B10d](#tp-04b10d) | 连续调度处理单项拒绝 | 已接控制线程和收尾 | 待主机验证 | 未验收 | 核实独立归还、交付及错误占用拒绝 |
-| [TP-04B10e](#tp-04b10e) | 稠密单卡批次越界后的续算 | 已接执行器预检及正式进程用例 | 待设备验证 | 未验收 | 同一 Worker 上确认另两项继续生成及正常卸载 |
-| [TP-04B10f](#tp-04b10f) | [MoE 单卡拒绝回执与采样证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-rejection) | 已补独立模拟证据 | 19/19 模拟通过 | 验收成功 | 仅检查判读及缺失、错位和占用变化 |
-| [TP-04B10g](#tp-04b10g) | [MoE 单卡批内越界后的续算](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-rejection) | 已接执行器预检和正式进程用例 | 待编译及 GPU 验证 | 未验收 | 6 种计划下逐请求核对进度、页、续算和卸载 |
+| [TP-04B10e](#tp-04b10e) | [稠密单卡批内输入拒绝后的续算](../docs/tp/IMPLEMENTATION_PLAN.md#batch-input-rejection) | 已接 3 种预检和正式进程用例 | 待编译及 GPU 验证 | 未验收 | 同一 Worker 上确认另两项继续生成及正常卸载 |
+| [TP-04B10f](#tp-04b10f) | [MoE 单卡拒绝回执与采样证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-rejection) | 已补独立模拟证据 | 21/21 模拟通过 | 验收成功 | 仅检查判读及缺失、错位和占用变化 |
+| [TP-04B10g](#tp-04b10g) | [MoE 单卡批内输入拒绝后的续算](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-rejection) | 已接执行器预检和正式进程用例 | 待编译及 GPU 验证 | 未验收 | 8 种计划下逐请求核对进度、页、续算和卸载 |
 | [TP-04B10h](#tp-04b10h) | [单卡 Decode 容量拒绝证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-decode-rejection) | 已接 Python 离线检查 | 模拟 32/32 通过 | 验收成功 | 仅覆盖回执、采样、参考 ID 与槽位证据判读 |
 | [TP-04B10i](#tp-04b10i) | [单卡 Decode 拒绝的主机回执](../docs/tp/IMPLEMENTATION_PLAN.md#tp-decode-rejection) | 已接 C++ 完成路径及协议检查 | 待编译及主机验证 | 未验收 | 15 项，含整批拒绝、混排、错误进度与映射、非法通信场景 |
 | [TP-04B10j](#tp-04b10j) | [稠密单卡 Decode 容量隔离](../docs/tp/IMPLEMENTATION_PLAN.md#tp-decode-rejection) | 已接稠密执行器及进程用例 | 待编译及 GPU 验证 | 未验收 | 检查拒绝行原占用、其余两行连续采样、独立归还与正常退出 |
@@ -2283,15 +2283,15 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04b10e"></a>
 
-**TP-04B10e｜单卡正式执行**　[C++ 进程组用例](../test/distributed/input_rejection_check.cpp)在三条请求中故意令第二条超出提示词范围，查询确认该项仍持槽且进度为零。先独立归还该项，再由原 Worker 续算另两条，核对实际分数、贪心 ID、归还及卸载。此项不覆盖 TP 多卡与提前续算。
+**TP-04B10e｜单卡正式执行**　[C++ 进程组用例](../test/distributed/input_rejection_check.cpp)让第二条请求分别越界、在首个非末块要求采样、在已处理一个 Token 后的末块遗漏采样。前两种应无新增页，后一种须保留已确认的一页及原进度。先独立归还该项，再由原 Worker 续算另两条，核对实际分数、贪心 ID、归还及卸载。此项不覆盖 TP 多卡与提前续算。
 
 <a id="tp-04b10f"></a>
 
-**TP-04B10f｜MoE 单卡拒绝回执与采样证据判读**　[Python 判读](../test/distributed/run_qwen35_moe_rejection.py)在 `20261228T190453Z_qwen35_moe_rejection_efb868f4` 通过 6 组正常、13 组变异证据，退出码 0。仅覆盖证据判读，不代表运行了 C++ 或 GPU。
+**TP-04B10f｜MoE 单卡拒绝回执与采样证据判读**　[Python 判读](../test/distributed/run_qwen35_moe_rejection.py)在 `20261228T190453Z_qwen35_moe_rejection_efb868f4` 通过 6 组正常、13 组变异证据，退出码 0。增加两种采样边界用例后，`20261229T114059Z_qwen35_moe_rejection_cd2d0d3f` 通过 8 组正常和 13 组变异证据。合成帧回归 `20261229T114059Z_input_rejection_e073f90f` 通过 24 项。仅覆盖证据判读，不代表运行了 C++ 或 GPU。
 
 <a id="tp-04b10g"></a>
 
-**TP-04B10g｜MoE 单卡批内越界后的续算**　[C++ 进程组检查](../test/distributed/input_rejection_check.cpp)使用独立小模型，首、中、末、全部越界，已有一页后越界和超出分块上限分别执行。被拒绝的请求原进度和页数不变，每个有效请求继续生成并核对两步采样。检查同一进程内释放、卸载和退出，不覆盖多卡。
+**TP-04B10g｜MoE 单卡批内输入拒绝后的续算**　[C++ 进程组检查](../test/distributed/input_rejection_check.cpp)使用独立小模型，首、中、末、全部越界，已有一页后越界、超出分块上限、中途要求采样和末块遗漏采样分别执行。被拒绝的请求原进度和页数不变，每个有效请求继续生成并核对两步采样。检查同一进程内释放、卸载和退出，不覆盖多卡。
 
 <a id="tp-04b10h"></a>
 

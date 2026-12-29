@@ -1703,8 +1703,8 @@ void ExerciseMtpMemory(ProcessGroup &group, std::ostream &out, uint32_t vocab) {
  * @param compare 开启时扩缩批次，再在同一 Worker 上逐请求单独运行相同的分块计划。
  * @param exitMode 非空时检查同批成员在两次提交之间结束、取消或计划参数出错。
  * @param shared 预先由独立请求发布快照，使两个请求实际领取同一整页。
- * @param draws 四行图专项使用独立随机流，第二个请求保持贪心以检查混合采样。
- * @param world 普通 TP 组的卡数，默认单卡。多卡用于四行图和整批回退验收。
+ * @param draws 四行图和设备映射专项使用独立随机流，第二个请求保持贪心以检查混合采样。
+ * @param world 普通 TP 组的卡数，默认单卡。多卡用于设备结果映射、四行图和整批回退验收。
  */
 void Exercise(const char *worker, const char *model, const char *path, bool compare = false,
               const std::string &exitMode = "", bool shared = false, bool draws = false,
@@ -1728,7 +1728,7 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelDir = model;
     load.modelType = "qwen3_5";
-    load.requestSlots = fallback ? 5 : (four ? 4 : 2);
+    load.requestSlots = fallback ? 5 : (four ? 4 : (exitMode == "tp_mapping" ? 3 : 2));
     if (mtpMemory) load.mtp = 4;
     if (shared) load.prefix = PrefixOptions{128, 0};
     const auto loaded = group.ExecuteModel(load);
@@ -1767,7 +1767,8 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         if (compare) cmd.sampling.seed = first == 1000 ? 0u : (first == 2000 ? 17u : UINT32_MAX);
         if (draws && key.uuid.front() != 2)
             cmd.sampling = {0.75, 32, 0.875, uint32_t(key.uuid.front()) * 17u};
-        if (!four && !fallback && !exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
+        if (!four && !fallback && !exitMode.empty() && exitMode != "kv_budget" &&
+            exitMode != "tp_mapping" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
         if (shared) {
             cmd.restoreLimit = 128;
             cmd.restorePages = 1;
@@ -1815,6 +1816,34 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         }
         out.flush();
     };
+
+    if (exitMode == "tp_mapping") {
+        // 批内次序不等于本卡槽位。先跳过 B，再让 B 单独续算，最后以同一 UUID 的新代复用 A 的槽。
+        const RequestKey a{{1}, 1}, b{{2}, 1}, c{{3}, 1}, again{{1}, 2};
+        begin(a, 1000, 3);
+        begin(b, 2000, 4);
+        begin(c, 3000, 5);
+        batch({Item(a, Phase::Prefill, 0, 3, 1), Item(b, Phase::Prefill, 0, 4, 1),
+               Item(c, Phase::Prefill, 0, 5, 1)});
+        batch({Item(c, Phase::Decode, 5, 1, 2), Item(a, Phase::Decode, 3, 1, 2)});
+        batch({Item(b, Phase::Decode, 4, 1, 2)});
+        batch({Item(a, Phase::Decode, 4, 1, 3), Item(c, Phase::Decode, 6, 1, 3),
+               Item(b, Phase::Decode, 5, 1, 3)});
+
+        end(a);
+        begin(again, 1500, 6);
+        end(a);
+        batch({Item(again, Phase::Prefill, 0, 6, 1), Item(b, Phase::Decode, 6, 1, 4)});
+        batch({Item(c, Phase::Decode, 7, 1, 4), Item(again, Phase::Decode, 6, 1, 2)});
+        end(b);
+        end(c);
+        end(again);
+        usage(0, 0);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
 
     if (fallback) {
         // 两种模式使用同一请求、相同顺序和实际设备采样槽。两个 Decode 批次均无匹配图。
@@ -2200,6 +2229,15 @@ int main(int argc, char **argv) {
             if (std::string(argv[2]).find("slot_") == 0) DeviceMapping(argv[2]);
             else Mapping(argv[2]);
             std::cout << "QWEN35_MAPPING_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 7 && std::string(argv[1]) == "--tp-mapping") {
+            const std::string mode = argv[2], devices = argv[6];
+            Check(mode == "greedy" || mode == "mixed", "invalid mapping sampling mode");
+            Check(devices == "2" || devices == "4", "invalid mapping TP group");
+            Exercise(argv[3], argv[4], argv[5], false, "tp_mapping", false, mode == "mixed",
+                     size_t(devices.front() - '0'));
+            std::cout << "QWEN35_TP_MAPPING_PASS " << mode << " tp=" << devices << '\n';
             return 0;
         }
         if (argc == 5 && std::string(argv[1]) == "--batch-isolation") {

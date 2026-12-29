@@ -385,6 +385,10 @@ elif [[ ${1:-} == --ahead-late-only ]]; then
     shift
     name=generation_late
     runner=run_generation_late.py
+elif [[ ${1:-} == --tp-decode-mapping-only ]]; then
+    shift
+    name=tp_decode_mapping
+    runner=run_tp_decode_mapping.py
 elif [[ ${1:-} == --decode-mapping-only ]]; then
     shift
     name=qwen35_decode_mapping

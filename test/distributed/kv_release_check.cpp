@@ -49,7 +49,12 @@ void Run(const std::string &mode) {
     const bool prefill = mode == "flow_prefill";
     const bool third = mode == "flow_peer";
     const bool full = mode == "flow_full";
-    const bool ready = mode == "flow_ready";
+    const bool badBatch = mode == "flow_batch_over";
+    const bool badRelease = mode == "flow_release_over";
+    const bool badSafe = mode == "flow_split_unsafe";
+    const bool badLast = mode == "flow_split_over" || badSafe;
+    const bool mixed = mode == "flow_split_room" || badLast;
+    const bool ready = mode == "flow_ready" || mixed;
     const bool timeout = mode == "flow_timeout";
     const bool blocked = mode == "flow_waiting_blocked";
     const bool growth = mode == "flow_waiting_growth";
@@ -76,7 +81,7 @@ void Run(const std::string &mode) {
             reply.rankUsage.assign(world, reply.usage);
             if (available) {
                 reply.rankReadyPages = {*available + 1, *available};
-                if (waiting) {
+                if (waiting || badSafe) {
                     // 第二张卡决定共同余量。可淘汰用例中没有直接空闲页，但仍能准入一个新请求。
                     const uint32_t safe = std::max(*available, uint32_t(!blocked));
                     reply.safePages = safe;
@@ -133,6 +138,8 @@ void Run(const std::string &mode) {
                 std::optional<uint32_t>(ready && batches == 1 ? 1 : 0) : std::nullopt;
             results.push_back(compute(plans[i], free));
         }
+        // 两个活动请求各占一页。第二张卡报告零页，不能掩盖首卡多报一页。
+        if (badBatch) results.back().rankReadyPages[0] = 15;
         return results;
     };
     backend.releaseAsync = [&](const ExecutorCommand &cmd, const std::shared_ptr<WorkerReceipt> &signal) {
@@ -148,7 +155,9 @@ void Run(const std::string &mode) {
         if (timeout && cmd.key == first) {
             promise.set_exception(std::make_exception_ptr(std::runtime_error("process TP control timeout")));
         } else {
-            promise.set_value(group(ExecutorReply{32}, mode == "flow_empty" ? 0 : 1));
+            auto reply = group(ExecutorReply{32}, mode == "flow_empty" ? 0 : 1);
+            if (badRelease && cmd.key == first) reply.rankReadyPages[0] = 16;
+            promise.set_value(std::move(reply));
         }
         signal->Publish();
         return future;
@@ -162,9 +171,23 @@ void Run(const std::string &mode) {
         window->batch.push_back(compute(plans[0], 0));
         window->batchLast.assign(world, 0);
         window->released = group(ExecutorReply{32}, growth || twoPages ? 2 : 1);
-        window->first->PublishRelease({end.key, 1, 0, RankRelease::Stage::Rechecking});
+        if (mixed) {
+            // A 归还一页，B 从 128 增长到 129。首卡先归还，可先报 15；末卡后归还，最多报 14。
+            window->batchLast = {1, 0};
+            window->batch.back() = compute(plans[0], 13);
+            auto &reply = window->released;
+            reply.readyPages = badLast ? 12 : 14;
+            reply.rankReadyPages = badLast ? std::vector<uint32_t>{12, badSafe ? 13u : 15u} :
+                                             std::vector<uint32_t>{15, 14};
+            if (badSafe) {
+                reply.safePages = 12;
+                reply.rankSafePages = {12, 15};
+            }
+        }
+        const auto early = mixed ? 0u : 1u;
+        window->first->PublishRelease({end.key, early, 0, RankRelease::Stage::Rechecking});
         window->Publish(ReleaseBatchWindow::First::Batch);
-        window->done->PublishRelease({end.key, 1, 32});
+        window->done->PublishRelease({end.key, early, 32});
         std::promise<void> promise;
         auto future = promise.get_future();
         promise.set_value();
@@ -203,7 +226,8 @@ void Run(const std::string &mode) {
         }
     };
     events.cleanupFailed = [&](uint32_t id, const auto &) {
-        Require(timeout && id == 1 && engine.CleanupFailure().has_value(), "unexpected cleanup failure");
+        Require((timeout || badRelease || badLast) && id == 1 && engine.CleanupFailure().has_value(),
+                "unexpected cleanup failure");
         ++failures;
     };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
@@ -217,12 +241,22 @@ void Run(const std::string &mode) {
         engine.Advance(events);
         if (done.size() != rows) engine.Advance(events);
         engine.RequireIdle();
-        Require(!timeout && done.size() == rows && !engine.ActivePages(), "incomplete delivery");
+        Require(!timeout && !badBatch && !badLast && !badRelease && done.size() == rows && !engine.ActivePages(),
+                "incomplete delivery or invalid page room accepted");
     } catch (const std::runtime_error &error) {
-        if (!timeout || std::string(error.what()) != "process TP control timeout") throw;
-        Require(failures == 1 && done.empty() && batches == 1 && engine.ActivePages() == 2, "timeout credited pages");
+        if (badBatch || badRelease || badLast) {
+            if (std::string(error.what()) != "worker KV capacity exceeded") throw;
+            Require(failures == size_t(!badBatch) && done.empty() && batches == 1 &&
+                    pairs == size_t(badLast) && engine.ActivePages() == (badBatch ? 0u : badRelease ? 2u : 3u),
+                    "incorrect progress after invalid page room");
+        } else {
+            if (!timeout || std::string(error.what()) != "process TP control timeout") throw;
+            Require(failures == 1 && done.empty() && batches == 1 && engine.ActivePages() == 2, "timeout credited pages");
+        }
     }
-    Require(partial == (world == 1 ? std::vector<size_t>{} : std::vector<size_t>{1}), "wrong rank progress");
+    std::vector<size_t> expectedPartial;
+    if (world > 1 && !badBatch) expectedPartial.push_back(mixed ? 0 : 1);
+    Require(partial == expectedPartial, "wrong rank progress");
     std::cout << ",\"batches\":" << batches << ",\"paired\":" << pairs << ",\"done\":" << done.size()
               << ",\"failures\":" << failures << ",\"partial\":" << partial.size();
 }

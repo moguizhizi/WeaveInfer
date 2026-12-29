@@ -1748,6 +1748,8 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
             if (plan.step) reply.token = uint32_t(plan.key.uuid[0] >> 4) * 8 + plan.step;
             completed.push_back(reply);
         }
+        // 独立请求先写一页，恢复重试尚未领取另外两页。此时 15 页余量仍是合法证据。
+        if (mode == "tp_retry_short") completed.back().readyPages = 15;
         const uint64_t replySequence = rank == order.back() && stale ? 51 : 52;
         Send(fd, {Kind::ExecutorReply, watch.session, replySequence, EncodePlanReplies(plans, completed, rank)},
              deadline);
@@ -1798,6 +1800,7 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
                     local.computed = 0;
                 }
                 if (mode == "tp_retry_mismatch" && rank == order.back()) local.computed = 128;
+                if (mode == "tp_retry_short") local.readyPages = 13;
                 if (mode == "tp_retry_shared") {
                     // 独立批次恰好发布本次领取的两页。控制端须先验证该批，再接受共享来源。
                     local.sharedPages = 2;
@@ -1895,6 +1898,7 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
             if (shared && (id == 2 || id == 7) && allocations.count(7) && allocations.count(2))
                 reply.sharedPages = 2;
             allocations.erase(id);
+            if (mode == "tp_retry_short" && acknowledged) reply.readyPages = 9;
         }
         return ReplicaControl(cmd, reply, world);
     };
@@ -1946,6 +1950,8 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
             if (cmd.step) reply.token = id * 8 + cmd.step;
             replies.push_back(reply);
         }
+        // 恢复完成后，目标请求最多五页，两条独立请求各一页。保守保留其余九页的反馈。
+        if (mode == "tp_retry_short" && acknowledged) replies.back().readyPages = 9;
         std::vector<protocol::Message> messages;
         for (size_t rank = 0; rank < world; ++rank)
             messages.push_back({protocol::Kind::ExecutorReply, 11, 9, protocol::EncodePlanReplies(plans, replies, rank)});

@@ -1035,7 +1035,7 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
 }
 
 /**
- * 普通 TP 首次初始化部分成功时，仅向已确认分配的卡归还本代上下文。
+ * 普通 TP 本代首次申请部分成功时，仅向已确认分配的卡归还本代上下文。
  * 收齐初始化回执且逐卡验证后才允许发出归还。未确认的前缀、身份冲突、缺失或损坏的回执均交给组隔离。
  * @param watch 通信线程借用本次初始化的会话与按 Rank 排列的连接。
  * @param sequence 入口为原初始化指令号，归还首发及补发各自递增。
@@ -1049,7 +1049,7 @@ static BeginRejected RollbackPartialBegin(WaitContext watch, uint64_t &sequence,
                                            ControlRetryPolicy policy, const ExecutorCommand &begin,
                                            const std::vector<Message> &replies) {
     const auto world = watch.workers.size();
-    if (begin.op != ExecutorOp::BeginRequest || begin.key.generation != 1 || begin.retryPrefix ||
+    if (begin.op != ExecutorOp::BeginRequest || !begin.key.generation || begin.retryPrefix ||
         world < 2 || world > INT_MAX || replies.size() != world ||
         !watch.session || watch.sequence != sequence || !policy.Valid(timeoutMs) ||
         sequence >= UINT64_MAX - policy.retries)
@@ -1761,7 +1761,7 @@ struct ProcessGroup::Impl {
      * @param forwarded 本次是否已转发取消，仅可取消 Begin 提供。
      * @param onValidated 多卡应答通过信封校验后在通信线程内同步调用，回调自行校验消息体。
      * @param allowQuery 普通多卡执行批次或抢占归还允许已回复的连接交错处理只读查询和心跳。
-     * @param partialBegin 仅首次申请允许收齐不同类型的应答，随后必须逐卡核实和回滚。
+     * @param partialBegin 仅本代独立申请允许收齐不同类型的应答，随后必须逐卡核实和回滚。
      * @return 按 rank 排列的响应；失败包含 rank 信息并抛异常。
      */
     std::vector<Message> Exchange(Kind kind, Kind reply, const std::vector<uint8_t> &payload,
@@ -1805,9 +1805,9 @@ struct ProcessGroup::Impl {
                 if (!message.payload.empty()) throw std::runtime_error("invalid reload cancellation payload");
             } else if (reply == Kind::ExecutorReply && message.kind == Kind::ExecutorRejected) {
                 const auto original = DecodeCommand(payload);
-                const bool initial = original.op == ExecutorOp::BeginRequest && original.key.generation == 1 &&
-                                     !original.retryPrefix;
-                if (!initial && original.op != ExecutorOp::LoadModel && original.op != ExecutorOp::UnloadModel)
+                const bool newAllocation = original.op == ExecutorOp::BeginRequest && original.key.generation &&
+                                           !original.retryPrefix;
+                if (!newAllocation && original.op != ExecutorOp::LoadModel && original.op != ExecutorOp::UnloadModel)
                     throw std::runtime_error("unexpected executor rejection");
                 Validate(message, Kind::ExecutorRejected, session, originalSequence);
             } else if (reply == Kind::ExecutorReply) {
@@ -2569,7 +2569,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
 
             if (!impl->graphs.Empty() && DecodeGraphs::Eligible(command))
                 payload = protocol::EncodeScheduledPlans({command}, impl->graphs);
-            const bool partialBegin = command.op == ExecutorOp::BeginRequest && command.key.generation == 1 &&
+            const bool partialBegin = command.op == ExecutorOp::BeginRequest && command.key.generation &&
                                       !command.retryPrefix && impl->children.size() > 1;
             auto messages = (command.op == ExecutorOp::EndRequest || policy.retries) ?
                 protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload,

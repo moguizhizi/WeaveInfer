@@ -484,7 +484,7 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
     }
 
     const auto key = cmd.key;
-    const bool initial = !cmd.retryPrefix && key.generation == 1;
+    const bool newAllocation = !cmd.retryPrefix && key.generation;
     // 重新准入时 prompt 末尾的 step 项才是已接受输出。只取窗口内的部分，与恢复页数无关。
     RepeatHistory history;
     if (!cmd.retryPrefix && cmd.sampling.Penalizes() && cmd.step) {
@@ -500,7 +500,7 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
         try {
             params.input = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
         } catch (const std::bad_alloc &) {
-            if (!initial) throw;
+            if (!newAllocation) throw;
             throw BeginRejected(key, ExecutorCode::RESOURCE_EXHAUSTED, "request input allocation failed",
                                 0, ResourceUsage{});
         }
@@ -525,7 +525,7 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
             RequireWorkerCuda(cudaStreamSynchronize(stream), "confirm restored decode input");
         }
         return protocol::EncodeReply(cmd, response);
-    }, nullptr, initial ? &key : nullptr);
+    }, nullptr, newAllocation ? &key : nullptr);
 }
 
 /**

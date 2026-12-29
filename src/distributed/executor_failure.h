@@ -145,7 +145,7 @@ inline ModelBusy ConfirmModelBusy(ExecutorOp op, const std::vector<Message> &rep
 /** 将工作进程确认无新增占用的初始化失败编码为独立帧，终止错误与请求拒绝不可混用。 */
 inline Message EncodeBeginRejection(const BeginRejected &rejection, ExecutorOrigin origin) {
     if (origin.op != ExecutorOp::BeginRequest || rejection.confirmedRanks || !rejection.released.empty() ||
-        rejection.key.generation != 1 || !BeginRejected::Supported(rejection.code, rejection.usage))
+        !BeginRejected::Supported(rejection.key, rejection.code, rejection.usage))
         throw std::invalid_argument("invalid initial request rejection");
     auto frame = EncodeExecutorFailure({rejection.code, ErrorScope::Request, rejection.what(), rejection.key,
                                         std::nullopt, rejection.usage}, origin);
@@ -155,7 +155,7 @@ inline Message EncodeBeginRejection(const BeginRejected &rejection, ExecutorOrig
 
 /**
  * 在常规初始化收齐回执后确认本次没有产生任何新分配。每卡独立预检，沿用原事务的连接顺序。
- * @param cmd 初次申请上下文的原始指令。
+ * @param cmd 当前代首次申请上下文的原始指令。缩短恢复点的重试不属于新申请。
  * @param replies 按 Rank 排列的原始回执，不能混入成功、迟到或终止帧。
  * @param session 启动会话号。
  * @param sequence 本次初始化发出的指令号。
@@ -165,7 +165,7 @@ inline Message EncodeBeginRejection(const BeginRejected &rejection, ExecutorOrig
  */
 inline BeginRejected ConfirmBeginRejection(const ExecutorCommand &cmd, const std::vector<Message> &replies,
                                            uint64_t session, uint64_t sequence, size_t ranks, uint32_t firstRank = 0) {
-    if (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix || cmd.key.generation != 1 ||
+    if (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix || !cmd.key.generation ||
         !ranks || ranks > UINT32_MAX || replies.size() != ranks || (firstRank && ranks != 1))
         throw std::runtime_error("incomplete initial request rejection");
 
@@ -175,7 +175,7 @@ inline BeginRejected ConfirmBeginRejection(const ExecutorCommand &cmd, const std
         const auto &detail = failure.detail;
         if (failure.origin->op != cmd.op || !detail.key || !(*detail.key == cmd.key) ||
             detail.scope != ErrorScope::Request || detail.nativeCode || detail.message.empty() ||
-            !BeginRejected::Supported(detail.code, detail.usage) || (first && first->code != detail.code))
+            !BeginRejected::Supported(cmd.key, detail.code, detail.usage) || (first && first->code != detail.code))
             throw std::runtime_error("inconsistent initial request rejection");
         if (!first) first = detail;
     }

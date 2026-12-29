@@ -297,9 +297,16 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
     }
 
     auto receipt = std::make_shared<WorkerReceipt>(events.wake);
-    auto pending = backend.restoreBatchAsync(begin, commands, receipt);
-    Await(events, *receipt);
-    auto result = pending.get();
+    auto result = [&] {
+        try {
+            auto pending = backend.restoreBatchAsync(begin, commands, receipt);
+            Await(events, *receipt);
+            return pending.get();
+        } catch (const BeginRejected &) {
+            // 个别卡可能已收到下一条计算指令，仅有初始化拒绝不能确认整批未执行。
+            throw std::runtime_error("cannot isolate rejection after paired batch submission");
+        }
+    }();
     if (result.retried) {
         // 独立批次先于恢复重试完成，新发布的整页可能成为恢复来源。先复核物理增长，
         // 不推进请求进度，也不提前交付该批次的输出。
@@ -626,10 +633,10 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             try {
                 init = BeginRound(order, begin, events, commands, selected, room, available);
             } catch (const BeginRejected &rejection) {
-                if (!initial || !rejection.Confirmed(begin.key, backend.ranks)) throw;
-                // 只有本次实际分配的卡可登记归还。初始额度还未抵扣，不重复增加可用容量。
-                request.RejectInitialAllocation(rejection);
-                request.ResolveInitialAdmission(false);
+                if (!rejection.Confirmed(begin.key, backend.ranks)) throw;
+                // 新代首块尚未扣账。仅本代实际分配的卡登记归还，已接受的旧代输出保持不变。
+                request.RejectAllocation(rejection);
+                if (initial) request.ResolveInitialAdmission(false);
                 if (rejection.SlotsBusy()) {
                     // 所有卡都没有空槽，本轮不再探测后继请求。只等待已知占用的真实归还。
                     if (running.size() == 1)

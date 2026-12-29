@@ -1751,7 +1751,8 @@ public:
         };
         if (!model || isolated) return reject(Code::NOT_READY, "model unavailable");
         if (tail) return reject(Code::BUSY, "batch in flight");
-        const bool initial = !p.retryPrefix && p.key.generation == 1;
+        // 缩短恢复点会替换参数对象，必须在替换前记住本次是否为新分配。
+        const bool newAllocation = !p.retryPrefix;
         if (p.retryPrefix) {
             const auto it = active.find(p.key.uuid);
             if (it == active.end()) return reject(Code::REQUEST_NOT_FOUND, "missing prefix request");
@@ -1821,13 +1822,13 @@ public:
             next->params = std::move(p);
             next->handle = ++serial;
             next->cache = stateSlots->Acquire(key, next->handle, plan.layerPlanId.size());
-            if (failDescriptor && next->handle == failDescriptor && next->cache && initial) {
+            if (failDescriptor && next->handle == failDescriptor && next->cache && newAllocation) {
                 failDescriptor = 0;
                 throw std::bad_alloc();
             }
         } catch (const std::bad_alloc &) {
             next.reset();
-            if (initial && stateSlots->Used() == active.size() && !active.count(key.uuid) && CheckOwnership(true))
+            if (newAllocation && stateSlots->Used() == active.size() && !active.count(key.uuid) && CheckOwnership(true))
                 return Completion<BeginInfo>(ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Request,
                     "request descriptor allocation failed", key, std::nullopt, ResourceUsage{}});
             isolated = true;

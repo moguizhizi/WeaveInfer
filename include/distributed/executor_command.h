@@ -86,12 +86,12 @@ public:
 };
 
 /**
- * 首次初始化被预检拒绝，或申请私有元数据失败且本次增量已清零。只证明本条指令没有遗留占用，
+ * 首代初始化被预检拒绝，或新代申请私有元数据失败且本次增量已清零。只证明本条指令没有遗留占用，
  * 不代表同名的既有请求已归还。单卡只报告本地拒绝，按卡归还证据由协调器保留。
  */
 class BeginRejected final : public std::runtime_error {
 public:
-    const RequestKey key;           ///< 本次初始化的 UUID 和第一代资源标识。
+    const RequestKey key;           ///< 本次初始化的 UUID 和资源代次，重入必须逐卡匹配当前代。
     const ExecutorCode code;        ///< 初始化失败原因，不能由普通执行异常或超时推断。
     const size_t confirmedRanks;    ///< 协调器核验的连接数，本地拒绝时为零。
     const std::optional<ResourceUsage> usage; ///< 仅私有分配失败携带本次增量的显式零值，预检拒绝不填。
@@ -104,20 +104,22 @@ public:
           released(std::move(rollback)) {}
 
     /** 申请失败必须逐项证明无遗留资源。预检错误不能捎带占用信息。 */
-    static bool Supported(ExecutorCode status, const std::optional<ResourceUsage> &residual) {
+    static bool Supported(const RequestKey &request, ExecutorCode status, const std::optional<ResourceUsage> &residual) {
+        if (!request.generation || request.uuid == RequestId{}) return false;
         if (status == ExecutorCode::RESOURCE_EXHAUSTED)
             return residual && !residual->pages && !residual->slots && !residual->bytes;
-        return !residual && (status == ExecutorCode::INVALID_ARGUMENT || status == ExecutorCode::REQUEST_EXISTS ||
-                             status == ExecutorCode::GENERATION_MISMATCH || status == ExecutorCode::BUSY);
+        // 重入不能用槽位忙、旧代冲突等预检错误推断当前代没有资源。
+        return request.generation == 1 && !residual &&
+               (status == ExecutorCode::INVALID_ARGUMENT || status == ExecutorCode::REQUEST_EXISTS ||
+                status == ExecutorCode::GENERATION_MISMATCH || status == ExecutorCode::BUSY);
     }
 
     /** 仅在全组证据通过后判断是否等待已有请求归还槽位。 */
     bool SlotsBusy() const { return code == ExecutorCode::BUSY; }
 
-    /** 只接受首次申请。部分成功必须既有拒绝卡又有已归还卡，不能将未核实的分配解释为零占用。 */
+    /** 只接受本代新申请。部分成功必须既有拒绝卡又有已归还卡，不能将未核实的分配解释为零占用。 */
     bool Confirmed(const RequestKey &request, size_t ranks) const {
-        if (!ranks || confirmedRanks != ranks || !(key == request) || key.generation != 1 ||
-            key.uuid == RequestId{} || !Supported(code, usage)) return false;
+        if (!ranks || confirmedRanks != ranks || !(key == request) || !Supported(key, code, usage)) return false;
         if (released.empty()) return true;
         return code == ExecutorCode::RESOURCE_EXHAUSTED && released.size() == ranks &&
                std::all_of(released.begin(), released.end(), [](uint8_t flag) { return flag <= 1; }) &&

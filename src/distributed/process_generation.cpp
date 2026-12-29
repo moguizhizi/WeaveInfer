@@ -471,7 +471,7 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     } catch (const BeginRejected &rejection) {
         if (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix || !rejection.Confirmed(cmd.key, backend.ranks))
             throw;
-        last->RejectInitialAllocation(rejection);
+        last->RejectAllocation(rejection);
         uncertain = false;
         throw;
     }

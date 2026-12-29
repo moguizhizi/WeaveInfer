@@ -472,15 +472,15 @@ private:
     }
 
     /**
-     * 消费首次申请失败的逐卡证据。通信线程已核实所有成功卡停止访问并完成归还。
+     * 消费本代独立申请失败的逐卡证据。通信线程已核实所有成功卡停止访问并完成归还。
      * 整组预检拒绝可由调用方按原因选择延后，部分成功只允许收尾，已裁定的取消和超时保留。
      * @param rejection 与本代全部在途分配对应的拒绝和最终归还记录。
      */
-    void RejectInitialAllocation(const BeginRejected &rejection) {
-        if (!rejection.Confirmed(key, resources.size()) ||
+    void RejectAllocation(const BeginRejected &rejection) {
+        if (HasPendingStep() || !rejection.Confirmed(key, resources.size()) ||
             std::any_of(resources.begin(), resources.end(), [](const WorkerResource &entry) {
                 return !entry.pending || entry.status != Resource::Unallocated;
-            })) throw std::logic_error("unconfirmed initial allocation rejection");
+            })) throw std::logic_error("unconfirmed allocation rejection");
 
         if (!rejection.released.empty()) Finish(FinishReason::ERROR);
         for (size_t rank = 0; rank < resources.size(); ++rank) {

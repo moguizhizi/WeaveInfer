@@ -915,6 +915,7 @@ public:
 
         // 分配槽只登记本卡身份，不提交设备访问。保存原始句柄，避免完成句柄构造失败后读取已移动的回执。
         ContextRef acquired = 0;
+        bool restoring = false;
         try {
             BeginInfo info{p.key, 0, 0, {0, 1, 0}, false, contextPool};
             acquired = r.cache->Acquire(p.key, p.capacityTokens, uint32_t(p.input->size() - p.accepted));
@@ -933,6 +934,8 @@ public:
                 if (probe == RegistrationProbe::After) throw std::bad_alloc();
                 if (p.restore) {
                     auto &req = r.active.at(p.key.uuid);
+                    // 恢复可能已经修改了缓存引用或提交了设备访问，不能再按纯登记失败处理。
+                    restoring = true;
                     r.cache->Restore(info, *p.restore, *req.prompt, r.stream);
                     req.restored = info.restoredTokens;
                 }
@@ -944,7 +947,7 @@ public:
                 throw;
             }
         } catch (const std::bad_alloc &) {
-            if (p.key.generation == 1 && !acquired && r.RegistrationCleared(p.key.uuid))
+            if (!restoring && !acquired && r.RegistrationCleared(p.key.uuid))
                 return Completion<BeginInfo>(ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Request,
                     "MoE request registration failed", p.key, std::nullopt, ResourceUsage{}});
             r.isolated = true;

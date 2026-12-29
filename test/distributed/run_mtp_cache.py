@@ -10,9 +10,16 @@ import run_mtp_process as process
 from qwen35_batch import SAMPLE
 from run_qwen35_batch import cache_layout, run_suite
 from run_qwen35_graph import require
+from run_qwen35_kv import HEADER
 from run_qwen35_progress import RANGE, cache_parts, tensor
 
-DEVICE = {"single": (5, 6, 1, 0), "page": (127, 8, 5, 0), "chunk": (129, 8, 3, 0)}
+DEVICE = {"single": (5, 6, 1, 0), "page": (127, 8, 5, 0), "chunk": (129, 8, 3, 0),
+          "tail_fit": (122, 8, 5, 0), "new_page": (128, 8, 5, 0), "second_boundary": (255, 8, 5, 0)}
+PAGE_CASES = {"map_cross": "", "map_full": "", "map_reuse": "", "map_source": "source offset",
+              "map_missing": "coverage", "map_extra": "coverage", "map_duplicate": "identity",
+              "map_key": "copy", "map_rejected": "copy", "map_past": "moved page", "map_alias": "aliased",
+              "map_capacity": "destination", "map_offset": "destination", "map_shape": "shape",
+              "map_short": "length", "map_nan": "non-finite", "map_layer": "moved page"}
 FIXTURES = {"same": "", "partial": "", "rejected": "", "changed_K": "", "changed_V": "", "changed_conv": "",
             "changed_state": "", "diverged": "", "missing": "coverage", "extra": "coverage",
             "owner": "identity", "range": "identity", "input": "input", "rewritten": "prior KV",
@@ -111,6 +118,105 @@ def compare(directory, layout, prompt, row):
     stats["numeric_status"] = "WARNING" if stats["first_diff"] else "PASS"
 
 
+def verify_pages(path, layout, row):
+    """/**
+     * 在采样和回退之前逐位检查验证段的所有 K、V。被拒绝的后缀也必须与写页前一致。
+     * @param path 当前侧独占的原始记录目录，单卡单请求、第一代上下文。
+     * @param layout 从模型配置独立确定的层序、每卡 KV 头数和头宽。
+     * @param row 按实际提交顺序保存保留位置和本次页表检查证据。
+     */"""
+    layers, (heads, width), *_ = layout
+    full = [i for i, kind in enumerate(layers) if kind == "F"]
+    runs = [(r["start"], 1 + len(r["candidates"]), r["end"]) for r in row["retention"]]
+    files = [f"verify_kv_1_1_{start}_{count}_decode.bin" for start, count, _ in runs]
+    require(full and runs and len(set(files)) == len(files) and
+            {p.name for p in path.glob("verify_kv_*")} == set(files), "verify KV coverage")
+
+    history = {}
+    checked = row["verification_pages"] = []
+    size = HEADER.size + 2 * heads * width
+    for name, (start, count, keep) in zip(files, runs, strict=True):
+        data = (path / name).read_bytes()
+        require(len(data) == size * len(full) * count * 4, f"verify KV length {name}")
+        pairs = {(layer, part, pos): {} for layer in full for part in range(2) for pos in range(start, start + count)}
+        mapping = history.copy()
+        for at in range(0, len(data), size):
+            layer, part, pos, page, offset, capacity, h, d = HEADER.unpack_from(data, at)
+            index = layer, part, pos
+            source = page == -1
+            require(index in pairs and source not in pairs[index], f"verify KV identity {name} {index}")
+            require((h, d) == (heads, width), f"verify KV shape {name} {index}")
+            raw = data[at + HEADER.size:at + size]
+            require(np.isfinite(np.frombuffer(raw, dtype=np.float16)).all(), f"non-finite KV {name} {index}")
+            pairs[index][source] = raw
+            if source:
+                require((offset, capacity) == (pos - start, count), f"source offset {name} {index}")
+                continue
+            logical, within = divmod(pos, 128)
+            require(0 <= page < capacity and offset == within, f"destination {name} {index}")
+            require(mapping.setdefault(logical, page) == page, f"moved page {name} {index}")
+        require(len(set(mapping.values())) == len(mapping), f"aliased pages {name}")
+
+        for index, pair in pairs.items():
+            require(pair[True] == pair[False], f"FP16 copy {name} {index}")
+        checked.append(dict(start=start, width=count, kept=keep-start, page_map=mapping, exact_rows=len(pairs)))
+        history = {n: page for n, page in mapping.items() if n * 128 < keep}
+
+
+def page_fixture(directory, name, row):
+    """/** 两层、两头，用非连续页验证拒绝后重新申请新页和保留旧尾页两种情况。 */"""
+    start = 122 if name == "map_full" else 127
+    keep = 128 if name == "map_reuse" else 129
+    row["retention"] = [dict(start=start, end=min(keep, start + 6), candidates=[1] * 5),
+                        dict(start=min(keep, start + 6), end=min(keep, start + 6) + 1, candidates=[2])]
+    for step, record in enumerate(row["retention"]):
+        begin = record["start"]
+        count = 1 + len(record["candidates"])
+        out = directory / f"verify_kv_1_1_{begin}_{count}_decode.bin"
+        records = []
+        for source in (True, False):
+            for layer in (0, 2):
+                for part in (0, 1):
+                    for pos in range(begin, begin + count):
+                        page = 6 if pos < 128 else (2 if step and name in ("map_reuse", "map_full") else 4)
+                        header = [layer, part, pos, -1 if source else page, pos-begin if source else pos % 128,
+                                  count if source else 8, 2, 3]
+                        values = np.arange(6, dtype=np.float16) + (pos + layer * 10 + part * 100)
+                        if not step and source and name == "map_source":
+                            header[4] += 1
+                        if not source:
+                            if name == "map_layer" and layer == 2:
+                                header[3] = 1
+                            if name == "map_past" and step:
+                                header[3] = 2
+                            if name == "map_alias":
+                                header[3] = 6
+                            if name == "map_capacity":
+                                header[5] = 1
+                            if name == "map_offset":
+                                header[4] += 1
+                            if name == "map_shape":
+                                header[7] = 4
+                            if name == "map_nan":
+                                values[0] = np.nan
+                            if (name == "map_key" and not part) or (name == "map_rejected" and part and pos == 132):
+                                values[-1] += 1
+                        records.append(HEADER.pack(*header) + values.astype(np.float16).tobytes())
+        if name == "map_duplicate":
+            records[-1] = records[-2]
+        if name != "map_missing":
+            out.write_bytes(b"".join(records) + (b"x" if name == "map_short" else b""))
+    if name == "map_extra":
+        (directory / "verify_kv_extra.bin").touch()
+    try:
+        verify_pages(directory, ("FLF", (2, 3)), row)
+    except ValueError as error:
+        require(PAGE_CASES[name] and PAGE_CASES[name] in str(error), str(error))
+        row["expected_error"] = str(error)
+    else:
+        require(not PAGE_CASES[name], "missed KV failure")
+
+
 def probe(args, directory, row, *, peer=False):
     """/** 只为本专项开启完整进度记录，使用正式生成入口和相同的分块限制。 */"""
     config = json.loads((args.model / "config.json").read_text())
@@ -121,11 +227,14 @@ def probe(args, directory, row, *, peer=False):
 def audit(directory, request, vocab, decode, row):
     """/** 先验证实际候选、保留长度和生成结果，再校验各层张量。 */"""
     process.audit(directory, request, vocab, decode, row)
+    verify_pages(directory / "mtp", row["layout"], row)
     compare(directory, row["layout"], request["token_ids"], row)
 
 
 def fixture(directory, name, row):
     """/** 模拟跨页验证、拒绝后续算和矩阵转置，单独破坏各类证据核对检查器结论。 */"""
+    if name in PAGE_CASES:
+        return page_fixture(directory, name, row)
     prompt = [5] * 127
     layout = ("FL", (1, 2), 4, (1, 2, 3))
     keep = 1 if name == "rejected" else 2
@@ -192,4 +301,5 @@ def fixture(directory, name, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("Qwen3.5 单卡 MTP 有效前缀逐层对照", FIXTURES, (), DEVICE, fixture, audit, probe=probe))
+    raise SystemExit(run_suite("Qwen3.5 单卡 MTP 有效前缀逐层对照", (*FIXTURES, *PAGE_CASES), (), DEVICE,
+                               fixture, audit, probe=probe))

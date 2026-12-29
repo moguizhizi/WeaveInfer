@@ -169,6 +169,8 @@ def generate(args, directory, row, request, label, world, prefix, *, graph=False
         settings["WEAVEINFER_QWEN35_GRAPH_TRACE_DIR"] = str(path)
     if progress:
         settings["WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR"] = str(path)
+        if label == "mtp":
+            settings["WEAVEINFER_QWEN35_KV_TRACE_DIR"] = str(path)
     info = row[label] = dict(command=shlex.join(command), environment=settings)
     with (path / "stdout.log").open("x") as stdout, (path / "stderr.log").open("x") as stderr:
         with case_process(command, stdout=stdout, stderr=stderr, env={**clean, **settings}) as proc:

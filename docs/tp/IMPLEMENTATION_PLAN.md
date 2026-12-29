@@ -2059,6 +2059,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [单副本专项](../../project/TODO.md#tp-04at3c)覆盖保留、取消、超时、重建失败、已提交、流式中断、已完成和独立入口选卡。[常驻会话模拟](../../test/distributed/run_qwen35_dp.py)核对 Qwen3.5 稠密 TP2 和 MoE 单卡在新会话中再次生成。
 - [重建测试](../../test/distributed/run_dp_recovery.py)使用 `--dp-recovery-only --fixtures-only`，以真实子进程和模拟握手核对[重建流程](../../project/TODO.md#tp-04at3a)、[配置约束](../../project/TODO.md#tp-04at5a)。没有变更 C++ 模型执行和 CUDA 算子。原生多卡就绪、权重、通信、预热与显存释放仍待实机验收。
 
+<a id="expert-coordinator-recovery"></a>
+
+#### Qwen3.5 MoE 单副本 HTTP 协调进程重建
+
+- [Python 模型工厂](../../tools/weaveinfer/util.py)在显式配置协调进程重建时，将 Attention TP=1、DP=EP 为 2 或 4 的常驻专家组交给[副本池](../../tools/weaveinfer/process_dp.py)。池中只有一个路由目标，组内请求归属仍由 C++ 协调器决定。没有指定重建参数时沿用原入口。Qwen2 MoE 联合轮次不接受此配置。
+- [Python 会话适配器](../../tools/weaveinfer/process_tp.py)使用首次规划的完整设备列表、设备顺序与负载或轮转策略。原组清理及逐卡身份验证通过后，按初始配置启动整个专家组。仅在全部 Worker 和能力核验通过后更新 HTTP 就绪信息。已交付且结果不明的请求返回中断，禁止重放。协调进程仍存活时的[组内重建](#expert-worker-recovery)不消耗协调进程重建额度。
+- 权重加载、请求调度、专家通信和推理仍走现有 C++ 协调器与 CUDA C++ 执行路径。[专项](../../test/distributed/run_expert_coordinator.py)通过 `--expert-coordinator-only --fixtures-only` 验证 [HTTP 与进程监督](../../project/TODO.md#tp-04at3d)。[设备用例](../../project/TODO.md#tp-04at3e)用已有构建和微型权重分别核对 EP2、EP4 的恢复前后输出与进程归属。
+
 <a id="resident-load"></a>
 
 ### 7.35 常驻副本的 KV 页负载反馈
@@ -2131,7 +2139,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 #### Qwen3.5 MoE 专家组重建
 
-- [Python 并行校验](../../tools/weaveinfer/parallel_config.py)和[模型工厂](../../tools/weaveinfer/process_tp.py)允许常驻 Qwen3.5 MoE 以 Attention TP=1、Attention DP=EP 为 2 或 4 显式设置 `--worker-restart-limit` 和 `--worker-restart-interval-ms`。保留负载选卡或轮转策略。Qwen2 MoE 旧联合轮次、PD 和专家组的协调进程重启不在本项范围内。
+- [Python 并行校验](../../tools/weaveinfer/parallel_config.py)和[模型工厂](../../tools/weaveinfer/process_tp.py)允许常驻 Qwen3.5 MoE 以 Attention TP=1、Attention DP=EP 为 2 或 4 显式设置 `--worker-restart-limit` 和 `--worker-restart-interval-ms`。保留负载选卡或轮转策略。Qwen2 MoE 旧联合轮次和 PD 不在本项范围内。专家组的[协调进程重启](#expert-coordinator-recovery)由 Python 服务监督。
 - [C++ 协调进程](../../tools/src/tp_generate.cpp)沿用原整组重建流程。任一专家卡故障会影响整个专家组，旧组退出并通过设备检查后按原拓扑重载。[C++ 请求交接](../../src/distributed/generation_round.cpp)保留排队顺序和时限，允许重算的 Prefill 重新选择归属卡，已输出的 Decode 不重放。重建前后的占用分别按各自的逐卡容量核对。各卡模型加载与 CUDA C++ 专家计算路径不变。
 - [Python 入口专项](../../test/distributed/run_expert_entry.py)复用[故障交接检查](../../test/distributed/run_worker_recovery.py)。`--expert-entry-only --fixtures-only` 用模拟协调器验证[请求与组事件](../../project/TODO.md#tp-04ar4c)。使用已有二进制的设备模式新增[双卡与四卡实测](../../project/TODO.md#tp-04ar4d)，仅向用例自身创建并核实父进程和进程组的末卡 Worker 注入退出，核对旧组回收、设备复查、新组身份与恢复前后相同输入的生成结果。
 

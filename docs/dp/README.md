@@ -66,7 +66,7 @@
 
 常驻 Qwen3.5 稠密模型可在协调进程存活时[重建 Worker 组](../tp/IMPLEMENTATION_PLAN.md#worker-recovery-service)并[按请求进度交接](../tp/IMPLEMENTATION_PLAN.md#worker-request-handoff)。同时指定 `--worker-restart-limit` 和 `--worker-restart-interval-ms` 才启用。Python 在故障期间停止向该组派发，其他副本继续服务。仅在新组身份和容量核验通过后恢复路由。若[重建最终失败](../tp/IMPLEMENTATION_PLAN.md#worker-final-failure)，已提交的请求按原 UUID 取得错误及副本信息，不转交其他副本。原生协调器退出或会话失败后，再按下面的副本策略处理。
 
-普通进程 DP 与单副本 HTTP 服务支持[有限次重建](../tp/IMPLEMENTATION_PLAN.md#dp-recovery)。同时指定 `--dp-restart-limit` 和 `--dp-restart-interval-ms` 启用。前者是每个副本在本次服务期间可尝试重建的总次数，须为正整数。后者从旧组回收确认后计时，单位为毫秒，允许为零。未指定时维持故障隔离，单独配置一项会报错。重建不会重置已消耗的次数。单副本仅在进程后端的 `serve`、`server` 或独立 HTTP 命令中启用。单副本不需要指定路由策略，独立命令的 `--devices 1` 仍指逻辑卡 1。Attention DP/EP 不使用该机制。
+普通进程 DP 与单副本 HTTP 服务支持[有限次重建](../tp/IMPLEMENTATION_PLAN.md#dp-recovery)。同时指定 `--dp-restart-limit` 和 `--dp-restart-interval-ms` 启用。前者是每个副本在本次服务期间可尝试重建的总次数，须为正整数。后者从旧组回收确认后计时，单位为毫秒，允许为零。未指定时维持故障隔离，单独配置一项会报错。重建不会重置已消耗的次数。单副本仅在进程后端的 `serve`、`server` 或独立 HTTP 命令中启用。单副本不需要指定路由策略，独立命令的 `--devices 1` 仍指逻辑卡 1。Qwen3.5 MoE 的 [Attention TP=1、DP=EP2/EP4](../tp/IMPLEMENTATION_PLAN.md#expert-coordinator-recovery) 在单副本 HTTP 服务中也支持整组重建。原组退出后复查全部设备，沿用原顺序和组内路由策略。该配置不适用于 Qwen2 MoE 联合轮次。
 
 协调进程退出后，Python 先核实旧组及已登记的 Worker 都已退出，再用原设备映射启动临时 C++ Worker，通过 CUDA Runtime 核对设备身份和显存读写。检查阶段使用原启动超时，失败则该副本保持隔离，不消耗新协调进程启动次数。其他副本可以继续服务。
 

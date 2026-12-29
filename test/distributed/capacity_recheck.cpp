@@ -27,14 +27,16 @@ void Check(const std::string &mode) {
     const uint32_t target = retry ? 1 : 2;
     const bool cancel = mode == "cancel" || mode == "shrink_cancel" || mode == "retry_cancel" || mode == "both";
     const bool expire = mode == "late" || mode == "shrink_late" || mode == "retry_late" || mode == "both";
-    Require(priority || retry || cancel || expire || mode == "equal" || mode == "grow" || mode == "same" ||
+    const bool mismatch = mode == "vocabulary" || mode == "minimum" || mode == "alignment" ||
+                          mode == "tail" || mode == "common" || mode == "rank";
+    Require(mismatch || priority || retry || cancel || expire || mode == "equal" || mode == "grow" || mode == "same" ||
             mode == "shrink" || mode == "multiple" || mode == "reversed", "unknown recovery scenario");
 
     const uint64_t limit = mode == "grow" ? 1000 : mode == "same" ? 980 :
                            mode == "equal" || priority || mode == "cancel" || mode == "late" ? 960 : 950;
     const std::vector<uint32_t> pages{0, retry ? 960u : 1u, 960u,
                                       mode == "multiple" ? 955u : 1u, 2u};
-    bool failed = false, replacing = false;
+    bool failed = false, replacing = false, incompatible = false;
     std::vector<uint32_t> begins, ends;
     std::map<uint32_t, GenerationResult> results;
     std::map<uint32_t, std::string> errors;
@@ -44,10 +46,17 @@ void Check(const std::string &mode) {
     backend.validate = [](const auto &, const auto &, uint32_t) {};
     const auto owner = [](const ExecutorCommand &cmd) { return uint32_t(cmd.key.uuid[0] >> 4); };
     backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
-        ExecutorReply reply{32};
+        ExecutorReply reply{incompatible && mode == "vocabulary" ? 33u : 32u};
         if (cmd.op == ExecutorOp::LoadModel) {
             reply.kvPages = replacing ? limit : 980;
             reply.rankKVPages = {reply.kvPages, 1010};
+            if (incompatible) {
+                if (mode == "minimum") reply.prefill = PrefillLimits{2, 1, 1};
+                if (mode == "alignment") reply.prefill = PrefillLimits{1, 128, 1};
+                if (mode == "tail") reply.prefill = PrefillLimits{1, 1, 129};
+                if (mode == "common") reply.enabled = {"gpu_sampling"};
+                if (mode == "rank") reply.rankFeatures = {{}, {"gpu_sampling"}};
+            }
             if (replacing && mode == "reversed") std::reverse(reply.rankKVPages.begin(), reply.rankKVPages.end());
             return reply;
         }
@@ -108,7 +117,25 @@ void Check(const std::string &mode) {
 
     replacing = true;
     if (expire) std::this_thread::sleep_until(deadline);
+    if (mismatch) {
+        // 错误的重建不能占用旧请求或发出结果。下一次成功重建仍应完整接手四条记录。
+        incompatible = true;
+        ProcessGeneration wrong(backend, "host", "history", 2048, 0.9, {1, 2048}, {priority});
+        Require(!wrong.MatchesExecution(old), "incompatible group ready");
+        bool rejected = false;
+        try {
+            wrong.RecoverFrom(old, events);
+        } catch (const std::logic_error &error) {
+            rejected = std::string(error.what()) == "invalid generation handoff";
+        }
+        Require(rejected && old.Interrupted() && old.RecoveryRequests().size() == 4 &&
+                results.empty() && begins.empty() && ends.empty() && !wrong.NextWaiting(),
+                "incompatible recovery modified original queue");
+        wrong.Unload();
+        incompatible = false;
+    }
     ProcessGeneration next(backend, "host", "history", 2048, 0.9, {1, 2048}, {priority});
+    Require(next.MatchesExecution(old), "capacity change prevented recovery");
     next.RecoverFrom(old, events);
     Require(!old.Interrupted() && begins.empty() && ends.empty() && !next.ActivePages(), "early allocation");
     std::vector<uint32_t> expected;

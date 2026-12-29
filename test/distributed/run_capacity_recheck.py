@@ -18,7 +18,8 @@ INVALID = {"stale": "inconsistent KV rejection evidence", "unmarked": "invalid K
            "leak": "invalid recovered capacity rejection"}
 FIXTURES = ("grow", "redistribute", "slow", "waiting", "retry", "old_reject", *BROKEN, *INVALID)
 HOST = ("equal", "shrink", "multiple", "grow", "same", "retry", "cancel", "late", "priority", "reversed",
-        "shrink_cancel", "shrink_late", "retry_cancel", "retry_late", "both")
+        "shrink_cancel", "shrink_late", "retry_cancel", "retry_late", "both",
+        "vocabulary", "minimum", "alignment", "tail", "common", "rank")
 
 
 def fixture(directory, name, row):

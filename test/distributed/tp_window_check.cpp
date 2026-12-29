@@ -49,8 +49,8 @@ std::vector<ExecutorReply> Results(const Plans &plans, uint32_t rank, uint32_t s
 }
 
 /**
- * 通过真实的两条流式连接验证首轮和续算的收发。对端必须先读到续算才发送首轮结果。
- * @param mode 指定正常、初始撤销、增量撤销、全撤销、迟到首帧或过期序号。
+ * 用两条流式连接控制首轮与续算的到达时机，根卡仅在已观察到指定进度后才发包。
+ * @param mode 指定撤销、首轮封口、跨轮交错、重复或过期序号等场景。
  */
 void Wire(const std::string &mode) {
     WaitContext watch;
@@ -82,18 +82,6 @@ void Wire(const std::string &mode) {
         Validate(cmd, Kind::ExecutorCommand, 17, 9);
         Check(cmd.payload == EncodePlans(first), "first plan");
     }
-    if (!initial) Check(window.Offer(tail), "late seal");
-    for (auto peer : {fd[1], fd[3]}) {
-        const auto cmd = Receive(peer, deadline);
-        Validate(cmd, Kind::ExecutorCommand, 17, 10);
-        Check(cmd.payload == EncodePlans(tail, true, initial), "continuation plan");
-    }
-    if (mode == "cancel") {
-        window.Revoke(skip);
-        for (auto peer : {fd[1], fd[3]})
-            Check(ReadRevocation(Receive(peer, deadline), 17, 10, 2, 0) == skip, "cancel");
-    }
-
     const auto sendFirst = [&](uint32_t rank) {
         Send(fd[2 * rank + 1], {Kind::ExecutorReply, 17, 9, EncodePlanReplies(first, Results(first, rank, 0), rank)},
              deadline);
@@ -120,9 +108,51 @@ void Wire(const std::string &mode) {
                   row.usage.slots == !omitted, "wrong rank or row");
         }
     };
-    sendFirst(1);
-    if (mode == "skew") sendTail(1);
-    beforeRoot(*window.first, first, 0);
+    if (mode == "late_offer" || mode == "first_only") {
+        sendFirst(1);
+        beforeRoot(*window.first, first, 0);
+        if (mode == "first_only") {
+            sendFirst(0);
+            Check(job.get().empty() && sequence == 9 && window.replies.size() == 2 &&
+                  window.replies[0].token == 12 && !window.Offer(tail), "unsealed first-only window");
+            return;
+        }
+    }
+    if (!initial) Check(window.Offer(tail), "late seal");
+    for (auto peer : {fd[1], fd[3]}) {
+        const auto cmd = Receive(peer, deadline);
+        Validate(cmd, Kind::ExecutorCommand, 17, 10);
+        Check(cmd.payload == EncodePlans(tail, true, initial), "continuation plan");
+    }
+    if (mode == "cancel") {
+        window.Revoke(skip);
+        for (auto peer : {fd[1], fd[3]})
+            Check(ReadRevocation(Receive(peer, deadline), 17, 10, 2, 0) == skip, "cancel");
+    }
+
+    const bool reversed = mode == "reverse" || mode == "duplicate_tail";
+    const bool early = reversed || mode == "skew" || mode == "late_offer";
+    if (reversed) {
+        sendTail(1);
+        beforeRoot(*window.done, tail, skip);
+        if (mode == "duplicate_tail") {
+            sendTail(1);
+            job.get();
+            throw std::logic_error("accepted duplicate before first reply");
+        }
+    }
+    if (mode != "late_offer") {
+        sendFirst(1);
+        beforeRoot(*window.first, first, 0);
+    }
+    if (early && !reversed) {
+        sendTail(1);
+        beforeRoot(*window.done, tail, skip);
+    }
+    if (early) {
+        std::unique_lock<std::mutex> lock(wake->mutex);
+        Check(!window.first->Ready(lock) && !window.done->Ready(lock), "published incomplete group");
+    }
     sendFirst(0);
     {
         std::unique_lock<std::mutex> lock(wake->mutex);
@@ -130,8 +160,10 @@ void Wire(const std::string &mode) {
     }
     Check(window.replies.size() == 2 && window.replies[0].token == 12 &&
           window.replies[1].rankUsage.size() == 2 && !window.Offer(tail), "first progress");
-    if (mode != "skew") sendTail(1);
-    if (mode != "stale") beforeRoot(*window.done, tail, skip);
+    if (!early) {
+        sendTail(1);
+        if (mode != "stale") beforeRoot(*window.done, tail, skip);
+    }
     sendTail(0);
 
     const auto replies = job.get();
@@ -177,7 +209,9 @@ void Run(const std::string &mode) {
         Check(!IsRecomputeStart(begin, cmd), "wrong generation");
         return;
     }
-    if (mode == "pair" || mode == "initial" || mode == "all" || mode == "cancel" || mode == "skew" || mode == "stale") {
+    if (mode == "pair" || mode == "initial" || mode == "all" || mode == "cancel" || mode == "skew" ||
+        mode == "stale" || mode == "late_offer" || mode == "first_only" || mode == "reverse" ||
+        mode == "duplicate_tail") {
         Wire(mode);
         return;
     }

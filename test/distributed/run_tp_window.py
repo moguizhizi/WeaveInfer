@@ -8,6 +8,7 @@ from run_qwen35_batch import run_suite
 
 TAG = "WEAVEINFER_TP_AHEAD"
 HOST = {**dict.fromkeys(("pair", "initial", "cancel", "all", "skew", "agree", "local_all", "four", "recompute"), "ok"),
+        "first_only": "ok", "late_offer": "ok", "reverse": "ok", "duplicate_tail": "duplicate TP continuation reply",
         "stale": "session/sequence mismatch", "empty": "invalid local continuation mask",
         "resurrect": "invalid collective continuation mask", "bad_flag": "invalid collective continuation mask",
         "mask": "inconsistent TP continuation mask", "owner": "skipped continuation identity mismatch",
@@ -15,8 +16,8 @@ HOST = {**dict.fromkeys(("pair", "initial", "cancel", "all", "skew", "agree", "l
         "room": "incomplete TP available KV pages", "missing": "incomplete TP continuation replies"}
 DEVICE = {f"tp{world}_{kind}": (world, kind == "stop") for world in (2, 4) for kind in ("regular", "stop")}
 GUARDS = {"guarded_tp2": 2, "guarded_tp4": 4}
-FIXTURES = {"pair": "", "four": "", "asymmetric": "", "eos": "", "two_windows": "",
-            "foreign": "rank", "mask": "mask", "missing": "inconsistent", "late": "order", "count": "count",
+FIXTURES = {"log_pair": "", "log_four": "", "asymmetric": "", "eos": "", "two_windows": "",
+            "foreign": "rank", "log_mask": "mask", "log_missing": "inconsistent", "late": "order", "count": "count",
             "different": "inconsistent", "different_mask": "inconsistent", "duplicate": "depth",
             "overlap": "order", "mismatch": "pending", "incomplete": "unfinished", "solo": "no early",
             "no_queue": "no early", "eos_lost": "stop", "extra_skip": "stop", "bad_frame": "frame"}
@@ -69,7 +70,7 @@ def verify(log, world, stop, row):
 
 def fixture(directory, name, row):
     """/** 各卡的日志独立生成，在后到卡上注入顺序、身份或撤销差异。 */"""
-    world = 4 if name == "four" else 2
+    world = 4 if name == "log_four" else 2
     stop = name in ("eos", "eos_lost")
     mask = 2 if name in ("eos", "extra_skip") else 0
     count = 1 if name == "solo" else 3
@@ -78,8 +79,8 @@ def fixture(directory, name, row):
         pair = pair[1:]
     if name == "two_windows":
         pair += ["queued 6 2", "completed 6 2 0"]
-    last = {"asymmetric": pair[1:], "foreign": pair, "mask": [pair[0], "completed 4 3 8"],
-            "missing": [], "late": pair[::-1], "count": ["queued 4 4"], "different": ["completed 5 3 0"],
+    last = {"asymmetric": pair[1:], "foreign": pair, "log_mask": [pair[0], "completed 4 3 8"],
+            "log_missing": [], "late": pair[::-1], "count": ["queued 4 4"], "different": ["completed 5 3 0"],
             "different_mask": ["completed 4 3 1"], "duplicate": [pair[0], *pair],
             "overlap": [*pair, "completed 5 1 0"], "mismatch": [pair[0], "completed 4 2 0"],
             "incomplete": [pair[0]], "bad_frame": ["completed 4 3"]}.get(name, pair)

@@ -2432,9 +2432,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.65 已恢复位置和副本计算预算
 
+- [C++ 同步生成](../../src/distributed/process_generation.cpp)和[连续组批](../../src/distributed/generation_round.cpp)在登记恢复位置前[核对快照间隔](../../include/distributed/process_generation.h)。显式 Token 间隔从首份快照起生效，零位置允许从头计算。对按页配置保留首次整页保存规则。只校验最终实际恢复位置，协商中的尝试上限仍可逐页缩短。回执冲突时隔离未确认的资源，禁止基于该位置继续计算或交付。
 - [C++ 进程调度器](../../src/distributed/generation_round.cpp)按各卡共同确认的恢复位置生成执行区间。命中上限只约束尝试恢复的范围。实际恢复 128 个位置的 1152 Token 输入还要计算 1024 个位置，TP1、TP2、TP4 每个副本均计 1024。
 - [C++ 单轮预算](../../include/distributed/generation_budget.h)分别记录计算量和驻留量。页长 128 时，上例占用 9 页，其中 1 页来自缓存。提交前撤销只退本次计划的 1024 个位置和 8 个新页，已领的 1 页、请求名额和模型状态槽保留到归还确认。
 - [Python 证据校验](../../test/distributed/run_prefix_budget.py)使用后台入口 `--prefix-budget-only`。[C++ 检查器](../../test/distributed/prefix_budget_check.cpp)在主机核对混合预算及逐卡回执，设备模式通过两个真实请求先发布再复用一页，按加载回执核对余量并按实际词表分数复核贪心输出。合成、主机和进程验收分别见 [TP-04L12e](../../project/TODO.md#tp-04l12e) 与 [TP-04L13c](../../project/TODO.md#tp-04l13c)。
+- [快照间隔的 3 个主机用例](../../project/TODO.md#tp-04s26c5)分别核对两条入口的异常隔离及按页配置的首次恢复。抢占重入的主机用例按每 128 个位置保存，覆盖 1024 回退到 896。重入设备用例仍按 1024 保存。
 
 <a id="capacity-recheck"></a>
 

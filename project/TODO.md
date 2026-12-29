@@ -1094,6 +1094,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S26C2](#tp-04s26c2) | [13.5.3 Prefill 结束时的快照](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing-rules) | 已接稠密单卡和普通 TP 无额外末尾快照 | 待编译及 GPU 验证 | 未验收 | 显式 Token 间隔下，末尾在间隔倍数时只保存一次，其余位置不补存 |
 | [TP-04S26C3](#tp-04s26c3) | [13.5.3 Decode 期间的快照](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing-rules) | 已接稠密单卡和普通 TP 按实际写入计数 | 待编译及 GPU 验证 | 未验收 | 仅计入已完成 KV 计算的 Token，独立核对 CPU 卸载范围 |
 | [TP-04S26C4](#tp-04s26c4) | [13.5.3 间隔配置与默认值](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-timing-rules) | 已接稠密单卡和普通 TP 默认 16 页及显式 Token 间隔 | 待编译及 GPU 验证 | 未验收 | 省略 Token 参数时保留按页配置和首次快照规则，未指定页数时默认 16 页 |
+| [TP-04S26C5](#tp-04s26c5) | [实际恢复位置与快照间隔](../docs/tp/IMPLEMENTATION_PLAN.md#prefix-token-budget) | 已接 C++ 同步生成和连续组批的回执核对 | 待编译和主机运行 0/3 | 未验收 | 拦截仅对齐页面的错误位置，保留按页配置的首次快照 |
 | [TP-04S26D](#tp-04s26d) | [13.5.4 缓存一致性](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-consistency) | 已接稠密单卡和普通 TP 各层页和快照一致性检查 | 待编译及 GPU 验证 | 未验收 | 仅复用各参与卡均能完整恢复的同一前缀。校验失败时回退到更短的有效前缀，无可用前缀则从头计算 |
 | [TP-04S26E](#tp-04s26e) | [13.5.5 缓存恢复机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-restore) | 已接稠密单卡和普通 TP 失效回退与设备故障隔离 | 待编译及 GPU 验证 | 未验收 | 禁止使用部分恢复结果，安全清理本次恢复产生的状态后再回退或重算 |
 | [TP-04S26F](#tp-04s26f) | [13.5.6 缓存淘汰机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-cache-eviction) | 已接稠密单卡和普通 TP 页池淘汰和失效索引清理 | 待编译及 GPU 验证 | 未验收 | 更新本卡索引，保留可完整恢复的位置，禁止命中失效位置。存储回收见 [TP-04S25](#tp-04s25) |
@@ -5558,6 +5559,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s26c4"></a>
 
 **TP-04S26C4｜间隔配置与默认值**　对照[现有参数语义](#kv-14)，评估新部署显式配置 2048 个 Token 时的快照复制开销、显存占用与前缀命中后重算量。另核对省略 Token 参数和显式指定页数时的兼容行为。
+
+<a id="tp-04s26c5"></a>
+
+**TP-04S26C5｜实际恢复位置与快照间隔**　[TP4 主机检查](../test/distributed/prefix_budget_check.cpp)显式配置 1024 个 Token，令各卡一致报告恢复到 896。同步生成、连续批处理均须在消费该位置前隔离。按 8 页配置时，第一份快照允许在第 1 页，实际恢复到 128 后正常完成。[Python 报告](../test/distributed/run_prefix_budget.py)分开核对异常路径和成功交付。原有 8 个预算用例的范围不变。
 
 <a id="tp-04s26d"></a>
 

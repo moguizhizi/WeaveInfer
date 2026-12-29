@@ -6,7 +6,7 @@ import socket
 import struct
 import sys
 
-from control_exit_worker import BYE, HELLO, INITIALIZE, READY, SHUTDOWN, frame, receive, wait_for
+from control_exit_worker import BYE, HEADER, HELLO, INITIALIZE, READY, SHUTDOWN, frame, receive, wait_for
 
 CREATE_ID, UNIQUE_ID, EXECUTE, REPLY, FAILURE = 2, 3, 45, 46, 49
 PLAN = struct.Struct("<16sQIIIQI")
@@ -46,6 +46,67 @@ def reply(payload, rank, mode, session):
     return frame(REPLY, session, 2 if mode == "stale" else 3, body)
 
 
+def release_peer(conn, root, mode, slow, session, rank):
+    """/** 仅在本卡所有操作均已答复后接收一次诊断，慢卡保留最终归还并核对关闭序号。 */"""
+    key = bytes([3]) + bytes(15)
+    preempt = mode == "preempt"
+    paired = mode in ("overlap", "reserved")
+    point = struct.pack("<4sIQ", b"REL1", 5, 2) if preempt else b""
+    command = (struct.pack("<II16sQ", 3, 0, key, 7) + point if preempt else
+               struct.pack("<I16sQI", 4, key, 7, 3))
+    if mode in ("reserved", "tail"):
+        command = struct.pack("<4sQ", b"RTY1", 3) + command
+    if receive(conn) != (EXECUTE, session, 3, command):
+        raise ValueError("wrong release request")
+    if mode == "tail" and receive(conn) != (EXECUTE, session, 4, command):
+        raise ValueError("expected one release retry")
+
+    result = struct.pack("<I16sQQIIIQQQI", 3 if preempt else 4, key, 7, 0, 8, 0, 0, 0, 0, 0, 0) + point
+    if slow:
+        if not preempt:
+            conn.sendall(frame(48, session, 3, command))
+    else:
+        conn.sendall(frame(REPLY, session, 3, result))
+
+    seq = 4 + int(mode in ("tail", "reserved"))
+    if paired:
+        kind, actual, step, data = receive(conn)
+        if (kind, actual, step) != (EXECUTE, session, seq):
+            raise ValueError("wrong reserved batch sequence")
+        accept(data)
+        conn.sendall(frame(REPLY, session, seq, reply(data, rank, "ok", session)[HEADER.size:]))
+        seq += 1
+
+    if slow:
+        (root / "blocked").touch()
+        if mode == "badquery":
+            if conn.recv(1):
+                raise ValueError("unexpected dispatch to slow worker")
+            return
+        wait_for((root / "release").exists)
+        conn.sendall(frame(REPLY, session, 3, result))
+        if mode == "tail":
+            conn.sendall(frame(REPLY, session, 4, result))
+    else:
+        (root / "sent").touch()
+        query = struct.pack("<I16sQ", 5, key, 7) if mode == "miss" else struct.pack("<I", 5) + bytes(24)
+        if receive(conn) != (EXECUTE, session, seq, query):
+            raise ValueError("wrong release query target or sequence")
+        if mode == "tail":
+            conn.sendall(frame(REPLY, session, 4, result))
+        snapshot = (query + struct.pack("<Q4sI", 0, b"QER1", 1) if mode == "miss" else
+                    struct.pack("<I16sQQIIIQQQI", 5, bytes(16), 0, 0, 8, 0, 0, 2, 2, 128 + rank, 0))
+        conn.sendall(frame(REPLY, session, 3 if mode == "badquery" else seq, snapshot))
+        if mode == "badquery":
+            if conn.recv(1):
+                raise ValueError("query protocol violation not isolated")
+            return
+
+    if receive(conn) != (SHUTDOWN, session, seq + 1, b""):
+        raise ValueError("lost diagnostic sequence")
+    conn.sendall(frame(BYE, session, seq + 1))
+
+
 def main():
     """/** 独立子进程只连接继承的模拟控制通道。放行前不产生故障，故障后绝不执行后续批次。 */"""
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
@@ -65,6 +126,8 @@ def main():
     if receive(conn) != (INITIALIZE, session, 2, b"mock"):
         raise ValueError("wrong group identity")
     conn.sendall(frame(READY, session, 2))
+    if mode in ("return", "preempt", "overlap", "reserved", "tail", "miss", "badquery"):
+        return release_peer(conn, root, mode, rank == int(target), session, rank)
 
     kind, actual, seq, payload = receive(conn)
     if (kind, actual, seq) != (EXECUTE, session, 3):

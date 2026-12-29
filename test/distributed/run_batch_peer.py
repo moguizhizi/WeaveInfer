@@ -24,11 +24,11 @@ CHECKS = {"check_prefill": (1, 0), "check_prefill_error": (1, 0), "check_forward
           "check_invalid_error": (2, 2)}
 
 
-def verify_reply(packet, rank, mode, directory):
+def verify_reply(packet, rank, mode, directory, *, sequence=3):
     """/** 按接收侧布局核对会话、执行行、错误归属和应答边界。 */"""
     kind, session, seq, data = packet
     (directory / f"body{rank}.bin").write_bytes(data)
-    require(session == 123 and seq == (2 if mode == "stale" else 3), "wrong identity")
+    require(session == 123 and seq == (2 if mode == "stale" else sequence), "wrong identity")
     if mode in ("nccl", "cuda"):
         expected = (14, 5, 3) if mode == "nccl" else (13, 4, 700)
         tag, sender, op, code, scope, flags, native, size = struct.unpack_from("<4s7I", data)
@@ -126,11 +126,11 @@ def fixture(directory, name, row):
         require(not (directory / "unexpected_dispatch").exists(), "unexpected batch")
 
 
-def probe(args, directory, row, *, peer=False):
+def probe(args, directory, row, *, peer=False, release=False):
     """/** 使用现有 C++ 产物，只有两个协议对端由 Python 提供。 */"""
     name = row["case"]
     source = Path(__file__).resolve().parent
-    if name in CASES:
+    if name in CASES or release:
         worker = directory / "worker"
         shutil.copyfile(source / "batch_peer_worker.py", worker)
         worker.chmod(0o700)

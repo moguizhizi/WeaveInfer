@@ -121,6 +121,10 @@ elif [[ ${1:-} == --batch-isolation-only ]]; then
     shift
     name=batch_isolation
     runner=run_batch_isolation.py
+elif [[ ${1:-} == --query-release-only ]]; then
+    shift
+    name=query_release
+    runner=run_query_release.py
 elif [[ ${1:-} == --batch-peer-only ]]; then
     shift
     name=batch_peer

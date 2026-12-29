@@ -139,6 +139,78 @@ void CompletionCheck(const std::string &name) {
     std::cout << "CHECKED " << name << ' ' << checks << ' ' << samples << '\n';
 }
 
+/**
+ * 另一张卡尚未最终归还时，在已确认卡上查询状态，核对慢卡回执、补发尾帧与查询不串用。
+ * @param group 已完成双卡握手的正式进程组。
+ * @param root 独立证据目录，按文件事件放行剩余操作。
+ * @param mode 区分普通归还、抢占、独立批次、补发以及查询异常。
+ * @param target 延迟最终回执的卡，另一卡接受定向查询。
+ * @param plans 独立请求的双行计划，均与归还目标不同。
+ */
+void ExerciseRelease(ProcessGroup &group, const fs::path &root, const std::string &mode, size_t target,
+                     const std::vector<ExecutorCommand> &plans) {
+    const bool paired = mode == "overlap" || mode == "reserved";
+    auto window = std::make_shared<ReleaseBatchWindow>(std::make_shared<SchedulerWake>());
+    ExecutorCommand end{ExecutorOp::EndRequest, {{3}, 7}};
+    if (mode == "preempt") {
+        end.op = ExecutorOp::ExecuteBatch;
+        end.release = ReleasePoint{5, 2};
+    } else {
+        end.reason = FinishReason::LENGTH;
+    }
+    std::future<ExecutorReply> returned;
+    std::future<void> both;
+    if (paired) both = group.ExecuteReleaseBatchAsync(end, plans, window);
+    else returned = group.ExecuteModelAsync(end);
+
+    const auto deadline = std::chrono::steady_clock::now() + 6s;
+    while (!fs::exists(root / "sent") || !fs::exists(root / "blocked")) {
+        Require(std::chrono::steady_clock::now() < deadline, "missing release evidence");
+        std::this_thread::sleep_for(2ms);
+    }
+    const auto fast = 1 - target;
+    ExecutorCommand read{ExecutorOp::QueryState};
+    if (mode == "miss") read.key = end.key;
+    auto query = group.QueryWorkerAsync(fast, read);
+    Require(query.wait_until(deadline) == std::future_status::ready, "query blocked by pending release");
+    if (mode == "badquery") {
+        for (auto *pending : {&query, &returned}) {
+            try {
+                pending->get();
+                Require(false, "accepted wrong query sequence");
+            } catch (const std::runtime_error &error) {
+                Require(std::string(error.what()).find("session/sequence mismatch") != std::string::npos,
+                        "lost query error");
+            }
+        }
+        Require(group.State() == ProcessGroupState::Failed, "missing isolation");
+        group.StopForRebuild();
+        return;
+    }
+
+    try {
+        auto state = query.get();
+        Require(mode != "miss" && state.usage.bytes == 128 + fast && state.usage.pages == 2 &&
+                state.usage.slots == 2 && state.vocab == 8, "wrong diagnostic snapshot");
+    } catch (const RequestQueryError &error) {
+        Require(mode == "miss" && error.key == end.key && error.code == ExecutorCode::REQUEST_NOT_FOUND,
+                "wrong query miss");
+    }
+    Require((paired ? both.wait_for(0s) : returned.wait_for(0s)) == std::future_status::timeout,
+            "query incorrectly confirmed final release");
+    Require(fs::create_directory(root / "release"), "stale release gate");
+    if (paired) {
+        both.get();
+        Require(window->batch.size() == 2 && window->batch[0].token == 5 && window->batch[1].token == 6 &&
+                window->batchLast.at(fast) == 1 && window->batchLast.at(target) == 0, "wrong batch ordering");
+    }
+    const auto result = paired ? window->released : returned.get();
+    Require(result.vocab == 8 && !result.usage.pages && !result.usage.slots &&
+            result.HasUsageFrom(2), "missing release confirmation");
+    group.Stop();
+    Require(group.LastError().empty() && group.ForcedStops().empty(), "wrong next command sequence");
+}
+
 /** 在一张卡已经回复时排队第二批，故障后不能交付第一批或下发第二批。 */
 void Exercise(const fs::path &root, const std::string &name) {
     const auto mode = name.substr(0, name.find('_'));
@@ -150,6 +222,8 @@ void Exercise(const fs::path &root, const std::string &name) {
     options.devices = {0, 1};
     options.heartbeatIntervalMs = 30000;
     options.startupTimeoutMs = 10000;
+    if (mode == "tail") options.releaseRetry = {30, 1};
+    if (mode == "reserved") options.releaseRetry = {8000, 1};
     ProcessGroup group;
     group.Start(options);
     auto workers = group.Workers();
@@ -165,6 +239,21 @@ void Exercise(const fs::path &root, const std::string &name) {
         cmd.step = 1;
         plans.push_back(cmd);
     }
+    auto checkStopped = [&] {
+        Require(group.State() == ProcessGroupState::Stopped && group.Workers().empty(), "unclean shutdown");
+        for (const auto &worker : workers) {
+            int status{};
+            Require(waitpid(worker.pid, &status, WNOHANG) == -1 && errno == ECHILD, "worker not reaped");
+        }
+        std::cout << "CHECKED " << name << ' ' << workers[0].pid << ' ' << workers[1].pid << '\n';
+    };
+    if (mode == "return" || mode == "overlap" || mode == "reserved" || mode == "preempt" ||
+        mode == "tail" || mode == "miss" || mode == "badquery") {
+        ExerciseRelease(group, root, mode, target, plans);
+        checkStopped();
+        return;
+    }
+
     auto first = group.ExecuteModelBatchAsync(plans);
     const auto deadline = std::chrono::steady_clock::now() + 5s;
     while (!fs::exists(root / "sent") || !fs::exists(root / "blocked")) {
@@ -275,12 +364,7 @@ void Exercise(const fs::path &root, const std::string &name) {
         std::cerr << reason << '\n';
     }
 
-    Require(group.State() == ProcessGroupState::Stopped && group.Workers().empty(), "unclean shutdown");
-    for (const auto &worker : workers) {
-        int status{};
-        Require(waitpid(worker.pid, &status, WNOHANG) == -1 && errno == ECHILD, "worker not reaped");
-    }
-    std::cout << "CHECKED " << name << ' ' << workers[0].pid << ' ' << workers[1].pid << '\n';
+    checkStopped();
 }
 } // namespace
 

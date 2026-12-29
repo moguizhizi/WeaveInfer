@@ -3231,3 +3231,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [CMake](../../CMakeLists.txt) 在 CUDA 构建中为 [C++ 跟踪模块](../../src/distributed/continuation_trace.cpp)提供可选 NVTX3 头文件。仅在显式选择续算对照模式且 `WEAVEINFER_CONTINUATION_TIMELINE=1` 时打点，缺少支持时拒绝采集，不增加设备同步或协议字段。[Python 时延对照](../../test/distributed/run_continuation_perf.py)主动清除该标志，三类会话共用相同配置。
 - [Python 取证](../../test/distributed/run_continuation_timeline.py)对每种策略单独启动 Nsight Systems，采集一次与 7.185 相同的双请求，保留原始报告、SQLite、逐请求输出和逐帧区间。按 [NVIDIA 导出表说明](https://docs.nvidia.com/nsight-systems/AnalysisGuide/index.html)在同一报告中匹配 NVTX 与本进程的 CUPTI 活动。逐行核对所有生成步及计数，拒绝缺失、错代和跨帧归因。对当前批次核函数的区间并集与相应试排窗口求交，交集为零即该次未观察到重叠。批间空隙从上一批最后一次设备活动到下一批首次设备活动，扣除期间观测到的本 Worker 核函数、拷贝和清零。该值只反映采集范围，不能代表整卡空闲。
 - [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选 `--continuation-timeline-only`。离线加 `--fixtures-only`。设备取证传 `--model`、已有产物目录 `--build`、`--architecture` 和可选的 `--nsys` 可执行文件路径。[报告](../../test/distributed/run_process_tp.py)的通过范围限于输出和时间线证据完整，重叠看实际交集，性能收益单独看 7.185。
+
+<a id="sampling-traffic"></a>
+
+### 7.187 普通 TP 采样广播与单行通信取证
+
+- [C++ 公共 Worker](../../src/distributed/executor_worker.cpp)在 `WEAVEINFER_SAMPLING_TRAFFIC=1` 时记录单行采样完成后的本卡结果、随机流、角色和实际编码长度。只读本轮已有数据，未增加设备回读、同步或控制帧。[C++ 控制协议](../../src/distributed/process_protocol.h)与[收发实现](../../src/distributed/process_group.cpp)共用头长。单请求、非 MTP 的采样步按 UUID、资源代次和生成步关联，普通帧和提前帧分别核对，排除启动、无采样分块、回收和服务端 JSON。
+- [C++ 词表汇总](../../src/distributed/vocabulary_logits.h)提供 NCCL AllGather 实际输入宽度，含短分片填充。组内逻辑接收量按每张卡接收其他卡的 FP32 元素数求和。[采样组](../../src/distributed/sampling_group.h)执行 ID 广播时每个非根卡接收一个 FP32 元素。逻辑接收量不含 NCCL 内部算法和链路开销。[CUDA C++ 采样](../../src/distributed/executor_sampling.cu)仍使用原有设备槽，普通 TP 沿用未经验证时的 Rank 0 广播。
+- [Python 取证](../../test/distributed/run_sampling_traffic.py)使用[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)在 TP1、TP2、TP4 分别执行贪心、固定种子的随机采样和贪心 Top5。输入 16 个 Token，固定生成 8 步。核对每卡 ID 与实际流式交付严格一致。仅根卡报告 ID。显式请求 Top5 时，协调器从完整词表计算候选，须单列整行分数回传量。控制开销为逐帧头长加消息体长度扣除 ID 和分数数据。[报告](../../test/distributed/run_process_tp.py)保留原始记录。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选 `--sampling-traffic-only`。离线加 `--fixtures-only`。设备取证要求已有 `--build`、`--model`、`--architecture`，可用 `--world` 选择并行规模。开启取证不测性能。CPU 参考回传、各卡独立采样和禁用日志的时延对照仍需分别验证。

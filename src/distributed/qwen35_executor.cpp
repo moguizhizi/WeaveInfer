@@ -1,4 +1,5 @@
 #include "qwen35_executor.h"
+#include "devices/cuda/fastllm-cuda.cuh"
 #include "devices/cuda/worker_memory_probe.h"
 #include "devices/cuda/worker_restore.h"
 #include "distributed/kv_page_demand.h"
@@ -467,6 +468,7 @@ class DenseExecutor final : public IModelExecutor {
     std::string graphTraceDir;            ///< 显式指定后逐次核查已回放的输入和页表，卸载时清空。
     std::string progressTraceDir;         ///< 仅显式开启时，在段末导出实际输入和有效前缀，卸载时清空。
     std::string releaseTraceDir;          ///< 仅回收验收时记录每个上下文首段状态和归还结果，卸载时清空。
+    std::string scoreTraceDir;            ///< 仅在显式诊断时记录首个三请求验证批次的投影与整批分数，写完或卸载时清空。
     std::string kvTraceDir;               ///< 非空时采集第一个页边界及完整验证段，目录由验收进程独占。
     qwen35::ConvLayout convLayout;        ///< 本卡线性注意力的 QKV 通道、固定窗口和输入投影宽度。
     std::string convTraceDir;             ///< 仅诊断时提供的卷积记录目录，卸载后清空。
@@ -1148,7 +1150,7 @@ public:
             const auto scoreRows = CacheBytes(info.capacity.slots, 1 + draftLimit);
             uint64_t scratch = scoreRows > 1 ? CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), scoreRows) : 0;
             if (draftLimit) {
-                // 预测层使用独立的 FP16 K/V，前向中保留待确认隐状态和一份分数拼接源。
+                // 预测层使用独立的 FP16 K/V，各槽保留待确认的隐状态和投影。
                 auto reserve = [&](uint64_t bytes) {
                     if (bytes > UINT64_MAX - scratch) throw std::overflow_error("Qwen3.5 prediction budget overflow");
                     scratch += bytes;
@@ -1157,7 +1159,8 @@ public:
                                    2 * sizeof(uint16_t) * kServicePositions * info.capacity.slots));
                 reserve(CacheBytes(CacheBytes(config.hidden, sizeof(uint16_t)),
                                    kServicePositions + info.capacity.slots + scoreRows));
-                reserve(CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), 1 + draftLimit));
+                reserve(CacheBytes(info.vocabCount, sizeof(float))); // 普通行的临时 FP32 输出。
+                reserve(CacheBytes(CacheBytes(info.vocabCount, sizeof(uint16_t)), scoreRows)); // 每个验证槽保留本卡 FP16 投影。
                 reserve(CacheBytes(scoreRows, 2 * sizeof(float)));  // 各验证槽的 FP32 输入与绝对位置。
                 reserve(CacheBytes(info.capacity.slots, (5 + minimum.pages) * sizeof(int32_t)));
             }
@@ -1274,6 +1277,7 @@ public:
             }
             progressTraceDir = TraceDirectory("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR", p.parallel);
             releaseTraceDir = TraceDirectory("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR", p.parallel);
+            scoreTraceDir = TraceDirectory("WEAVEINFER_QWEN35_VERIFY_SCORES_DIR", p.parallel);
             kvTraceDir = TraceDirectory("WEAVEINFER_QWEN35_KV_TRACE_DIR", p.parallel);
             uint32_t pageLimit = 0;
             if (const auto *limits = std::getenv("WEAVEINFER_QWEN35_TEST_KV_PAGES")) {
@@ -1702,6 +1706,48 @@ private:
                 throw std::runtime_error("wrong Qwen3.5 verification candidate or position");
     }
 
+    /**
+     * 诊断时记录首个含验证请求的三行 Decode 批次。所有行写完后再读取整批结果，
+     * 便于核对后续写入是否覆盖先前的行。普通单步只记录行范围，原始分数沿用采样诊断。
+     * @param input 本轮正式执行指令，含每个请求的生成步和验证宽度。
+     * @param leases 按批次顺序借用的验证槽，普通 Decode 对应空租约。
+     * @param scores 本批 FP32 [总行数, 本卡词表宽度]，读取期间不允许发起新采样。
+     * @param rows 本卡采样行数，包含每个请求的候选位置。
+     */
+    void TraceVerificationScores(const BatchInput &input, const std::vector<std::shared_ptr<Verification>> &leases,
+                                 const Data &scores, size_t rows) {
+        if (scoreTraceDir.empty() || input.items.size() != 3 || leases.size() != input.items.size() ||
+            std::none_of(leases.begin(), leases.end(), [](const auto &lease) { return bool(lease); }) ||
+            std::any_of(input.items.begin(), input.items.end(), [](const auto &x) { return x.phase != Phase::Decode; }))
+            return;
+        const auto path = scoreTraceDir + "/verify_scores.bin";
+        std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wbx"), std::fclose);
+        auto write = [&](const void *data, size_t bytes) {
+            if (!file || std::fwrite(data, 1, bytes, file.get()) != bytes)
+                throw std::runtime_error("cannot save Qwen3.5 validation scores");
+        };
+        auto copy = [&](const Data &data, size_t bytes) {
+            if (!data.cudaData || data.GetBytes() != bytes || data.expansionBytes < bytes)
+                throw std::runtime_error("invalid Qwen3.5 score trace storage");
+            std::vector<uint8_t> raw(bytes);
+            RequireWorkerCuda(cudaMemcpy(raw.data(), data.cudaData, bytes, cudaMemcpyDeviceToHost), "read scores");
+            write(raw.data(), bytes);
+        };
+
+        const uint64_t header[] = {parallel.rank, plan.vocabBegin, plan.vocabCount, rows, input.items.size()};
+        write(header, sizeof(header));
+        for (size_t i = 0; i < leases.size(); ++i) {
+            const auto &item = input.items[i];
+            const uint64_t fields[] = {item.context, item.key.generation, item.sampleStep.value(), item.start,
+                                       item.count, leases[i] ? uint64_t(leases[i]->slot) : UINT64_MAX};
+            write(fields, sizeof(fields));
+            if (leases[i]) copy(leases[i]->projection, size_t(item.count) * plan.vocabCount * sizeof(uint16_t));
+        }
+        copy(scores, rows * plan.vocabCount * sizeof(float));
+        if (std::fclose(file.release()) != 0) throw std::runtime_error("cannot close Qwen3.5 score trace");
+        scoreTraceDir.clear();
+    }
+
     /** 在确认位置前记录本行实际输入和追加后的页表，仅在指定诊断目录时回读设备。 */
     void TraceItem(const Request &req, const BatchItem &item, std::vector<uint32_t> &ids) const {
         const bool prefill = item.phase == Phase::Prefill;
@@ -1843,6 +1889,8 @@ private:
         };
         bind(state.ids, DataType::FLOAT32, {1, int(draftLimit + 1)}, false);
         bind(state.hidden, DataType::FLOAT16, {1, int(draftLimit + 1), model->embed_dim}, false);
+        bind(state.projection, DataType::FLOAT16, {1, int(draftLimit + 1), int(plan.vocabCount)}, false);
+        state.projection.Resize({1, int(count + 1), int(plan.vocabCount)});
         bind(state.positions, DataType::FLOAT32, {1, int(draftLimit + 1)}, false);
         state.positions.Resize({1, int(count + 1)});
         state.ids.Resize({1, int(count + 1)});
@@ -1929,9 +1977,9 @@ private:
 
         size_t cursor = 2;
         std::unordered_set<const void *> addresses{state.ids.cudaData, state.hidden.cudaData};
-        for (auto *data : {&state.positions, &state.queries, &state.pageSizes, &state.pages, &state.tail}) {
+        for (auto *data : {&state.projection, &state.positions, &state.queries, &state.pageSizes, &state.pages, &state.tail}) {
             if (state.addresses.at(cursor++) != data->cudaData || !addresses.insert(data->cudaData).second)
-                throw std::runtime_error("moved or aliased Qwen3.5 verification page table");
+                throw std::runtime_error("moved or aliased Qwen3.5 verification buffer");
         }
         for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
             if (plan.layerPlanId[i] != 'L') continue;
@@ -2095,7 +2143,8 @@ private:
         if (!graphPeerTest.empty() && item.phase == Phase::Decode && item.start == 1)
             std::fprintf(stderr, "QWEN35_PEER eager gpu=%d\n", parallel.device);
         Data temporary;
-        Data &logits = (sample && rows == 1) ? scores : (pending ? pending->scratch : temporary);
+        Data &logits = verification ? verification->projection :
+                       (sample && rows == 1) ? scores : (pending ? pending->scratch : temporary);
         std::unique_ptr<qwen35::KVProbe> probe;
         std::unique_ptr<std::FILE, decltype(&std::fclose)> convFile(nullptr, std::fclose);
         std::unique_ptr<std::FILE, decltype(&std::fclose)> recurrentFile(nullptr, std::fclose);
@@ -2171,9 +2220,15 @@ private:
                 } else forward();
                 trace.progress = nullptr;
                 const auto elements = uint64_t(1 + item.draftCount) * plan.vocabCount;
+                const auto type = verification ? DataType::FLOAT16 : DataType::FLOAT32;
                 if (sample && (logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
-                               logits.dataType != DataType::FLOAT32 || logits.Count(0) != elements))
+                               logits.dataType != type || logits.Count(0) != elements ||
+                               row >= rows || item.draftCount >= rows - row))
                     throw std::runtime_error("invalid CUDA logits");
+                if (verification && (!sample || rows <= 1 || logits.cudaData != verification->addresses.at(2) ||
+                                     elements > uint64_t(INT32_MAX) || logits.expansionBytes < elements * sizeof(uint16_t) ||
+                                     logits.dims != std::vector<int>{1, int(item.count), int(plan.vocabCount)}))
+                    throw std::runtime_error("invalid Qwen3.5 verification projection");
                 if (sample && rows > 1) {
                     if (!row) {
                         const auto *previous = scores.cudaData;
@@ -2189,10 +2244,21 @@ private:
                                          static_cast<unsigned long long>(req.handle), item.start, rows,
                                          plan.vocabCount, int(previous != nullptr));
                     }
-                    RequireWorkerCuda(cudaMemcpyAsync(static_cast<float *>(scores.cudaData) + size_t(row) * plan.vocabCount,
-                                                       logits.cudaData, sizeof(float) * elements,
-                                                       cudaMemcpyDeviceToDevice, cudaStreamPerThread),
-                                      "cannot assemble batch logits");
+                    if (!scores.cudaData || scores.cudaData == logits.cudaData ||
+                        scores.Count(0) != uint64_t(rows) * plan.vocabCount ||
+                        scores.dataType != DataType::FLOAT32 || scores.dataDeviceIds != logits.dataDeviceIds)
+                        throw std::runtime_error("invalid Qwen3.5 batch score destination");
+                    auto *target = static_cast<float *>(scores.cudaData) + size_t(row) * plan.vocabCount;
+                    if (verification) {
+                        // 直接写到本次验证对应的连续采样行。后续释放验证槽不影响批次输出视图。
+                        if (!FastllmHalfToFloat(logits.cudaData, target, int(elements)))
+                            throw std::runtime_error("cannot convert Qwen3.5 verification logits");
+                        RequireWorkerCuda(cudaGetLastError(), "assemble Qwen3.5 verification logits");
+                    } else {
+                        RequireWorkerCuda(cudaMemcpyAsync(target, logits.cudaData, sizeof(float) * elements,
+                                                         cudaMemcpyDeviceToDevice, cudaStreamPerThread),
+                                          "cannot assemble batch logits");
+                    }
                 }
                 if (pending) return;
                 if (req.draft && !verification) {
@@ -2657,6 +2723,15 @@ public:
             }
         }
 
+        if (!scoreTraceDir.empty() && !tail) {
+            try {
+                TraceVerificationScores(input, leases, *scores, rows.size());
+            } catch (const std::exception &error) {
+                isolated = true;
+                return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, error.what()};
+            }
+        }
+
         // 仅在多卡诊断时写入已完成的排列。避免诊断文件错误中断仍借用缓冲区的尾项。
         if (traceOrder) {
             std::ostringstream record;
@@ -2871,6 +2946,7 @@ public:
         graphTraceDir.clear();
         graphPeerTest.clear();
         releaseTraceDir.clear();
+        scoreTraceDir.clear();
         kvTraceDir.clear();
         convLayout = {};
         convTraceDir.clear();

@@ -171,6 +171,7 @@ namespace weaveinfer {
             uint64_t uses{}; ///< 通过本轮完整性检查的次数，仅供核对跨轮复用。
             Data ids; ///< FP32 [1,K+1] 输入，首项取自设备采样槽，容量为加载时核准的最大宽度。
             Data hidden; ///< FP16 [1,K+1,H] 归一化结果，保留至预测层按真实前缀校准完毕。
+            Data projection; ///< FP16 [1,K+1,V] 本卡词表投影，独占到验证结束。转换后的 FP32 分数另归批次持有。
             Data positions; ///< FP32 [1,K+1] 本次主模型的绝对位置，回退后从已确认进度重新生成。
             Data queries; ///< INT32 [0,K+1]，单请求验证的查询区间。
             Data pageSizes; ///< INT32 [0,N]，N 含暂时保留、尚未确认的后缀页。
@@ -179,7 +180,7 @@ namespace weaveinfer {
             bool hiddenWritten{}; ///< 领取时清除，当前前向提交全部隐状态复制后设置，流完成后才能消费。
             std::vector<std::vector<std::pair<Data, Data>>> states; ///< [层][有效输入长度减一] 的卷积历史与递归矩阵。
             std::vector<std::vector<int>> written; ///< 每次领取清零，仅本次 K 项有效。位 0 为卷积，位 1 为递归。
-            std::vector<const void *> addresses; ///< 只记录本次实际借用的地址，按输入、隐状态、绝对位置、分页参数、逐层各对快照顺序核验。
+            std::vector<const void *> addresses; ///< 只记录本次实际借用的地址，按输入、隐状态、投影、绝对位置、分页参数、逐层各对快照顺序核验。
         };
 
         /** 本卡执行器为单次前向提供的写入记录和可选诊断。模型不持有记录或跨轮保存张量。 */
@@ -208,7 +209,7 @@ namespace weaveinfer {
          * @param tokens Prefill 的连续输入 ID，普通 Decode 为空，验证时仅传入 K 个候选。
          * @param start 已确认的请求内计算进度。
          * @param layers 借用本卡请求槽的逐层 KV 引用或独占 FP16 卷积历史、递归矩阵，前向期间禁止换槽。
-         * @param logits 普通采样输出 FP32 [1,1,V]，验证输出 [1,K+1,V]，V 为本卡词表宽度。
+         * @param logits 普通采样输出 FP32 [1,1,V]。验证时须传入验证槽的 FP16 [1,K+1,V] 投影，由执行器转换到批次分数行。V 为本卡词表宽度。
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
          * @param trace 本段写入记录及可选的层序和缓存诊断，失败时不得使用其结果。
          * @param deviceToken Decode 使用本卡只读 FP32[1] 结果，Worker 持有至本段设备访问完成。

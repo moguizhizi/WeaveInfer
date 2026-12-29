@@ -12194,7 +12194,8 @@ namespace weaveinfer {
                         *requireLocal(GetThreadTensorParallelBias("lm_head.weight.tp_bias"),
                                       "lm_head.weight.tp_bias"),
                         logits);
-        Qwen3CudaToDataType(cudaRunner, logits, DataType::FLOAT32);
+        // 验证输出直接保留本卡 FP16 投影。原地转换会替换投影地址，批次行偏移也不属于模型。
+        if (!verify) Qwen3CudaToDataType(cudaRunner, logits, DataType::FLOAT32);
         mtpWorkerProfileSyncMark(mtpWorkerProfileHeadUs);
         mtpWorkerProfileRecord();
 #endif
@@ -12299,7 +12300,8 @@ namespace weaveinfer {
             throw std::logic_error("missing or inconsistent Qwen3.5 process layer plan");
         if (trace) trace->visited.clear();
         auto *verify = trace ? trace->verification : nullptr;
-        if (verify && (!deviceToken || trace->hidden != &verify->hidden || tokens.empty() ||
+        if (verify && (!deviceToken || trace->hidden != &verify->hidden || &logits != &verify->projection ||
+                       logits.dataType != DataType::FLOAT16 || !logits.cudaData || tokens.empty() ||
                        tokens.size() > QWEN35_MTP_PREFIX_SNAPSHOT_MAX || verify->states.size() != size_t(block_cnt) ||
                        verify->written.size() != size_t(block_cnt)))
             throw std::invalid_argument("invalid Qwen3.5 verification input");

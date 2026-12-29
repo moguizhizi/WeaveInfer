@@ -60,7 +60,6 @@ class ProcessDPModel:
         self.output.mkdir(parents=True, exist_ok=False)
         self._condition = threading.Condition()
         self._close_lock = threading.Lock()
-        self._prepare_lock = threading.Lock()
         self._status, self._failure = 'starting', None
         self._maintenance = False
         self._worker_down = set()  # 协调器仍存活、仅 Worker 组不可用的副本，禁止在此期间重启其协调器。
@@ -101,6 +100,8 @@ class ProcessDPModel:
                 replica = self._create_replica(rank)
                 self.replicas.append(replica)
                 if rank == 0:
+                    # 服务层可在首个副本重建后继续持有首个分词器。锁和分词器始终成对保留。
+                    self.hf_tokenizer, self._text_lock = replica.hf_tokenizer, replica._text_lock
                     self.backend = replica.backend  # 固定为本副本的模型及 TP 规模，所有后续握手均须匹配。
                     self._uses_executor = replica._uses_executor  # 首个副本固定公共执行协议，所有副本须通过独立握手。
                     self._text_config = replica._text_config  # 词表与特殊 Token 由文本配置给出。
@@ -109,6 +110,8 @@ class ProcessDPModel:
                 elif (replica.model_path != self.replicas[0].model_path or
                       replica.config != self.replicas[0].config or replica.backend != self.backend):
                     raise RuntimeError('inconsistent DP replica model configuration')
+                else:
+                    self._bind_text_lock(replica)
                 replica.session.start()
 
             # 先让全部原生进程开始加载，再按固定 rank 收集 ready；完成顺序不改变设备映射。
@@ -125,7 +128,7 @@ class ProcessDPModel:
                         self._update_load(rank, session, state))
 
             first = self.replicas[0]
-            self.model_path, self.config, self.hf_tokenizer = first.model_path, first.config, first.hf_tokenizer
+            self.model_path, self.config = first.model_path, first.config
             self.devices = [replica.devices for replica in self.replicas]
             self.ready = self._ready_snapshot(self.replicas)
             self._recovery_pool = ThreadPoolExecutor(max_workers=self.dp_size, thread_name_prefix='dp-recovery')
@@ -159,6 +162,16 @@ class ProcessDPModel:
         expert = dict(_expert_plan=copy.deepcopy(self.plan)) if self.ep_size > 1 else {}
         return ProcessTPModel(options, _device_ids=devices, _environment=self._environment,
                               _defer_startup=True, _cache_config=self._cache_config, **expert)
+
+    def _bind_text_lock(self, replica):
+        """/**
+         * 在发布新副本前为同一个分词器实例复用已有锁。不同实例继续独立分词与解码。
+         * @param replica 尚未接单的副本。重建时调用者持有池调度锁，只绑定引用，不等待分词。
+         */"""
+        for owner in (self, *self.replicas):
+            if owner is not replica and replica.hf_tokenizer is owner.hf_tokenizer:
+                replica._text_lock = owner._text_lock
+                return
 
     def _ready_snapshot(self, replicas):
         """/** 在完整核验后整体替换健康接口展示的副本和 Worker 身份，保留旧记录供诊断。 */"""
@@ -221,6 +234,7 @@ class ProcessDPModel:
                 self._worker_views[rank] = ready["replicas"][rank]["ready"]
                 session.worker_observer = self._wake_for_workers
             self._prefixes[rank] = prefixes
+            self._bind_text_lock(candidate)
             self.replicas[rank] = candidate
             self.ready = ready
             del self._isolated[rank]
@@ -798,13 +812,15 @@ class ProcessDPModel:
     def _prepare_request(self, query, history=None, max_length=32, top_k=0, top_p=1.0,
                          temperature=0.0, repeat_penalty=1.0, seed=0, stop_token_ids=None):
         """/** 分配前只分词一次；采用正式TP请求构造器，不在分发后改变Token或采样参数。 */"""
-        with self._prepare_lock:
-            return self.replicas[0]._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed, stop_token_ids)
+        # 重建可能更换首个副本，必须使用同一实例的分词器和锁。
+        source = self.replicas[0]
+        with source._text_lock:
+            return source._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed, stop_token_ids)
 
     def response(self, query, *args, **kwargs):
         request = self._prepare_request(query, *args, **kwargs)
         report = self.generate(request)
-        with self._prepare_lock:
+        with self._text_lock:
             return self.hf_tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True, clean_up_tokenization_spaces=False)
 
     def stream_response(self, query, *args, **kwargs):

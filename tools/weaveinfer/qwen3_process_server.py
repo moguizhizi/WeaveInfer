@@ -248,7 +248,9 @@ class ChatService:
         # 服务存活期间累计，仅显式启用后采集事件。所有计数由调度条件锁保护。
         self._metrics = {} if getattr(session, "enable_metrics", False) else None
         self._created = time.monotonic() if self._metrics is not None else None
-        self._tokenizer_lock = threading.Lock()
+        # HTTP 与模型文本接口可能共用一个实例。独立传入的分词器不占用模型侧的锁。
+        shared = getattr(session, "_text_lock", None) if getattr(session, "hf_tokenizer", None) is tokenizer else None
+        self._tokenizer_lock = shared if shared is not None else threading.Lock()
         self._stopping = False
         self.failure = None
         self._threads = []

@@ -2127,6 +2127,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 3. [Python 副本选择](../../tools/weaveinfer/process_dp.py)逐副本刷新组身份、前缀和负载，隔离期间只向其他可用副本派发。全部不可用时新请求返回 HTTP 503。协调进程存活且正在重建时不并行启动外层协调器重建。
 4. [Python 后台专项](../../test/distributed/run_worker_recovery.py)使用 --worker-recovery-only --fixtures-only，模拟协调器更换真实子进程。验收范围见 [TP-04AR4a](../../project/TODO.md#tp-04ar4a)。实机加载和在途恢复另验。
 
+<a id="expert-worker-recovery"></a>
+
+#### Qwen3.5 MoE 专家组重建
+
+- [Python 并行校验](../../tools/weaveinfer/parallel_config.py)和[模型工厂](../../tools/weaveinfer/process_tp.py)允许常驻 Qwen3.5 MoE 以 Attention TP=1、Attention DP=EP 为 2 或 4 显式设置 `--worker-restart-limit` 和 `--worker-restart-interval-ms`。保留负载选卡或轮转策略。Qwen2 MoE 旧联合轮次、PD 和专家组的协调进程重启不在本项范围内。
+- [C++ 协调进程](../../tools/src/tp_generate.cpp)沿用原整组重建流程。任一专家卡故障会影响整个专家组，旧组退出并通过设备检查后按原拓扑重载。[C++ 请求交接](../../src/distributed/generation_round.cpp)保留排队顺序和时限，允许重算的 Prefill 重新选择归属卡，已输出的 Decode 不重放。重建前后的占用分别按各自的逐卡容量核对。各卡模型加载与 CUDA C++ 专家计算路径不变。
+- [Python 入口专项](../../test/distributed/run_expert_entry.py)复用[故障交接检查](../../test/distributed/run_worker_recovery.py)。`--expert-entry-only --fixtures-only` 用模拟协调器验证[请求与组事件](../../project/TODO.md#tp-04ar4c)。使用已有二进制的设备模式新增[双卡与四卡实测](../../project/TODO.md#tp-04ar4d)，仅向用例自身创建并核实父进程和进程组的末卡 Worker 注入退出，核对旧组回收、设备复查、新组身份与恢复前后相同输入的生成结果。
+
 <a id="worker-recovery-device"></a>
 
 ### 7.42 空闲组重建的设备验收

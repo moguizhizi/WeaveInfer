@@ -1350,6 +1350,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AR4](#tp-04ar4) | [19.1 重建后恢复接单](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery) | 已接新组身份核验和保留请求交接 | 待编译及实机验证 | 未验收 | 确认新组权重、通信和必要资源全部就绪后才恢复调度 |
 | [TP-04AR4a](#tp-04ar4a) | [空闲组恢复与副本路由模拟](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-service) | 已接入 Python 服务与多副本路由 | 31/31 模拟通过 | 验收成功 | 核对新旧成员、事件顺序、负载、隔离与恢复后生成，仅模拟协调器 |
 | [TP-04AR4b](#tp-04ar4b) | [空闲组重载后真实生成](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-device) | 已接 TP1 和 TP2 设备用例 | 待编译和 GPU 验证 | 未验收 | 专用进程故障、全组替换与相同输入再生成 |
+| [TP-04AR4c](#tp-04ar4c) | [Qwen3.5 MoE EP2/EP4 重建入口与请求交接](../docs/tp/IMPLEMENTATION_PLAN.md#expert-worker-recovery) | Python 正式入口接模拟组 | 14/14 后台模拟通过 | 验收成功 | 仅限参数、退出与事件校验、换组后逐卡容量、恢复派发和已输出请求保护 |
+| [TP-04AR4d](#tp-04ar4d) | [专家组退出后重载与生成](../docs/tp/IMPLEMENTATION_PLAN.md#expert-worker-recovery) | 已接 C++ 常驻组与两项设备用例 | 待编译及 EP2、EP4 设备验证 | 未验收 | 检查全组替换、设备复查、旧组隔离和恢复前后逐请求输出 |
 | [TP-04S10c](#tp-04s10c) | [健康副本在重载期间独立生成](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-device) | 已接 DP2 设备用例 | 待编译和 GPU 验证 | 未验收 | 健康组在故障组恢复前完成同输入生成，旧副本重建后重新接单 |
 | [TP-04AS1](#tp-04as1) | [19.2 未执行请求保留原队列](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已接重建后的原队列交接 | 待编译和实机验证 | 未验收 | 首次排队的请求保留顺序和已等待时间，新组就绪后再检查准入 |
 | [TP-04AS2](#tp-04as2) | [19.2 未对外输出的 Prefill 重算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-requests-during-recovery) | 已接未输出原始输入的新代重算 | 待编译和实机验证 | 未验收 | 确认输入完整且尚未输出后才可从头重算，旧代确认回收后按原 UUID 另建执行记录 |
@@ -6517,6 +6519,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ar4b"></a>
 
 **TP-04AR4b｜空闲组重载后真实生成**　[设备专项](../test/distributed/run_worker_recovery.py)只使用新启动的协调器。分别使单卡 Worker 和双卡组的末卡退出，检查原协调器未变、全组替换、启动与退出证据、输入及采样参数一致、流式输出和最终结果一致，再按项目三级规则判定重建前后生成。实机报告待补。
+
+<a id="tp-04ar4c"></a>
+
+**TP-04AR4c｜专家组重建入口**　[Python 入口](../test/distributed/run_expert_entry.py)后台 `20261229T120404Z_expert_entry_936ba067` 的 42 项中，本项包括 14 项。复用真实子进程与模拟会话，覆盖空闲换组、在途重算、已输出中断、完成收尾、拒绝旧结果、错误成员与参数、重建失败、容量变化和末卡退出。首次测试错误地将两次请求的五条负载记录当作三条，已修正并复查全部五条。并发、普通故障交接和容量复查分别回归 20、37 和 15 项。未加载真实权重。
+
+<a id="tp-04ar4d"></a>
+
+**TP-04AR4d｜专家组设备重载**　[入口设备专项](../test/distributed/run_expert_entry.py)以微型 MoE 权重分别创建两卡或四卡常驻组，通过[原有设备检查](../test/distributed/run_worker_recovery.py)核对故障前后同输入生成、全组退出与能力恢复。按逐请求三级规则比较结果，启动、协议和回收故障单独判失败。
 
 <a id="tp-04s10c"></a>
 

@@ -207,14 +207,15 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
  * @param minimum 每池需要支持的最大服务上下文。
  * @param layers 本卡模型配置中持有 K、V 页池的层号，独立于实际分配结果。
  * @param pages 按本卡预算确定的每池物理页数，可以大于单请求的最低保障。
- * @param device 本 Worker 绑定的可见设备号。
- * @param trace 启用索引验收时逐池记录可用页数及物理容量。
+ * @param parallel 本 Worker 的设备号和组内身份，用于归属多卡诊断记录。
+ * @param trace 按卡记录建池后的物理容量，后续 Graph 专用页在实际取得引用后扣除。
  * @param report 全部池核验成功后替换为本次实际布局，计算图固定保留在选档结束后统一扣除。
  * @return 所有必需池实际初始化后共同支持的请求页数。
  */
 uint64_t PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, const FullHistoryKV &minimum,
-                          const std::vector<uint32_t> &layers, uint64_t pages, int device, bool trace,
-                          KVPoolReport &report) {
+                          const std::vector<uint32_t> &layers, uint64_t pages, const ParallelConfig &parallel,
+                          bool trace, KVPoolReport &report) {
+    const auto device = parallel.device;
     StartupKVPools inventory(minimum, layers);
     KVPoolReport checked;
     checked.reserve(layers.size());
@@ -261,10 +262,11 @@ uint64_t PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, c
             if (order.size() != pages || (!common.empty() && order != common))
                 throw std::runtime_error("incompatible Qwen3.5 startup KV page order " + name);
             if (common.empty()) common = std::move(order);
-            if (trace)
+            if (trace) {
+                const auto label = parallel.world == 1 ? name : "rank=" + std::to_string(parallel.rank) + " " + name;
                 std::fprintf(stderr, "QWEN35_KV_POOL %s required=%zu available=%zu bytes=%zu\n",
-                             name.c_str(), size_t(minimum.pages), size_t(usable),
-                             size_t(pool->expansionBytes));
+                             label.c_str(), size_t(minimum.pages), size_t(usable), size_t(pool->expansionBytes));
+            }
         }
     }
     const auto usablePages = inventory.Capacity();
@@ -326,7 +328,7 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
 
     auto pages = minimum.pages;
     auto prepare = [&](uint64_t count) {
-        auto usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false, info.kvPools);
+        auto usable = PrepareStartupKV(model, layout, minimum, layers, count, params.parallel, false, info.kvPools);
         if (params.options.graph) {
             // 固定张量和图实例进入显存读数。预热临时页归还后再次核对各池及分配顺序。
             auto capture = [&] { model.CaptureProcessGraph(1); };
@@ -335,7 +337,7 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
             if (info.capacity.slots >= 2) model.CaptureProcessGraph(2);
             if (info.capacity.slots >= 4) model.CaptureProcessGraph(4);
             verification(true);
-            usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false, info.kvPools);
+            usable = PrepareStartupKV(model, layout, minimum, layers, count, params.parallel, false, info.kvPools);
         }
         return usable;
     };
@@ -377,7 +379,7 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
             available = std::min(available, budget(weights, states, pages * perPage));
         }
     }
-    if (trace) verified = PrepareStartupKV(model, layout, minimum, layers, pages, device, true, info.kvPools);
+    if (trace) verified = PrepareStartupKV(model, layout, minimum, layers, pages, params.parallel, true, info.kvPools);
     return verified;
 }
 
@@ -1586,23 +1588,23 @@ public:
                 if (paddingPage >= 0) {
                     // 页池已核对为空，同一物理末页由图持有到卸载，不计入请求可用量。
                     std::vector<int> reserve{paddingPage};
-                    for (int i = 0; i < q->block_cnt; ++i) {
-                        if (q->IsLinearAttentionLayer(i)) continue;
+                    for (auto &pair : info.kvPools) {
                         for (bool key : {true, false}) {
-                            auto *pool = q->GetPagedKVCacheManager(i, key);
+                            auto *pool = q->GetPagedKVCacheManager(int(pair.layer), key);
                             if (!pool || pool->maxPages != paddingPage + 1)
                                 throw std::runtime_error("invalid graph padding pool");
                             pool->Pick(reserve);
                             std::lock_guard<std::mutex> lock(pool->pageIndexLocker);
                             if (!qwen35::ExclusivePagesMatch(reserve, pool->pageRefCount, pool->freePages, pool->triePages))
                                 throw std::runtime_error("unconfirmed graph padding reservation");
+
+                            // 用真实引用重新核对单请求上下文下限，仅发布扣除固定页后的容量。
+                            const auto name = "layer=" + std::to_string(pair.layer) + (key ? " part=K" : " part=V");
+                            auto &usable = key ? pair.keys : pair.values;
+                            usable = minimum.CheckPool(name, pool->maxPages, reserve.size(), pool->expansionBytes);
                         }
                     }
-                    for (auto &pair : info.kvPools) {
-                        --pair.keys;
-                        --pair.values;
-                    }
-                    --info.capacity.pages;
+                    info.capacity.pages = uint64_t(paddingPage);
                 }
                 if (draftLimit) {
                     if (verificationGraphs.empty()) throw std::runtime_error("missing Qwen3.5 verification graph");

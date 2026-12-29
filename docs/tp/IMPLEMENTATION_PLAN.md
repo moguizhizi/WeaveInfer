@@ -3222,3 +3222,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 对照](../../test/distributed/run_continuation_perf.py)通过[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)调用 Qwen3.5 稠密 TP1 Eager。固定两条 16 Token 输入，各贪心生成 32 个 Token，空停止列表、关闭前缀缓存与 MTP。每种模式先独立启动诊断会话，核对逐轮计划、两行批次与实际回执，提前组还要有 Worker 提前收到多行指令的记录。
 - 新会话关闭逐轮诊断与请求落盘，预热一次后测五轮。每轮从最早发起至两个请求全部返回，含服务通信和调度复核。TTFT 和相邻 Token 间隔取公开流式回调，排队仅含已登记的等待时间。记录原始单调时钟纳秒值、Median、最近秩 P95、总体 CV 和每秒输出数。加速比为串行组耗时中位数除以本组耗时中位数。以串行诊断输出按请求逐轮比较，无候选证据的分歧保留 WARNING 并判整项证据不足。
 - [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选 `--continuation-perf-only`。离线仅加 `--fixtures-only`。实测须提供 `--model`、已有产物目录 `--build` 和编译架构 `--architecture`。[Python 报告](../../test/distributed/run_process_tp.py)保存 JSON、Markdown、CSV、XLSX。实际 GPU 空闲和 CPU/GPU 重叠需另采设备时间线。
+
+<a id="continuation-timeline"></a>
+
+### 7.186 续算候选与设备计算的时间线
+
+- [C++ 试排](../../src/distributed/process_generation.cpp)在核对在途预算后标记候选构造区间，标签来自[本轮在途计划](../../src/distributed/generation_round.cpp)。[Worker 主循环](../../tools/src/tp_worker.cpp)标记接收执行指令到本轮完成反馈的范围，[执行分发](../../src/distributed/executor_worker.cpp)解码后标记普通或提前批次，按行记录 UUID、资源代次、起点、长度及生成步。范围包含主机等待，不能直接作为 GPU 耗时。
+- [CMake](../../CMakeLists.txt) 在 CUDA 构建中为 [C++ 跟踪模块](../../src/distributed/continuation_trace.cpp)提供可选 NVTX3 头文件。仅在显式选择续算对照模式且 `WEAVEINFER_CONTINUATION_TIMELINE=1` 时打点，缺少支持时拒绝采集，不增加设备同步或协议字段。[Python 时延对照](../../test/distributed/run_continuation_perf.py)主动清除该标志，三类会话共用相同配置。
+- [Python 取证](../../test/distributed/run_continuation_timeline.py)对每种策略单独启动 Nsight Systems，采集一次与 7.185 相同的双请求，保留原始报告、SQLite、逐请求输出和逐帧区间。按 [NVIDIA 导出表说明](https://docs.nvidia.com/nsight-systems/AnalysisGuide/index.html)在同一报告中匹配 NVTX 与本进程的 CUPTI 活动。逐行核对所有生成步及计数，拒绝缺失、错代和跨帧归因。对当前批次核函数的区间并集与相应试排窗口求交，交集为零即该次未观察到重叠。批间空隙从上一批最后一次设备活动到下一批首次设备活动，扣除期间观测到的本 Worker 核函数、拷贝和清零。该值只反映采集范围，不能代表整卡空闲。
+- [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选 `--continuation-timeline-only`。离线加 `--fixtures-only`。设备取证传 `--model`、已有产物目录 `--build`、`--architecture` 和可选的 `--nsys` 可执行文件路径。[报告](../../test/distributed/run_process_tp.py)的通过范围限于输出和时间线证据完整，重叠看实际交集，性能收益单独看 7.185。

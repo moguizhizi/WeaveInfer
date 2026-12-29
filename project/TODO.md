@@ -747,12 +747,13 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L28a](#tp-04l28a) | [请求资格与 Decode 输入检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 稠密普通 TP 已接提前排队、本卡检查和执行行交集 | 待验证 | 未验收 | 提交前排除已知失效的请求并复核输入来源，Worker 在真实 Token 就绪前不得执行依赖它的 Decode |
 | [TP-04L28b](#tp-04l28b) | [下发前复核资源预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-scheduling-overlap) | 已接普通 TP 逐卡资源复核和副本预算试算 | 待验证 | 未验收 | 核对重排后的预算与实际计划一致，未确认归还的资源不能提前复用 |
 | [TP-04L28c](#tp-04l28c) | [Worker 故障时撤销受影响的候选安排](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已接单个 TP 组回执异常后清除候选，多副本待验证 | 待验证 | 未验收 | 下发前发现故障时不向受影响的进程组继续派发计算，健康的独立副本可继续 |
-| [TP-04L28d](#tp-04l28d) | [调度与 GPU 计算重叠的性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已接三种模式和端到端基准，待设备时间线 | 待测量 | 未验收 | 对照串行准备、仅提前准备和提前提交一轮的 GPU 空闲间隔、排队时间、首 Token 延迟、逐 Token 延迟和吞吐量 |
+| [TP-04L28d](#tp-04l28d) | [调度与 GPU 计算重叠的性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已接三种模式、端到端基准及设备时间线 | 待测量 | 未验收 | 对照串行准备、仅提前准备和提前提交一轮的 GPU 空闲间隔、排队时间、首 Token 延迟、逐 Token 延迟和吞吐量 |
 | [TP-04L28d1](#tp-04l28d1) | [续算对照模式的主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-benchmark) | 已接常驻入口和两项延迟回执用例 | 待编译及运行 0/2 | 未验收 | 核对三次异步提交、串行组无候选、准备组四次试排和复核，无提前发送，输出及归还一致 |
 | [TP-04L28d2](#tp-04l28d2) | [续算时延和路径证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-latency) | 已接 Python 独立判读 | 离线 27/27 通过 | 验收成功 | 仅验收模拟的请求归属、计数、时间顺序、实际路径日志与统计，不代表调度器或 GPU 实测 |
 | [TP-04L28d3](#tp-04l28d3) | [续算完成次数与收尾归属](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-latency) | 已扩展 C++ 主机检查 | 待编译和运行 | 未验收 | 区分试排、提交、提前批次完成与跳过，核对取消和迟到回执 |
 | [TP-04L28d4](#tp-04l28d4) | [稠密单卡续算的端到端对照](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-latency) | 已接正式常驻会话和 Python 基准 | 待设备实测 0/3 | 未验收 | 三种策略相同双请求，核对逐请求输出、排队、首 Token、流式间隔和吞吐量 |
-| [TP-04L28d5](#tp-04l28d5) | [调度准备与 GPU 执行时间线](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-latency) | 待采集设备活动区间 | 待设备实测 | 未验收 | 同一时钟核对候选准备与 GPU 实际执行的交集，单独报告批间设备空闲 |
+| [TP-04L28d5](#tp-04l28d5) | [调度准备与 GPU 执行时间线](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-timeline) | 已接可选 NVTX3 和设备采集 | 待编译和设备取证 0/3 | 未验收 | 同一时钟核对候选准备与 GPU 实际执行的交集，单独报告批间设备空闲 |
+| [TP-04L28d6](#tp-04l28d6) | [续算时间线离线判读](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-timeline) | 已接 SQLite 证据核对 | 离线 26/26 通过 | 验收成功 | 仅验收每批请求匹配、重叠和空隙计算、缺失或矛盾证据拒绝，不覆盖设备行为 |
 | [TP-04M](#tp-04m) | 推理协调器与具体模型解耦 | 已确认共用 [C++ 推理协调器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#inference-coordinator)，复用[现有 GPU 工作进程管理机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#gpu-worker-lifecycle)，Qwen3 普通 TP 和 Qwen3.5 稠密 TP1 已共用计划及收尾，其他路径待迁移 | 待验证 | 未验收 | 对照 Qwen3 与 Qwen3.5 的正式入口，核对公共协调流程是否独立于具体模型 |
 | [TP-04M1](#tp-04m1) | [GPU Worker 启动时独立准备本卡权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-local-load) | Qwen3.5 稠密已接独立预读和 TP4 延迟启动入口 | 待编译及 TP4 实机验证 | 未验收 | 延迟一张卡的初始化，核对其他卡可提前读取本卡权重，跨卡传输遵守通信依赖，全组就绪后才接单 |
 | [TP-04M1a](#tp-04m1a) | [启动预读时序证据判定](../docs/tp/IMPLEMENTATION_PLAN.md#startup-weights) | Python 模拟 | 10/10 通过 | 验收成功 | 只验延迟放行条件和合成轨迹 |
@@ -4037,7 +4038,11 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04l28d5"></a>
 
-**TP-04L28d5｜调度准备与 GPU 执行时间线**　CPU 发出候选、Worker 收件、执行完成和实际 GPU 内核活动是不同证据。端到端指标及提前收件记录无法代替本项。
+**TP-04L28d5｜调度准备与 GPU 执行时间线**　CPU 发出候选、Worker 收件、执行完成和实际 GPU 内核活动是不同证据。端到端指标及提前收件记录无法代替本项。使用[独立采集](../test/distributed/run_continuation_timeline.py)对照三种策略，记录每批交集及本 Worker 的批间空隙，零交集保留为未观察到重叠。
+
+<a id="tp-04l28d6"></a>
+
+**TP-04L28d6｜续算时间线离线判读**　[Python 判读](../test/distributed/run_continuation_timeline.py)首次注入错配试排同时触发孤立提前帧，调整为先检查所有试排是否有对应批次，分开校验两个故障。增加混批和无搬运表场景，最终 `20261229T072146Z_continuation_timeline_d79e0adf` 退出码 0。另复查续算时延、轮次预算与提前提交模拟共 81 项。
 
 <a id="tp-04m"></a>
 

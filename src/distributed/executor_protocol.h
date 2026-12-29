@@ -1,5 +1,6 @@
 #pragma once
 #include "decode_graph_plan.h"
+#include "distributed/kv_page_demand.h"
 #include "distributed/startup_schedule.h"
 #include "distributed/scheduler_wake.h"
 #include <type_traits>
@@ -844,19 +845,24 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
                                                      ExecutorCode::GENERATION_MISMATCH);
     }
     reply.computed = in.U32();
-    const bool progressOnly = rank && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
+    const bool executing = cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
+    const bool progressOnly = rank && executing;
     if (!progressOnly) reply.token = in.U32();
     reply.usage = {in.U64(), in.U64(), in.U64()};
     const auto count = progressOnly ? 0u : in.U32();
     const bool aggregate = (cmd.op == ExecutorOp::QueryState && cmd.key.uuid == RequestId{}) ||
                            cmd.op == ExecutorOp::ClearCache;
+    // 按本卡进度核对总页数，防止全组一致少报。候选验证按最终保留位置核对，兼容协议自行核对实际页长。
+    const bool invalidAppend = executing && !cmd.draftCount &&
+        (reply.computed != uint64_t(cmd.start) + cmd.count ||
+         (!compatPageTokens && reply.usage.pages != ResidentKVLimit{0, pageTokens}.Required(reply.computed)));
     if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace && !progressOnly ? reply.vocab : 0u) ||
         (cmd.op != ExecutorOp::ExecuteBatch && reply.token) ||
         (cmd.op == ExecutorOp::QueryState && !aggregate && reply.usage.slots != 1) ||
         reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) ||
         reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 1 + 2047 / pageTokens) ||
-        (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && ((!cmd.draftCount && reply.computed != uint64_t(cmd.start) + cmd.count) ||
-         reply.usage.slots != (compatPageTokens ? 0u : 1u) || (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
+        invalidAppend || (executing && (reply.usage.slots != (compatPageTokens ? 0u : 1u) ||
+            (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
         (cmd.release && (cmd.op != ExecutorOp::ExecuteBatch || reply.token || count)) ||
         (cmd.op == ExecutorOp::BeginRequest && (reply.computed > cmd.restoreLimit || reply.computed % 128 ||
             (reply.computed && !cmd.retryPrefix && reply.computed >= cmd.prompt.size()) ||

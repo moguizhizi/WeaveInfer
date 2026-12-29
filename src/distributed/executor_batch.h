@@ -1,6 +1,7 @@
 #pragma once
 
 #include "distributed/executor_command.h"
+#include "distributed/kv_page_demand.h"
 #include "distributed/process_sampling.h"
 #include "distributed/vocabulary.h"
 #include "executor_result.h"
@@ -479,7 +480,7 @@ void AcceptGreedy(const MtpVerification &verification, const std::vector<uint32_
 }
 
 /**
- * 按提交时的映射核对整批进度与采样行，所有采样成功后再统一更新 Worker 的活动表。
+ * 按提交时的映射核对整批进度、页增量与采样行，所有采样成功后再统一更新 Worker 的活动表。
  * 对已同步且可隔离的非有限分数仅保留实际占用，全批禁止重试。设备状态和已消耗的随机数
  * 不在此回滚，其他异常沿用 Worker 隔离流程。
  * @param active 仅当前控制线程可修改的记录，回填前重新按原身份和起点定位。
@@ -537,6 +538,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             throw std::runtime_error("stale worker batch result");
         return &found->second;
     };
+    const ResidentKVLimit layout{0, 128};
     std::vector<ExecutorReply> replies(items.size());
     size_t row = 0;
     for (size_t i = 0; i < items.size(); ++i) {
@@ -548,13 +550,13 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             const bool missing = error->code == ExecutorCode::INVALID_STATE;
             if (missing && (!item.start || !item.count || item.draftCount || item.prepareDraft ||
                             uint64_t(item.start) + item.count > req.capacityTokens ||
-                            req.begin.usage.pages != (uint64_t(item.start) + 127) / 128))
+                            req.begin.usage.pages != layout.Required(item.start)))
                 throw std::runtime_error("unconfirmed missing request state");
             if (item.phase == Phase::Decode &&
                 (!item.start || item.start >= 2048 || (!missing && item.start != req.capacityTokens) ||
                  item.count != 1 || item.draftCount || item.prepareDraft || !item.sampleStep || *item.sampleStep < 2 ||
                  !req.DecodeInput() || item.decodeId != req.DecodeInput() ||
-                 !item.decodeToken || req.begin.usage.pages != (uint64_t(item.start) + 127) / 128))
+                 !item.decodeToken || req.begin.usage.pages != layout.Required(item.start)))
                 throw std::runtime_error("unconfirmed decode capacity rejection");
             const auto &usage = req.begin.usage;
             if (usage.slots != 1 || error->usage->pages != usage.pages || error->usage->slots != usage.slots ||
@@ -570,10 +572,13 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         if (!(report.items[i].first == item.key) || progress.count != item.count || progress.start != item.start ||
             progress.logitsRow.has_value() != item.sampleStep.has_value())
             throw std::runtime_error("unexpected executor progress");
-        // 故障回执只描述新增私有页。其他类型的资源变化无法据此安全归还。
-        if (progress.allocated.slots || progress.allocated.bytes || progress.released.pages ||
+        // 普通追加和候选验证只能新增 KV 页。先核对整批，避免末行异常时前面的请求已消耗随机数。
+        const auto &held = req.begin.usage;
+        if (held.slots != 1 || !layout.Matches(item.start, held.pages, req.begin.sharedPages) ||
+            progress.allocated.pages != layout.Additional(item.start, item.count) ||
+            progress.allocated.slots || progress.allocated.bytes || progress.released.pages ||
             progress.released.slots || progress.released.bytes)
-            isolateSampling = false;
+            throw std::runtime_error(item.draftCount ? "invalid verification allocation" : "invalid batch KV allocation");
         if (progress.nextDraftLimit && (!item.sampleStep || !req.guard || req.sampling.temperature != 0 ||
                                         progress.nextDraftLimit > mtpLimit))
             throw std::runtime_error("invalid next mtp limit");
@@ -587,11 +592,6 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
                 std::any_of(verified.candidates.begin(), verified.candidates.end(),
                             [&](auto id) { return id >= vocab.total; }))
                 throw std::runtime_error("invalid verification candidates");
-            if (progress.allocated.bytes || progress.allocated.slots || progress.released.pages ||
-                progress.released.slots || progress.released.bytes ||
-                req.begin.usage.pages != (item.start + 127) / 128 ||
-                progress.allocated.pages != (item.start + item.count + 127) / 128 - req.begin.usage.pages)
-                throw std::runtime_error("invalid verification allocation");
             isolateSampling = false;
         }
         if (item.sampleStep) {
@@ -650,7 +650,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         const auto previous = req.begin.usage;
         auto &verification = *std::get<ItemProgress>(report.items[i].second).verification;
         const auto final = verification.retain(reply.computed);
-        if (final.slots != 1 || final.bytes != previous.bytes || final.pages != (reply.computed + 127) / 128 ||
+        if (final.slots != 1 || final.bytes != previous.bytes || final.pages != layout.Required(reply.computed) ||
             final.pages < previous.pages || final.pages - previous.pages > reply.usage.pages)
             throw std::runtime_error("unconfirmed retained verification prefix");
         reply.usage.pages = final.pages - previous.pages;
@@ -674,7 +674,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         replies[i].usage.pages += pages;
         if (failed) {
             if (targets[i]->guard || targets[i]->begin.sharedPages || !replies[i].logits.empty() ||
-                replies[i].usage.pages != (replies[i].computed + 127) / 128 || replies[i].usage.slots != 1)
+                replies[i].usage.pages != layout.Required(replies[i].computed) || replies[i].usage.slots != 1)
                 throw std::runtime_error("unsafe batch sampling failure");
             replies[i].token = 0;
             replies[i].failedSample = failed;

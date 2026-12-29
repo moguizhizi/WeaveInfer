@@ -1,4 +1,5 @@
 #include "distributed/qwen35_moe_executor.h"
+#include "distributed/decode_graph_plan.h"
 #include "qwen35_moe_group.h"
 #include <cuda_runtime_api.h>
 #include <algorithm>
@@ -77,6 +78,94 @@ uint64_t Receipt(const ReleaseInfo &receipt, RequestKey key) {
           receipt.detached.empty() && receipt.returned[0].pool == "qwen35_moe.context" &&
           receipt.returned[1].pool == "qwen35_moe.page", "invalid MoE receipt");
     return receipt.returned[0].id;
+}
+
+/**
+ * 通过公共选图和真实执行器验证 8 → 5 → 6 → 7 → 8 行解码，逐轮换序并检查暂停请求的进度。
+ * @param directory 用例模型及全词表 FP32 输出的独立目录。
+ * @param padding 关闭时中间三轮必须在提交前选用 Eager，直接指定补齐规格应被拒绝。
+ */
+void RunWide(const std::string &directory, bool padding) {
+    Check(cudaSetDevice(0) == cudaSuccess, "GPU unavailable");
+    std::ofstream output(directory + "/executor.logits", std::ios::binary);
+    ExecutorRegistry registry;
+    LoadParams params{directory + "/model", "qwen3_5_moe", {0, 0, 1}, {16, 8, 0}, {},
+                      {"text", "greedy", "chunked_prefill", "preempt_release"}};
+    params.options.prefillLimit = 4;
+    params.options.graph = true;
+    params.options.graphPadding = padding;
+    WarmupMemory memory{};
+    params.options.recordWarmup = [&](const WarmupMemory &sample) { memory = sample; };
+    params.options.kvBudget = [](uint64_t, uint64_t, uint64_t existing) { return 2 * existing; };
+    qwen35_moe::Register(registry, qwen35_moe::Prepare(params), nullptr);
+    auto model = Take(registry.Create(params.modelType));
+    const auto info = Take(model->LoadModel(params));
+    Check(info.capacity.slots == 8 && info.capacity.pages == 32, "bad graph budget");
+    const auto graphs = DecodeGraphs::Read(info.enabled, info.capacity.slots);
+    Check(graphs.Supports(8, 8) && graphs.Supports(5, 8) == padding && !graphs.Supports(9, 8),
+          "bad MoE graph padding capability");
+
+    BatchInput initial;
+    std::vector<uint32_t> lengths(8, 1);
+    for (uint32_t i = 0; i < 8; ++i) {
+        const RequestKey key{{uint8_t(1 + i)}, 1};
+        auto tokens = std::make_shared<const std::vector<uint32_t>>(1, i + 1);
+        const auto req = Finish(model->BeginRequest({key, tokens, 0, 16, {}}));
+        initial.items.push_back({key, req.context, Phase::Prefill, i, 1, 0, 1});
+    }
+    Execute(*model, initial, output);
+    float *device = nullptr;
+    float ids[8]{};
+    Check(cudaMalloc(reinterpret_cast<void **>(&device), sizeof(ids)) == cudaSuccess, "no graph inputs");
+    uint32_t round = 0;
+    for (const uint32_t count : {8u, 5u, 6u, 7u, 8u}) {
+        BatchInput decode;
+        std::vector<ExecutorCommand> plans(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto index = (i + round) % 8;
+            const auto &req = initial.items[index];
+            const auto start = lengths[index]++;
+            ids[i] = float((index + round + 3) % 16);
+            decode.items.push_back({req.key, req.context, Phase::Decode, i, 1, start, start + 1});
+            decode.items.back().decodeToken = device + i;
+            auto &cmd = plans[i];
+            cmd.op = ExecutorOp::ExecuteBatch;
+            cmd.key = req.key;
+            cmd.phase = Phase::Decode;
+            cmd.count = 1;
+            cmd.start = start;
+            cmd.step = start + 1;
+        }
+        Check(cudaMemcpy(device, ids, sizeof(ids), cudaMemcpyHostToDevice) == cudaSuccess, "graph inputs");
+        decode.graphRows = graphs.Select(plans);
+        Check(decode.graphRows == ((padding || count == 8) ? 8u : 0u), "incorrect MoE graph choice");
+        if (count == 5) {
+            auto invalid = decode;
+            invalid.graphRows = 8;
+            if (!padding) Rejected(model->ExecuteBatch(invalid), ExecutorCode::INVALID_ARGUMENT);
+            invalid.items.front().phase = Phase::Prefill;
+            Rejected(model->ExecuteBatch(invalid), ExecutorCode::INVALID_ARGUMENT);
+        }
+        Execute(*model, decode, output);
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            const auto state = Take(model->QueryState({QueryScope::Request, initial.items[i].key.uuid}));
+            Check(state.usage && state.usage->pages == 1 && state.request && state.request->tokens == lengths[i],
+                  "padding changed an inactive request");
+        }
+        ++round;
+    }
+
+    Check(cudaFree(device) == cudaSuccess, "free graph inputs");
+    for (const auto &req : initial.items)
+        Check(Receipt(Finish(model->EndRequest({req.key, FinishReason::LENGTH})), req.key) == req.context,
+              "wrong graph retirement");
+    const auto final = Take(model->QueryState({QueryScope::Resources}));
+    Check(final.usage && !final.usage->pages && !final.usage->slots, "graph padding leaked resources");
+    Take(model->UnloadModel());
+    output.close();
+    Check(bool(output), "truncated graph scores");
+    std::cout << "MOE_EXECUTOR_OK " << memory.samples << " " << info.capacity.pages << " "
+              << final.usage->pages << " " << final.usage->slots << "\n";
 }
 
 /**
@@ -262,6 +351,10 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm, boo
 int main(int argc, char **argv) {
     ncclComm_t comm = nullptr;
     try {
+        if (argc == 3 && (std::string(argv[2]) == "--padded" || std::string(argv[2]) == "--exact")) {
+            RunWide(argv[1], std::string(argv[2]) == "--padded");
+            return 0;
+        }
         if (argc == 2 || (argc == 3 && std::string(argv[2]) == "--graph")) {
             Run(argv[1], 0, 1, nullptr, argc == 3);
             return 0;

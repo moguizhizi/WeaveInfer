@@ -2350,6 +2350,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.58 首次初始化预检拒绝
 
+- [C++ 连续调度](../../src/distributed/generation_round.cpp)在终态回执中区分申请与准入。首次预检被拒、[分配失败且零占用](#begin-allocation)或[部分成功后已回滚](#begin-partial)时，请求未获得执行资格，[协调服务](../../tools/src/tp_generate.cpp)返回 `admitted=false`。已经裁定的取消或超时保持原原因。[抢占后重新申请失败](#reentry-allocation)仍返回 `admitted=true` 并保留已交付的 Token。槽位暂满且请求仍可等待时不交付终态。
 - [C++ Worker](../../src/distributed/executor_worker.cpp)只在第一代、尚未调用模型初始化时处理重复 UUID、活动代次冲突或非法输入。沿用原指令的[拒绝帧](../../src/distributed/executor_failure.h)，只证明本次没有新分配。同名的已有请求保留原有资源。一般容量不足、前缀回退、重算及不明的模型内失败均不得套用此证明。[首次私有分配失败](#begin-allocation)须单独提供零占用证据。首次预检明确没有空槽的处理见[第 7.62 节](#initial-slots)。
 - [C++ 协调器](../../src/distributed/process_group.cpp)用已有初始化回执核对所有参与卡的身份、代次、范围和错误码，不追加查询或同步。收齐一致证据后，[同步生成](../../src/distributed/process_generation.cpp)或[连续批处理](../../src/distributed/generation_round.cpp)解除本次分配待确认标记，不发归还或扣除计算预算。已裁决的结束原因保持不变，同次裁决错误优先。成功与拒绝混杂、超时或来源不可信时隔离。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--begin-rejection-only`。[Python](../../test/distributed/run_begin_rejection.py) 的 `--fixtures-only` 只核对合成证据。`--build` 指向已有产物，运行 [C++ 主机协议和调度检查](../../test/distributed/begin_rejection_check.cpp)。追加 `--model` 与 `--architecture` 进入真实进程专项，使用可见设备 0 和 1。单卡检查未注册类型的终止与隔离。TP1 和 TP2 各用重复身份与越界 Token 检查旧请求仍可 Decode，并核对两个采样位置与对应词表的贪心结果。

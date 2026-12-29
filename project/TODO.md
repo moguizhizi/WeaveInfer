@@ -1243,7 +1243,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AG2](#tp-04ag2) | [本卡词表映射与源区间校验](../docs/tp/IMPLEMENTATION_PLAN.md#tp-vocabulary) | C++ 检查器已接映射导出及四种故障 | 待编译及主机验证 | 未验收 | 核对逐行映射及加载回执，错误区间须在写入前拒绝 |
 | [TP-04AH](#tp-04ah) | [15.9 Qwen3.5 普通 DP 副本权重布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-dp-weights) | 稠密副本已接独立 TP 加载及分片检查，MoE 已接 TP=1 独立副本 | 待实机核对分片 | 未验收 | 核对每个副本独立覆盖完整模型，输入 Embedding 与 LM Head 按本副本的 TP 规模切分 |
 | [TP-04AHa](#tp-04aha) | [常驻会话 KV 页负载协议](../docs/tp/IMPLEMENTATION_PLAN.md#resident-load) | Python 会话接入版本 2 | 17/17 后台模拟通过 | 验收成功 | 仅握手、流式反馈与拒绝路径 |
+| [TP-04AHa1](#tp-04aha1) | [首块拒绝后的会话复用](../docs/tp/IMPLEMENTATION_PLAN.md#resident-load) | Python 正式会话与模拟协调器 | 1/1 模拟通过 | 验收成功 | 只收到零占用完成通知，下一请求正常生成 |
 | [TP-04AHb](#tp-04ahb) | [常驻批次活动页核算](../docs/tp/IMPLEMENTATION_PLAN.md#resident-load) | C++ 已接入并补主机断言 | 待编译及运行 | 未验收 | 核实批内占用、共享页去重与归还次序 |
+| [TP-04AHb1](#tp-04ahb1) | [预检拒绝行的运行负载隔离](../docs/tp/IMPLEMENTATION_PLAN.md#resident-load) | 已接 C++ 连续调度与主机用例 | 待编译和主机运行 | 未验收 | 首批全拒绝无运行通知，混合批仅执行行上报，原占用归还后再结束 |
 | [TP-04AHc](#tp-04ahc) | [Qwen3.5 稠密普通 DP 入口与分组](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp) | Python 工厂、会话和路由接入 | 15/15 后台模拟通过 | 验收成功 | 含启动失败清理和独立副本重建，不含 GPU 加载 |
 | [TP-04AHd](#tp-04ahd) | [稠密 DP 同副本并发转交](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-batch) | Python 入口与副本池已接入 | 13/13 后台模拟通过 | 验收成功 | 核对在途数、逆序应答、取消、故障和权限 |
 | [TP-04AHe](#tp-04ahe) | [稠密 DP 实机批次执行](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-batch) | 已补正式模型入口的组批检查 | 待实机验证 | 未验收 | 分别检查每个副本实际收到多请求批次和逐请求输出 |
@@ -6156,9 +6158,17 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 **TP-04AHa｜常驻会话 KV 页负载协议**　2026-12-28 的后台报告 `20261228T051454Z_resident_load_5649406d` 核对 TP1/2/4、其他请求占页、关闭上报、流式输出、非法版本、容量漂移、序号和结束事件。连同会话、准入及既有 DP 回归共 20 组 422 项。模拟对端只覆盖 Python 协议和输出。
 
+<a id="tp-04aha1"></a>
+
+**TP-04AHa1｜首块拒绝后的会话复用**　2026-12-29 [Python 会话](../test/distributed/run_resident_load.py)对接[模拟协调器](../test/distributed/qwen35_entry_fixture.py)，在 `20261229T182323Z_resident_load_32968caa` 的 25 项中单验 `resident_load_rejected`。首次拒绝不产生 Token，完成负载序号为零。原会话的下一次提交正常上报运行和完成负载，返回预期 Token。首轮断言误将最终报告中的事件序号和阶段视为负载回调字段，修正后复验。未运行原生协调器。
+
 <a id="tp-04ahb"></a>
 
 **TP-04AHb｜常驻批次活动页核算**　通过[主机回归](../test/distributed/release_batch_check.cpp)核查首批逐行观察到的占用一致、不同结束顺序均回到空闲。另需在真实前缀复用与请求交错场景对照每卡活动页，确认共享前缀只计一次、已结束请求不多占页。该项不替代副本权重验收。
+
+<a id="tp-04ahb1"></a>
+
+**TP-04AHb1｜预检拒绝行的运行负载隔离**　[C++ 主机检查](../test/distributed/input_rejection_check.cpp)经 `--resident-load-only` 的主机入口检查 `round_all_rejected`，逐请求核对错误、归还、零 Token 和无运行通知。原有 [部分拒绝](#tp-04b10d)和[独占历史缺失](#tp-04b10p)用例另核对其他请求仍获通知及整批实际占用。协议异常时不得发布进度。
 
 <a id="tp-04ahc"></a>
 

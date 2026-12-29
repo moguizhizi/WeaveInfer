@@ -2119,9 +2119,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 ### 7.35 常驻副本的 KV 页负载反馈
 
 - [C++ 批次调度](../../src/distributed/generation_round.cpp)核对整批进度和用量后统一更新占页记录。[C++ 协调器](../../src/distributed/process_generation.cpp)逐请求按页取整，扣除共享前缀的重复引用。已提交未确认的增长不参与统计，归还也须确认后才能减记。
-- [C++ 常驻服务](../../tools/src/tp_generate.cpp)在握手时给出各卡容量。订阅后首批立即反馈，后续运行事件相隔至少 100 毫秒，最多 4095 次，结束事件另发。使用[已有 JSON 写队列](../../tools/src/tp_generation_queue.h)，不新增全组查询。版本 2 的 complete 只结束该请求的事件流，free_pages 包含可回收空间，不能取代准入预算。
+- [C++ 常驻服务](../../tools/src/tp_generate.cpp)在握手时给出各卡容量。订阅后首个实际执行的批次立即反馈，后续运行事件相隔至少 100 毫秒，最多 4095 次，结束事件另发。使用[已有 JSON 写队列](../../tools/src/tp_generation_queue.h)，不新增全组查询。版本 2 的 complete 只结束该请求的事件流，free_pages 包含可回收空间，不能取代准入预算。
 - [Python 会话](../../tools/weaveinfer/qwen3_process_session.py)按请求校验事件顺序，[协议校验](../../tools/weaveinfer/tp_load.py)核对最小容量、各卡有效占用一致和最大压力。[Python 副本池](../../tools/weaveinfer/process_dp.py)按会话和接收时刻过滤迟到回调。兼容协议仍要求完成时完全空闲。
-- [Python 模拟](../../test/distributed/run_resident_load.py)由 --resident-load-only --fixtures-only 启动。验收分为[负载协议](../../project/TODO.md#tp-04aha)与[原生页核算](../../project/TODO.md#tp-04ahb)，后者需单独核实原生执行和资源归还。
+- [C++ 调度器](../../src/distributed/generation_round.cpp)保留预检拒绝行的原有占用，仅对实际执行行发出运行通知。若三个请求的首块都被拒绝，三者均无运行通知和 Token。每项按原流程归还后各自收到序号为 0 的完成通知。已有计算进度的请求后续遇到拒绝时，仍沿用此前序号。Python 继续拒绝占用为零的运行通知。
+- [主机专项](../../test/distributed/input_rejection_check.cpp)通过 `--resident-load-only --build <已有产物目录>` 核对整批首块被拒绝的情况，混合批次另由[输入拒绝检查](#batch-input-rejection)覆盖。见 [TP-04AHb1](../../project/TODO.md#tp-04ahb1)。
+- [Python 模拟](../../test/distributed/run_resident_load.py)由 --resident-load-only --fixtures-only 启动。分别核对[负载协议](../../project/TODO.md#tp-04aha)、[预检拒绝后的会话复用](../../project/TODO.md#tp-04aha1)与[原生页核算](../../project/TODO.md#tp-04ahb)，后者需单独核实原生执行和资源归还。
 
 <a id="dense-dp"></a>
 
@@ -2395,7 +2397,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [公共批次项](../../include/distributed/model_executor.h)用 C++ 按本代完整输入长度检查分块末位置和采样标记，覆盖抢占重算历史。[单卡兼容执行器](../../src/distributed/compat_batch_executor.cpp)也复用此规则。代次、已确认位置或采样步序号不符时，继续中止本批，禁止把不可信的行映射交给 CUDA C++ 前向和采样。
 - [Worker](../../src/distributed/executor_worker.cpp)和[批次完成处理](../../src/distributed/executor_batch.h)用 C++ 逐项检查请求级错误类别、未写入声明、原始代次与原占用。完整校验后只采样成功行。拒绝行不消耗随机数。全部被拒绝时不读取分数。末行被拒绝也能携带批末可用页数。
 - [进程通信](../../src/distributed/executor_protocol.h)保留成功帧格式。拒绝项以小端标记 `BRI1`、原计划、词表大小、已有占用、带长度的诊断和可选末项页数表示，固定语义为请求级 `INVALID_ARGUMENT`。仅[普通批次入口](../../src/distributed/process_group.cpp)启用单卡解码。多卡、提前续算、复合窗口或结果不明仍按原故障边界处理。
-- [C++ 连续调度](../../src/distributed/generation_round.cpp)核实整批后对被拒绝的请求保留旧进度，按已裁定的终止原因收尾，新发现的拒绝记为错误。原资源经归还确认后才重新计入可用量。同批其他请求继续交付。
+- [C++ 连续调度](../../src/distributed/generation_round.cpp)核实整批后对被拒绝的请求保留旧进度，按已裁定的终止原因收尾，新发现的拒绝记为错误。原资源经归还确认后才重新计入可用量。只对实际执行的行报告[运行负载](#resident-load)，同批其他请求继续交付。
 - [Python 证据检查](../../test/distributed/run_input_rejection.py)和[C++ 主机及设备检查](../../test/distributed/input_rejection_check.cpp)由后台入口 `--input-rejection-only` 分别执行。合成帧 24 项，主机 23 项，单卡进程 3 项。验证范围见 [TP-04B10b](../../project/TODO.md#tp-04b10b) 至 [TP-04B10e](../../project/TODO.md#tp-04b10e)。
 
 <a id="request-reference-query"></a>

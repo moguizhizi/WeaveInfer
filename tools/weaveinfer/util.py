@@ -533,6 +533,8 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     from .weight_offload import ParallelBackendAction
     parser.add_argument('--tp_backend', '--tp-backend', action=ParallelBackendAction, choices = ['thread', 'process'], default = 'thread',
                         help = 'TP后端；默认thread。process支持Linux CUDA上的稠密Qwen3 FP16推理')
+    parser.add_argument('--tp-compat-batch', action='store_true',
+                        help='显式启用稠密 Qwen3 或 Qwen2 MoE 普通进程 TP 常驻组批，仅支持 FP16 Eager')
     parser.add_argument('--custom-allreduce', action='store_true', help='process TP2 CUDA IPC FP32 AllReduce')
     parser.add_argument('--cuda-graph', action='store_true', help='进程 TP 启用普通 Decode CUDA Graph')
     parser.add_argument('--no-cuda-graph-padding', dest='cuda_graph_padding', action='store_false',
@@ -660,7 +662,7 @@ def load_model_args(args):
                 aliases = (*OPTIONS, *hicache.OPTIONS, "prefix_cache_snapshot_interval_pages",
                            "max_batch", "max_batched_tokens", "scheduling_policy", "admission_lookahead",
                            "waiting_protection_ms")
-                for alias in ('tp-backend', 'parallel-plan', 'attention-dp', 'moe-parallel-mode', *(k.replace('_', '-') for k in aliases)):
+                for alias in ('tp-backend', 'tp-compat-batch', 'parallel-plan', 'attention-dp', 'moe-parallel-mode', *(k.replace('_', '-') for k in aliases)):
                     canonical = alias.replace('-', '_')
                     if alias in args_config:
                         if canonical in args_config:

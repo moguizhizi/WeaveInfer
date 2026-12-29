@@ -30,6 +30,25 @@ MOE_TYPES = ("qwen3_5_moe", "qwen3_5_moe_text")
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
 
 
+def compat_batch_family(model_type):
+    """/**
+     * 仅供显式组批入口选择普通 TP 执行器，保留原有模型识别和默认后端。
+     * @param model_type 从本地模型配置读取的架构标识。
+     * @return 常驻协议的后端标识，其他架构拒绝该开关。
+     */"""
+    for family, target in BATCH_EXECUTORS.items():
+        if target == model_type:
+            return family
+    raise ValueError("--tp-compat-batch requires dense Qwen3 or Qwen2 MoE")
+
+
+def compat_batch_options(family):
+    """/** 固定本次会话的模型身份，底层启动前再次核对磁盘配置。 */"""
+    if family in BATCH_EXECUTORS:
+        return {BATCH_EXECUTORS[family] + "_batch": True}
+    return {}
+
+
 def mtp_arguments(family, mtp):
     """/** 旧协议不能传递本轮候选上限。零值不改变启动参数，能力由加载时逐卡确认。 */"""
     if type(mtp) is not int or not 0 <= mtp <= 0xffffffff:

@@ -28,6 +28,7 @@ from .process_dp import ReplicaUnavailable
 from .worker_recovery import RequestRecoveryFailed, WorkerUnavailable
 from .qwen3_limits import MAX_CONTEXT_TOKENS
 from .qwen3_process_chat import (ROOT, QWEN35_EXECUTORS, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend,
+                                 compat_batch_family, compat_batch_options, model_identity,
                                  prepare_request, valid_repeat_penalty, visible_tokens)
 from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationInterrupted, GenerationObserverError,
                                     GenerationRejected, GenerationTimedOut, Qwen3ProcessSession)
@@ -964,6 +965,7 @@ def _supervised_model(args, output):
     options = make_normal_parser("HTTP").parse_args([str(args.model), "--tp-backend", "process",
                                                      "--tp", str(len(devices))])
     options.command = "serve"
+    options.tp_compat_batch = getattr(args, "tp_compat_batch", False)
     options.tp_binary, options.tp_worker = str(args.binary), str(args.worker)
     options.tp_output, options.tp_timeout = str(output), args.session_timeout
     options.tp_queue_size, options.tp_request_timeout = args.queue_size, args.request_timeout
@@ -985,6 +987,7 @@ def main():
     parser.add_argument("--no-cuda-graph-padding", dest="cuda_graph_padding", action="store_false",
                         help="仅按实际批次精确选图")
     parser.add_argument("--cuda-graph", action="store_true", help="显式启用普通 Decode 图，Qwen3.5 稠密模型按 TP 组共同规格执行")
+    parser.add_argument("--tp-compat-batch", action="store_true", help="稠密 Qwen3 或 Qwen2 MoE 普通进程 TP 常驻组批")
     parser.add_argument("--devices", help="逻辑设备列表，Qwen3.5 稠密模型需显式指定")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
@@ -1001,6 +1004,8 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "test/distributed/results/http-server")
     args = parser.parse_args()
     if args.devices is None:
+        if args.tp_compat_batch:
+            parser.error("--tp-compat-batch requires explicit --devices")
         if model_backend(args.model.resolve()) in QWEN35_EXECUTORS:
             parser.error("Qwen3.5 requires explicit --devices")
         args.devices = "0,1"
@@ -1020,12 +1025,14 @@ def main():
                                    host=args.host, port=args.port, queue_size=args.queue_size,
                                    request_timeout=args.request_timeout, max_inflight_requests=args.max_inflight_requests)
 
+        compat = compat_batch_family(model_identity(args.model.resolve())[1]) if args.tp_compat_batch else None
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
         with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
                                 timeout=args.session_timeout, utilization=args.gpu_memory_utilization, cuda_graph=args.cuda_graph,
                                 online=True, max_batch=args.max_batch, mtp=args.mtp, cuda_graph_padding=args.cuda_graph_padding,
-                                max_batched_tokens=args.max_batched_tokens, **process_admission.options(args)) as session:
+                                max_batched_tokens=args.max_batched_tokens, **compat_batch_options(compat),
+                                **process_admission.options(args)) as session:
             return serve_model(session, tokenizer, args.model.resolve(), args.model_name, output,
                                host=args.host, port=args.port, queue_size=args.queue_size,
                                request_timeout=args.request_timeout, max_inflight_requests=args.max_inflight_requests)

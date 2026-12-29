@@ -33,7 +33,8 @@ def is_attention_ep(args):
         return True
     if getattr(args, 'attention_dp', 1) > 1 or getattr(args, 'ep', 1) > 1:
         return True
-    if getattr(args, 'tp_backend', 'thread') != 'process':
+    # 仅在 auto 且未指定多卡专家组时，由显式普通 TP 组批入口覆盖 Qwen2 MoE 的自动 EP 选择。
+    if getattr(args, 'tp_compat_batch', False) or getattr(args, 'tp_backend', 'thread') != 'process':
         return False
     model = getattr(args, 'path', '') or getattr(args, 'model', '')
     if not model:
@@ -133,6 +134,9 @@ def validate_parallel_options(args, *, planning=False):
     backend = getattr(args, 'tp_backend', 'thread')
     if backend not in ('thread', 'process'):
         raise ValueError('tp_backend must be thread or process')
+    compat = getattr(args, 'tp_compat_batch', False)
+    if type(compat) is not bool or (compat and (backend != 'process' or attention_ep)):
+        raise ValueError('--tp-compat-batch requires ordinary process TP and a boolean switch')
     routing = resolve_dp_routing(args)
     if type(routing) is not str or routing not in ('round_robin', 'prefix', 'load'):
         raise ValueError('--dp-routing must be round_robin, prefix or load')

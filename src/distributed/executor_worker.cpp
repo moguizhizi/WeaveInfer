@@ -8,7 +8,6 @@
 #include "qwen35_moe_executor.h"
 #include "worker_collective.h"
 #include "worker_cuda.h"
-#include "sampling_agreement.h"
 #include <cuda_runtime_api.h>
 #include <cstdio>
 #include <cstdlib>
@@ -36,12 +35,17 @@ std::shared_ptr<ExecutorWorker::Startup> ExecutorWorker::Prepare(const LoadParam
 
 ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host,
                                std::shared_ptr<Startup> startup, bool graph, bool padding, bool expertParallel,
-                               bool auditSampling, ProcessAllReduce *reduce)
+                               bool auditSampling, ProcessAllReduce *reduce, SamplingBenchmark benchmark)
     : parallel(parallel), comm(comm), expertParallel(expertParallel),
       vocabularyGroup(expertParallel ? ParallelConfig{parallel.device, 0, 1} : parallel),
       graphRequested(graph), graphPadding(padding), auditSampling(auditSampling),
-      group(vocabularyGroup, expertParallel ? nullptr : comm, auditSampling),
+      benchmark(benchmark),
+      group(vocabularyGroup, expertParallel ? nullptr : comm,
+            auditSampling || benchmark == SamplingBenchmark::Independent, benchmark == SamplingBenchmark::Cpu),
       memory(CudaMemoryDriver(parallel.device)) {
+    if (benchmark != SamplingBenchmark::Disabled &&
+        (auditSampling || (parallel.world != 2 && parallel.world != 4) || graph || expertParallel || host))
+        throw std::invalid_argument("invalid sampling comparison");
     if (auditSampling && (parallel.world < 2 || graph || expertParallel))
         throw std::invalid_argument("invalid independent sampling audit");
     if (expertParallel) {
@@ -50,7 +54,8 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
             throw std::invalid_argument("invalid expert worker configuration");
         qwen35_moe::Register(registry, std::move(startup->moe), comm);
     } else if (startup && startup->full) {
-        if (!reduce || host || graph || auditSampling) throw std::invalid_argument("unsupported scheduled TP features");
+        if (!reduce || host || graph || auditSampling || benchmark != SamplingBenchmark::Disabled)
+            throw std::invalid_argument("unsupported scheduled TP features");
         RegisterFullAttentionBatch(registry, comm, *reduce, std::move(*startup->full));
     } else {
         RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
@@ -351,12 +356,19 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
             const bool needsScratch = group.Samples() && (request.random || history.count);
             const auto token = SampleDeviceRow(group, single, results + slot, request.sampling, uniform,
                                                sampling, needsScratch ? memory.Address(scratch) : nullptr, trace, history);
-            if (auditSampling) {
+
+            auto verifyRow = [&] {
                 // 采样已同步读取本行所有分数。仅诊断组可在下一行汇总前短时复用该工作区。
                 const uint64_t draw = request.random ? uint64_t(uniform * 9007199254740992.0) : UINT64_MAX;
                 CheckSamplingAgreement(comm, parallel, memory.Address(gathered), vocabulary->Bytes(),
                                        item.key, *item.sampleStep, draw, token);
-            }
+            };
+            if (auditSampling) verifyRow();
+            if (benchmark == SamplingBenchmark::Independent &&
+                !warmup.Check(item.key, *item.sampleStep, token, verifyRow))
+                throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Group,
+                                       "sampling comparison differs from verified warmup", item.key});
+
             if (traceDecodeSlots && !item.draftCount) {
                 // 前向实际消费的 ID 由执行器在覆盖设备槽前另行取证。这里记录已校验的源槽和预期 ID。
                 const auto id = RequestIdText(item.key.uuid);
@@ -437,6 +449,11 @@ void ExecutorWorker::IntersectPrefix(uint8_t *flags, size_t count) {
  * @return 编码后的回执，空表示等待后续设备完成。明确拒绝交给外层完成必要的前缀协商。
  */
 std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
+    if (benchmark == SamplingBenchmark::Independent) {
+        if (!active.empty() || cmd.step || cmd.retryPrefix || cmd.restoreLimit)
+            throw std::invalid_argument("sampling comparison requires isolated fresh requests");
+        warmup.Begin(cmd.key, cmd.prompt, cmd.sampling);
+    }
     const auto current = active.find(cmd.key.uuid);
     uint32_t slot = 0;
     if (cmd.retryPrefix) {
@@ -599,7 +616,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "orphaned worker requests"});
             if (expertParallel && (cmd.mtp || cmd.prefix))
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Group, "unsupported expert features"});
-            if (auditSampling && (cmd.modelType != "qwen3_5" || cmd.mtp || cmd.prefix))
+            if ((auditSampling || benchmark != SamplingBenchmark::Disabled) &&
+                (cmd.modelType != "qwen3_5" || cmd.mtp || cmd.prefix))
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Group, "unsupported sampling audit"});
             auto candidate = Require(registry.Create(cmd.modelType));
             const auto device = parallel.device;
@@ -703,6 +721,9 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     throw std::runtime_error("invalid TP prefix width");
                 prefixVote = PrefixParticipation(next.prefixPositions);
                 const auto ready = memory.ConfirmLoad(startup, missing);
+                if (benchmark != SamplingBenchmark::Disabled)
+                    std::fprintf(stderr, "WORKER_SAMPLING_BENCHMARK %u %u %u %u\n", parallel.rank,
+                                 unsigned(benchmark), unsigned(group.CpuReference()), unsigned(group.Broadcasts()));
                 // 显式性能对照只在加载时输出本卡实际采样角色，不在生成计时区内写逐步日志。
                 if (const auto *profile = std::getenv("WEAVEINFER_SAMPLING_PROFILE");
                     profile && profile[0] == '1' && !profile[1]) {
@@ -846,6 +867,7 @@ void ExecutorWorker::Unload() {
     if (memory.AllocatedBytes())
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "outstanding worker memory"});
     executor.reset();
+    warmup = {};
     model = {};
     prefixVote = PrefixParticipation();
     graphs = {};

@@ -1,4 +1,5 @@
 #include "executor_sampling.h"
+#include "distributed/process_sampling.h"
 #include "worker_cuda.h"
 #include <cub/device/device_radix_sort.cuh>
 #include <cuda_runtime.h>
@@ -207,7 +208,23 @@ static uint32_t SampleScores(const SamplingGroup &group, const float *scores, ui
 
     if (trace) trace->resize(vocab);
     if (dependency && dependency->wait) dependency->wait();
-    if (group.Samples()) {
+    // 固定输入对照中的主机路径使用相同有效词表、请求历史与抽样值。
+    // 只有根卡读回 FP32[vocab]，设备槽仍是后续广播和下一步 Decode 唯一的结果来源。
+    float hostId = -1.0f;
+    if (group.CpuReference()) {
+        std::vector<float> raw(vocab);
+        Check(cudaMemcpyAsync(raw.data(), scores, sizeof(float) * vocab, cudaMemcpyDeviceToHost, cudaStreamPerThread));
+        Check(cudaStreamSynchronize(cudaStreamPerThread));
+        try {
+            hostId = float(SampleCpuRow(raw, params, uniform, history));
+        } catch (const std::runtime_error &) {
+            // 非法分数时也必须让同一广播中的其他卡收到失败标志。其他异常仍交由组故障处理。
+            bool invalid = false;
+            for (float value : raw) invalid |= !std::isfinite(value);
+            if (!invalid) throw;
+        }
+        Check(cudaMemcpyAsync(output, &hostId, sizeof(hostId), cudaMemcpyHostToDevice, cudaStreamPerThread));
+    } else if (group.Samples()) {
         auto *base = static_cast<uint8_t *>(scratch);
         const float *effective = scores;
         if (adjust) {
@@ -237,7 +254,7 @@ static uint32_t SampleScores(const SamplingGroup &group, const float *scores, ui
         }
         Check(cudaGetLastError());
     }
-    // 直接从设备槽广播，不能先等 Rank 0 回读，再由协调器回传 ID。
+    // 两种根卡路径均从设备槽广播，不经协调器回传 ID。
     group.Publish(output);
 
     float id = -2.0f;

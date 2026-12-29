@@ -4,6 +4,7 @@
 #include "executor_pending.h"
 #include "executor_sampling.h"
 #include "prefix_participation.h"
+#include "sampling_agreement.h"
 #include "worker_memory.h"
 #include "vocabulary_logits.h"
 #include <functional>
@@ -37,10 +38,12 @@ public:
      * @param expertParallel 显式选择 Attention TP=1 的专家组，采样仅使用本地词表。
      * @param auditSampling 普通 TP 诊断组逐卡计算、逐步核对，不能用该模式测量部署性能。
      * @param reduce 兼容模型借用的本卡层内归约服务，寿命覆盖本次模型加载与卸载。
+     * @param benchmark 仅固定输入对照时由协调器指定，独立计时须逐卡核对预热结果。
      */
     ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host = nullptr,
                    std::shared_ptr<Startup> startup = nullptr, bool graph = false, bool padding = true,
-                   bool expertParallel = false, bool auditSampling = false, ProcessAllReduce *reduce = nullptr);
+                   bool expertParallel = false, bool auditSampling = false, ProcessAllReduce *reduce = nullptr,
+                   SamplingBenchmark benchmark = SamplingBenchmark::Disabled);
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 
@@ -69,6 +72,8 @@ private:
     const bool graphRequested;                   ///< 进程组创建后保持不变，重载时需再次确认图规格。
     const bool graphPadding;                     ///< 创建时确定，关闭后拒绝所有含补齐行的批次。
     const bool auditSampling;                   ///< 仅协调器为整个诊断组指定。确认所有卡结果一致前不得提交或续算。
+    const SamplingBenchmark benchmark;          ///< 全组一并选择，只允许普通稠密多卡 Eager 对照。
+    SamplingWarmup warmup;                      ///< 仅独立计时使用的本卡预热结果，卸载时清空。
     const SamplingGroup group;                  ///< 本组固定的计算和广播职责，不随批次更换。
     std::optional<VocabularyLogits> vocabulary;   ///< 预热时建立，加载后核对本卡词表，卸载时清空。
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。

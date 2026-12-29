@@ -47,6 +47,7 @@ struct ProcessGroupOptions {
     bool expertParallel = false; ///< 显式创建 Attention TP=1 的专家组，普通 TP 和独立 DP 副本保持关闭。
     bool expertRoundRobin = false; ///< EP 默认按已分配请求数选择归属卡，同分轮转。显式轮转时忽略负载。
     bool auditSampling = false; ///< 仅显式多卡诊断时由协调器固定。各卡独立采样并在提交结果前核对一致性。
+    SamplingBenchmark samplingBenchmark{}; ///< 仅固定输入的稠密 TP 性能对照启用。与逐步诊断互斥，整组同一模式。
     bool reportCompatFeatures = false; ///< 普通 TP 或联合 EP 生成组启动时固定，要求加载回执携带本次模型能力。权重诊断沿用旧帧。
 };
 

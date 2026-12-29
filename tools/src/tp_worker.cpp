@@ -1012,7 +1012,7 @@ int main(int argc, char **argv) {
                            args.count("--report-device-memory") + args.count("--report-compat-features") +
                            args.count("--cuda-graph-padding") + args.count("--check-device-low") +
                            args.count("--check-device-high") +
-                           args.count("--executor-ep") + args.count("--audit-tp-sampling") ||
+                           args.count("--executor-ep") + args.count("--audit-tp-sampling") + args.count("--sampling-benchmark") ||
             args.at("--control-fd") != uint64_t(kWorkerFd) ||
             (args.count("--cuda-graph-padding") && (!args.at("--cuda-graph") || args.at("--cuda-graph-padding") > 1)) ||
             (args.count("--report-compat-features") && (args.at("--report-compat-features") != 1 ||
@@ -1037,7 +1037,17 @@ int main(int argc, char **argv) {
             args.at("--control-only") || args.at("--cuda-graph") || args.at("--custom-allreduce") ||
             args.at("--prefix-cache") || args.count("--batch-invariant") || modelType != "qwen3_5_moe"))
             throw std::runtime_error("invalid expert executor configuration");
-        if (args.count("--audit-tp-sampling") && (args.at("--audit-tp-sampling") != 1 ||
+        using weaveinfer::distributed::SamplingBenchmark;
+        auto benchmark = SamplingBenchmark::Disabled;
+        if (args.count("--sampling-benchmark")) {
+            const auto mode = args.at("--sampling-benchmark");
+            if (args.count("--audit-tp-sampling") || (args.at("--world-size") != 2 && args.at("--world-size") != 4) ||
+                (mode != uint32_t(SamplingBenchmark::Cpu) && mode != uint32_t(SamplingBenchmark::Independent)))
+                throw std::runtime_error("invalid sampling comparison configuration");
+            benchmark = SamplingBenchmark(mode);
+        }
+        if ((args.count("--audit-tp-sampling") || benchmark != SamplingBenchmark::Disabled) &&
+            ((args.count("--audit-tp-sampling") && args.at("--audit-tp-sampling") != 1) ||
             args.at("--world-size") < 2 || args.at("--control-only") || args.at("--cuda-graph") ||
             args.at("--custom-allreduce") || args.at("--prefix-cache") || args.count("--batch-invariant") ||
             args.count("--executor-ep") || modelType != "qwen3_5"))
@@ -1258,7 +1268,7 @@ int main(int argc, char **argv) {
                                          runtime.cudaGraph, !args.count("--cuda-graph-padding") ||
                                                             args.at("--cuda-graph-padding") != 0,
                                          args.count("--executor-ep") != 0, args.count("--audit-tp-sampling") != 0,
-                                         runtime.allReduce.get());
+                                         runtime.allReduce.get(), benchmark);
                     if (retryControl) {
                         if (IsReleaseQuery(message))
                             payload = replay.QueryRelease(message, [&](const auto &end) { return executor->QueryRelease(end); });

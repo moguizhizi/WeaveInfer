@@ -953,6 +953,22 @@ int main(int argc, char **argv) {
             options.auditSampling = true;
             report["sampling_audit"] = "independent_checked";
         }
+        if (const auto *trial = std::getenv("WEAVEINFER_BENCH_TP_SAMPLING")) {
+            const auto *profile = std::getenv("WEAVEINFER_SAMPLING_PROFILE");
+            const auto *traffic = std::getenv("WEAVEINFER_SAMPLING_TRAFFIC");
+            const bool timed = profile && std::string(profile) == "1";
+            const bool diagnostic = traffic && std::string(traffic) == "1";
+            if (options.auditSampling || !session || options.startupModelType != "qwen3_5" ||
+                (options.devices.size() != 2 && options.devices.size() != 4) || options.cudaGraph || prefix || mtp ||
+                timed == diagnostic)
+                throw std::invalid_argument("sampling comparison requires a dedicated dense TP2/TP4 Eager session");
+            if (std::string(trial) == "cpu")
+                options.samplingBenchmark = SamplingBenchmark::Cpu;
+            else if (std::string(trial) == "independent" && timed)
+                options.samplingBenchmark = SamplingBenchmark::Independent;
+            else throw std::invalid_argument("invalid TP sampling comparison mode");
+            report["sampling_benchmark"] = std::string(trial);
+        }
         options.reportCompatFeatures = !args.count("--model-type");
         group.Start(options);
         auto describeWorkers = [&] {

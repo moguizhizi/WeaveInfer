@@ -980,13 +980,15 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AC](#tp-04ac) | [GPU Worker 独立执行与最小必要同步](../docs/tp/QWEN35_PROCESS_MIGRATION.md#minimal-sync) | 已确认全项目进程推理架构的七条顶层原则，待落实 | 待验证 | 未验收 | 逐项核对跨卡等待的对象、原因和解除条件，确认仅限制有依赖的操作，独立任务可以继续 |
 | [TP-04AD](#tp-04ad) | [C++ 公共显存管理器的本卡实例](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已确认设计，已接 TP1 本卡实例，先托管采样缓冲区 | 待验证 | 未验收 | 核对每个 GPU Worker 独立持有本卡实例，分配无需额外的跨卡同步 |
 | [TP-04AD1](#tp-04ad1) | [本卡显存申请与释放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-memory-manager) | 已确认设计，已接采样存储的申请和释放 | 待验证 | 未验收 | 核对公共接口和原有直接分配路径可并存，保留各专用池与原有资源所有权 |
-| [TP-04AD2](#tp-04ad2) | [本卡显存用量统计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已接[单卡托管用量、KV 池及活动线性状态](../docs/tp/IMPLEMENTATION_PLAN.md#worker-memory-stats)，常驻线性状态池及卸载核对待补 | 待验证 | 未验收 | 分别核对池内槽位复用和底层显存释放，防止用量重复计算或提前扣减 |
+| [TP-04AD2](#tp-04ad2) | [本卡显存用量统计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已接[单卡托管用量、KV 池及活动线性状态](../docs/tp/IMPLEMENTATION_PLAN.md#worker-memory-stats)，已接[常驻线性状态池](../docs/tp/IMPLEMENTATION_PLAN.md#dense-resident-slots)，卸载核对待补 | 待验证 | 未验收 | 分别核对池内槽位复用和底层显存释放，防止用量重复计算或提前扣减 |
 | [TP-04AD2a](#tp-04ad2a) | 本卡显存统计记录判定 | Python 合成数据与布局核对 | 18/18 通过 | 验收成功 | 仅验证统计记录检查，含重复计费、过早扣减和容量错误 |
 | [TP-04AD2b](#tp-04ad2b) | 本卡显存查询协议 | 已接 C++ 可选扩展与 11 项主机用例 | 待编译及验证 | 未验收 | 核对查询范围、原帧兼容、字段顺序、长度及容量边界 |
 | [TP-04AD2c](#tp-04ad2c) | Qwen3.5 稠密单卡实际显存统计 | 已接 C++ 读数、双请求用例与 Python 核对 | 待编译及 GPU 验证 | 未验收 | 分别核对设备、托管额度、各层 KV 池和活动线性状态的变化 |
 | [TP-04AD2d](#tp-04ad2d) | [MTP 快照统计判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-memory) | Python 合成证据 | 24/24 通过 | 验收成功 | 仅覆盖读数、槽位及路径的判读 |
 | [TP-04AD2e](#tp-04ad2e) | [工作区实际存储遍历](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-memory) | 已接 C++ 只读核对 | 待编译和运行 0/2 | 未验收 | 空闲和借出区各计一次，异常时停止遍历 |
 | [TP-04AD2f](#tp-04ad2f) | [单卡 MTP 验证槽显存统计](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-memory) | 已接执行器及检查器 | 待编译和 GPU 运行 0/2 | 未验收 | 逐次核对 Eager 按需增长、图共享、缩短候选与请求归还 |
+| [TP-04AD2g](#tp-04ad2g) | [常驻线性状态槽记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#dense-resident-slots) | 已更新真实记录的核对方式与合成用例 | 27/27 通过 | 验收成功 | 仅核对共享前缀、槽位复用、显存和输出证据的判读 |
+| [TP-04AD2h](#tp-04ad2h) | [共享前缀下的实际线性槽复用](../docs/tp/IMPLEMENTATION_PLAN.md#dense-resident-slots) | 已接稠密执行器和单卡回归 | 待编译和 GPU 运行 0/3 | 未验收 | 长度结束、取消及错误退出后复用原地址，逐层验证前缀和独立生成结果 |
 | [TP-04AD3](#tp-04ad3) | [本卡显存预算管理接口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已接[单卡托管申请双重检查](../docs/tp/IMPLEMENTATION_PLAN.md#worker-allocation-budget)，多卡实测待补 | 待编译及 GPU 验证 | 未验收 | 按本卡给定预算核对用量与余量，启动时自动计算资源上限见 [TP-04AE](#tp-04ae) |
 | [TP-04AD3a](#tp-04ad3a) | 本卡托管显存的预算与释放规则 | 已接 C++ 管理器和 11 项主机用例 | 待编译及验证 | 未验收 | 核对每卡独立预算、驱动余量变化、分配失败及释放结果不明时的处理 |
 | [TP-04AD4](#tp-04ad4) | [混合注意力统一缓存池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-pool) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 评估全注意力 KV 页与线性注意力状态动态共享容量的收益、隔离和回收安全性 |
@@ -4904,7 +4906,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04ad2c"></a>
 
-**TP-04AD2c｜Qwen3.5 稠密单卡实际显存统计**　通过[双请求进程组](../test/distributed/qwen35_index_check.cpp)采集本卡七次快照，按配置核对 K、V 底层容量及卷积和递归存储，核对抢占前后和重新分配后的逻辑页、槽位、采样及托管预算。末次请求归还后页池仍可保留，显存统计不替代实际卸载验证。
+**TP-04AD2c｜Qwen3.5 稠密单卡实际显存统计**　通过[双请求进程组](../test/distributed/qwen35_index_check.cpp)采集本卡十次快照，按配置核对 K、V 底层容量及卷积和递归存储，核对抢占前后和重新分配后的逻辑页、槽位、采样及托管预算。末次请求归还后页池和已用线性槽仍保留。再次领取后先取消，逻辑页数保持零。显存统计不替代实际卸载验证。
 
 <a id="tp-04ad2d"></a>
 
@@ -4917,6 +4919,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ad2f"></a>
 
 **TP-04AD2f｜单卡 MTP 验证槽显存统计**　[C++ 进程组检查](../test/distributed/qwen35_index_check.cpp)按 1、4、2 候选推进同一请求，按实际保留进度读取六组快照。核对槽号、复用次数、回放位置和模型卸载日志。
+
+<a id="tp-04ad2g"></a>
+
+**TP-04AD2g｜常驻线性状态槽记录判读**　[共享前缀判读](../test/distributed/run_qwen35_shared_prefix.py)后台模拟 27 项，含缺失及重复记录、地址变动、槽号错误、漏计和重复计费。证据 `20261229T033324Z_qwen35_shared_prefix_0984f159`。同轮普通显存和 MTP 显存模拟分别通过 21 和 24 项。
+
+<a id="tp-04ad2h"></a>
+
+**TP-04AD2h｜共享前缀下的实际线性槽复用**　[进程组用例](../test/distributed/qwen35_index_check.cpp)在同一实例上先发布整页，再让两请求分别恢复和续算，重复收尾、重新领取、清除缓存以及另一个请求独立重算。结合逐次显存统计与逐层内容核对，验证复用时没有继承上一请求的有效状态。
 
 <a id="tp-04ad3"></a>
 

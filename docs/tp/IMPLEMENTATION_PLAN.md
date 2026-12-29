@@ -676,12 +676,12 @@ C++ [公共 Worker](../../src/distributed/executor_batch.h) 在本卡按请求 U
 | --- | --- |
 | 设备总量与空闲量 | C++ [本卡显存管理器](../../src/distributed/worker_memory.h)通过 CUDA Runtime 读取同一次驱动快照。其他进程也会影响读数 |
 | 托管已用与余额 | 从该管理器的分配记录和当前额度取得。余额属于既有额度，不能和设备空闲量相加 |
-| KV 池、卷积历史和递归矩阵 | C++ [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)独立核对设备存储归属及分配字节数。全注意力层的 K、V 各按底层页池计一次。线性层按完成首次前向的上下文统计实际持有的两类存储 |
+| KV 池、卷积历史和递归矩阵 | C++ [Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)独立核对设备存储归属及分配字节数。全注意力层的 K、V 各按底层页池计一次。线性层按已分配的活动槽和空闲槽统计两类存储，另计前缀和验证快照 |
 | 逻辑页与活动槽位 | C++ [GPU Worker](../../src/distributed/executor_worker.cpp)保留原逻辑占用字段，显存查询另返回七项无符号 64 位字节数。身份、范围及容量不一致时拒绝该快照 |
 
-例如 A 归还 2 个逻辑页后，B 可以继续使用自己的页。KV 页池仍保留底层分配，统计容量不变。当前线性状态随请求上下文销毁，底层分配器还可能保留空闲块。统计只说明当前资源持有量，不能用这些字段推算驱动已释放多少显存，也不包含全部权重和工作区。
+例如 A 归还 2 个逻辑页后，B 可以继续使用自己的页。KV 页池仍保留底层分配，统计容量不变。线性状态的内容随请求失效，完整的独占分配由[本卡专用池](#dense-resident-slots)持有。统计只说明当前资源持有量，不能用这些字段推算驱动已释放多少显存，也不包含全部权重和工作区。
 
-[Python 显存检查入口](../../test/distributed/run_qwen35_memory.py)通过 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)分别核对协议和实际设备读数。设备模式从双槽分配、首次前向、同卡两请求、抢占、重入、跨页和收尾七个位置取样。按模型配置独立计算每个逻辑页跨层的存储量及每份 FP16 线性状态的字节数。池卸载、将来线性状态池的空闲槽位和整卡启动预算另行验收。
+[Python 显存检查入口](../../test/distributed/run_qwen35_memory.py)通过 [C++ 检查器](../../test/distributed/qwen35_index_check.cpp)分别核对协议和实际设备读数。设备模式覆盖双槽分配、首次前向、同卡两请求、抢占、重入、跨页、收尾和首次前向前取消，共十次取样。按模型配置独立计算每个逻辑页跨层的存储量及每份 FP16 线性状态的字节数。池卸载和整卡启动预算另行验收。
 
 <a id="worker-allocation-budget"></a>
 
@@ -1526,7 +1526,7 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | 模块和技术 | 验收职责 |
 | --- | --- |
 | [执行器](../../src/distributed/qwen35_executor.cpp)，C++ 和 CUDA Runtime | 仅在显式进度诊断时，通过 CUDA Runtime 在续写前回读已恢复的每层 KV、卷积窗口和递归矩阵。C++ 单独记录恢复位置和身份，不把恢复算成新的前向 |
-| [进程组检查器](../../test/distributed/qwen35_index_check.cpp)，C++ | 逐次检查恢复与归还回执。两请求恢复时共用一页，后缀写入后占三页，A 退出后剩两页。重复结束不能再次扣减引用。清空索引后只保留 B 的私有状态及其仍在使用的页 |
+| [进程组检查器](../../test/distributed/qwen35_index_check.cpp)，C++ | 逐次检查恢复与归还回执。两请求恢复时共用一页，后缀写入后占三页，A 退出后剩两页。重复结束不能再次扣减引用。清空索引后保留 B 的私有状态和页面，空闲槽保留物理容量 |
 | [证据检查](../../test/distributed/run_qwen35_shared_prefix.py)，Python | 核对每层物理页号、快照原始位模式、状态字节数、层序和回收顺序。核对 B 的历史缓存不被改写，按项目三级规则逐请求比较生成结果，保留同输入下的分层张量误差 |
 | [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | 选择 `--shared-prefix-only`，搭配 `--fixtures-only` 验证合成记录判定。设备验证使用 `--build <已有产物目录> --model <模型目录> --architecture <编译架构>`，需要已构建的检查器和 Worker |
 
@@ -2363,7 +2363,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 ### 7.83 Qwen3.5 稠密模型的本卡专用状态槽
 
 - [C++ 状态池](../../src/distributed/qwen35_state_slots.h)在模型加载时按本卡请求上限建立空闲表。卷积历史与递归矩阵同生共用，成对领取。各卡独立选择本地槽号，执行计划仍以请求 UUID、代次和上下文标识关联，不要求各卡槽号相同。
-- [C++ 执行器](../../src/distributed/qwen35_executor.cpp)为每次初始化绑定独占槽。前缀重试先核实旧槽的使用已结束，再换上下文。恢复或首次前向才按需申请 FP16 张量，逐层核对窗口和矩阵的实际占用，分别与本卡单槽预算比对。公共 KV 页池继续负责物理页。收尾确认设备访问结束后解除页引用，销毁本代张量，复用槽号与主机描述符容器容量。设备内存交还原分配器，未承诺复用相同地址。
+- [C++ 执行器](../../src/distributed/qwen35_executor.cpp)为每次初始化绑定独占槽。前缀重试先核实旧槽的使用已结束，再换上下文。恢复或首次前向才按需申请 FP16 张量，逐层核对窗口和矩阵的实际占用，分别与本卡单槽预算比对。公共 KV 页池继续负责物理页。收尾确认设备访问结束后解除页引用，清除本代逻辑状态。完整的线性层分配留给[下一次领取](#dense-resident-slots)。
 - [进程前向入口](../../src/models/qwen3_5.cpp)用 C++ 借用槽内逐层描述符，沿用 CUDA C++ 算子。状态槽不新增跨卡通信。未改变线程后端入口、MoE 实现或公共协议。
 - [Python 检查器](../../test/distributed/run_page_ownership.py)核对每张卡两槽交替、前缀恢复进度和剩余占用。模拟证据见 [TP-04S18a](../../project/TODO.md#tp-04s18a)。[正式设备用例](../../test/distributed/request_references_check.cpp)通过 C++ 进程组执行，以[逐请求生成对照](../../test/distributed/run_request_references.py)和首次归还记录共同验证 [TP-04S18b](../../project/TODO.md#tp-04s18b)。跨卡延迟场景单独保留。
 
@@ -2952,4 +2952,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [C++ 批次工作区](../../src/distributed/batch_workspace.h)按底层存储逐个访问借出和空闲区域，共享租约不增加物理份数。[Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)在按需查询时核对每层卷积和递归快照的形状、容量和地址，沿用实际缓存分配的去重检查。验证结束后继续统计保留的区域，直到实际释放。此处只统计线性状态，验证投影等工作区沿用启动预算。
 - [C++ 工作区检查](../../test/distributed/forward_completion_check.cpp)覆盖只读访问和失败中断。[设备检查](../../test/distributed/qwen35_index_check.cpp)使用正式加载、预填充、变长验证、请求回收和卸载，核对实际保留的位置与生成结果范围。
-- [Python 后台入口](../../test/distributed/run_mtp_memory.py)用 `--mtp-memory-only` 分开模拟、主机及单卡执行，沿用[单卡读数核算](../../test/distributed/run_qwen35_memory.py)。首次短验证只占用一对快照，增到四对后缩短仍保留四对。双槽 Graph 捕获预分配八对，规格之间不重复累计。结束请求时清除逻辑占用，验证槽随模型保留。
+- [Python 后台入口](../../test/distributed/run_mtp_memory.py)用 `--mtp-memory-only` 分开模拟、主机及单卡执行，沿用[单卡读数核算](../../test/distributed/run_qwen35_memory.py)。首次短验证只占用一对快照，增到四对后缩短仍保留四对。双槽 Graph 捕获预分配八对，规格之间不重复累计。结束请求时清除逻辑占用，验证槽和已使用的请求状态槽均随模型保留。
+
+<a id="dense-resident-slots"></a>
+
+### 7.154 Qwen3.5 稠密模型的常驻线性状态槽
+
+- [C++ 专用池](../../src/distributed/qwen35_state_slots.h)仍按本卡容量限额延迟分配。确认本代访问结束和状态完整后，窗口与矩阵成对归池，清除有效形状、步长和转置标记。再次领取建立新身份。未完成分配的首次申请不作为常驻槽发布。
+- [C++ 执行器](../../src/distributed/qwen35_executor.cpp)把借出和空闲两部分的实际分配各计一次。前缀命中后用独立快照覆盖目标，回载失败只撤销该次绑定和新增分配。未命中时[模型前向](../../src/models/qwen3_5.cpp)仍走空形状的首次计算路径，使用原 CUDA C++ 算子初始化或写满窗口和矩阵。KV 页面按原引用计数归还。
+- [Python 共享前缀检查](../../test/distributed/run_qwen35_shared_prefix.py)通过 `--shared-prefix-only` 核对恢复、清空索引和独立重算。开启索引诊断时，只输出本卡上下文、槽号和复用地址数量，避免导出实际地址。[普通显存检查](../../test/distributed/run_qwen35_memory.py)补查抢占重入和首轮前取消。[MTP 检查](../../test/distributed/run_mtp_memory.py)区分请求状态槽和验证快照，两个槽池分别计数。

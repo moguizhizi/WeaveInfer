@@ -855,7 +855,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q14](#tp-04q14) | [10.3 C++ 协调器与 GPU Worker 的指令和应答编码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding) | 公共指令和应答已用二进制，批次专项见 [TP-04Q14b](#tp-04q14b) | 待多模型联调 | 未验收 | 核对各模型共用编解码逻辑，收发双方对指令、请求归属及应答内容的解释一致 |
 | [TP-04Q14a](#tp-04q14a) | [混排指令的独立二进制样本](../docs/tp/IMPLEMENTATION_PLAN.md#batch-plan-fields) | 已补单项、混排、逆序和 MTP 样本 | Python 布局检查 4/4 | 验收成功 | 只核对样本中的字段偏移和扩展字节 |
 | [TP-04Q14b](#tp-04q14b) | [混排指令的主机收发](../docs/tp/IMPLEMENTATION_PLAN.md#batch-plan-fields) | 已统一单项与批次校验 | 待编译和主机运行 0/26 | 未验收 | 核对 16 项线上收帧及 10 项本地下发约束，另复查图选择的两项非法输入 |
-| [TP-04Q15](#tp-04q15) | [10.3 大规模数据的引用传递](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding) | 已确认优先复用已有数据，待落实 | 待验证 | 未验收 | 核对接收方能按引用或位置映射读取正确数据，避免逐轮重复序列化 |
+| [TP-04Q15](#tp-04q15) | [10.3 大规模数据的引用传递](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding) | 已按请求上下文引用提示词和本卡结果槽 | 待多模型进程验证 | 未验收 | 核对接收方能按引用或位置映射读取正确数据，避免逐轮重复序列化 |
+| [TP-04Q15a](#tp-04q15a) | [设备槽映射证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#worker-slot-ownership) | 已有 Python 证据核验 | 模拟 33/33 | 验收成功 | 仅验证槽号、输入、采样与跨代记录的判读 |
+| [TP-04Q15b](#tp-04q15b) | [采样前的整批槽位核对](../docs/tp/IMPLEMENTATION_PLAN.md#worker-slot-ownership) | 已接入 Worker 完成路径 | 待编译和主机运行 0/16 | 未验收 | 覆盖提交前校验与完成前异常，含新增 4 项 |
+| [TP-04Q15c](#tp-04q15c) | [单卡实读与跨代复用](../docs/tp/IMPLEMENTATION_PLAN.md#worker-slot-ownership) | 已有正式进程用例 | 待 GPU 运行 0/1 | 未验收 | 比较换序、独立运行、旧代解除与重入后的设备输入和实际输出 |
 | [TP-04Q16](#tp-04q16) | [10.4 公共 GPU 集合通信模块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-collectives) | 普通 TP 稠密层内归约已接公共通信模块 | 待编译及原生链路验证 | 未验收 | 核对各模型执行器按依赖调用同一套公共通信接口，卡间中间张量无需协调器转发。层间执行顺序见 [TP-04M2](#tp-04m2) |
 | [TP-04Q16a](#tp-04q16a) | [归约张量与布局证据判定](../docs/tp/IMPLEMENTATION_PLAN.md#worker-sum) | Python 合成双卡记录 | 16/16 通过 | 验收成功 | 含错序、错误路径、缺帧和张量告警，不含设备执行 |
 | [TP-04Q16b](#tp-04q16b) | [Qwen3 稠密 TP2 的 FP32 归约](../docs/tp/IMPLEMENTATION_PLAN.md#worker-sum) | 已接生产路径与诊断 | 待编译及设备验证 | 未验收 | 逐卡复算每层两次 SUM，核对最终生成 |
@@ -4444,6 +4447,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04q15"></a>
 
 **TP-04Q15｜大规模数据的引用传递**　2026-12-26 用户确认[优先使用共享内存、数据引用或位置映射](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding)。以跨轮复用的输入为例，对照各轮消息内容和接收方实际读取的数据，核对已可访问的完整输入无需随每轮指令重发，批次重排后引用仍指向正确请求的数据。
+
+<a id="tp-04q15a"></a>
+
+**TP-04Q15a｜设备槽映射证据判读**　2026-12-29 `20261229T065057Z_qwen35_decode_mapping_f4cb9319` 核对模拟的设备槽、采样记录、对照输入与缓存证据。
+
+<a id="tp-04q15b"></a>
+
+**TP-04Q15b｜采样前的整批槽位核对**　`--decode-mapping-only --build` 的 `slot_finish_` 用例从正式混排消息重建输入，将已提交的 Prefill 槽与未调度行对换、让未调度行别名占用、替换基址或更改上步 ID 后分别检查拒绝原因。
+
+<a id="tp-04q15c"></a>
+
+**TP-04Q15c｜单卡实读与跨代复用**　`--decode-mapping-only` 的 `tp1_device_mapping` 使用现有单卡 Worker、真实混排与独立请求作为对照，按请求、代次和生成步审核各轮输入映射。
 
 <a id="tp-04q16"></a>
 

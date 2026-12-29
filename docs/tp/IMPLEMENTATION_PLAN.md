@@ -3189,3 +3189,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 公共协议](../../src/distributed/executor_protocol.h)核对单项和多项计算。提示词与容量只在初始化交付，模型路径、模型类型、加载槽数、结束原因和协调器候选卡不能混进执行行。保持原有二进制格式。
 - 末块 Prefill 允许首次采样。普通 Decode 从非零位置引用前一步结果，生成步至少为 2，只计算一个位置。MTP 在读取候选数后核对验证宽度 K+1。全批身份明确、仅一条计算范围错误时，下发前由协调器按请求代次报告。在线上收到非法计算行时拒绝执行整批。
 - [Python 样本与判读](../../test/distributed/run_batch_plan.py)从独立布局生成消息。[C++ 主机检查](../../test/distributed/group_replies_check.cpp)按字段回显原始 UUID 等数据并核对重编码字节。[Bash 启动](../../test/distributed/launch_qwen35_process.sh)使用 `--batch-plan-only`，模拟 4 项和已有构建下 26 项分别记录。[C++ 图选择检查](../../test/distributed/decode_graph_plan_check.cpp)对无效 Decode 继续核对不选图，同时验证在提交前定位错误行。
+
+<a id="worker-slot-ownership"></a>
+
+### 7.182 完成回调中的本卡采样槽归属
+
+- [C++ 本卡批次映射](../../src/distributed/executor_batch.h)在准备真实行的同时保留 FP32 采样区地址、槽数和按提交顺序排列的目标槽。新快照只由 Worker 保存，不拷贝输入，不随指令传输，也不交给模型。
+- [C++ Worker](../../src/distributed/executor_worker.cpp)在完成回调核对分配编号，在推进随机流、写入首个采样结果前检查所有真实行及未调度请求的独占槽。Decode 必须保留本代上步的来源地址和 ID，末块 Prefill 在第一次写入前也须核对目标。普通 TP、提前批次和有本地请求的 EP 走同一检查，空闲 EP 卡不采样。只读取主机记录，不触发设备回读或额外同步。
+- [C++ 主机用例](../../test/distributed/qwen35_index_check.cpp)增加 4 项提交后故障注入。[Python 驱动](../../test/distributed/run_decode_mapping.py)按 33 项模拟、16 项主机、1 项单卡实测分别运行。Bash 后台入口选用 `--decode-mapping-only`。

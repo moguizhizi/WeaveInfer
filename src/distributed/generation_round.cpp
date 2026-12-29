@@ -697,8 +697,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
 bool ProcessGeneration::PlanDuringRelease(uint64_t order, const GenerationEvents &events,
                                            BatchWindow *slot, std::vector<uint64_t> &orders,
                                            std::vector<ExecutorCommand> &plans) {
-    if (running.size() < 2 ||
-        (!waiting.empty() && running.size() < budget.maxBatch)) return false;
+    if (running.size() < 2) return false;
     auto room = NewBudget();
     for (auto &entry : running) {
         auto &item = entry.second;
@@ -711,6 +710,10 @@ bool ProcessGeneration::PlanDuringRelease(uint64_t order, const GenerationEvents
         // 取消、超时或交付失败时，已执行但被丢弃的输入仍然占页。未执行的撤销行不占新页。
         room.Hold(item.residentTokens);
     }
+
+    // 等待项至少需要一个新槽和一页可写空间。只有具备这两个条件才让出窗口给普通组批。
+    // 空闲栈为空时仍可能安全淘汰缓存。未收到归还确认时，只按各卡原有的共同余量判断。
+    if (!waiting.empty() && !slotsBlocked && room.Available().Fits({1, 1, 1, 1})) return false;
 
     orders.clear();
     plans.clear();

@@ -62,7 +62,7 @@
 相关逻辑见 [process_dp.py:570](../../tools/weaveinfer/process_dp.py#L570)、
 [process_dp.py:673](../../tools/weaveinfer/process_dp.py#L673)。
 
-[协调器失联](../tp/IMPLEMENTATION_PLAN.md#dp-isolation)时，三种策略都剔除失联副本。只有仍在 Python 排队、尚未取得执行位的预约可以改派，保留原 UUID、取消关系与时限，调度记录保存原副本编号。已交付执行且结果不明的请求报告中断。健康检查通过 `replica_faults` 区分失联、完成回收与回收失败。无健康副本时拒绝新请求。
+[协调器失联](../tp/IMPLEMENTATION_PLAN.md#dp-isolation)时，三种策略都剔除失联副本。仅对[确认未提交的预约](../tp/IMPLEMENTATION_PLAN.md#dp-presubmit)改派，包括已取得执行位、会话在登记生成帧前确认隔离的请求。改派时保留原 UUID、取消关系与时限，调度记录保存原副本编号。已交付执行且结果不明的请求报告中断。健康检查通过 `replica_faults` 区分失联、完成回收与回收失败。无健康副本时拒绝新请求。
 
 常驻 Qwen3.5 稠密模型可在协调进程存活时[重建 Worker 组](../tp/IMPLEMENTATION_PLAN.md#worker-recovery-service)并[按请求进度交接](../tp/IMPLEMENTATION_PLAN.md#worker-request-handoff)。同时指定 `--worker-restart-limit` 和 `--worker-restart-interval-ms` 才启用。Python 在故障期间停止向该组派发，其他副本继续服务。仅在新组身份和容量核验通过后恢复路由。若[重建最终失败](../tp/IMPLEMENTATION_PLAN.md#worker-final-failure)，已提交的请求按原 UUID 取得错误及副本信息，不转交其他副本。原生协调器退出或会话失败后，再按下面的副本策略处理。
 

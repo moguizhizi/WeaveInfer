@@ -2055,8 +2055,16 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 对应[协调进程故障恢复](QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)。普通 DP 保留各自的协调器和 GPU 组，单个连接失效时其余副本继续服务。
 
 - [Python 副本池](../../tools/weaveinfer/process_dp.py)使用一个服务线程观察各会话的连接事件，停服时主动唤醒退出。[会话适配](../../tools/weaveinfer/qwen3_process_session.py)检查组长退出、连接挂断和[唯一读者](../../tools/weaveinfer/tp_session_io.py)的失败状态，检测不消费应答，也不提前回收组长。失联后撤销本地前缀目录和路由资格，等调用者归还执行位后在调度锁外清理进程组。断连和清理完成分别记录。
-- [Python 服务](../../tools/weaveinfer/qwen3_process_server.py)向失联副本上结果不明的请求返回 503，已开始的 SSE 流只补中断事件。副本池仅改派尚未取得执行位的预约，保留 UUID、时限和取消关系。无独立健康副本时停止接单。故障检测与改派均在入口侧，原生 C++ 调度与 GPU 计算保持原路径。
+- [Python 服务](../../tools/weaveinfer/qwen3_process_server.py)向失联副本上结果不明的请求返回 503，已开始的 SSE 流只补中断事件。副本池仅[改派确认未发送的预约](#dp-presubmit)，保留 UUID、时限和取消关系。无独立健康副本时停止接单。故障检测与改派均在入口侧，原生 C++ 调度与 GPU 计算保持原路径。
 - [Python 故障回归](../../test/distributed/run_dp_isolation.py)使用 `--dp-isolation-only --fixtures-only`，覆盖进程退出、套接字断连、清理、改派和实际客户端输出。见[故障模拟](../../project/TODO.md#tp-04s10a)与[兼容回归](../../project/TODO.md#tp-04s10b)。独立 Worker 故障、原生资源确认及重建验收另列。
+
+<a id="dp-presubmit"></a>
+
+#### 取得执行位后、登记生成帧前的故障交接
+
+- [Python 会话读者](../../tools/weaveinfer/tp_session_io.py)在同一把锁下登记生成请求、标记在途请求和关闭新生成入口。收到隔离事件后立即暂停登记，完成新组校验后才重新开放。[会话适配](../../tools/weaveinfer/qwen3_process_session.py)仅在确认未登记且未尝试写入时给出[允许改派的错误](../../tools/weaveinfer/worker_recovery.py)。开始写入后，即使没有收到 Token，也按原有在途故障规则处理。
+- [Python 副本池](../../tools/weaveinfer/process_dp.py)归还执行位，由同一调用者持原预约重新选择健康副本。保留 UUID、DP 编号、等待起点、截止时间和取消信号。所有副本正在重建时允许等待，取消、超时、重建失败或已交付流式内容后不再提交。一次预约只结算一次。C++ 协调器的在途恢复和 GPU 计算路径保持不变。
+- [提交边界回归](../../test/distributed/run_dp_presubmit.py)用 `--dp-presubmit-only --fixtures-only` 检查模拟协调器实收帧、客户端输出和预约结算。见 [TP-04AT6a](../../project/TODO.md#tp-04at6a)。原生故障注入仍按 [TP-04AT6](../../project/TODO.md#tp-04at6) 和 [TP-04AT7](../../project/TODO.md#tp-04at7) 验收。
 
 <a id="dp-recovery"></a>
 

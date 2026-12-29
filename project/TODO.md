@@ -1415,7 +1415,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AT4](#tp-04at4) | [19.3 副本就绪后恢复路由](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 普通 DP 已按新组就绪回执恢复路由 | [模拟通过](#tp-04at3a) | 未验收 | 新协调进程确认全组就绪，Python 服务核对新会话应答后恢复路由 |
 | [TP-04AT5](#tp-04at5) | [19.3 协调进程自动重启上限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 已接显式上限与间隔，项目默认值未定 | [模拟通过](#tp-04at3a) | 未验收 | 每次失败先清理，达到上限后停止重启、保持隔离并上报 |
 | [TP-04AT5a](#tp-04at5a) | [普通 DP 重建配置拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#dp-recovery) | 已接并行配置校验 | 11/11 后台参数用例通过 | 验收成功 | 缺项、非法数值与不支持的并行模式 |
-| [TP-04AT6](#tp-04at6) | [19.3 确定未提交的请求保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 普通 DP 已接改派、等待、超时与取消 | [模拟通过](#tp-04at3a) | 未验收 | 仅保留 Python 已接收且确定尚未提交的请求，优先选择健康副本 |
+| [TP-04AT6](#tp-04at6) | [19.3 确定未提交的请求保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 普通 DP 已接排队及登记前改派、等待、超时与取消 | [重建](#tp-04at3a)与[提交边界模拟](#tp-04at6a)通过 | 未验收 | 仅保留 Python 已接收且确定尚未提交的请求，优先选择健康副本 |
+| [TP-04AT6a](#tp-04at6a) | 单副本及普通 DP 生成帧提交边界 | Python 模拟会话与副本池 | 14/14 | 验收成功 | 核对改派、等待、取消与发送不明时不重放，仅模拟 |
 | [TP-04AT7](#tp-04at7) | [19.3 已提交或提交情况不明的请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 普通 DP 已报中断且不重发，待原生分阶段验证 | [模拟通过](#tp-04s10a) | 未验收 | 原队列、Prefill、Decode 和发送中断时结果不明的请求明确报错，禁止自动重发 |
 | [TP-04AT8](#tp-04at8) | [19.3 已完成响应的保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已验证模拟服务终态只交付一次 | [模拟通过](#tp-04at3a) | 未验收 | 保留客户端已收到的最终结果，不重复响应或追加错误 |
 | [TP-04AT9](#tp-04at9) | [19.3 请求状态持久化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 评估协调进程退出后能否可靠恢复请求进度 |
@@ -6825,6 +6826,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04at6"></a>
 
 **TP-04AT6｜确定未提交的请求保留**　2026-12-26 用户确认[第 19.3 节设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)。在 Python 已接收但尚未提交时触发协调进程故障。分别验证使用健康副本、等待原副本恢复和恢复最终失败的结果。核对原请求 UUID、取消关系和时限仍有效，取消或超时后不会再次提交。
+
+<a id="tp-04at6a"></a>
+
+**TP-04AT6a｜提交边界模拟**　2026-12-29 的 `20261229T151631Z_dp_presubmit_11dcd8d0` 经[正式 Python 入口](../docs/tp/IMPLEMENTATION_PLAN.md#dp-presubmit)与模拟进程核对生成帧。覆盖执行位已取得、隔离事件尚在处理、单副本重建、流式改派、重复领取、取消和超时。已写入再报错的请求只收到一帧，无第二次生成。另回归协调器重建 47 项及 Worker 故障 37 项。未启动原生协调器或 GPU。
 
 <a id="tp-04at7"></a>
 

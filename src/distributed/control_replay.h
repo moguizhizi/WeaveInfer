@@ -237,7 +237,7 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
  * 通信线程在本卡确认归还或报告在途后下发独立计划。各批分别汇总，不补发计算。
  * @param watch 借用本组各卡连接与退出句柄。
  * @param sequence 全组最新预留或使用的序号，包含追加批次。
- * @param timeoutMs 归还和独立计算的总时限，毫秒，追加后不延长。
+ * @param timeoutMs 归还和各批计算分别从首次下发起算的时限，毫秒。追加时保持原归还截止时间。
  * @param policy 仅适用于原归还指令的重试规则。
  * @param end 正在收尾的唯一请求。
  * @param plans 独立于该请求的首批计算。

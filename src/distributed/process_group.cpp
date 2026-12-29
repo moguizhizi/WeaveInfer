@@ -503,7 +503,7 @@ struct ControlAttempts {
     std::optional<size_t> target; ///< 定向查询和 EP 独立归还只激活一条连接，其余卡仍监听进程退出。
     std::vector<uint8_t> body; ///< 首次指令号和不可变的原始消息体。
     std::vector<uint64_t> sent; ///< 首发和各次补发的序号，按发送顺序记录。
-    Deadline next; ///< 本轮允许补发的最早时刻，没有剩余次数时取总截止时刻。
+    Deadline next; ///< 本轮允许补发的最早时刻。机会耗尽取总截止时刻，全组归还已确认但仍等计算时取最大值。
 
     std::vector<size_t> frozen; ///< 各卡反馈进行中时已发出的序号个数，零表示仍允许补发。
 
@@ -837,7 +837,7 @@ bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> 
  * 未反馈的卡可继续补发，已经收到批次的卡绝不会再收到较小的指令号。
  * @param watch 同组有序连接和退出监听，通信线程独占。
  * @param sequence 当前指令号，成功后推进到统一的独立批次号。
- * @param timeoutMs 从开始发送归还起计算的总时限，毫秒。
+ * @param timeoutMs 每条指令从首次发送起计算的时限，毫秒。续算、进度反馈和重试均不延长归还时限。
  * @param policy 归还的重试策略，不重放独立批次。
  * @param end 只针对正在退出的请求。
  * @param plans 已扣除原请求占用的独立计算计划。
@@ -876,7 +876,9 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
         // 本卡报告在途或归还后才会下发独立计算，故此时两个操作都尚未收齐整组回执。
         window.first->PublishRelease({end.key, rank, 0, RankRelease::Stage::Draining});
     };
-    const auto deadline = attempts.next + std::chrono::milliseconds(timeoutMs);
+    const auto timeout = std::chrono::milliseconds(timeoutMs);
+    auto deadline = attempts.next + timeout;
+    Deadline batchDeadline{};
     std::vector<ExecutorCommand> additional;
     std::optional<RankBatchReplies<ExecutorReply>> arrivals(std::in_place, plans, size);
     std::shared_ptr<ReleaseBatchWindow::Step> offered, active;
@@ -884,6 +886,12 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
     std::vector<Message> releases(size), results(size);
     size_t released = 0, computed = 0;
     window.batchLast.resize(size);
+
+    // 归还仍在途时，它的截止时间一定更早。末卡确认后仅等待当前批次，不能从确认时重新计时。
+    auto startBatch = [&] {
+        batchDeadline = Clock::now() + timeout;
+        if (released == size) deadline = batchDeadline;
+    };
 
     // 归还先完成时也必须原子取走已经受理的计划。封口后到达的计划保留给普通调度。
     auto takeNext = [&] {
@@ -906,6 +914,7 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
         computed = 0;
         results.assign(size, Message{});
         arrivals.emplace(additional, size);
+        startBatch();
         for (const auto &worker : watch.workers) Send(worker.fd, batch, deadline, &watch);
     };
 
@@ -961,6 +970,9 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
             if (++released == size) {
                 window.released = DecodeGroupControlReply(end, releases, size);
                 CheckWorkerExits(watch);
+                // 已无可补发的归还。停用原重试唤醒，避免后到的计算继续被归还时限截断。
+                attempts.next = Deadline::max();
+                if (computed < size && batchDeadline != Deadline{}) deadline = batchDeadline;
                 window.Publish(ReleaseBatchWindow::First::Release);
                 if (offered) takeNext();
                 if (active && computed < size) {
@@ -975,6 +987,7 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
         }
 
         if (!sent) {
+            if (batchDeadline == Deadline{}) startBatch();
             attempts.frozen[rank] = attempts.sent.size();
             Send(watch.workers[rank].fd, batch, deadline, &watch);
         }

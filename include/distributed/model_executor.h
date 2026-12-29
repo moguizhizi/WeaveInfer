@@ -33,6 +33,24 @@ inline std::array<char, 33> RequestIdText(const RequestId &uuid) {
     return id;
 }
 
+/**
+ * 将进程服务分配的标识还原为协议中的 16 字节，不允许客户端字符串或空值代替。
+ * @param input 32 位小写十六进制 UUID v4，不含连字符。
+ * @return 校验后的请求标识，格式和版本不符时抛出参数错误。
+ */
+inline RequestId ParseRequestUuid(std::string_view input) {
+    RequestId id{};
+    if (input.size() != 32) throw std::invalid_argument("invalid UUID length");
+    auto digit = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + c - 'a';
+        throw std::invalid_argument("invalid UUID digit");
+    };
+    for (size_t i = 0; i < id.size(); ++i) id[i] = uint8_t(16 * digit(input[i*2]) + digit(input[i*2+1]));
+    if ((id[6] >> 4) != 4 || (id[8] >> 6) != 2) throw std::invalid_argument("expected UUID v4");
+    return id;
+}
+
 /** 协调器分配的请求身份。抢占重入保留 UUID，重新分配资源时递增代次。 */
 struct RequestKey {
     RequestId uuid{};       ///< 进程后端内部 UUID，与客户端标识和批内行号无关。

@@ -74,6 +74,10 @@ public:
 };
 
 void Put32(std::vector<uint8_t> &bytes, uint32_t value);
+
+// 联合轮次动作最高位置位时，动作体末尾和对应应答末尾各携带 16 字节请求 UUID。
+// 旧版及 P/D 帧保持原布局，旧 Worker 会在执行前拒绝未知动作。
+inline constexpr uint32_t kMoeStepUuid = 0x80000000u;
 uint32_t Get32(const std::vector<uint8_t> &bytes, size_t offset);
 void Put64(std::vector<uint8_t> &bytes, uint64_t value);
 uint64_t Get64(const std::vector<uint8_t> &bytes, size_t offset);

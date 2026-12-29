@@ -520,7 +520,8 @@ struct DeviceRuntime {
         size_t offset = 12;
         for (int peer = 0; peer < world; ++peer) {
             QwenMoeStep step;
-            step.action = static_cast<QwenMoeAction>(Get32(payload, offset));
+            const uint32_t action = Get32(payload, offset);
+            step.action = static_cast<QwenMoeAction>(action & ~kMoeStepUuid);
             step.capacity = Get32(payload, offset + 4);
             step.positionBegin = Get32(payload, offset + 8);
             const uint32_t count = Get32(payload, offset + 12);
@@ -537,6 +538,12 @@ struct DeviceRuntime {
                 throw std::runtime_error("invalid prepared MoE notification path");
             step.notifyPath.assign(payload.begin() + offset, payload.begin() + offset + pathLength);
             offset += pathLength;
+            if (action & kMoeStepUuid) {
+                if (payload.size() - offset < step.uuid.size()) throw std::runtime_error("truncated MoE UUID");
+                std::copy_n(payload.begin() + offset, step.uuid.size(), step.uuid.begin());
+                offset += step.uuid.size();
+                CheckMoeIdentityField(step);
+            }
             if (peer == rank) local = std::move(step);
         }
         if (offset != payload.size()) throw std::runtime_error("trailing joint MoE payload");
@@ -550,6 +557,7 @@ struct DeviceRuntime {
             memcpy(&bits, &value, sizeof(bits));
             Put32(result, bits);
         }
+        if (local.uuid != RequestId{}) result.insert(result.end(), local.uuid.begin(), local.uuid.end());
         return result;
 #else
         throw std::runtime_error("worker built without CUDA");

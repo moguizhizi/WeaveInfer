@@ -3,6 +3,7 @@
 #include "distributed/batch_invariant.h"
 #include "tp_graph_report.h"
 #include "tp_session_json.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -121,6 +122,7 @@ Json::array States(ProcessGroup &group) {
  */
 void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int timeout) {
     std::vector<GenerationOptions> sampling(world);
+    std::vector<RequestId> active(world); // 与本地 Attention 槽同寿命，整轮应答核实后再发布。
     std::vector<RepeatHistory> histories(world); // 每个独立 Attention 槽位仅在本请求内累积。
     std::vector<std::mt19937> random(world);
     std::map<std::string, std::mt19937> pdRandom;
@@ -131,6 +133,8 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
         if (id != expected++) throw std::runtime_error("MoE round ID mismatch");
         auto op = message["op"].string_value();
         if (op == "pd") {
+            if (std::any_of(active.begin(), active.end(), [](const RequestId &key) { return key != RequestId{}; }))
+                throw std::runtime_error("PD cannot use active MoE request slots");
             if (!message["requests"].is_array() || message["requests"].array_items().size() != world)
                 throw std::runtime_error("MoE PD requires one command slot per rank");
             auto results = MoePDExecute(group, message["requests"].array_items(), graph, timeout, pdRandom);
@@ -154,11 +158,23 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
         if (op != "step" || !message["steps"].is_array() || message["steps"].array_items().size() != world ||
             !message["trace"].is_bool()) throw std::runtime_error("invalid MoE round operation");
         std::vector<QwenMoeStep> steps(world);
+        std::vector<RequestId> next(world);
+        Json::array identities;
+        bool identified = false, anonymous = false;
         bool useGraph = graph, hasDecode = false;
         for (size_t rank = 0; rank < world; ++rank) {
             const auto &input = message["steps"][rank];
             auto &step = steps[rank];
             step.action = static_cast<QwenMoeAction>(Integer(input["action"]));
+            if (input.object_items().count("uuid")) {
+                step.uuid = ParseRequestUuid(input["uuid"].string_value());
+                identities.push_back(input["uuid"]);
+                identified = true;
+            } else {
+                identities.emplace_back();
+                anonymous = anonymous || step.action != QwenMoeAction::Idle;
+            }
+            next[rank] = NextMoeIdentity(active[rank], step);
             if (!input["token_ids"].is_array()) throw std::runtime_error("missing MoE token array");
             for (const auto &token : input["token_ids"].array_items()) step.tokenIds.push_back(Integer(token));
             if (step.action == QwenMoeAction::Begin) {
@@ -181,6 +197,7 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
             }
             hasDecode = hasDecode || step.action == QwenMoeAction::Decode;
         }
+        if (identified && anonymous) throw std::runtime_error("mixed MoE request identity modes");
         useGraph = useGraph && hasDecode;
         const auto start = std::chrono::steady_clock::now();
         auto logits = group.StepQwenMoe(steps, useGraph, timeout);
@@ -196,9 +213,12 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
             if (message["trace"].bool_value()) for (float x : logits[rank]) values.push_back(x);
             traces.push_back(values);
         }
-        channel.Write(Json::object{{"id", static_cast<long long>(id)}, {"status", "PASS"},
+        Json::object reply{{"id", static_cast<long long>(id)}, {"status", "PASS"},
             {"token_ids", tokens}, {"logits", traces}, {"states", States(group)},
-            {"execution", useGraph ? "decode_cuda_graph" : "eager"}, {"round_ms", elapsed}});
+            {"execution", useGraph ? "decode_cuda_graph" : "eager"}, {"round_ms", elapsed}};
+        active.swap(next);
+        if (identified) reply["request_uuids"] = std::move(identities);
+        channel.Write(reply);
     }
     group.EndQwen3Request();
     group.UnloadQwen3();
@@ -264,7 +284,7 @@ int main(int argc, char **argv) {
             {"scope", "moe_experts"}, {"config", config}, {"full_model_validated", false}};
         channel.Write(Json::object{{"event", "ready"}, {"status", "PASS"}, {"protocol", 1},
             {"backend", "qwen_moe_attention_dp_ep"}, {"model_load_count", 1}, {"workers", workers},
-            {"batch_invariant", mode},
+            {"batch_invariant", mode}, {"round_request_identity", 1},
             {"cancellation", "round_boundary"}, {"token_events", true}, {"pd_storage_protocol", 1}, {"states", States(group)}});
         Serve(group, channel, options.devices.size(), options.cudaGraph, timeout);
         return 0;

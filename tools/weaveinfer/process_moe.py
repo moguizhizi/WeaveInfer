@@ -10,6 +10,7 @@ class ProcessMoeModel(ProcessTPModel):
     """/** 保留正式文本/流式生命周期；所有请求共享一个 EP 组和独立 Attention KV。 */"""
 
     backend = BACKEND
+    accepts_round_uuid = True  # 交给联合轮次会话，不预订普通 DP 调度号。
 
     def __init__(self, args):
         from .util import load_model_args

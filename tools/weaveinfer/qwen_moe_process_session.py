@@ -12,6 +12,7 @@ import shlex
 import socket
 import threading
 import time
+import uuid
 
 from .tp_session_io import decode_session_object
 from .qwen3_process_chat import token_finish, validate_request
@@ -95,6 +96,9 @@ class RoundTransport(Qwen3ProcessSession):
                         for i, (w, d) in enumerate(zip(workers, self.devices))) or
                     len({w['pid'] for w in workers}) != len(workers)):
                 raise RuntimeError('invalid Attention DP/EP startup response')
+            identity = self.ready.get('round_request_identity', 0)
+            if type(identity) is not int or ('round_request_identity' in self.ready and identity != 1):
+                raise RuntimeError('invalid MoE request identity capability')
             validate_batch_invariant_ready(self.ready, self.batch_invariant)
             states = self.ready.get('states')
             if not isinstance(states, list) or len(states) != len(workers):
@@ -154,6 +158,8 @@ class RoundTransport(Qwen3ProcessSession):
 class QwenMoeProcessSession:
     """/** 每 rank 一个请求，所有专家协同执行；队列、回调及取消不阻塞其他 rank。 */"""
 
+    accepts_round_uuid = True  # 服务端 UUID 在本地始终保留，向旧协调器发送时省略扩展字段。
+
     def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False,
                  cuda_graph=False, prefix_cache=False, routing='load', queue_size=8,
                  request_log=True, environment=None, trace_token_positions=None, batch_invariant=False,
@@ -202,10 +208,14 @@ class QwenMoeProcessSession:
             raise
         return self
 
-    def generate(self, request, *, cancel_event=None, on_token=None, teacher_forced_tokens=None):
+    def generate(self, request, *, cancel_event=None, on_token=None, teacher_forced_tokens=None, _uuid=None):
         """/**
          * 入队并在调用线程消费token；完成通知仅在rank已释放后发出。
          * 正常结束保留共享取消标志；调用线程提前退出且请求未完成时才发出清理取消。
+         * @param request 当前请求的 Token 和采样参数，入队前复制。
+         * @param cancel_event 入口持有的取消信号，按请求在轮次边界检查。
+         * @param on_token 可选的逐 Token 回调。
+         * @param _uuid 服务分配的内部 UUID，直接调用时在本地生成，独立于轮次和卡号。
          * @param teacher_forced_tokens 仅trace诊断允许的后续输入ID，长度为max_new_tokens-1。
          *        它替换下一步输入而不替换采样结果，复用正式KV/算子/通信路径；HTTP不暴露此参数。
          * @return 实际采样结果和可选logits；教师强制报告同时保留真正使用的输入历史。
@@ -222,14 +232,21 @@ class QwenMoeProcessSession:
             teacher_forced_tokens = list(teacher_forced_tokens)
         if on_token is not None and not callable(on_token):
             raise ValueError('on_token must be callable')
+        key = uuid.uuid4().hex if _uuid is None else _uuid
+        parsed = uuid.UUID(key) if isinstance(key, str) else None
+        if parsed is None or parsed.hex != key or parsed.version != 4:
+            raise ValueError('expected lowercase UUID v4')
         now = time.monotonic()
-        job = dict(request=request, cancel=cancel_event if cancel_event is not None else threading.Event(),
+        job = dict(request=request, uuid=key, cancel=cancel_event if cancel_event is not None else threading.Event(),
                    done=threading.Event(), events=queue.Queue(64), tokens=[], steps=[], finish=None,
                    start=now, deadline=now + self.timeout, rank=None, error=None, observer=None,
                    forced=teacher_forced_tokens)
         with self._condition:
             if self.state != 'ready' or self._stopping:
                 raise RuntimeError(f'MoE session is {self.state}: {self.failure}')
+            if (any(item['uuid'] == key for item in self._pending) or
+                    any(item and item['uuid'] == key for item in self._slots)):
+                raise ValueError('duplicate active MoE request UUID')
             capacity = len(request['token_ids']) + request['max_new_tokens'] - 1
             if capacity > self._states[0]['context_limit']:
                 raise ValueError('request exceeds Attention DP/EP KV context limit')
@@ -272,7 +289,7 @@ class QwenMoeProcessSession:
 
     def _finish(self, job):
         """/** 保存请求级证据再通知调用方；失败报告仍保留已完成 token。 */"""
-        report = dict(id=job['id'], dp_request_id=job['id'], dp_rank=job['rank'], backend=BACKEND,
+        report = dict(id=job['id'], uuid=job['uuid'], dp_request_id=job['id'], dp_rank=job['rank'], backend=BACKEND,
                       request=job['request'], token_ids=job['tokens'], steps=job['steps'],
                       teacher_forced_tokens=job['forced'],
                       status='FAIL' if job['error'] else 'PASS', finish_reason=job['finish'],
@@ -360,6 +377,13 @@ class QwenMoeProcessSession:
                                    sampling={k: r[k] for k in ('seed', 'top_k', 'top_p', 'temperature')})
                 if 'repeat_penalty' in r:
                     steps[rank]['sampling']['repeat_penalty'] = r['repeat_penalty']
+            # 仅对支持身份回执的新协调器扩展轮次，空闲卡无请求，End 仍引用原请求。
+            identities = None
+            if self.ready.get('round_request_identity') == 1:
+                identities = [job['uuid'] if job else None for job in self._slots]
+                for step, key in zip(steps, identities):
+                    if key is not None:
+                        step['uuid'] = key
             round_trace, schedule = self.trace, None
             if self.trace_token_positions is not None:
                 positions = [len(job['tokens']) + 1 if job is not None and step['action'] in (1, 2) else None
@@ -373,6 +397,8 @@ class QwenMoeProcessSession:
         if not any(s['action'] for s in steps):
             return
         result = self._transport.exchange('step', steps=steps, trace=round_trace)
+        if result.get('request_uuids') != identities:
+            raise RuntimeError('MoE round request UUID mismatch')
         states, tokens = result['states'], result['token_ids']
         if len(states) != self.concurrency or len(tokens) != self.concurrency:
             raise RuntimeError('MoE round rank count mismatch')

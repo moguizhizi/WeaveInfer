@@ -237,6 +237,7 @@ struct Qwen3LayerExecutor::Impl {
     size_t batchWorkspaceLimit = 0; ///< 仅显式普通 TP 常驻路径设置。最大分块预热和在线分配均受本卡预算约束。
     // 执行器独占本 rank 所有层的物理页与目录。EP 结束请求后保留图和页池。
     std::unique_ptr<detail::ProcessPagedKV> paged;
+    RequestId moeUuid{}; ///< 仅联合 EP 执行时绑定本地请求，KV 完成回收后清零。图回放不能改变此标识。
     Qwen3RequestInfo request; ///< 只记录恢复或已完成计算的位置，收尾后清零。
     bool awaitingPrefill = false; ///< 普通 TP 开始恢复前置位，首次前向成功或收尾后清除，期间禁止 Decode。
     std::vector<uint32_t> pendingPrompt; ///< 仅恢复成功后持有完整输入。取消或未初始化时不得用于计算。
@@ -1450,6 +1451,7 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
     if ((!begin && !decode && !prepared && !ids.empty()) || (decode && ids.size() != 1)) {
         throw std::runtime_error("invalid MoE round token count");
     }
+    const auto nextUuid = NextMoeIdentity(r.moeUuid, step);
     if (step.action == QwenMoeAction::End) EndRequest();
     if (step.action == QwenMoeAction::Idle && r.request.active) {
         throw std::runtime_error("active MoE request cannot silently idle");
@@ -1569,6 +1571,7 @@ std::vector<float> Qwen3LayerExecutor::StepMoe(const QwenMoeStep &step, bool gra
     }
     if (begin || prepared) r.SavePrefix(step.tokenIds, r.request.positionBegin);
     if (decode) r.RecordDecode(step.tokenIds.front());
+    r.moeUuid = nextUuid;
     return result;
 }
 
@@ -1587,6 +1590,7 @@ void Qwen3LayerExecutor::EndRequest() {
     r.pendingPrompt.clear();
     r.awaitingPrefill = false;
     r.request = {};
+    r.moeUuid = {};
     r.pdReceiveKey = 0;
     r.pdReceiveTokens = 0;
 }

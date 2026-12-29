@@ -96,15 +96,7 @@ RequestId RequestUuid(const std::string &input) {
         id[8] = (id[8] & 63) | 128;
         return id;
     }
-    if (input.size() != 32) throw std::invalid_argument("invalid UUID length");
-    auto digit = [](char c) {
-        if (c >= '0' && c <= '9') return c - '0';
-        if (c >= 'a' && c <= 'f') return 10 + c - 'a';
-        throw std::invalid_argument("invalid UUID digit");
-    };
-    for (size_t i = 0; i < id.size(); ++i) id[i] = uint8_t(16 * digit(input[i*2]) + digit(input[i*2+1]));
-    if ((id[6] >> 4) != 4 || (id[8] >> 6) != 2) throw std::invalid_argument("expected UUID v4");
-    return id;
+    return ParseRequestUuid(input);
 }
 
 /** 公共二进制协议由 Worker 执行 GPU 采样，使用创建时的组规模核对每次回执。 */

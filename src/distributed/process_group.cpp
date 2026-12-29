@@ -3243,6 +3243,7 @@ std::vector<std::vector<float>> ProcessGroup::StepQwenMoe(const std::vector<Qwen
         Put32(payload, steps.size());
         Put32(payload, graph);
         Put32(payload, timeoutMs);
+        std::set<RequestId> roundIds;
         for (const auto &step : steps) {
             const bool begin = step.action == QwenMoeAction::Begin, decode = step.action == QwenMoeAction::Decode;
             const bool prepared = step.action == QwenMoeAction::Prepared;
@@ -3256,11 +3257,18 @@ std::vector<std::vector<float>> ProcessGroup::StepQwenMoe(const std::vector<Qwen
                 (!prepared && (step.transferKey || !step.notifyPath.empty()))) {
                 throw std::invalid_argument("invalid joint MoE rank operation");
             }
-            for (uint32_t value : {uint32_t(step.action), step.capacity, step.positionBegin, uint32_t(step.tokenIds.size())}) Put32(payload, value);
+            const bool identified = step.uuid != RequestId{};
+            if (identified) {
+                if (!roundIds.insert(step.uuid).second) throw std::invalid_argument("duplicate MoE request UUID");
+                CheckMoeIdentityField(step);
+            }
+            Put32(payload, uint32_t(step.action) | (identified ? kMoeStepUuid : 0u));
+            for (uint32_t value : {step.capacity, step.positionBegin, uint32_t(step.tokenIds.size())}) Put32(payload, value);
             for (auto id : step.tokenIds) Put32(payload, id);
             Put64(payload, step.transferKey);
             Put32(payload, step.notifyPath.size());
             payload.insert(payload.end(), step.notifyPath.begin(), step.notifyPath.end());
+            if (identified) payload.insert(payload.end(), step.uuid.begin(), step.uuid.end());
         }
         if (payload.size() > kMaxPayload) throw std::invalid_argument("MoE round exceeds protocol limit");
         try {
@@ -3273,8 +3281,13 @@ std::vector<std::vector<float>> ProcessGroup::StepQwenMoe(const std::vector<Qwen
                 const uint32_t count = Get32(bytes, 0);
                 const bool active = steps[rank].action == QwenMoeAction::Begin || steps[rank].action == QwenMoeAction::Decode ||
                                     steps[rank].action == QwenMoeAction::Prepared;
-                if (bool(count) != active || count > (kMaxPayload - 4)/4 || bytes.size() != 4ULL + count*4ULL ||
-                    (count && vocabulary && vocabulary != count)) throw std::runtime_error("invalid MoE logits response");
+                const auto &key = steps[rank].uuid;
+                const size_t suffix = key == RequestId{} ? 0 : key.size();
+                if (bool(count) != active || count > (kMaxPayload - 4 - suffix)/4 ||
+                    bytes.size() != 4ULL + count*4ULL + suffix || (count && vocabulary && vocabulary != count))
+                    throw std::runtime_error("invalid MoE logits response");
+                if (suffix && !std::equal(key.begin(), key.end(), bytes.end() - suffix))
+                    throw std::runtime_error("MoE worker reply UUID mismatch");
                 if (count) vocabulary = count;
                 std::vector<float> logits(count);
                 for (size_t i = 0; i < count; ++i) {

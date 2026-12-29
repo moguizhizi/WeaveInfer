@@ -405,6 +405,8 @@ class ProcessTPModel:
                 raise RuntimeError('process TP model is closed')
             self._pending_cancels.append(cancel_event)
         try:
+            if getattr(self.session, "accepts_round_uuid", False) is True:
+                return self.session.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=_uuid)
             if self._uses_executor or self.session.ready.get("session_multiplex") == 1:
                 extra = {"priority": priority} if priority else {}
                 if _deadline_ns is not None:

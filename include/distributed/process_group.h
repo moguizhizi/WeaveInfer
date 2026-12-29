@@ -134,13 +134,39 @@ struct Qwen3RequestInfo {
 /** 一轮联合调度的本地操作；Idle 仍参加专家通信，End 在轮次边界释放活动状态。 */
 enum class QwenMoeAction : uint32_t { Idle = 0, Begin = 1, Decode = 2, End = 3, Prepared = 4, Hold = 5 };
 
+/** 协调器下发给一个 Attention 副本的本轮动作，专家组的每个成员都收到同一份有序列表。 */
 struct QwenMoeStep {
-    QwenMoeAction action = QwenMoeAction::Idle;
-    uint32_t capacity = 0, positionBegin = 0;
-    std::vector<uint32_t> tokenIds;
-    uint64_t transferKey = 0;
-    std::string notifyPath;
+    QwenMoeAction action = QwenMoeAction::Idle; ///< 空闲卡仍参与专家通信，不产生本地输出。
+    uint32_t capacity = 0; ///< 首轮分配的最大 KV 位置数，后续轮次为零。
+    uint32_t positionBegin = 0; ///< 首轮起始位置，其余动作不修改。
+    std::vector<uint32_t> tokenIds; ///< 当前输入，结束及空闲动作必须为空。
+    uint64_t transferKey = 0; ///< 仅 P/D 预备动作携带传输键，独立于服务请求身份。
+    std::string notifyPath; ///< 预备动作完成时的本机通知地址。
+    RequestId uuid{}; ///< 由服务分配，首次计算到收尾均不变。旧帧、空闲和 P/D 路径置零。
 };
+
+/** 仅允许三种非空请求动作携带服务 UUID，旧帧不调用此校验。 */
+inline void CheckMoeIdentityField(const QwenMoeStep &step) {
+    if ((step.uuid[6] >> 4) != 4 || (step.uuid[8] >> 6) != 2 ||
+        (step.action != QwenMoeAction::Begin && step.action != QwenMoeAction::Decode &&
+         step.action != QwenMoeAction::End))
+        throw std::invalid_argument("invalid MoE request UUID");
+}
+
+/**
+ * 检查联合轮次的本地动作能否作用于当前请求。协调器和 Worker 均在改变状态前调用。
+ * @param active 当前 Attention 槽的请求 UUID，未绑定时全零。
+ * @param step 当前卡的单个动作。既有带标识请求不得中途退回无标识帧。
+ * @return 成功完成动作后的绑定值。异常时不得更新原槽或交付结果。
+ */
+inline RequestId NextMoeIdentity(const RequestId &active, const QwenMoeStep &step) {
+    if (step.uuid == RequestId{} && active == RequestId{}) return {};
+    CheckMoeIdentityField(step);
+    if (step.action == QwenMoeAction::Begin && active == RequestId{}) return step.uuid;
+    if (step.uuid == active && step.action == QwenMoeAction::Decode) return active;
+    if (step.uuid == active && step.action == QwenMoeAction::End) return {};
+    throw std::invalid_argument("MoE request UUID does not match active slot");
+}
 
 enum class Qwen3LayerStage : uint32_t { Full = 0, Attention = 1, Mlp = 2 };
 

@@ -488,7 +488,8 @@ class ChatService:
         try:
             if self._dp_identity and job.reservation is None:
                 job.reservation = self.session._reserve_accepted(job.cancel, job.deadline, request, job.internal_uuid)
-            identified = (self._direct or self._dp_identity or getattr(self.session, "_dense_qwen35", False)
+            identified = (self._direct or self._dp_identity or getattr(self.session, "accepts_round_uuid", False) is True
+                          or getattr(self.session, "_dense_qwen35", False)
                           or getattr(self.session, "backend", None) in QWEN35_EXECUTORS)
             extra = {"_uuid": job.internal_uuid} if identified else {}
             if job.payload.get("priority", 0):

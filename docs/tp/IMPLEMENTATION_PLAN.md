@@ -2453,6 +2453,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 [双卡 C++ 主机用例](../../test/distributed/kv_release_check.cpp)复用 `--kv-release-waiting-only`，增加以上合法交错、末帧空闲量虚高、回收后总量虚高、普通批次和单独归还多报五种情形。[Python 报告校验](../../test/distributed/run_kv_release_waiting.py)用 `--fixtures-only` 检查完成数、故障归属和进度，不执行 C++。分别见[报告判定](../../project/TODO.md#tp-04l21l3)与[主机调度](../../project/TODO.md#tp-04l21l4)。
 
+<a id="tp-direct-room"></a>
+
+#### 单请求同步生成的逐卡余量
+
+[C++ 单请求入口](../../src/distributed/process_generation.cpp)复用普通 TP 的逐卡容量检查。开启前缀缓存时，恢复和计算回执必须报告一个请求槽，逻辑页数按实际保留的 Token 位置向上取整。同步入口没有其他活动请求，不能填报与其他请求共享的页。计算回执通过逐卡校验后才能推进进度和交付 Token，归还确认后才可按零占用使用余量。若归还回执不可信，已经交付的 Token 不撤回，当前会话隔离，禁止复用。
+
+例如四张卡各有 16 页，每页 128 个位置。单请求处理完 2048 个位置时，每张卡的空闲页和回收后可用页都应为零。即使全组最小值为零，任一卡多报一页也会触发隔离。[C++ 主机回归](../../test/distributed/kv_prefill_check.cpp)通过正式编解码注入四类错误。[Python 驱动](../../test/distributed/run_kv_safe.py)用 `--kv-safe-only` 核对计算、交付、归还次数与隔离状态，详见[单请求验收](../../project/TODO.md#tp-04l20c2)。仅运行 `--fixtures-only` 不覆盖这些主机用例。
+
 <a id="tp-kv-safe"></a>
 
 ### 7.69 按各卡回收后的可用页数安排计算

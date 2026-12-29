@@ -705,6 +705,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L20b](#tp-04l20b) | [8.6.2 淘汰候选页的安全检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-demand-eviction) | 已接驻留页引用、传输及索引检查，待真实传输验证 | 待编译及 GPU 验证 | 未验收 | 排除本轮计划复用、请求持有、在途访问、回收中和状态未知的页 |
 | [TP-04L20c](#tp-04l20c) | [8.6.2 避免无效淘汰](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-demand-eviction) | 已接[调度侧逐卡预算](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-safe)及本卡全池预检 | 待编译及 GPU 验证 | 未验收 | 已知回收后仍有必需页池不能满足最低需求时，不为该请求淘汰缓存 |
 | [TP-04L20c1](#tp-04l20c1) | 回收后容量的回执与调度 | 已写 11 项 C++ 主机用例 | 待编译及运行 | 未验收 | 四卡模拟、预算交接和故障拒绝 |
+| [TP-04L20c2](#tp-04l20c2) | [单请求同步生成逐卡容量校验](../docs/tp/IMPLEMENTATION_PLAN.md#tp-direct-room) | 已接 C++ 同步入口及四卡故障用例 | 待编译及主机运行 | 未验收 | 核对非根卡余量、逻辑占用和归还异常后的隔离 |
 | [TP-04L20d](#tp-04l20d) | [8.6.2 各 GPU Worker 独立回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-demand-eviction) | 已接本卡独立预检及回收，待核对多卡差异 | 待编译及 GPU 验证 | 未验收 | 逐卡逐池核对不同缺口和回收动作，检查无额外全组同步屏障 |
 | [TP-04L20e](#tp-04l20e) | [回载与最小追加容量的模拟判读](../docs/tp/IMPLEMENTATION_PLAN.md#kv-reload-room) | 已补容量边界与证据错误 | Python 模拟 21/21 | 验收成功 | 仅验证页数、淘汰量和持有量的模拟记录 |
 | [TP-04L20f](#tp-04l20f) | [回载前逐池复核及引用解除](../docs/tp/IMPLEMENTATION_PLAN.md#kv-reload-room) | 已接实际主机目录及 K、V 页池 | 待编译和主机运行 0/13 | 未验收 | 回载和最小追加同时可行才领取，不提前淘汰追加页，拒绝时原引用不泄漏 |
@@ -3948,6 +3949,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l20c1"></a>
 
 **TP-04L20c1｜调度器回收容量判断**　[主机检查](../test/distributed/kv_prefill_check.cpp)从四卡批次回执进入正式调度器。非根卡无安全余量时，跨页请求暂缓，独占尾页可续写，确认归还后再安排跨页。另检查 4 页最低需求、预留与撤回、恢复、归还时序、空副本无法推进、帧截断、容量倒置、混用旧帧及非根卡超限。
+
+<a id="tp-04l20c2"></a>
+
+**TP-04L20c2｜单请求同步生成逐卡容量校验**　[四卡主机用例](../test/distributed/kv_prefill_check.cpp)经[正式同步入口](../src/distributed/process_generation.cpp)处理 2048 个位置。非根卡多报空闲页、多报回收后总量或全组少报占用时，不得交付 Token 或发出归还。仅在归还时虚报共享页的场景允许此前交付一个 Token、发出一次归还。四种情况均须隔离会话。[检查脚本](../test/distributed/run_kv_safe.py)的主机模式核对上述四项，离线夹具不计入主机验收。
 
 <a id="tp-04l20d"></a>
 

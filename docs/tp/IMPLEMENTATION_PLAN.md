@@ -3341,7 +3341,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.166 首次请求的私有分配失败与零占用证据
 
-- [公共 C++ Worker](../../src/distributed/executor_worker.cpp)在首次输入缓冲区登记前遇到主机分配失败，或[立即完成句柄](../../src/distributed/executor_pending.h)返回同一身份的请求级分配失败时，仅在确认没有新增占用后发送拒绝帧。原生错误、输入行拒绝、前缀重协商、重算或延迟完成仍走故障处理。
+- [公共 C++ Worker](../../src/distributed/executor_worker.cpp)在首次输入缓冲区登记前遇到主机分配失败，或[立即完成句柄](../../src/distributed/executor_pending.h)返回同一身份的请求级分配失败时，仅在确认没有新增占用后发送拒绝帧。原生错误、输入行拒绝、前缀重协商、与计算合并下发的重算或延迟完成仍走故障处理。独立重新申请见[重入失败处理](#reentry-allocation)。
 - [稠密执行器](../../src/distributed/qwen35_executor.cpp)在登记主机缓存和设备访问前撤回描述符租约，复核活动槽与实际页归属。[MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)独立撤销本次请求登记和本卡句柄。两者均为 C++，保留模型专有回收路径。不能完成回滚或核对时不发布零占用。
 - [拒绝对象](../../include/distributed/executor_command.h)和[二进制回执](../../src/distributed/executor_failure.h)沿用现有可选占用字段。只有资源不足的拒绝必须携带显式零页、零槽、零字节。全体参与卡一致确认后，[调度器](../../src/distributed/generation_round.cpp)只取消本次申请，不重发回收、不增加可用量，正常推进其他请求。回执缺失或占用不明时沿用故障隔离。首次成功与拒绝混合的有限回滚范围见[下一节](#begin-partial)。
 - [Python 入口](../../test/distributed/run_begin_allocation.py)选择 `--begin-allocation-only`。合成判读、[C++ 协议和调度检查](../../test/distributed/begin_rejection_check.cpp)、真实 Worker 设备检查分开记录。设备模式同时设置索引诊断目录和 `WEAVEINFER_QWEN35_TEST_DESCRIPTOR`，按 Rank 指定一次失败的上下文序号，零禁用。见 [TP-04S4i](../../project/TODO.md#tp-04s4i) 至 [TP-04S4m](../../project/TODO.md#tp-04s4m)。
@@ -3350,7 +3350,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.167 普通 TP 首次申请部分成功后的定向归还
 
-- [C++ 进程组](../../src/distributed/process_group.cpp)在首次初始化中接受成功和资源不足并存。带前缀时还需核对[空交集和双容量证据](#prefix-participation)。先按连接核对会话、序号、身份、槽位和词表。拒绝卡须明确报告本次零占用，其他混合失败、缺失或损坏回执仍隔离。
+- [C++ 进程组](../../src/distributed/process_group.cpp)在各代独立初始化中接受成功和资源不足并存。带前缀时还需核对[空交集和双容量证据](#prefix-participation)。先按连接核对会话、序号、身份、槽位和词表。拒绝卡须明确报告本次零占用，其他混合失败、缺失或损坏回执仍隔离。
 - 通信线程只向成功卡发送同一代的错误归还。保留全部进程的退出监听，归还沿用原重试上限、在途反馈和尾帧校验。未收齐最终零占用回执前不允许撤销本次占用。未分配卡无需响应归还。
 - [C++ 请求级拒绝](../../include/distributed/executor_command.h)只在协调进程内携带按卡归还记录。[协议层](../../src/distributed/executor_failure.h)不允许 Worker 发送组级凭据。[请求生命周期](../../include/distributed/request_lifecycle.h)在[连续调度](../../src/distributed/generation_round.cpp)与[直接生成](../../src/distributed/process_generation.cpp)中分别登记未分配与已停止访问、已归还，不改写先裁定的终止原因。
 - [Python 检查入口](../../test/distributed/run_begin_partial.py) 使用 `--begin-partial-only`。[Python 对端](../../test/distributed/batch_peer_worker.py)独立模拟两张卡。[C++ 检查器](../../test/distributed/begin_rejection_check.cpp)分别验证通信、调度和真实 TP2、TP4 设备复用。见 [TP-04S4n](../../project/TODO.md#tp-04s4n) 至 [TP-04S4q](../../project/TODO.md#tp-04s4q)。
@@ -3368,7 +3368,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 ### 7.169 前缀恢复前的局部拒绝与空上下文归还
 
 - [稠密执行器](../../src/distributed/qwen35_executor.cpp)通过 [C++ 加载信息](../../include/distributed/model_executor.h)声明本卡固定的候选位置数。[公共 Worker](../../src/distributed/executor_worker.cpp)在加载时备好[空候选数组](../../src/distributed/prefix_participation.h)。本卡在前缀求交前明确拒绝初次申请时，仍以全零数组参加同一次 NCCL 求交。其他卡得到空交集，不领取快照。单卡和无恢复上限路径不增加通信，求交失败不重发。
-- [C++ 进程组](../../src/distributed/process_group.cpp)仅接受首次申请中资源不足且有零占用证据的拒绝。其余卡必须确认未领取任何页，未报告快照失效或额外字节占用。只向已分配的卡发归还，每张卡的最终直接可用页及安全可用页必须与它自己初始化时相同。证据缺失或矛盾时隔离，重算及前缀缩短重试不适用此处理。
+- [C++ 进程组](../../src/distributed/process_group.cpp)仅接受当代首次独立申请中资源不足且有零占用证据的拒绝。其余卡必须确认未领取任何页，未报告快照失效或额外字节占用。只向已分配的卡发归还，每张卡的最终直接可用页及安全可用页必须与它自己初始化时相同。证据缺失或矛盾时隔离，已连同重算或其他批次下发的申请及前缀缩短重试不适用此处理。
 - [Python 入口](../../test/distributed/run_prefix_participation.py)通过 `--prefix-participation-only` 分开运行双卡协议模拟、[C++ 主机检查及设备检查](../../test/distributed/begin_rejection_check.cpp)。TP2 和 TP4 设备检查在第三次申请前保留快照与另一个存活请求，核对第四次申请恢复位置及存活请求后续输出。沿用正式 CUDA C++ 前向与采样，未修改算子。见 [TP-04S4u](../../project/TODO.md#tp-04s4u) 至 [TP-04S4x](../../project/TODO.md#tp-04s4x)。
 
 <a id="kv-reload-room"></a>
@@ -3396,9 +3396,18 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 ### 7.172 重入和前缀缩短重试的本地错误传播
 
 - C++ [公共 Worker](../../src/distributed/executor_worker.cpp)在提交初始化和检查延迟完成时共用[前缀协商记录](../../src/distributed/prefix_participation.h)。重入时槽位不足、重试时旧代上下文不匹配，或主机申请失败时，若本卡尚欠一次求交，以模型加载时预留的全零数组参加原有 NCCL 操作。其他卡得到空交集，错误沿原链路上报。
-- 已提交求交后禁止补发。设备错误码、资源状态未知和进程组故障仍走原隔离路径。只有首次申请且占用证据符合约定时才能返回可恢复的拒绝。单卡和无前缀的请求不增加集合通信。
+- 已提交求交后禁止补发。设备错误码、资源状态未知和进程组故障仍走原隔离路径。每代独立申请均须满足[占用证据要求](#reentry-allocation)，才能在拒绝当前请求后继续服务。单卡和无前缀的请求不增加集合通信。
 - [C++ 主机检查](../../test/distributed/begin_rejection_check.cpp)通过公共完成句柄核对调用次数与错误类型。[Python 入口](../../test/distributed/run_prefix_participation.py)沿用 `--prefix-participation-only`，16 项模拟、24 项主机和 2 项原有设备检查分开运行。设备检查仅覆盖首次拒绝，多卡重入故障仍需实机验证。
 - 回载与抢占的先后顺序沿用[调度器](../../src/distributed/generation_round.cpp)的事务边界。等待初始化回执期间可接收事件，不能重入组批。确认实际恢复量后刷新各卡额度，再按最新占用评估后续请求。
+
+<a id="reentry-allocation"></a>
+
+#### 抢占后独立申请新一代资源失败
+
+1. [C++ 公共 Worker](../../src/distributed/executor_worker.cpp)只对当前代的新申请接收同步零占用证明。[稠密执行器](../../src/distributed/qwen35_executor.cpp)在替换缩短重试参数前区分新申请，[MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)只在尚未开始缓存恢复并已核实登记撤销时报告零占用。两个执行器独立管理各自的状态槽。
+2. [C++ 进程组](../../src/distributed/process_group.cpp)逐卡匹配本次 UUID 和资源代次。重入只允许明确的资源不足。全部拒绝时不发归还，部分成功时沿用[定向归还](#begin-partial)和[前缀空交集核对](#prefix-participation)。已提交前向、缩短重试、错代、延迟失败或回收不明时仍隔离。
+3. [C++ 调度器](../../src/distributed/generation_round.cpp)通过[生命周期模块](../../include/distributed/request_lifecycle.h)登记每张卡未分配或已归还。失败只终止该请求，保留先前已交付的输出和已裁定的结束原因。新代尚未扣账，调度器不额外增加额度。
+4. Python [初始化检查](../../test/distributed/run_begin_allocation.py)核对第二代零占用、旧代应答及两卡互换归还对象。[重入检查](../../test/distributed/run_tier_reentry.py)调用 [C++ 主机调度用例](../../test/distributed/prefix_budget_check.cpp)检查被抢占请求只交付原有 Token，另一个请求正常结束。见 [TP-04S4aa](../../project/TODO.md#tp-04s4aa) 至 [TP-04S4ac](../../project/TODO.md#tp-04s4ac)。
 
 <a id="kv-independent"></a>
 

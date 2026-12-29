@@ -172,9 +172,15 @@ ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const Gener
     return std::move(*reply);
 }
 
-/** 分离提交和核对，保证普通控制帧与带独立计算的恢复帧使用完全相同的记账条件。 */
+/**
+ * 核对资源变更及页池余量，通过后才登记或解除共享引用。
+ * @param cmd 已提交的初始化或归还指令。
+ * @param reply 本代控制回执。
+ * @param reclaiming 归还前仍在运行集合的请求，初始化时为空。
+ * @param priorPages 交错期间控制指令执行前可确认的活动页下限。独立控制帧按当前占用计算。
+ */
 void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply,
-                                        const Waiting *reclaiming) {
+                                        const Waiting *reclaiming, std::optional<uint64_t> priorPages) {
     const bool begin = cmd.op == ExecutorOp::BeginRequest;
     if (reply.declinedPrefix || !reply.HasUsageFrom(backend.ranks) ||
         ((backend.ranks > 1 || reply.vocab) && reply.vocab != confirmed.vocab) ||
@@ -196,15 +202,17 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
     }
     auto &refs = local ? local->refs : prefixRefs;
     auto &duplicates = local ? local->shared : sharedPages;
+    auto beforeChange = [&] {
+        if (local) return WorkerPages(*reply.expertOwner);
+        return priorPages ? *priorPages : ActivePages();
+    };
     if (begin) {
         if (reply.sharedPages > reply.usage.pages || reply.usage.pages - reply.sharedPages > cmd.restorePages ||
             (!prefix && (reply.sharedPages || !reply.sharedWith.empty())))
             throw std::runtime_error("invalid restored page accounting");
         if (reply.readyPages || (safePages && reply.computed)) {
             // 新请求尚未登记驻留进度。其共享前缀已计入同卡原有占用，只需加上本次独占的页。
-            const auto occupied = local ? WorkerPages(*reply.expertOwner) + reply.usage.pages - reply.sharedPages :
-                                          reply.usage.pages;
-            ObserveReadyPages(reply, occupied);
+            ObserveReadyPages(reply, beforeChange() + reply.usage.pages - reply.sharedPages);
         }
         if (prefix) refs.Attach(cmd.key, backend.ranks, reply.computed / ResidentLimit().pageTokens,
                                 reply.sharedPages, reply.sharedWith);
@@ -214,12 +222,14 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
             (running.size() == 1 && reply.sharedPages != duplicates))
             throw std::runtime_error("invalid detached page accounting");
         uint64_t occupied = 0;
-        if (local) {
+        if (local || reply.readyPages) {
             // 本代尚未从运行集合移除。解除共享只减少引用，仍被同卡其他请求持有的页不能计入余量。
+            if (!reclaiming || !(reclaiming->request.Key() == cmd.key))
+                throw std::runtime_error("missing retiring KV owner");
             const auto held = ResidentLimit().Required(reclaiming->residentTokens);
-            const auto before = WorkerPages(*reply.expertOwner);
+            const auto before = beforeChange();
             if (reply.sharedPages > held || held > before)
-                throw std::runtime_error("invalid detached expert pages");
+                throw std::runtime_error("invalid detached KV pages");
             occupied = before - held + reply.sharedPages;
         }
         ObserveReadyPages(reply, occupied);
@@ -336,16 +346,22 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
             throw std::runtime_error("cannot isolate rejection after paired batch submission");
         }
     }();
+    std::optional<uint64_t> beforeRetry;
     if (result.retried) {
         // 独立批次先于恢复重试完成，新发布的整页可能成为恢复来源。先复核物理增长，
         // 不推进请求进度，也不提前交付该批次的输出。
         if (recompute || !prefix || result.initialization.computed >= begin.restoreLimit)
             throw std::runtime_error("invalid restore retry");
         CheckRoundProgress(commands, orders, result.batch);
-        for (size_t i = 0; i < commands.size(); ++i)
-            prefixRefs.Advance(commands[i].key, result.batch[i].computed / ResidentLimit().pageTokens);
+        beforeRetry = ActivePages();
+        for (size_t i = 0; i < commands.size(); ++i) {
+            const auto &reply = result.batch[i];
+            if (reply.computed < commands[i].start) throw std::runtime_error("invalid pre-retry progress");
+            *beforeRetry += ResidentLimit().Additional(commands[i].start, reply.computed - commands[i].start);
+            prefixRefs.Advance(commands[i].key, reply.computed / ResidentLimit().pageTokens);
+        }
     }
-    ConfirmControl(begin, result.initialization);
+    ConfirmControl(begin, result.initialization, nullptr, beforeRetry);
     allocated(result.initialization.computed);
     if (recompute) {
         // 即使期间已取消，首块也已发出。保留本轮开销，丢弃迟到结果并按本代正常归还。
@@ -358,10 +374,12 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.Execute(begin.key, rank, Phase::Prefill);
         }
     }
-    AcceptRound(events, commands, orders, result.batch, false, false);
+    // 恢复重试晚于独立批次，该批次的旧快照不含本次新增的独占页。
+    const auto restored = result.initialization.usage.pages - result.initialization.sharedPages;
+    AcceptRound(events, commands, orders, result.batch, false, false, false, result.retried ? restored : 0);
     // 常规顺序为初始化后计算，撤销重试则最后完成初始化。采用实际最后完成的页池证据。
     if (result.retried && result.initialization.readyPages)
-        ObserveReadyPages(result.initialization, result.initialization.usage.pages);
+        ObserveReadyPages(result.initialization, ActivePages());
     room.RefreshReady(readyPages, true, safePages);
     commands.clear();
     orders.clear();
@@ -846,19 +864,31 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
     std::vector<ExecutorCommand> plans;
     if (!PlanDuringRelease(order, events, nullptr, orders, plans)) return false;
     auto window = std::make_shared<ReleaseBatchWindow>(events.wake, true);
+    // 各卡的归还可能早于部分续算。保留窗口开启时的占用，不能用未来的增长否决旧回执。
+    const auto original = prefix ? ActivePages() : 0;
+    const auto held = ResidentLimit().Required(running.at(order).residentTokens);
     auto pending = backend.releaseBatchAsync(end, plans, window);
-    auto deliver = [&] {
-        ConfirmControl(end, window->released);
+    auto deliver = [&](const ExecutorReply *latest = nullptr) {
+        // 先记录解除共享前的占用。最终归还晚到时，核对窗口末帧后再交付请求。
+        const auto active = latest && latest->readyPages ? ActivePages() : 0;
+        ConfirmControl(end, window->released, &running.at(order), original);
+        if (latest && latest->readyPages) {
+            if (held > active) throw std::runtime_error("invalid overlapping release pages");
+            ObserveReadyPages(*latest, active - held + window->released.sharedPages);
+        }
         running.at(order).request.GroupReleased(end.key);
         released = true;
         Deliver(running, order, &events);
     };
-    auto advance = [&] { AcceptRound(events, plans, orders, window->batch, false, false); };
+    auto advance = [&](const std::vector<ExecutorReply> &rows) {
+        // 先收到计算时只能扣除可能已经归还的页。共享部分在最终合并时按真实引用核对。
+        AcceptRound(events, plans, orders, rows, false, false, false, released ? 0 : held);
+    };
     Await(events, *window->first, nullptr, &running.at(order));
     const auto first = window->published;
     if (first == ReleaseBatchWindow::First::Release) deliver();
     else if (first == ReleaseBatchWindow::First::Batch) {
-        advance();
+        advance(window->batch);
         std::shared_ptr<ReleaseBatchWindow::Step> previous;
         while (auto slot = window->Next()) {
             if (slot == previous) break;
@@ -871,7 +901,7 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
             if (slot->releaseFirst) deliver();
             Await(events, *slot->done);
             if (slot->replies.empty()) break; // 故障唤醒，原事务会交付具体原因。
-            AcceptRound(events, plans, orders, slot->replies, false, false);
+            advance(slot->replies);
             if (released) break;
             previous = std::move(slot);
         }
@@ -880,12 +910,14 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
     pending.get();
     if (first == ReleaseBatchWindow::First::None || window->batchLast.size() != backend.ranks)
         throw std::runtime_error("incomplete release batch");
-    if (first == ReleaseBatchWindow::First::Release) advance();
-    else if (!released) deliver();
+    if (first == ReleaseBatchWindow::First::Release) advance(window->batch);
 
-    // 各卡归还可能发生在不同批次之间。只使用本卡最终归还和最后一次计算中更晚的证据。
-    readyPages = window->LatestReadyPages(backend.ranks);
-    safePages = window->LatestSafePages(backend.ranks, rankSafePages);
+    // 窗口封口后，每卡的最后一帧都应覆盖所有续算及本次归还。先逐卡检查，再发布共同余量。
+    ExecutorReply latest{};
+    latest.readyPages = window->LatestReadyPages(backend.ranks, &latest.rankReadyPages);
+    latest.safePages = window->LatestSafePages(backend.ranks, latest.rankSafePages);
+    if (!released) deliver(&latest);
+    else ObserveReadyPages(latest, latest.readyPages ? ActivePages() : 0);
     return true;
 }
 
@@ -1023,10 +1055,11 @@ void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &p
  * @param split 诊断拆帧不记录为混排。
  * @param ahead 续算阶段只能在上一轮真实结果通过后切换。
  * @param ordinary 独立下发，未与归还、恢复或提前续算共用窗口。
+ * @param excludedPages 本批回执产生时可能不在卡上的页，仅用于归还交错或恢复重试。
  */
 void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                                     const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
-                                    bool split, bool ahead, bool ordinary) {
+                                    bool split, bool ahead, bool ordinary, uint64_t excludedPages) {
     CheckRoundProgress(plans, orders, replies, ordinary && !split && !ahead);
     if (!expertPrefixes.empty()) {
         // 同卡未参批的请求仍占用物理页。用上轮已去重的占用加上各行实际增长，不能只看末行。
@@ -1053,6 +1086,19 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
         }
         for (size_t rank = 0; rank < occupied.size(); ++rank)
             if (occupied[rank] && !reported[rank]) throw std::runtime_error("missing expert page room");
+    } else if (prefix && !replies.empty()) {
+        // 普通 TP 同一行占用相同。已驻留的共享前缀只计一次，每行仅累加实际保留的新增页。
+        auto occupied = ActivePages();
+        if (excludedPages > occupied) throw std::runtime_error("invalid overlapping KV occupancy");
+        occupied -= excludedPages;
+        for (size_t i = 0; i < replies.size(); ++i) {
+            const auto &reply = replies[i];
+            const auto start = running.at(orders[i]).residentTokens;
+            if (start != plans[i].start || reply.computed < start)
+                throw std::runtime_error("invalid resident KV progress");
+            occupied += ResidentLimit().Additional(start, reply.computed - start);
+            if (split || i + 1 == replies.size()) ObserveReadyPages(reply, occupied);
+        }
     } else if (split) {
         for (const auto &reply : replies) ObserveReadyPages(reply);
     } else if (!replies.empty()) {

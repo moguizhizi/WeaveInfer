@@ -65,18 +65,22 @@ public:
     /**
      * 两个结果的页池证据均经逐卡校验后，按本卡最后完成的操作重建下一轮空闲快照。
      * @param ranks 当前副本的实际参与卡数量。
+     * @param perRank 可选输出，保留多卡各自的最终余量，供调度器核对非瓶颈卡。
      * @return 未启用页池反馈时为空。缺卡或两份证据不配套时拒绝更新。
      */
-    std::optional<uint32_t> LatestReadyPages(size_t ranks) const {
+    std::optional<uint32_t> LatestReadyPages(size_t ranks, std::vector<uint32_t> *perRank = nullptr) const {
         const auto &rows = latest ? latest->replies : batch;
         if (!ranks || rows.empty() || batchLast.size() != ranks ||
             released.readyPages.has_value() != rows.back().readyPages.has_value())
             throw std::runtime_error("missing release batch page evidence");
+        if (perRank) perRank->clear();
         if (!released.readyPages) return std::nullopt;
         uint32_t available = UINT32_MAX;
         for (size_t rank = 0; rank < ranks; ++rank) {
             const auto &last = batchLast[rank] ? rows.back() : released;
-            available = std::min(available, ranks == 1 ? *last.readyPages : last.rankReadyPages.at(rank));
+            const auto ready = ranks == 1 ? *last.readyPages : last.rankReadyPages.at(rank);
+            if (perRank && ranks > 1) perRank->push_back(ready);
+            available = std::min(available, ready);
         }
         return available;
     }

@@ -489,7 +489,7 @@ private:
     /** 核对全部已执行项后依次提交进度和输出，终止项仅排空回执。 */
     void AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                      const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
-                     bool split, bool ahead, bool ordinary = false);
+                     bool split, bool ahead, bool ordinary = false, uint64_t excludedPages = 0);
     /** 在控制线程交接安全点处理到期请求，收到服务事件或持有续算窗口时同时复核活动请求取消。 */
     AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events, bool checkActive = false,
                                                         bool awaiting = false);
@@ -502,8 +502,9 @@ private:
                           Waiting *reclaiming = nullptr);
     /** 按已确认的本卡资源登记实际提交的计算范围。 */
     void SubmitRow(Waiting &item, const ExecutorCommand &cmd);
-    /** 校验控制回执后才更新共享页数。专家组归还时借用原请求的驻留进度核对本卡剩余占用。 */
-    void ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply, const Waiting *reclaiming = nullptr);
+    /** 校验控制回执后才更新共享页数。交错窗口按控制帧产生时可确认的占用核对余量。 */
+    void ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply, const Waiting *reclaiming = nullptr,
+                        std::optional<uint64_t> priorPages = std::nullopt);
     /** 确认重新分配和可独立执行的首批，返回空值表示本轮已经提交了该请求的重算首块。 */
     std::optional<ExecutorReply> BeginRound(uint64_t order, const ExecutorCommand &begin, const GenerationEvents &events,
                                             std::vector<ExecutorCommand> &commands, std::vector<uint64_t> &orders,

@@ -84,6 +84,33 @@ void CheckCuda(cudaError_t result) {
     }
 }
 
+/**
+ * 在独立短时进程中检查本卡是否能建立新上下文、分配并读写新显存，退出前销毁该上下文。
+ * 不初始化通信、缓存或模型，不访问故障组的地址。异常由调用方按失败退出，禁止继续启动。
+ * @param device 当前进程可见的逻辑卡号。
+ * @param low 首次握手 UUID 的前八字节，按协议小端序读取。
+ * @param high 首次握手 UUID 的后八字节。
+ */
+void CheckRebuildDevice(int device, uint64_t low, uint64_t high) {
+    cudaDeviceProp properties{};
+    CheckCuda(cudaGetDeviceProperties(&properties, device));
+    std::vector<uint8_t> uuid(16);
+    std::memcpy(uuid.data(), properties.uuid.bytes, uuid.size());
+    if ((!low && !high) || Get64(uuid, 0) != low || Get64(uuid, 8) != high)
+        throw std::runtime_error("CUDA device UUID mismatch before worker rebuild");
+
+    CheckCuda(cudaSetDevice(device));
+    void *buffer = nullptr;
+    uint32_t observed = 0;
+    CheckCuda(cudaMalloc(&buffer, sizeof(observed)));
+    CheckCuda(cudaMemsetAsync(buffer, 0xa5, sizeof(observed), cudaStreamPerThread));
+    CheckCuda(cudaMemcpyAsync(&observed, buffer, sizeof(observed), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    CheckCuda(cudaStreamSynchronize(cudaStreamPerThread));
+    CheckCuda(cudaFree(buffer));
+    CheckCuda(cudaDeviceReset());
+    if (observed != 0xa5a5a5a5u) throw std::runtime_error("CUDA memory readback mismatch before worker rebuild");
+}
+
 void CheckNccl(ncclResult_t result) {
     if (result != ncclSuccess) {
         throw std::runtime_error(std::string("NCCL: ") + ncclGetErrorString(result));
@@ -759,6 +786,37 @@ struct DeviceRuntime {
     }
 };
 
+/**
+ * 独立监控父进程，设备调用阻塞时仍能发现父进程退出。
+ * @param parentPid 启动时核对过的直接父进程 PID。
+ * @param rank 正式组内编号，独立检查设备时为 -1。
+ * @param fd 父进程控制通道，独立检查传 -1，仅按超时检查父进程。
+ */
+void WatchParent(pid_t parentPid, int rank, int fd) {
+    // 不用 PR_SET_PDEATHSIG：它跟随创建线程退出，可能误杀仍有效的进程组。
+    // 独立监控可在主线程阻塞于 CUDA/NCCL 时响应父进程死亡或控制连接关闭。
+    std::thread([parentPid, rank, fd]() {
+        while (true) {
+            pollfd item{fd, POLLRDHUP, 0};
+            int result = poll(&item, 1, 250);
+            pid_t observedParent = getppid();
+            if (observedParent != parentPid ||
+                (result > 0 && (item.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)))) {
+                // 单次短写避免多 worker 日志交错；不依赖可能被主线程占用的 iostream 锁。
+                char message[256];
+                int length = snprintf(message, sizeof(message),
+                    "weaveinfer_tp_worker: rank=%d pid=%d parent_watch exit_code=1 expected_parent=%d "
+                    "observed_parent=%d poll_revents=0x%x\n", rank, int(getpid()), int(parentPid),
+                    int(observedParent), static_cast<unsigned>(item.revents));
+                if (length > 0) {
+                    (void)write(STDERR_FILENO, message, std::min<size_t>(length, sizeof(message) - 1));
+                }
+                _exit(1);
+            }
+        }
+    }).detach();
+}
+
 uint64_t ParseUnsigned(const std::string &text) {
     if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) {
         throw std::runtime_error("worker expects unsigned decimal arguments");
@@ -798,9 +856,25 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("invalid/duplicate worker arguments");
             }
         }
+        // 协调进程本身已退出时，服务以同一 Worker 程序直接核对原设备。
+        if (argc == 9 && args.count("--check-device-low")) {
+            phase = "rebuild_device_check";
+            const pid_t parent = getppid();
+            if (parent <= 0 || uint64_t(parent) != args.at("--parent-pid") || args.at("--device") > INT_MAX ||
+                !args.count("--check-device-high")) throw std::runtime_error("invalid standalone device check");
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+            WatchParent(parent, -1, -1);
+            CheckRebuildDevice(int(args.at("--device")), args.at("--check-device-low"), args.at("--check-device-high"));
+            const char ready[] = "WEAVEINFER_DEVICE_READY\n";
+            _exit(write(STDOUT_FILENO, ready, sizeof(ready) - 1) == sizeof(ready) - 1 ? 0 : 1);
+#else
+            throw std::runtime_error("CUDA required for rebuild device check");
+#endif
+        }
         if (args.size() != 10 + args.count("--page-size") + args.count("--tokens") + args.count("--batch-invariant") +
                            args.count("--report-device-memory") + args.count("--report-compat-features") +
-                           args.count("--cuda-graph-padding") +
+                           args.count("--cuda-graph-padding") + args.count("--check-device-low") +
+                           args.count("--check-device-high") +
                            args.count("--executor-ep") + args.count("--audit-tp-sampling") ||
             args.at("--control-fd") != uint64_t(kWorkerFd) ||
             (args.count("--cuda-graph-padding") && (!args.at("--cuda-graph") || args.at("--cuda-graph-padding") > 1)) ||
@@ -839,31 +913,21 @@ int main(int argc, char **argv) {
             throw std::runtime_error("worker parent is unavailable");
         }
         canReport = true;
-        // 不用 PR_SET_PDEATHSIG：它跟随创建线程退出，可能误杀仍有效的进程组。
-        // 独立监控可在主线程阻塞于 CUDA/NCCL 时响应父进程死亡或控制连接关闭。
-        std::thread([parentPid, rank]() {
-            while (true) {
-                pollfd item{kWorkerFd, POLLRDHUP, 0};
-                int result = poll(&item, 1, 250);
-                pid_t observedParent = getppid();
-                if (observedParent != parentPid ||
-                    (result > 0 && (item.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)))) {
-                    // 单次短写避免多 worker 日志交错；不依赖可能被主线程占用的 iostream 锁。
-                    char message[256];
-                    int length = snprintf(message, sizeof(message),
-                        "weaveinfer_tp_worker: rank=%d pid=%d parent_watch exit_code=1 expected_parent=%d "
-                        "observed_parent=%d poll_revents=0x%x\n", rank, int(getpid()), int(parentPid),
-                        int(observedParent), static_cast<unsigned>(item.revents));
-                    if (length > 0) {
-                        (void)write(STDERR_FILENO, message, std::min<size_t>(length, sizeof(message) - 1));
-                    }
-                    _exit(1);
-                }
-            }
-        }).detach();
+        WatchParent(parentPid, rank, kWorkerFd);
         int world = static_cast<int>(args.at("--world-size"));
         int device = static_cast<int>(args.at("--device"));
         runtime.controlOnly = args.at("--control-only") != 0;
+        if (args.count("--check-device-low") || args.count("--check-device-high")) {
+            phase = "rebuild_device_check";
+            if (runtime.controlOnly || !args.count("--check-device-low") || !args.count("--check-device-high"))
+                throw std::runtime_error("invalid rebuild device check");
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+            CheckRebuildDevice(device, args.at("--check-device-low"), args.at("--check-device-high"));
+            _exit(0);
+#else
+            throw std::runtime_error("CUDA required for rebuild device check");
+#endif
+        }
         runtime.cudaGraph = args.at("--cuda-graph") != 0;
         runtime.customAllReduce = args.at("--custom-allreduce") != 0;
         runtime.prefixCache = args.at("--prefix-cache") != 0;

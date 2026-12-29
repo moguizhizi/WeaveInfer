@@ -1299,6 +1299,10 @@ struct ProcessGroup::Impl {
     std::vector<WorkerStopInfo> visibleStops; ///< 强制回收结束或超时后整体发布，下一次启动清空。
     std::shared_ptr<WorkerReceipt> failureWatch; ///< 交接锁内登记，发布故障时取走，正常停止时丢弃。
     bool reapTimedOut = false;                ///< 仅通信线程和加入线程后的生命周期所有者写，下一次显式启动时清除。
+    bool rebuilding = false;                 ///< 仅 StopForRebuild 交接的自动启动须复核上次成功建组的设备。
+    bool checkingDevices = false;            ///< 在生命周期锁内借用子进程表检查设备，不向服务发布这些临时进程。
+    std::string unsafeReason;                ///< 缺少退出凭据或设备检查失败时禁止自动重试，普通停止时清除。
+    std::vector<std::pair<uint64_t, uint64_t>> deviceIds; ///< 按 Rank 保留首次成功握手的 16 字节 CUDA UUID，重建期间只读。
     int wakeFd = -1;                         ///< 当前会话的 eventfd，线程退出后才可关闭。
     std::thread io;                          ///< 本副本唯一的控制连接读写线程，兼管心跳和退出监听。
     inline static thread_local Impl *owner = nullptr; ///< 回调期间防止同步等待本线程自己的任务。
@@ -1492,8 +1496,11 @@ struct ProcessGroup::Impl {
                 complete = Reap(child) && complete;
             }
             if (complete) {
-                if (force) PublishStops();
+                if (force && !checkingDevices) PublishStops();
                 for (auto &child : children) {
+                    // pidfd 可读且 waitpid 返回 ECHILD 只说明无需再次回收，缺少本组的退出状态。
+                    if (!child.exitStatus && unsafeReason.empty())
+                        unsafeReason = "missing worker exit status at rank " + std::to_string(child.info.rank);
                     if (!force && child.exitStatus.value_or(0) != 0 && error.empty()) {
                         error = "rank " + std::to_string(child.info.rank) + " exited abnormally after shutdown";
                     }
@@ -1511,7 +1518,7 @@ struct ProcessGroup::Impl {
         } while (Clock::now() < deadline);
         if (force) {
             reapTimedOut = true;
-            PublishStops();
+            if (!checkingDevices) PublishStops();
         }
         return false;
     }
@@ -2038,6 +2045,11 @@ struct ProcessGroup::Impl {
             "--cuda-graph", options.cudaGraph ? "1" : "0",
             "--custom-allreduce", options.customAllReduce ? "1" : "0",
             "--prefix-cache", options.prefixCache ? "1" : "0"};
+        if (checkingDevices) {
+            const auto &id = deviceIds.at(rank);
+            args.insert(args.end(), {"--check-device-low", std::to_string(id.first),
+                                     "--check-device-high", std::to_string(id.second)});
+        }
         if (options.expertParallel) args.insert(args.end(), {"--executor-ep", "1"});
         if (options.auditSampling) args.insert(args.end(), {"--audit-tp-sampling", "1"});
         if (!options.startupModelType.empty()) {
@@ -2101,6 +2113,56 @@ struct ProcessGroup::Impl {
             throw std::runtime_error("pidfd_open failed; process TP requires Linux 5.3+ and pidfd permission");
         }
         return {{rank, options.devices[rank], static_cast<int>(pid)}, sockets[0], pidfd, false};
+    }
+
+    /**
+     * 旧组已回收后，逐卡并行检查原设备，临时进程不加入通信组、不加载模型。
+     * 在原启动期限内收齐本次检查的成功退出码，才允许创建替代组。失败先回收所有检查进程，
+     * 无法收齐时保留句柄供后续停止处理。协调进程不持有 CUDA 上下文。
+     * @param next 待重建配置，必须与原组使用相同的设备顺序和 Worker 程序。
+     */
+    void CheckRebuildDevices(const ProcessGroupOptions &next) {
+        if (!unsafeReason.empty() || reapTimedOut)
+            throw std::runtime_error("automatic rebuild blocked: " + unsafeReason);
+        if (options.controlOnly != next.controlOnly || options.devices != next.devices ||
+            options.workerPath != next.workerPath || (!options.controlOnly && deviceIds.size() != options.devices.size())) {
+            unsafeReason = "changed or unknown worker device mapping";
+            throw std::runtime_error(unsafeReason);
+        }
+        if (options.controlOnly) return;
+
+        checkingDevices = true;
+        try {
+            const auto deadline = Clock::now() + std::chrono::milliseconds(options.startupTimeoutMs);
+            children.reserve(deviceIds.size());
+            for (size_t rank = 0; rank < deviceIds.size(); ++rank) {
+                const auto &id = deviceIds[rank];
+                if (!id.first && !id.second) throw std::runtime_error("missing original CUDA device UUID");
+                children.push_back(Spawn(int(rank)));
+            }
+            for (;;) {
+                bool complete = true;
+                for (auto &child : children) {
+                    if (!Reap(child)) {
+                        complete = false;
+                        continue;
+                    }
+                    if (!child.exitStatus || !WIFEXITED(*child.exitStatus) || WEXITSTATUS(*child.exitStatus) != 0)
+                        throw std::runtime_error("device check failed at rank " + std::to_string(child.info.rank));
+                }
+                if (Clock::now() >= deadline) throw std::runtime_error("device check timeout");
+                if (complete) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            ReapAll(false); // 已收齐退出码，仅关闭临时连接和 pidfd。
+            checkingDevices = false;
+            std::fprintf(stderr, "WEAVEINFER_REBUILD_DEVICES %llu %zu\n",
+                         static_cast<unsigned long long>(session), deviceIds.size());
+        } catch (const std::exception &failure) {
+            unsafeReason = failure.what();
+            if (ReapAll(true)) checkingDevices = false;
+            throw;
+        }
     }
 
     /**
@@ -2234,6 +2296,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
         (options.customAllReduce && options.devices.size() != 2)) {
         throw std::invalid_argument("invalid process TP worker path, devices or timeout");
     }
+    if (impl->rebuilding) impl->CheckRebuildDevices(options);
     impl->options = options;
     impl->graphs = {};
     impl->sampling = {};
@@ -2286,6 +2349,7 @@ void ProcessGroup::Impl::Connect() {
     }
     auto startupWatch = WatchWorkers();
     std::set<std::vector<uint8_t>> deviceUuids;
+    std::vector<std::pair<uint64_t, uint64_t>> identities(children.size());
     // 先就绪的连接先核验。慢卡的半帧不能遮住另一张卡的身份错误或初始化失败。
     ReceiveGroup(startupWatch, deadline, [&](size_t index, const Message &hello) {
         auto &child = children.at(index);
@@ -2303,11 +2367,17 @@ void ProcessGroup::Impl::Connect() {
         child.info.deviceName.assign(hello.payload.begin() + (options.reportDeviceMemory ? 52 : 40),
                                      hello.payload.end());
         std::vector<uint8_t> uuid(hello.payload.begin() + 24, hello.payload.begin() + 40);
+        identities[index] = {Get64(hello.payload, 24), Get64(hello.payload, 32)};
+        if (rebuilding && !options.controlOnly && identities[index] != deviceIds.at(index)) {
+            unsafeReason = "CUDA device changed at rank " + std::to_string(index);
+            throw std::runtime_error(unsafeReason);
+        }
         if (!options.controlOnly && !deviceUuids.insert(uuid).second) {
             throw std::runtime_error("multiple process TP ranks refer to the same CUDA device UUID");
         }
     }, nullptr, nullptr, 4096); // Hello 最长 512 字节，启动失败时的错误诊断最长 4096 字节。
 
+    if (!rebuilding) deviceIds = std::move(identities);
     std::vector<uint8_t> id;
     if (!options.controlOnly) {
         ++sequence;
@@ -3370,8 +3440,17 @@ void ProcessGroup::StopSession(bool rebuilding) {
     }
     impl->state = ProcessGroupState::Stopped;
     impl->Publish();
-    if (rebuilding && impl->reapTimedOut)
+    impl->checkingDevices = false;
+    impl->rebuilding = rebuilding;
+    if (!rebuilding) {
+        impl->deviceIds.clear();
+        impl->unsafeReason.clear();
+        return;
+    }
+    if (impl->reapTimedOut)
         throw std::runtime_error("automatic rebuild blocked by worker reap timeout: " + impl->error);
+    if (!impl->unsafeReason.empty())
+        throw std::runtime_error("automatic rebuild blocked: " + impl->unsafeReason);
 }
 
 ProcessGroupState ProcessGroup::State() const {

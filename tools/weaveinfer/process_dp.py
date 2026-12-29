@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import subprocess
 import threading
 import time
 import uuid
@@ -241,6 +242,74 @@ class ProcessDPModel:
                 continue
             raise RuntimeError('previous worker is still present')
 
+    def _check_rebuild_devices(self, rank, session):
+        """/**
+         * 在旧组回收后并行启动一次性 Worker，复用原 CUDA 可见设备及身份。
+         * @param rank 首次启动计划中的副本编号。
+         * @param session 已回收的旧会话，仅使用其 Worker 程序、环境和设备映射。
+         * @return 全部按期回报成功返回 True，停服返回 False。检查或回收失败抛出异常并保持隔离。
+         */"""
+        devices = self.plan['replicas'][rank]['devices']
+        if (not devices or [d['logical_id'] for d in devices] != session.devices or
+                len(set(session.devices)) != len(devices)):
+            raise RuntimeError('rebuild device mapping changed')
+
+        deadline = time.monotonic() + self.timeout
+        probes = {}
+        try:
+            for device in devices:
+                with self._condition:
+                    if self._status != 'ready':
+                        return False
+                index = device['logical_id']
+                identity = uuid.UUID(device['uuid']).bytes
+                if not any(identity):
+                    raise RuntimeError('missing original device UUID')
+                command = [str(session.worker), '--parent-pid', str(os.getpid()), '--device', str(index),
+                           '--check-device-low', str(int.from_bytes(identity[:8], 'little')),
+                           '--check-device-high', str(int.from_bytes(identity[8:], 'little'))]
+                probes[index] = subprocess.Popen(command, env=session.environment,
+                                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE)
+
+            pending = set(probes)
+            while pending:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('rebuild device check timed out')
+                for index in tuple(pending):
+                    probe = probes[index]
+                    if probe.poll() is None:
+                        continue
+                    os.set_blocking(probe.stdout.fileno(), False)
+                    if probe.returncode or probe.stdout.read(64) != b'WEAVEINFER_DEVICE_READY\n':
+                        raise RuntimeError(f'rebuild device check failed on logical GPU {index}')
+                    pending.remove(index)
+                with self._condition:
+                    if self._condition.wait_for(lambda: self._status != 'ready', min(remaining, 0.05) if pending else 0):
+                        return False
+            return True
+        finally:
+            # 只清理由本次检查创建的直接子进程。不得向旧组或其他副本广播信号。
+            for probe in probes.values():
+                probe.stdout.close()
+                if probe.poll() is None:
+                    try:
+                        probe.kill()
+                    except OSError:
+                        pass  # 以下面的退出确认为准，继续处理其余进程。
+            deadline = time.monotonic() + 1
+            unreaped = []
+            for probe in probes.values():
+                try:
+                    probe.wait(timeout=max(0, deadline - time.monotonic()))
+                except (subprocess.TimeoutExpired, OSError):
+                    unreaped.append(probe.pid)
+            if unreaped:
+                reason = f'device checks still present: {unreaped}'
+                with self._condition:
+                    self._cleanup_errors[rank] = reason
+                raise RuntimeError(reason)
+
     def _recover(self, rank, old):
         """/**
          * 在普通 DP 副本独立的任务中清理原进程组并按显式策略尝试重建。
@@ -255,11 +324,23 @@ class ProcessDPModel:
                     if (self._attempts[rank] >= self._restart_limit or self._status != 'ready' or
                             self._condition.wait_for(lambda: self._status != 'ready', self._restart_interval)):
                         return
+
+                try:
+                    if not self._check_rebuild_devices(rank, old.session):
+                        return
+                except Exception as error:
+                    with self._condition:
+                        self._recovery_errors[rank] = str(error)
+                    return
+
+                with self._condition:
+                    if self._status != 'ready':
+                        return
                     self._attempts[rank] += 1
                     attempt = self._attempts[rank]
 
                 evidence = dict(dp_rank=rank, attempt=attempt, old_pid=old.session._process.pid,
-                                old_group_reaped=True, installed=False)
+                                old_group_reaped=True, devices_checked=True, installed=False)
                 candidate = None
                 try:
                     candidate = self._create_replica(rank)
@@ -819,7 +900,8 @@ class ProcessDPModel:
                 self._condition.notify_all()
             (self.output / 'replicas.shutdown.json').write_text(json.dumps(
                 dict(status='FAIL' if errors else 'PASS', errors=errors, restart_attempts=self._attempts,
-                     recovery_log_errors=self._recovery_log_errors, replicas=[dict(dp_rank=i, state=replica.state) for i, replica in enumerate(self.replicas)]),
+                     recovery_errors=self._recovery_errors, recovery_log_errors=self._recovery_log_errors,
+                     replicas=[dict(dp_rank=i, state=replica.state) for i, replica in enumerate(self.replicas)]),
                 ensure_ascii=False, indent=2))
             if errors:
                 raise RuntimeError('DP cleanup failed: ' + '; '.join(errors))

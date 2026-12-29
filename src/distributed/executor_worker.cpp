@@ -402,6 +402,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 if (next.modelType != cmd.modelType || !vocabulary || !next.prefill.Valid() ||
                     next.vocabBegin != vocabulary->Local().begin || next.vocabCount != vocabulary->Local().count ||
                     !next.vocabSize || next.vocabSize != sampling.vocab || next.layerPlanId.empty() || next.weights.empty() ||
+                    (!next.kvPools.empty() && !ValidKVPoolReport(next.kvPools, next.capacity.pages)) ||
                     next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
                     throw std::runtime_error("inconsistent worker model plan");
 
@@ -462,6 +463,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             executor = std::move(candidate);
             reply.vocab = model.vocabSize;
             reply.kvPages = model.capacity.pages;
+            if (!model.kvPools.empty()) reply.rankKVPools.push_back(std::move(model.kvPools));
             reply.prefill = model.prefill;
             reply.enabled = model.enabled;
             // 该能力描述本卡在采样组中承担的职责，非根卡只需准备好接收结果。

@@ -1,7 +1,10 @@
 #pragma once
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 namespace weaveinfer::distributed {
 
@@ -40,5 +43,33 @@ struct ResidentKVLimit {
         return pageTokens && held == Required(start) && readOnly <= start / pageTokens;
     }
 };
+
+/**
+ * 一张卡上同页长的两个全注意力池。只保存初始化后可供请求使用的物理页数。
+ * 加载期间扣完固定保留页再发布，正常分配、抢占或回收不改变这份上限。
+ */
+struct KVLayerPages {
+    uint32_t layer{};       ///< 模型逻辑层号，按升序上报，不含没有 KV 的层。
+    uint64_t keys{};        ///< 本层 K 池最大可用页数，不含计算图的占用。
+    uint64_t values{};      ///< 本层 V 池最大可用页数，不能与 K 池相互抵扣。
+};
+using KVPoolReport = std::vector<KVLayerPages>;
+
+/**
+ * 校验同页长的本卡逐池证据，明细不齐或最小值和兼容字段不符时拒绝使用。
+ * @param report 一卡一次加载提交的全部必需池，逻辑层号不可重复。
+ * @param common 已扣除固定保留的本卡共同页数。
+ * @return 各池都有证据且最小值正确时为真。具体层集合由模型加载校验独立检查。
+ */
+inline bool ValidKVPoolReport(const KVPoolReport &report, uint64_t common) {
+    if (!common || report.empty()) return false;
+    uint64_t smallest = UINT64_MAX;
+    for (std::size_t i = 0; i < report.size(); ++i) {
+        const auto &pair = report[i];
+        if (i && report[i - 1].layer >= pair.layer) return false;
+        smallest = std::min({smallest, pair.keys, pair.values});
+    }
+    return smallest == common;
+}
 
 } // namespace weaveinfer::distributed

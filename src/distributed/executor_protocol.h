@@ -105,6 +105,8 @@ inline constexpr uint32_t kMtpResult = 0x31524d56; // VMR1，前缀恢复后回�
 inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
 /** 加载回执尾部的本卡逻辑页容量，旧版回执没有该段。 */
 inline constexpr uint32_t kKVCapacity = 0x3150564b; // KVP1
+inline constexpr uint32_t kKVLayerPages = 0x314c504b; // KPL1，每层按层号和 K、V 页数排列。
+inline constexpr size_t kKVLayerBytes = 4 + 8 + 8;
 inline constexpr uint32_t kPrefillRules = 0x31524650; // PFR1
 
 inline constexpr uint32_t kModelFeatures = 0x31504143; // CAP1
@@ -607,6 +609,21 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
             Put32(out, kKVCapacity);
             Put64(out, reply.kvPages);
         }
+        if (!reply.rankKVPools.empty()) {
+            const auto &pools = reply.rankKVPools.front();
+            if (reply.rankKVPools.size() != 1 || !ValidKVPoolReport(pools, reply.kvPages) ||
+                out.size() > kMaxPayload - 8 || pools.size() > (kMaxPayload - 8 - out.size()) / kKVLayerBytes)
+                throw std::invalid_argument("invalid loaded KV pools");
+            Put32(out, kKVLayerPages);
+            Put32(out, uint32_t(pools.size()));
+            for (const auto &pair : pools) {
+                if (pair.keys > INT32_MAX / 128 || pair.values > INT32_MAX / 128)
+                    throw std::invalid_argument("oversized loaded KV pool");
+                Put32(out, pair.layer);
+                Put64(out, pair.keys);
+                Put64(out, pair.values);
+            }
+        }
         if (reply.prefill) {
             if (!reply.kvPages || !reply.prefill->Valid() || out.size() > kMaxPayload - 16)
                 throw std::invalid_argument("invalid loaded Prefill limits");
@@ -625,7 +642,8 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
             }
             if (out.size() > kMaxPayload) throw std::invalid_argument("oversized feature report");
         }
-    } else if (!reply.weights.empty() || reply.kvPages || reply.prefill || !reply.enabled.empty()) {
+    } else if (!reply.weights.empty() || reply.kvPages || !reply.rankKVPools.empty() ||
+               reply.prefill || !reply.enabled.empty()) {
         throw std::invalid_argument("weight receipt outside model load");
     }
     if (reply.verified) {
@@ -743,6 +761,21 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
             reply.kvPages = in.U64();
             if (reply.kvPages < 16 || reply.kvPages > INT32_MAX / 128)
                 throw std::runtime_error("invalid loaded KV capacity");
+            if (in.HasTag() && in.NextIs(kKVLayerPages)) {
+                in.U32();
+                const auto count = in.U32();
+                if (!count || count > data.size() / kKVLayerBytes)
+                    throw std::runtime_error("invalid loaded KV pool count");
+                auto &pools = reply.rankKVPools.emplace_back();
+                for (uint32_t i = 0; i < count; ++i) {
+                    KVLayerPages pair{in.U32(), in.U64(), in.U64()};
+                    if (pair.keys > INT32_MAX / 128 || pair.values > INT32_MAX / 128)
+                        throw std::runtime_error("oversized loaded KV pool");
+                    pools.push_back(pair);
+                }
+                if (!ValidKVPoolReport(pools, reply.kvPages))
+                    throw std::runtime_error("invalid loaded KV pools");
+            }
             if (!in.Empty() && !in.NextIs(kModelFeatures)) {
                 if (in.U32() != kPrefillRules) throw std::runtime_error("unknown load reply extension");
                 reply.prefill = PrefillLimits{in.U32(), in.U32(), in.U32()};

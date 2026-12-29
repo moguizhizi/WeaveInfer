@@ -262,6 +262,7 @@ struct ExecutorReply {
     std::optional<MtpOutput> verified{}; ///< 仅验证行携带。computed 已扣除未接受的输入位置。
     uint32_t nextDraftLimit{}; ///< 本代本次交付后可验证的候选上限。跨卡汇总取最小值，零表示尚未就绪。
     std::optional<size_t> expertOwner{}; ///< 仅协调进程核实 EP 初始化后记录的本代归属卡，不写入线协议。
+    std::vector<KVPoolReport> rankKVPools{}; ///< 仅加载时有效。单卡帧只有本卡，协调器按卡号汇总。旧帧为空。
 
     /**
      * 核实验证结果、生成数量和实际保留的主模型前缀相符。停止词由持有请求参数的控制器另行检查。
@@ -299,7 +300,7 @@ struct ExecutorReply {
                vocab && vocab <= 250000 && usage.slots == 1 && usage.pages == (computed + 127) / 128 &&
                HasUsageFrom(ranks) && !token && logits.empty() && rejectedInput.empty() &&
                !sharedPages && sharedWith.empty() && !readyPages && !safePages && rankReadyPages.empty() &&
-               rankSafePages.empty() && weights.empty() && !memory && !kvPages && rankKVPages.empty() &&
+               rankSafePages.empty() && weights.empty() && !memory && !kvPages && rankKVPages.empty() && rankKVPools.empty() &&
                !prefill && enabled.empty() && rankFeatures.empty();
     }
 
@@ -320,7 +321,7 @@ struct ExecutorReply {
                !token && logits.empty() && usage.slots == 1 && usage.pages <= 16 && !declinedPrefix && !sharedPages &&
                sharedWith.empty() && rankUsage.empty() && rankReadyPages.empty() &&
                rankSafePages.empty() && ValidPageRoom() && weights.empty() && !memory && !kvPages &&
-               rankKVPages.empty() && !prefill && enabled.empty() && rankFeatures.empty() &&
+               rankKVPages.empty() && rankKVPools.empty() && !prefill && enabled.empty() && rankFeatures.empty() &&
                !failedSample && !rejectedInput.empty() && rejectedInput.size() <= 4096 && rejectedInput.find('\0') == std::string::npos;
     }
 

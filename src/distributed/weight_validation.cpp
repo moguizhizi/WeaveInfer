@@ -85,6 +85,7 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
 
     try {
         std::vector<std::optional<ExecutorReply>> replies(devices.size());
+        std::optional<bool> detailedPools;
         for (size_t rank = 0; rank < devices.size(); ++rank) {
             if (unavailable[rank]) continue;
             try {
@@ -92,6 +93,10 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
                 const auto &reply = *replies[rank];
                 if (devices.size() > 1 && !reply.kvPages)
                     throw std::runtime_error("missing loaded KV capacity");
+                const bool detailed = !reply.rankKVPools.empty();
+                if (detailedPools && *detailedPools != detailed)
+                    throw std::runtime_error("incomplete TP KV pool reports");
+                detailedPools = detailed;
                 const auto &features = reply.enabled;
                 // 先逐卡拒绝畸形规格，避免与其他卡求交时掩盖单卡报告错误。
                 const auto mtp = std::min(cmd.mtp, LocalMtpLimit(features, cmd.mtp));
@@ -144,6 +149,8 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
                 if (bool(local.prefill) != bool(result.prefill))
                     throw std::runtime_error(location(rank) + "incomplete TP Prefill limits");
                 if (local.prefill) result.prefill->Intersect(*local.prefill);
+                if (!local.rankKVPools.empty())
+                    result.rankKVPools.push_back(std::move(replies[rank]->rankKVPools.front()));
                 const auto pages = local.kvPages;
                 result.rankKVPages.push_back(pages);
                 result.kvPages = std::min(result.kvPages, pages);

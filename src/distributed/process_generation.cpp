@@ -215,7 +215,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     }
     if (backend.residentPageTokens && (confirmed.kvPages || backend.ranks > 1))
         pools = ResidentKVPools(backend.ranks, {confirmed.kvPages, backend.residentPageTokens},
-                                std::move(confirmed.rankKVPages));
+                                std::move(confirmed.rankKVPages), std::move(confirmed.rankKVPools));
     if ((mtp || budget.maxBatch > 1) && ResidentLimit().pages < budget.maxBatch)
         throw std::runtime_error("unconfirmed batch KV capacity");
 }

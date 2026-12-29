@@ -207,11 +207,15 @@ void CheckWeights(const Qwen3_5Model &model, const ModelInfo &plan, const DenseL
  * @param pages 按本卡预算确定的每池物理页数，可以大于单请求的最低保障。
  * @param device 本 Worker 绑定的可见设备号。
  * @param trace 启用索引验收时逐池记录可用页数及物理容量。
+ * @param report 全部池核验成功后替换为本次实际布局，计算图固定保留在选档结束后统一扣除。
  * @return 所有必需池实际初始化后共同支持的请求页数。
  */
 uint64_t PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, const FullHistoryKV &minimum,
-                          const std::vector<uint32_t> &layers, uint64_t pages, int device, bool trace) {
+                          const std::vector<uint32_t> &layers, uint64_t pages, int device, bool trace,
+                          KVPoolReport &report) {
     StartupKVPools inventory(minimum, layers);
+    KVPoolReport checked;
+    checked.reserve(layers.size());
     Data desc(DataType::FLOAT16);
     desc.dims = {layout.heads, 1, layout.width};
     desc.dataDevice = DataDevice::CUDA;
@@ -247,6 +251,9 @@ uint64_t PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, c
                 usable = inventory.Record(uint32_t(i), key, pool->maxPages, 0, pool->expansionBytes);
             }
 
+            if (key) checked.push_back({uint32_t(i), usable, 0});
+            else checked.back().values = usable;
+
             // 融合 Decode 共用插入页号。按正式分配顺序预览，预览函数内部自行加锁。
             auto order = pool->PrepareAppendPages(int(pages));
             if (order.size() != pages || (!common.empty() && order != common))
@@ -258,7 +265,9 @@ uint64_t PrepareStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, c
                              size_t(pool->expansionBytes));
         }
     }
-    return inventory.Capacity();
+    const auto usablePages = inventory.Capacity();
+    report.swap(checked);
+    return usablePages;
 }
 
 /**
@@ -292,7 +301,7 @@ uint32_t RankDiagnostic(std::string_view text, const ParallelConfig &parallel, C
  * @param layout 本卡每个 K/V 池的页布局。
  * @param minimum 已由模型配置计算的单请求最低保障。
  * @param params 仅在加载期间有效的 Worker 规划接口。
- * @param info 包含按模型配置确认的层计划和已去重的权重字节数。
+ * @param info 输入层计划和已去重的权重字节数，每次重新建池后更新逐层容量。
  * @param states 未分配的线性状态池所需字节数。
  * @param trace 是否逐池记录最终可用页数。
  * @param diagnosticLimit 仅索引诊断可收紧实测预算，单位为每池页数。零表示不额外限制。
@@ -302,7 +311,7 @@ uint32_t RankDiagnostic(std::string_view text, const ParallelConfig &parallel, C
  * @return 全部池共同确认的可用页数。无法满足最低保障时中止加载。
  */
 uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, const FullHistoryKV &minimum,
-                       const LoadParams &params, const ModelInfo &info, uint64_t states, bool trace,
+                       const LoadParams &params, ModelInfo &info, uint64_t states, bool trace,
                        uint32_t diagnosticLimit, ncclComm_t graphGroup, qwen35::DecodeSumTrace *sums,
                        const std::function<void(bool)> &verification) {
     const auto device = params.parallel.device;
@@ -315,7 +324,7 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
 
     auto pages = minimum.pages;
     auto prepare = [&](uint64_t count) {
-        auto usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false);
+        auto usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false, info.kvPools);
         if (params.options.graph) {
             // 固定张量和图实例进入显存读数。预热临时页归还后再次核对各池及分配顺序。
             auto capture = [&] { model.CaptureProcessGraph(1); };
@@ -324,7 +333,7 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
             if (info.capacity.slots >= 2) model.CaptureProcessGraph(2);
             if (info.capacity.slots >= 4) model.CaptureProcessGraph(4);
             verification(true);
-            usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false);
+            usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false, info.kvPools);
         }
         return usable;
     };
@@ -366,7 +375,7 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
             available = std::min(available, budget(weights, states, pages * perPage));
         }
     }
-    if (trace) verified = PrepareStartupKV(model, layout, minimum, layers, pages, device, true);
+    if (trace) verified = PrepareStartupKV(model, layout, minimum, layers, pages, device, true, info.kvPools);
     return verified;
 }
 
@@ -1581,6 +1590,10 @@ public:
                             if (!qwen35::ExclusivePagesMatch(reserve, pool->pageRefCount, pool->freePages, pool->triePages))
                                 throw std::runtime_error("unconfirmed graph padding reservation");
                         }
+                    }
+                    for (auto &pair : info.kvPools) {
+                        --pair.keys;
+                        --pair.values;
                     }
                     --info.capacity.pages;
                 }

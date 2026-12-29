@@ -20,13 +20,14 @@ enum class KVStepAvailability {
 };
 
 /**
- * 调度器在模型加载后持有的本副本容量快照。当前各层 K、V 池已在卡内核实同规格，
- * 每张卡保存一个上限。仅当每卡所需页数相同，才可用共同上限折算组批余量。
+ * 调度器在模型加载后持有的本副本容量快照。同页长下，每卡的各个 K、V 池单独保存。
+ * 旧回执只提供卡内最小值。仅当每卡所需页数相同，才可用共同上限折算组批余量。
  * 普通请求活动不改变快照，模型卸载后整体清空。
  */
 class ResidentKVPools {
     ResidentKVLimit common{};        ///< 各卡需求相同时可用的共同上限及每页 Token 数。
     std::vector<uint64_t> capacities; ///< 按组内编号排列的本卡上限，空表示尚未取得有效容量。
+    std::vector<KVPoolReport> layers; ///< 有逐池证据时与 capacities 一一对应，只在加载和重建时更新。
 
 public:
     ResidentKVPools() = default;
@@ -36,13 +37,21 @@ public:
      * @param ranks 本副本参与计算的卡数。
      * @param limit 加载回执的共同上限及本路径页长。
      * @param pages 逐卡逻辑页数，单卡沿用不带列表的旧帧。
+     * @param reports 每卡的完整逐层回执。可全部沿用旧协议，不允许部分卡缺报。
      */
-    ResidentKVPools(size_t ranks, ResidentKVLimit limit, std::vector<uint64_t> pages)
-        : common(limit), capacities(std::move(pages)) {
+    ResidentKVPools(size_t ranks, ResidentKVLimit limit, std::vector<uint64_t> pages,
+                    std::vector<KVPoolReport> reports = std::vector<KVPoolReport>())
+        : common(limit), capacities(std::move(pages)), layers(std::move(reports)) {
         if (ranks == 1 && capacities.empty()) capacities.push_back(limit.pages);
         if (!ranks || capacities.size() != ranks || !common.pages || !common.pageTokens ||
             *std::min_element(capacities.begin(), capacities.end()) != common.pages)
             throw std::runtime_error("unconfirmed per-rank KV capacity");
+        if (!layers.empty() && layers.size() != ranks)
+            throw std::runtime_error("incomplete per-rank KV pools");
+        for (size_t rank = 0; rank < layers.size(); ++rank) {
+            if (!ValidKVPoolReport(layers[rank], capacities[rank]))
+                throw std::runtime_error("inconsistent per-rank KV pools");
+        }
     }
 
     /** 返回同等需求的共同上限，不包含当前动态占用。 */
@@ -79,8 +88,15 @@ public:
     template<class Required>
     std::optional<size_t> FirstExceeded(Required required) const {
         if (capacities.empty()) throw std::logic_error("missing per-rank KV capacity");
-        for (size_t rank = 0; rank < capacities.size(); ++rank)
-            if (required(rank) > capacities[rank]) return rank;
+        for (size_t rank = 0; rank < capacities.size(); ++rank) {
+            const auto need = required(rank);
+            if (layers.empty()) {
+                if (need > capacities[rank]) return rank;
+                continue;
+            }
+            for (const auto &pool : layers[rank])
+                if (need > pool.keys || need > pool.values) return rank;
+        }
         return std::nullopt;
     }
 };

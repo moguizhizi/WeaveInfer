@@ -1979,7 +1979,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 | 模块与技术 | 职责及边界 |
 | --- | --- |
 | [调度控制](../../src/distributed/generation_round.cpp)，C++ | 正常结束、取消或超时时，当活动项占用已确认，且等待队列为空或缺少新请求准入所需的名额、状态槽或安全页时，按原续算顺序重算一轮。占用包括 A 的页、状态槽和并发名额，只下发其他活动项。分块、Token 及页预算沿用原约束。未取得合法分块、诊断和其他不满足条件的场景沿用单独归还 |
-| [常驻后端](../../src/distributed/process_generation.cpp)与[进程组](../../src/distributed/process_group.cpp)，C++ | 各卡分别在核对归还进行中或最终确认后接收同一有序批次。批次序号越过所有可能的归还补发，仅尚未反馈的卡可以补发归还。归还和各批计算共用原总时限，每批只发送一次。错误时隔离，未确认资源不得复用 |
+| [常驻后端](../../src/distributed/process_generation.cpp)与[进程组](../../src/distributed/process_group.cpp)，C++ | 各卡分别在核对归还进行中或最终确认后接收同一有序批次。批次序号越过所有可能的归还补发，仅尚未反馈的卡可以补发归还。归还仍在途时沿用原截止时间，归还确认后按[当前批次的首次下发时间](#release-stream)限制等待，每批只发送一次。错误时隔离，未确认资源不得复用 |
 | [两项结果的交接](../../include/distributed/release_window.h)，C++ | 一项收齐必要回执即可通知调度器，计算先完成可交付 B 的有效 Token，归还先完成可交付 A 的终态。后到的错误不重复结束已交付的请求。两项均经核对后按各卡最后完成的操作重建空闲页下限 |
 | [主机用例](../../test/distributed/release_batch_check.cpp)，C++ 与[证据校验](../../test/distributed/run_release_batch.py)，Python | 后台入口 `--release-batch-only --build <已有产物目录>`。用模拟 Worker 和真实套接字验证实际调度与输出，`--fixtures-only` 单独运行合成报告检查 |
 
@@ -3308,7 +3308,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [C++ 常驻调度器](../../src/distributed/generation_round.cpp)在首批独立结果确认后复核取消、到期、等待队列和活动项状态。每轮重新建立 Token、页、模型状态槽和并发预算。持续按实际占用保留收尾请求，跳过全部已停止项，按现有顺序安排其他已准入请求。沿用分块、MTP 及逐卡图规格约束。
 - [C++ 交接记录](../../include/distributed/release_window.h)借用[一次性计划入口](../../include/distributed/batch_window.h)。每次最多交接一批，不叠加提前提交。末卡完成时取走已受理计划并关闭入口，拒收的计划不推进执行位置。控制线程未选出合法任务时主动关闭入口。单卡只读查询尚未读完时继续由其原读者收帧。
-- [C++ 通信线程](../../src/distributed/process_group.cpp)保持原归还时限和补发范围，追加批次使用独立的递增序号，不重发计算。归还先确认可交付原请求，独立结果先确认可交付该批输出。失败时唤醒等待者并由原事务反馈原因。只有整组操作完成后才按每张卡的最后一条计算或归还回执更新空闲量与可安全回收后的容量。
+- [C++ 通信线程](../../src/distributed/process_group.cpp)保持原归还时限和补发范围，追加批次使用独立的递增序号，不重发计算。每批从首次向任一卡发送时开始计时，各卡共用该批时限。归还在途时先受原归还截止时间约束，全组确认后停止归还重试和对应的唤醒，仅等待当前计算的剩余时间。举例来说，指令时限为 10 秒，归还开始后第 8 秒发出续算，第 9 秒完成归还，续算的截止时间仍是第 18 秒。归还先确认可交付原请求，独立结果先确认可交付该批输出。失败时唤醒等待者并由原事务反馈原因。只有整组操作完成后才按每张卡的最后一条计算或归还回执更新空闲量与可安全回收后的容量。
 - [C++ 主机检查器](../../test/distributed/release_batch_check.cpp)与 [Python 报告校验](../../test/distributed/run_release_stream.py)使用 `--release-stream-only`。主机模式检查真实调度与模拟对端，`--fixtures-only` 检查合成报告。见 [TP-04S1e](../../project/TODO.md#tp-04s1e) 和 [TP-04S1f](../../project/TODO.md#tp-04s1f)。
 
 <a id="batch-heartbeat"></a>

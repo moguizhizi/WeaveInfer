@@ -91,6 +91,7 @@ struct Runtime {
     uint8_t *draft = nullptr;               ///< 本卡独立的预测 KV、尾部隐藏行和本批主模型隐藏行。
     size_t kvBytes = 0;                     ///< 每槽单个预测 K 或 V 连续区的字节数。
     size_t slotBytes = 0;                   ///< 每槽预测 KV 与各验证位置隐藏行的合计字节数。
+    bool prefix = false;                   ///< 启动时固定，仅启用本卡 GPU 完整页和混合状态快照。
     bool pending = false;                   ///< 从进入设备写入期到完成回执消费期间禁止复用。
     bool isolated = false;                  ///< 未能确认设备访问或运算失败时隔离本实例。
     RegistrationProbe registration = RegistrationProbe::None; ///< 本次加载独有，仅在指定的首次登记失败时消费。
@@ -261,6 +262,65 @@ struct Runtime {
         return true;
     }
 
+    /**
+     * 在真实快照边界分段前向。先确保整批页数足够，合并同轮各请求的中间段，
+     * 只在最后一批保留原采样顺序和 Decode 行。对外仍返回原计划的进度与新增页数。
+     * @param items 预检过的有效项，返回时仅保留各自的末段，供异步完成路径确认。
+     * @param tokens 紧凑输入。前缀路径不启用预测，Decode 行始终保留设备输入引用。
+     * @param expertRows 专家通信行数，专家组不启用本卡前缀分段。
+     * @return 首次提交前容量不足返回假。已写入后失败抛出异常，由调用方隔离本卡。
+     */
+    bool StartRanges(std::vector<BatchItem> &items, std::vector<uint32_t> &tokens, uint32_t expertRows) {
+        if (!prefix || std::none_of(items.begin(), items.end(), [&](const BatchItem &item) {
+                return cache->SegmentCount(item) < item.count;
+            })) return Start(items, tokens, expertRows);
+        if (!cache->PrepareBatch(items)) return false;
+
+        std::vector<BatchItem> parts;
+        std::vector<uint32_t> inputs;
+        for (;;) {
+            parts.clear();
+            inputs.clear();
+            for (auto &item : items) {
+                const auto n = cache->SegmentCount(item);
+                if (n == item.count) continue;
+                auto &part = parts.emplace_back(item);
+                part.count = n;
+                part.offset = uint32_t(inputs.size());
+                part.sampleStep.reset();
+                const auto begin = tokens.begin() + item.offset;
+                inputs.insert(inputs.end(), begin, begin + n);
+                item.offset += n;
+                item.start += n;
+                item.count -= n;
+            }
+            if (parts.empty()) break;
+            if (!Start(parts, inputs, 0)) throw std::logic_error("lost MoE prefix capacity");
+            RequireWorkerCuda(cudaEventSynchronize(done), "confirm MoE snapshot boundary");
+            if (!Poll(parts)) throw std::logic_error("unconfirmed MoE snapshot boundary");
+            for (const auto &part : parts)
+                cache->Publish(part, *active.at(part.key.uuid).prompt, stream);
+        }
+
+        for (auto &item : items) {
+            const auto begin = tokens.begin() + item.offset;
+            item.offset = uint32_t(inputs.size());
+            inputs.insert(inputs.end(), begin, begin + item.count);
+        }
+        tokens.swap(inputs);
+        if (!Start(items, tokens, 0)) throw std::logic_error("lost MoE tail capacity");
+        return true;
+    }
+
+    /** 在恢复、批次完成和资源归还的确认点随回执上报两类容量。 */
+    template<class Report>
+    void ReportRoom(Report &report) const {
+        if (!prefix) return;
+        const auto room = cache->PageRoom();
+        report.readyPages = room.first;
+        report.safePages = room.second;
+    }
+
     /** 用与推理相同的前向执行一条短请求。同步只发生在加载预热，预热请求不进入活动表。 */
     void Warmup(const LoadParams &p, const Qwen35MoeShardLoader &loader) {
         const auto &c = model.Config();
@@ -302,6 +362,21 @@ struct Runtime {
         charge(storage.convolution, true);
         charge(storage.recurrent, true);
         charge(storage.kvPool, true);
+        prefix = p.options.prefixCache;
+        if (prefix) {
+            info.enabled.push_back("prefix_cache");
+            info.convolution.snapshots = CacheBytes(per.convolution, Cache::snapshotLimit);
+            info.recurrent.snapshots = CacheBytes(per.recurrent, Cache::snapshotLimit);
+            charge(info.convolution.snapshots, true);
+            charge(info.recurrent.snapshots, true);
+        }
+        // 扩池重建时只修改 KV 容量。快照按实际预分配状态上报，避免再次扣减。
+        auto enablePrefixes = [&] {
+            if (!prefix) return;
+            cache->EnablePrefixes(p.options.snapshotTokens, p.options.snapshotPages);
+            storage.convolution += info.convolution.snapshots;
+            storage.recurrent += info.recurrent.snapshots;
+        };
         auto need = ForwardBytes(model, rows);
         uint64_t draftBytes = 0;
         if (c.draftLimit) {
@@ -328,6 +403,7 @@ struct Runtime {
         if (draftBytes) draft = static_cast<uint8_t *>(driver.Allocate(draftBytes));
         workspace = static_cast<uint8_t *>(driver.Allocate(scratch + io));
         cache = std::make_unique<Cache>(c, p.parallel.device, pageSize, minimumPages, slots, budget);
+        enablePrefixes();
         index = std::make_unique<BatchIndex>(*cache, rows);
         charge(index->DeviceBytes(), false);
         WarmupMemory sample{};
@@ -365,7 +441,8 @@ struct Runtime {
         const auto available = p.options.kvBudget(model.WeightBytes(), 0, storage.kvPool);
         const auto local = std::min<uint64_t>(available, room + storage.kvPool);
         if (local < storage.kvPool) throw WarmupCapacityError("insufficient MoE base KV capacity");
-        const auto more = (local - storage.kvPool) / (per.kvPool + c.fullLayers * sizeof(Page));
+        // 共享模式已按所有槽的逻辑上限计入页表，扩物理池不会再扩大索引。
+        const auto more = (local - storage.kvPool) / (per.kvPool + (prefix ? 0 : c.fullLayers * sizeof(Page)));
         if (!more) return;
 
         // 仅实例尚未发布且预热流完成时允许扩池，不能让新旧两套同时驻留。
@@ -374,6 +451,7 @@ struct Runtime {
         cache.reset();
         storage = Cache::Storage(c, pageSize, pages, slots);
         cache = std::make_unique<Cache>(c, p.parallel.device, pageSize, pages, slots, budget);
+        enablePrefixes();
         index = std::make_unique<BatchIndex>(*cache, rows);
         info.capacity.pages = pages;
     }
@@ -409,9 +487,9 @@ class Executor final : public IModelExecutor {
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "wrong MoE release boundary", key};
 
             ReleaseInfo info{key, {{contextPool, req.context}}, {}};
-            for (const auto page : r.cache->RetirementPages(key, req.context))
-                info.returned.push_back({pagePool, uint64_t(page)});
+            r.cache->DescribeRelease(info, req.context, pagePool);
             r.cache->Release(key, req.context);
+            r.ReportRoom(info);
             r.active.erase(it);
             if (!released.Remember(info, point)) throw std::runtime_error("duplicate MoE receipt");
             return info;
@@ -437,7 +515,7 @@ class Executor final : public IModelExecutor {
         scores.stride = scores.vocabCount = r.info.vocabSize;
         BatchReport report;
         const ResidentKVLimit limit{r.info.capacity.pages, pageSize};
-        const bool isolateInput = input.allowInputRejection && !input.graphRows && !input.expertRows &&
+        const bool isolateInput = input.allowInputRejection && !r.prefix && !input.graphRows && !input.expertRows &&
                                   !experts && input.items.size() > 1 &&
                                   std::none_of(input.items.begin(), input.items.end(), [](const auto &item) {
                                       return item.draftCount != 0;
@@ -459,7 +537,7 @@ class Executor final : public IModelExecutor {
                 item.draftCount > r.model.Config().draftLimit || (item.draftCount && !item.prepareDraft) ||
                 item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
                 (prefill && (item.decodeToken || item.decodeId || item.draftCount)) ||
-                (!prefill && (item.count != 1u + item.draftCount || !item.decodeToken ||
+                (!prefill && (item.count != 1u + item.draftCount || !item.decodeToken || (r.prefix && !item.decodeId) ||
                               (item.decodeId && *item.decodeId >= r.info.vocabSize))) ||
                 (!prefill && !item.sampleStep) ||
                 (item.sampleStep && *item.sampleStep != req.step))
@@ -510,7 +588,7 @@ class Executor final : public IModelExecutor {
             scores.buffer.bytes = scores.rows.size() * scores.stride * sizeof(float);
             output.emplace(std::move(scores));
         }
-        if (!r.Start(input.items, tokens, input.expertRows))
+        if (!r.StartRanges(input.items, tokens, input.expertRows))
             return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "insufficient MoE pages"};
         size_t row = 0;
         for (auto &entry : report.items) {
@@ -530,10 +608,12 @@ class Executor final : public IModelExecutor {
                 for (const auto &item : items) {
                     auto &req = held->active.at(item.key.uuid);
                     if (item.draftCount) continue;
+                    if (held->prefix) held->cache->Publish(item, *req.prompt, held->stream);
                     if (item.prepareDraft) req.draftLength = item.start + item.count - 1;
                     req.tail = 0;
                     if (item.sampleStep) ++req.step;
                 }
+                held->ReportRoom(report);
                 return std::move(report);
             } catch (const ExecutorFailure &e) {
                 held->isolated = true;
@@ -555,15 +635,17 @@ public:
         if (p.modelType != "qwen3_5_moe" || group.rank >= group.world || group.world > uint32_t(INT_MAX) ||
             bool(experts) != (group.world > 1) || group.device < 0 ||
             p.modelDir.empty() || p.limits.pages != minimumPages || !p.limits.slots || p.limits.slots > minimumPages ||
-            p.limits.bytes || p.options.graph || p.options.precision != "float16" || p.options.prefixCache ||
-            p.options.snapshotPages || p.options.snapshotTokens || p.options.pageSize != pageSize ||
+            p.limits.bytes || p.options.graph || p.options.precision != "float16" ||
+            (p.options.prefixCache && (experts || p.options.mtp)) ||
+            (!p.options.prefixCache && (p.options.snapshotPages || p.options.snapshotTokens)) ||
+            p.options.pageSize != pageSize ||
             (p.options.mtp && (experts || !p.options.selectDraft)) ||
             p.options.prefillLimit > positions || (p.options.kvBudget && !p.options.recordWarmup))
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires Qwen3.5 MoE FP16 eager with a matching expert group"};
         for (const auto &feature : p.required)
             if (feature != "text" && feature != "greedy" && feature != "chunked_prefill" &&
                 feature != "preempt_release" && !(experts && feature == "expert_parallel") &&
-                !(p.options.mtp && feature == "mtp"))
+                !(p.options.prefixCache && feature == "prefix_cache") && !(p.options.mtp && feature == "mtp"))
                 return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported MoE feature " + feature};
         try {
             const auto diagnostic = RegistrationDiagnostic(group);
@@ -598,10 +680,12 @@ public:
         };
         if (!runtime || runtime->isolated) return reject(Code::NOT_READY, "MoE model unavailable");
         auto &r = *runtime;
-        if (p.positionBegin || p.retryPrefix || p.restore || p.cancelled)
+        if (p.positionBegin || p.retryPrefix || (p.restore && !r.prefix) || p.cancelled)
             return reject(Code::UNSUPPORTED, "MoE requires original input or recomputed history");
         if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
             p.input->size() > p.capacityTokens || p.capacityTokens > positions || p.accepted >= p.input->size() ||
+            (p.restore && (!p.restore->tokens || p.restore->tokens % pageSize || !p.restore->sources.empty() ||
+                           p.restore->tokens >= p.input->size())) ||
             (p.accepted && p.key.generation == 1) ||
             std::any_of(p.input->begin(), p.input->end(), [&](uint32_t id) { return id >= r.info.vocabSize; }))
             return reject(Code::INVALID_ARGUMENT, "invalid MoE request");
@@ -627,6 +711,7 @@ public:
                                                                p.capacityTokens, p.accepted + 1}).second;
                 if (!inserted) throw std::logic_error("duplicate MoE request registration");
                 if (probe == RegistrationProbe::After) throw std::bad_alloc();
+                if (p.restore) r.cache->Restore(info, *p.restore, *r.active.at(p.key.uuid).prompt, r.stream);
                 return Completion<BeginInfo>(std::move(info));
             } catch (...) {
                 if (inserted) r.active.erase(p.key.uuid);
@@ -713,8 +798,21 @@ public:
         return state;
     }
 
-    Result<ClearInfo> ClearCache(const ClearParams &) override {
-        return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "MoE prefix cache disabled"};
+    Result<ClearInfo> ClearCache(const ClearParams &p) override {
+        if (!runtime || runtime->isolated)
+            return ExecutorError{Code::NOT_READY, Scope::Worker, "MoE model unavailable"};
+        if (!runtime->prefix || !std::holds_alternative<AllPrefixes>(p.scope))
+            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "MoE prefix selection disabled"};
+        if (runtime->pending || runtime.use_count() != 1)
+            return ExecutorError{Code::BUSY, Scope::Operation, "MoE batch in flight"};
+        try {
+            auto &cache = *runtime->cache;
+            const auto count = cache.ClearPrefixes();
+            return ClearInfo{count, 0, runtime->info.capacity.pages - cache.ReadyPages()};
+        } catch (const std::exception &e) {
+            runtime->isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, e.what()};
+        }
     }
 
     Result<Done> UnloadModel() override {

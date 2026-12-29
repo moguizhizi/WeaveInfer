@@ -1,11 +1,15 @@
 #include "qwen35_moe_cache.h"
 #include "distributed/kv_page_demand.h"
 #include "fastllm.h"
+#include "hicache.h"
 #include "startup_cache.h"
 #include "weight_transfer.h"
 #include "worker_cuda.h"
 #include "worker_memory.h"
 #include "worker_page_room.h"
+#include "worker_prefix.h"
+#include "distributed/executor_command.h"
+#include <array>
 #include <algorithm>
 #include <climits>
 #include <new>
@@ -35,6 +39,10 @@ struct Slot {
     cudaStream_t stream{};               ///< 本次提交借用的流，记录事件后不再引用。
     cudaEvent_t done{};                  ///< 本槽拥有的 CUDA 完成事件。
     std::vector<std::vector<int>> pages; ///< 依次持有各全注意力层 K、V 池的独立页号。
+
+    std::vector<int> inputs;             ///< 已确认的实际输入序列，仅启用前缀索引时维护。
+    uint32_t frozen{};                   ///< 已发布或领取的完整页数，直到本代归还前只读。
+    bool saved{};                        ///< 本代是否已发布首份快照，恢复命中不计作主动发布。
 
     ~Slot() { if (done) cudaEventDestroy(done); }
     Slot() = default;
@@ -75,6 +83,41 @@ struct Cache::Impl {
     uint8_t *states = nullptr;                               ///< 连续状态区，每槽依次存放所有窗口和矩阵。
     ContextRef next = 0;                                     ///< 最近分配的句柄，溢出时禁止复用。
 
+    /** 由公共前缀索引独占的快照槽。删除条目只解除占用，整块存储随模型销毁。 */
+    struct Snapshot {
+        uint8_t *data; ///< 本加载实例内不可变的全部卷积窗口与递归状态。
+        bool &inUse;   ///< 对应快照区的占用标志，构造时置位，移除条目时清除。
+        Snapshot(uint8_t *address, bool &flag) : data(address), inUse(flag) { inUse = true; }
+        Snapshot(const Snapshot &) = delete;
+        Snapshot &operator=(const Snapshot &) = delete;
+        ~Snapshot() { inUse = false; }
+    };
+    using Prefixes = WorkerPrefixCache<Snapshot>;
+    std::array<bool, Cache::snapshotLimit> occupied{}; ///< 与本卡独立快照区一一对应。
+    uint8_t *snapshots = nullptr; ///< 本卡启动时一次分配的快照区，不借用请求槽。
+    uint32_t interval{};         ///< 按 Token 表示的快照间隔，加载时由本卡页长换算。
+    bool explicitTokens{};       ///< 显式指定 Token 间隔时首次保存也必须对齐周期。
+    std::unique_ptr<Prefixes> prefixes; ///< 仅单卡 GPU 复用时创建，先于页池和快照区销毁。
+
+    /** 每份快照只复制当前有效状态，所有层的窗口和矩阵连续存储。 */
+    size_t StateBytes() const { return linearLayers * (windowBytes + matrixBytes); }
+
+    /** 计算本卡最长活动共享前缀。已冻结整页只能按相同逻辑位置被引用。 */
+    uint32_t Shared(const Slot &slot, const std::vector<int> &pages, RequestKey *source = nullptr) const {
+        uint32_t longest = 0;
+        for (const auto &peer : slots) {
+            if (&peer == &slot || !peer.frozen) continue;
+            const auto &other = peer.pages.front();
+            uint32_t n = 0;
+            while (n < pages.size() && n < peer.frozen && pages[n] == other[n]) ++n;
+            if (n > longest) {
+                longest = n;
+                if (source) *source = peer.key;
+            }
+        }
+        return longest;
+    }
+
     Impl(const Qwen35MoeText &c, int device, uint32_t pageTokens, uint32_t pages, uint32_t count,
          const CacheStorage &storage) : driver(device), limit{pages, pageTokens}, positions(c.positions),
          pageBytes(storage.kvPool / c.fullLayers / 2 / pages), linearLayers(c.linearLayers),
@@ -103,7 +146,11 @@ struct Cache::Impl {
         states = static_cast<uint8_t *>(driver.Allocate(storage.convolution + storage.recurrent));
     }
 
-    ~Impl() { if (states) cudaFree(states); }
+    ~Impl() {
+        prefixes.reset();
+        if (snapshots) cudaFree(snapshots);
+        if (states) cudaFree(states);
+    }
 
     /** 每个活动句柄仅在本卡槽表中出现一次，同时匹配代次和 UUID。 */
     Slot &Find(const RequestKey &key, ContextRef context) {
@@ -195,16 +242,110 @@ uint32_t Cache::ReadyPages() const {
     return result;
 }
 
+void Cache::EnablePrefixes(uint32_t tokens, uint32_t pages) {
+    const uint32_t page = impl->limit.pageTokens;
+    if (!impl->active.empty() || impl->prefixes || impl->banks != 1 || page != 128 ||
+        !PrefixOptions{tokens, pages}.Valid(page))
+        throw std::invalid_argument("invalid MoE prefix configuration");
+    impl->interval = tokens ? tokens : (pages ? pages : 16u) * page;
+    impl->explicitTokens = tokens != 0;
+    std::vector<PagedCacheManager *> pools;
+    for (const auto &pool : impl->pools) pools.push_back(pool.get());
+    auto index = std::make_unique<Impl::Prefixes>(std::move(pools), page, snapshotLimit, 4);
+    impl->snapshots = static_cast<uint8_t *>(impl->driver.Allocate(CacheBytes(impl->StateBytes(), snapshotLimit)));
+    impl->prefixes = std::move(index);
+}
+
+std::pair<uint32_t, uint32_t> Cache::PageRoom() const {
+    if (!impl->prefixes) throw std::logic_error("MoE prefix cache disabled");
+    return impl->prefixes->PageRoom(impl->limit.pages);
+}
+
+size_t Cache::ClearPrefixes() {
+    return impl->prefixes ? impl->prefixes->Clear() : 0;
+}
+
+void Cache::Restore(BeginInfo &info, const RestorePlan &plan, const std::vector<uint32_t> &input,
+                    cudaStream_t stream) {
+    auto &slot = impl->Find(info.key, info.context);
+    if (!impl->prefixes || !stream || slot.stage != Stage::Idle || slot.completed || !slot.inputs.empty() ||
+        !plan.sources.empty() || !plan.tokens || plan.tokens % impl->limit.pageTokens ||
+        plan.tokens >= input.size() || input.size() > slot.capacity || slot.capacity > 2048)
+        throw std::logic_error("invalid MoE restore boundary");
+
+    // 单卡没有跨卡协商。按已确认的 2048 个位置、每页 128 个位置筛选完整快照。
+    const auto candidates = impl->prefixes->Candidates<2048 / 128>(input, plan.tokens,
+        [&](const auto &pages) { return pages.size() - impl->Shared(slot, pages) <= plan.pageBudget; },
+        [](const Impl::Snapshot &state) { return state.inUse && state.data; });
+    const auto *hit = candidates.Select([](auto &) {});
+    if (hit && impl->prefixes->ClaimPages(*hit, slot.pages)) {
+        slot.inputs = hit->tokens;
+        RequireWorkerCuda(cudaMemcpyAsync(impl->Base(slot), hit->state->data, impl->StateBytes(),
+                                         cudaMemcpyDeviceToDevice, stream), "restore MoE prefix");
+        RequireWorkerCuda(cudaStreamSynchronize(stream), "confirm MoE prefix restore");
+        slot.completed = info.restoredTokens = uint32_t(slot.inputs.size());
+        slot.frozen = uint32_t(hit->pages.size());
+        info.usage.pages = slot.frozen;
+        info.sharedPages = impl->Shared(slot, hit->pages, &info.sharedWith);
+    }
+
+    const auto room = PageRoom();
+    info.readyPages = room.first;
+    info.safePages = room.second;
+}
+
+void Cache::Publish(const BatchItem &item, const std::vector<uint32_t> &input, cudaStream_t stream) {
+    auto &slot = impl->Find(item.key, item.context);
+    if (!impl->prefixes || slot.stage != Stage::Idle || !stream || slot.inputs.size() != item.start ||
+        slot.completed != item.start + item.count || item.draftCount)
+        throw std::logic_error("unconfirmed MoE prefix input");
+    if (item.phase == Phase::Prefill) {
+        if (slot.completed > input.size()) throw std::logic_error("invalid MoE prefix input");
+        slot.inputs.insert(slot.inputs.end(), input.begin() + item.start, input.begin() + slot.completed);
+    } else {
+        if (item.count != 1 || !item.decodeId) throw std::logic_error("missing MoE decode ID");
+        slot.inputs.push_back(int(*item.decodeId));
+    }
+
+    if (slot.completed % impl->limit.pageTokens ||
+        ((impl->explicitTokens || slot.saved) && slot.completed % impl->interval)) return;
+    const auto &pages = slot.pages.front();
+    if (impl->prefixes->Publish(slot.context, slot.inputs, pages, [&] {
+            const auto first = std::find(impl->occupied.begin(), impl->occupied.end(), false);
+            if (first == impl->occupied.end()) throw std::logic_error("MoE prefix slots exhausted");
+            const auto bytes = impl->StateBytes();
+            auto copy = std::make_unique<Impl::Snapshot>(
+                impl->snapshots + size_t(first - impl->occupied.begin()) * bytes, *first);
+            RequireWorkerCuda(cudaMemcpyAsync(copy->data, impl->Base(slot), bytes, cudaMemcpyDeviceToDevice, stream),
+                              "copy MoE prefix state");
+            RequireWorkerCuda(cudaStreamSynchronize(stream), "confirm MoE prefix publication");
+            return copy;
+        })) {
+        slot.saved = true;
+        slot.frozen = uint32_t(pages.size());
+    }
+}
+
+void Cache::DescribeRelease(ReleaseInfo &info, ContextRef context, const char *pool) const {
+    const auto &slot = impl->Find(info.key, context);
+    const auto &pages = slot.pages.front();
+    if (impl->prefixes) info.sharedPages = impl->Shared(slot, pages);
+    for (size_t i = 0; i < pages.size(); ++i) {
+        auto &target = i < slot.frozen ? info.detached : info.returned;
+        target.push_back({pool, uint64_t(pages[i])});
+    }
+}
+
 void Cache::Reserve(const std::vector<BatchItem> &items) {
     if (!TryReserve(items)) throw std::length_error("no MoE KV pages");
 }
 
-/**
- * 单卡正式组批和预热均按本卡各层独立页表领取本次增量。
- * @param items 已筛除被拒绝输入的本地行。纯专家参与卡允许没有本地请求。
- * @return 确认全批可领取并完成预留时返回真。领页中途发生异常则撤销本次所有增量后上抛。
- */
-bool Cache::TryReserve(const std::vector<BatchItem> &items) {
+uint32_t Cache::SegmentCount(const BatchItem &item) const {
+    if (!impl->prefixes || item.phase != Phase::Prefill) return item.count;
+    return hicache::ChunkLimit(int(item.start), int(item.count), int(impl->interval));
+}
+
+bool Cache::PrepareBatch(const std::vector<BatchItem> &items) {
     if (items.size() > impl->slots.size()) throw std::invalid_argument("too many MoE cache writers");
     uint64_t demand = 0;
     std::set<ContextRef> writers;
@@ -221,7 +362,17 @@ bool Cache::TryReserve(const std::vector<BatchItem> &items) {
                 throw std::logic_error("incomplete MoE KV map");
         demand += impl->limit.Additional(slot.completed, item.count);
     }
-    if (!WorkerIndependentPages(impl->pools, impl->limit.pageTokens, demand)) return false;
+    if (impl->prefixes) return impl->prefixes->PrepareAppend(demand);
+    return WorkerIndependentPages(impl->pools, impl->limit.pageTokens, demand);
+}
+
+/**
+ * 单卡正式组批和预热均按本卡各层独立页表领取本次增量。
+ * @param items 已筛除被拒绝输入的本地行。纯专家参与卡允许没有本地请求。
+ * @return 确认全批可领取并完成预留时返回真。领页中途发生异常则撤销本次所有增量后上抛。
+ */
+bool Cache::TryReserve(const std::vector<BatchItem> &items) {
+    if (!PrepareBatch(items)) return false;
 
     try {
         for (const auto &item : items) {
@@ -233,6 +384,8 @@ bool Cache::TryReserve(const std::vector<BatchItem> &items) {
                 auto &map = slot.pages[i];
                 map.reserve(end);
                 while (map.size() < end) map.push_back(impl->pools[i]->GetUnusedPageIndex(true));
+                if (impl->prefixes && map != slot.pages.front())
+                    throw std::logic_error("inconsistent MoE prefix page order");
             }
         }
     } catch (...) {
@@ -300,7 +453,9 @@ void Cache::Release(const RequestKey &key, ContextRef context) {
     if (slot.stage != Stage::Idle && slot.stage != Stage::Failed)
         throw std::logic_error("MoE cache still in use");
     impl->Trim(slot, 0);
-    slot.completed = slot.capacity = 0;
+    slot.completed = slot.capacity = slot.frozen = 0;
+    slot.saved = false;
+    slot.inputs.clear();
     impl->active.erase(context);
     slot.context = 0;
     slot.key = {};
@@ -358,7 +513,11 @@ BatchIndex::BatchIndex(const Cache &cache, uint32_t maxRows)
     c.driver.CheckDevice();
     if (!capacity || capacity > INT_MAX) throw std::invalid_argument("invalid MoE row limit");
     const auto positions = CacheBytes(capacity, sizeof(Position));
-    const auto maps = CacheBytes(CacheBytes(c.pools.size() / 2, c.limit.pages), sizeof(Page));
+    // 启用共享后，两个请求可各自列出相同的完整页。按每槽最大可寻址位置预留映射。
+    const auto entries = c.prefixes ? CacheBytes(c.slots.size(), c.limit.Required(2048)) : c.limit.pages;
+    if (entries > UINT32_MAX) throw std::overflow_error("MoE logical page count overflow");
+    mapCapacity = uint32_t(entries);
+    const auto maps = CacheBytes(CacheBytes(c.pools.size() / 2, mapCapacity), sizeof(Page));
     const auto spans = CacheBytes(CacheBytes(c.linearLayers, c.slots.size()), sizeof(Span));
     if (positions > SIZE_MAX || maps > SIZE_MAX - positions || spans > SIZE_MAX - positions - maps)
         throw std::overflow_error("MoE batch index overflow");
@@ -392,7 +551,7 @@ void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t targe
         const auto &slot = c.Match(item, Stage::Writing);
         const auto held = slot.pages.front().size();
         if (!contexts.insert(item.context).second || slot.stream != target || item.offset != rows ||
-            item.count > capacity - rows || held > c.limit.pages - pages ||
+            item.count > capacity - rows || held > mapCapacity - pages ||
             held != c.limit.Required(item.start + item.count))
             throw std::invalid_argument("invalid MoE row or page mapping");
         if (tokens && (tokens->size() < rows + item.count ||

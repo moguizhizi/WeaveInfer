@@ -67,7 +67,8 @@ void ValidateFullAttentionTP(const ExecutorCommand &cmd, const std::vector<int> 
  */
 void ValidateMoe(const ExecutorCommand &cmd, const std::vector<int> &devices,
                  const std::vector<std::optional<ExecutorReply>> &replies) {
-    if (devices.size() > size_t(std::numeric_limits<int>::max()) || cmd.prefix || (cmd.mtp && devices.size() != 1))
+    if (devices.size() > size_t(std::numeric_limits<int>::max()) || (cmd.prefix && cmd.mtp) ||
+        ((cmd.prefix || cmd.mtp) && devices.size() != 1))
         throw std::runtime_error("unsupported Qwen3.5 MoE load configuration");
     if (std::none_of(replies.begin(), replies.end(), [](const auto &r) { return r.has_value(); })) return;
 
@@ -77,6 +78,8 @@ void ValidateMoe(const ExecutorCommand &cmd, const std::vector<int> &devices,
         if (!replies[rank]) continue;
         const auto &reply = *replies[rank];
         const auto where = "rank=" + std::to_string(rank) + " gpu=" + std::to_string(devices[rank]) + " ";
+        if (std::find(reply.enabled.begin(), reply.enabled.end(), "host_prefix") != reply.enabled.end())
+            throw std::runtime_error(where + "unsupported MoE host prefix");
         if (LocalMtpLimit(reply.enabled, cmd.mtp) != expected.Plan().draftLimit)
             throw std::runtime_error(where + "unexpected MoE prediction limit");
         if (reply.vocab != expected.Plan().vocab)

@@ -48,7 +48,24 @@ public:
     static CacheStorage Storage(const Qwen35MoeText &config, uint32_t pageTokens, uint32_t pages, uint32_t slots);
     /** 领取一个新槽，返回实例内不会重复分配的非零句柄。首次写入前清理旧线性状态。 */
     ContextRef Acquire(const RequestKey &key, uint32_t capacity);
-    /** 按各池的独立页号预检。缺页或目标页受传输保护时返回假，所有槽和页表保持原样。 */
+    static constexpr uint32_t snapshotLimit = 8; ///< 单卡每个模型实例预留的混合状态快照数。
+    /** 加载时启用本卡 GPU 前缀索引，预分配不可变快照。间隔使用实际位置数，零表示默认策略。 */
+    void EnablePrefixes(uint32_t tokens, uint32_t pages);
+    /** 在新槽内引用匹配的完整页，复制对应状态并回报实际恢复位置、共享来源和容量。 */
+    void Restore(BeginInfo &info, const RestorePlan &plan, const std::vector<uint32_t> &input, cudaStream_t stream);
+    /** 仅在前向确认后记入本次真实输入。满足保存边界时冻结整页并发布本槽独立快照。 */
+    void Publish(const BatchItem &item, const std::vector<uint32_t> &input, cudaStream_t stream);
+    /** 按本代冻结范围区分解除引用和归还私有页，核对仍由其他活动请求使用的页数。 */
+    void DescribeRelease(ReleaseInfo &info, ContextRef context, const char *pool) const;
+    /** 返回所有池中立即可用、安全回收后可用的最小页数，仅用于已启用前缀的实例。 */
+    std::pair<uint32_t, uint32_t> PageRoom() const;
+    /** 清除本卡全部索引和快照，保留活动请求已领取的引用。 */
+    size_t ClearPrefixes();
+    /** 返回当前 Prefill 到下一快照边界的长度，未启用或非 Prefill 时保留原长度。 */
+    uint32_t SegmentCount(const BatchItem &item) const;
+    /** 整批预检，在跨快照分段写入前一次确认所需容量并完成必要淘汰，不增加请求引用。 */
+    bool PrepareBatch(const std::vector<BatchItem> &items);
+    /** 未启用前缀时按各池独立页号预检，启用时同时检查共享页及安全淘汰顺序。 */
     bool TryReserve(const std::vector<BatchItem> &items);
     /** 整个批次先检查再领页，未提交前允许撤销。每个请求只出现一次。 */
     void Reserve(const std::vector<BatchItem> &items);
@@ -161,6 +178,7 @@ private:
     const Cache &cache;             ///< 只借用本实例的页和槽，禁止跨模型复用。
     uint32_t capacity;              ///< 本卡最大有效 Token 行数。
     uint32_t pageSize;              ///< 单页 Token 容量，由创建页池时的设置确定。
+    uint32_t mapCapacity;           ///< 每层逻辑页对数上限，同一物理前缀可出现在多条请求映射中。
     size_t bytes;                   ///< 两端各自持有的最大字节数。
     uint8_t *host = nullptr;        ///< 锁页主机映射，提交后直到批次完成保持不变。
     uint8_t *device = nullptr;      ///< 本卡映射，依次为位置、分层 KV 页对和线性区间。

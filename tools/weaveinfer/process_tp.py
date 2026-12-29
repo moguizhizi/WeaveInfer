@@ -154,7 +154,7 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     allowed.update(hicache.OPTIONS)
     if getattr(args, "prefix_cache_snapshot_interval_pages", -1) != -1:
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
-        if not allow_pd and not is_attention_ep(args) and model_backend(path) == QWEN35_BACKEND:
+        if not allow_pd and not is_attention_ep(args) and model_backend(path) in (QWEN35_BACKEND, QWEN35_MOE_BACKEND):
             allowed.add("prefix_cache_snapshot_interval_pages")
     if offload:
         allowed.add('threads')
@@ -294,8 +294,9 @@ class ProcessTPModel:
             from .weight_offload import configuration
             family = compat or (QWEN35_BACKEND if self._dense_qwen35 else QWEN35_MOE_BACKEND)
             if not self._dense_qwen35:
-                if (getattr(args, 'prefix_cache', '') == 'true' or getattr(args, 'enable_hierarchical_cache', False)
-                        or _cache_config or self.enable_metrics):
+                if ((getattr(args, 'prefix_cache', '') == 'true' and (compat or expert)) or
+                        getattr(args, 'enable_hierarchical_cache', False) or self.enable_metrics or
+                        (_cache_config and (compat or expert or _cache_config["enable_hierarchical_cache"]))):
                     raise ValueError('selected executor does not support prefix cache or HiCache')
             # 受监督组由副本池同时交付逻辑设备和延迟启动标志。独立启动沿用本组公开参数。
             if (_device_ids is not None) != (_defer_startup or expert) or getattr(args, 'dp', 1) != 1:
@@ -353,7 +354,7 @@ class ProcessTPModel:
             args, len(self.devices.split(",")), allow_disk=self._dense_qwen35)
         if cache_config and "hicache_disk_dir" in cache_config and not self._dense_qwen35:
             raise ValueError("disk prefixes require the dense Qwen3.5 process backend")
-        if self._dense_qwen35 and cache_config:
+        if (self._dense_qwen35 or self.config['model_type'] in MOE_TYPES) and cache_config:
             if cache_config["enable_metrics"]:
                 raise ValueError("Qwen3.5 process TP does not support HiCache metrics")
             if not cache_config["enable_hierarchical_cache"]:

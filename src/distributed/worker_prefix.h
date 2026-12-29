@@ -248,6 +248,29 @@ public:
         return true;
     }
 
+    /**
+     * 为直接维护页号数组的执行器领取完整前缀。先分配所有主机数组，逐池领取后
+     * 立即把对应页表交给请求。发生异常时调用方负责按已交接的页表清理并隔离本卡。
+     * @param row 当前索引内的不可变快照。
+     * @param targets 每个 K、V 池各一张空页表。调用者归还时逐池解除一次引用。
+     * @return 索引已失效返回假，不改变引用。归属或布局错误抛出异常。
+     */
+    bool ClaimPages(const Entry &row, std::vector<std::vector<int>> &targets) {
+        auto current = std::find_if(records.begin(), records.end(), [&](const Entry &r) { return &r == &row; });
+        if (current == records.end() || targets.size() != pools.size() ||
+            std::any_of(targets.begin(), targets.end(), [](const auto &pages) { return !pages.empty(); }))
+            throw std::logic_error("invalid worker prefix page claim");
+        if (!Resident(row.tokens, row.pages)) return false;
+
+        std::vector<std::vector<int>> copies(pools.size(), row.pages);
+        for (size_t i = 0; i < pools.size(); ++i) {
+            pools[i]->Pick(copies[i]);
+            targets[i].swap(copies[i]);
+        }
+        records.splice(records.begin(), records, current);
+        return true;
+    }
+
     /** 仅供本卡资源统计遍历，返回的引用不得跨操作保存。 */
     const std::list<Entry> &Entries() const { return records; }
 

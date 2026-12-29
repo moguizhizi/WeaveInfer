@@ -281,6 +281,10 @@ elif [[ ${1:-} == --decode-rejection-only ]]; then
     shift
     name=decode_rejection
     runner=run_decode_rejection.py
+elif [[ ${1:-} == --history-rejection-only ]]; then
+    shift
+    name=history_rejection
+    runner=run_history_rejection.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection

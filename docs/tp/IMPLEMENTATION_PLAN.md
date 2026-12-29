@@ -1412,10 +1412,11 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 | [稠密执行器](../../src/distributed/qwen35_executor.cpp)，C++ | 按本卡有效列数预留和组装多行分数。只有需要采样的项占行。返回分片全局起点和宽度，预热仍把全局词表大小交给公共采样模块 |
 | [批次核对](../../src/distributed/executor_batch.h)和[Worker](../../src/distributed/executor_worker.cpp)，C++ | 加载时核对分片，按全词表预留一次排序区及单行汇总区，计入本卡显存管理器，卸载时归还。整批身份、步号和本卡行布局通过后，逐行汇总和采样。返回 ID 按全局范围校验 |
 | [通信组校验](../../src/distributed/worker_collective.h)和[分数汇总](../../src/distributed/vocabulary_logits.h)，C++、NCCL、CUDA Runtime | 与投影求和共用组身份检查。单卡借用输入。均分时直接 AllGather 有效列。非均分时在各卡接收区中准备等宽分片，原地 AllGather 后按长短两类分片分别复制，忽略本地和通信填充。沿用前向线程默认流 |
-| [设备采样](../../src/distributed/executor_sampling.cu)，CUDA C++ | 在连续有效分数上执行贪心或 Top-K、Top-P。单行完成后再复用工作区。正常路径不把分数搬回主机 |
+| [设备采样](../../src/distributed/executor_sampling.cu)，CUDA C++ | 在连续有效分数上执行贪心或 Top-K、Top-P。随机采样对非负 FP32 分数只翻转低 31 位，负分保留原编码，正负零同分。升序排列后分数从高到低，同分按全局 ID 升序。重复惩罚复用临时区后用同一变换还原分数。正常路径不把分数搬回主机 |
 
 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh) 提供 `--logits-only`。检查覆盖单卡、TP2、TP4，含物理行尾高分、并列分数、正负零、非均匀分片和连续多行复用。
 
+- 固定重复惩罚用例使用 17 个有效列，将末列 ID 16 放入历史一次，系数为 2。Python 对原始分数独立计算预期值，C++ 将同一历史交给正式 GPU 采样入口。五行分别检验正负零并列、正分与零、最高分在中间分片、负分乘以系数和正分除以系数。固定抽样位置为 0.78，预期 ID 依次为 8、0、8、16、0，原始分数须逐位不变。
 - `--fixtures-only` 使用 [Python 夹具](../../test/distributed/run_vocabulary_logits.py) 生成分片和完整参考，验证证据检查能够识别错位、漏行和错误 ID。见 [TP-04Ob1a](../../project/TODO.md#tp-04ob1a)。
 - `--build <已有构建目录> --devices 0,1,2,3 --architecture <编译架构>` 使用 [C++ 设备检查器](../../test/distributed/vocabulary_logits_check.cpp) 直接从汇总进入正式采样。逐卡核对分数位模式和固定抽样结果，并验证短行与工作区不足时拒绝。见 [TP-04Ob1b](../../project/TODO.md#tp-04ob1b)。
 

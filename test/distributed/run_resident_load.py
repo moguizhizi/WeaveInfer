@@ -11,7 +11,16 @@ from run_http_admission import require
 from run_qwen35_batch import run_suite
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
+RETRY = {
+    "retry_limit": ["--release-retry-limit", "2"],
+    "retry_interval": ["--release-retry-interval-ms", "10000"],
+    "retry_boundary": ["--release-retry-limit", "3", "--release-retry-interval-ms", "10000"],
+    "retry_once": ["--release-retry-limit", "1", "--release-retry-interval-ms", "29999"],
+    "retry_lookup": ["--release-retry-limit", "2", "--release-retry-interval-ms", "10000"],
+}
 FAILURES = {
+    "retry_missing": "inconsistent release retry configuration",
+    "retry_bool": "inconsistent release retry configuration",
     "version": "invalid load telemetry version", "bool": "invalid load telemetry version",
     "missing": "missing resident load capability", "wrong_limit": "inconsistent resident KV load",
     "at_start": "invalid KV load page counts", "zero": "inconsistent resident KV load",
@@ -19,7 +28,7 @@ FAILURES = {
     "drift": "inconsistent resident KV load", "sequence": "out-of-order KV load event",
     "incomplete": "missing final KV load statistics",
 }
-CASES = tuple("resident_load_" + n for n in ("tp1", "tp2", "tp4", "other", "stream", "off", *FAILURES))
+CASES = tuple("resident_load_" + n for n in ("tp1", "tp2", "tp4", "other", "stream", "off", *RETRY, *FAILURES))
 
 
 def factory(directory, tp, *extra, moe=False):
@@ -51,11 +60,24 @@ def fixture(directory, name, row):
     request = dict(token_ids=[1] * 129, max_new_tokens=1, top_k=0, top_p=1, temperature=0, seed=0, eos_token_ids=[])
     actions = row["samples"] = []
     tokens = row["tokens"] = []
-    args = factory(directory, size)
+    flags = RETRY.get(kind, RETRY["retry_once"] if kind.startswith("retry_") else [])
+    args = factory(directory, size, *flags)
+    if kind in ("retry_limit", "retry_interval", "retry_boundary"):
+        try:
+            with make_normal_llm_model(args):
+                raise AssertionError("invalid release retry policy accepted")
+        except ValueError as error:
+            row["error"] = str(error)
+            require("--release-retry-limit" in row["error"] and not (directory / "started.json").exists(),
+                    "unrelated or late rejection")
+        return
     with patch.dict(sys.modules, transformers=tokenizer_module()):
         try:
             with make_normal_llm_model(args) as model:
                 row["workers"] = model.ready["workers"]
+                row["retry"] = {k: v for k, v in model.ready.items() if k.startswith("release_retry_")}
+                require(row["retry"] == {k[2:].replace("-", "_"): int(v) for k, v in zip(flags[::2], flags[1::2])},
+                        "release retry flags lost or added")
                 require(model.session.load_state["kv_cache_usage"] == 0, "not empty at startup")
                 if kind != "off":
                     model.session.load_observer = actions.append

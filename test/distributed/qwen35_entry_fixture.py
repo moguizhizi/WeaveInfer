@@ -740,6 +740,11 @@ def serve(args, report, children, stack):
         if case.startswith("kv_http_") and case != "kv_http_legacy":
             pages = 16.0 if case == "kv_http_bad_limit" else (48 if case == "kv_http_large" else 16)
             capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=pages))
+        if "--release-retry-limit" in args and not case.endswith("_retry_missing"):
+            report.update(release_retry_limit=int(args["--release-retry-limit"]),
+                          release_retry_interval_ms=int(args["--release-retry-interval-ms"]))
+            if case.endswith("_retry_bool"):
+                report["release_retry_limit"] = True
         if "--worker-restart-limit" in args and not case.endswith("_no_ack"):
             report.update(worker_epoch=0, worker_restart_limit=int(args["--worker-restart-limit"]),
                           worker_restart_interval_ms=int(args["--worker-restart-interval-ms"]),

@@ -160,6 +160,37 @@ void Receipt(const std::string &mode) {
     throw std::runtime_error("accepted invalid ownership");
 }
 
+/**
+ * 以完整请求键读取模型历史。未命中、抢占记录与无效参数均不可恢复页预算。
+ * @param mode 单个查询情形，检查后确认原记录没有被消费或更新。
+ */
+void CheckQuery(const std::string &mode) {
+    ReleaseHistory history;
+    StateQuery query{QueryScope::Release, first.uuid, first.generation};
+    const bool preempt = mode == "query_preempt";
+    Check(preempt ? history.Remember(Info(first), ReleasePoint{4, 3}) : history.Remember(Info(first)),
+          "missing release record");
+    if (mode == "query_missing") query.uuid = other.uuid;
+    else if (mode == "query_generation") query.generation = next.generation;
+    else if (mode == "query_any") query.generation.reset();
+    else if (mode == "query_unloaded") history.Clear();
+    else if (!preempt && mode != "query_current") throw std::runtime_error("unknown query mode");
+
+    const auto answer = history.QueryRelease(query);
+    if (mode == "query_current") {
+        const auto &state = std::get<StateSnapshot>(answer);
+        Check(state.loaded && !state.request && state.usage && !state.usage->pages && !state.usage->slots &&
+              !state.usage->bytes && state.released && state.released->key == first &&
+              state.released->returned.at(0).id == 7 && state.released->detached.at(0).id == 5 &&
+              state.released->sharedPages == 2 && state.released->readyPages == 17, "invalid historical release");
+    } else {
+        const auto &error = std::get<ExecutorError>(answer);
+        Check(error.code == (mode == "query_any" ? ExecutorCode::INVALID_ARGUMENT : ExecutorCode::RESOURCE_UNKNOWN)
+              && !error.usage, "unconfirmed release accepted");
+    }
+    Check(bool(history.Find(first)) == (mode != "query_unloaded"), "query changed history");
+}
+
 /** 核对保留期内的身份、快照、访问和销毁行为。 */
 void Inspect(const std::string &mode) {
     if (mode == "shutdown") {
@@ -217,6 +248,7 @@ int main(int argc, char **argv) {
         else if (mode == "new_generation") Owner(next);
         else if (mode.rfind("claim_", 0) == 0) Claim(mode);
         else if (mode.rfind("ref_", 0) == 0) Receipt(mode);
+        else if (mode.rfind("query_", 0) == 0) CheckQuery(mode);
         else Inspect(mode);
         std::cout << ",\"status\":\"PASS\"}\n";
         return 0;

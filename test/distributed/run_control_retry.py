@@ -12,7 +12,7 @@ RECEIPTS = {
 }
 SENDS = {name: count for count, names in RECEIPTS.items() for name in names}
 CHECKS = ("load", "begin", "batch", "clear", "unload", "bounds", "expired", "session", "reason",
-          "generation", "original")
+          "generation", "original", "lookup_deferred", "lookup_conflict", "lookup_stale")
 HOST = (*SENDS, *CHECKS)
 VALID = ("normal", "query", "timeout", "candidate", "twice", "conflict", "bounds")
 BAD = ("extra", "missing", "broadcast", "fraction", "bool", "no_counts", "early", "extended", "backend",

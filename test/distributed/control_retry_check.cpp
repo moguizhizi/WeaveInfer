@@ -97,7 +97,13 @@ std::array<int, 4> Respond(const std::string &mode, Peers &peers, const Executor
             const auto input = Receive(fd, end);
             Validate(input, Kind::ExecutorCommand, sessionId, initial + n);
             ++received[rank];
-            auto reply = cache.Dispatch(input, [&](const Bytes &body) {
+            const bool lookup = rank == slow && !query && n == 3;
+            Check(IsReleaseQuery(input) == lookup, "wrong recovery operation");
+            auto reply = lookup ? cache.QueryRelease(input, [&](const ExecutorCommand &original) {
+                Check(original.op == ExecutorOp::EndRequest && original.key == command.key &&
+                      original.reason == command.reason && calls == 1, "unexpected history query");
+                return Reply(original, rank, false);
+            }) : cache.Dispatch(input, [&](const Bytes &body) {
                 ++calls;
                 Check(body == EncodeCommand(command), "changed request");
                 return Reply(command, rank, mode == "miss");
@@ -134,6 +140,50 @@ std::array<int, 4> Respond(const std::string &mode, Peers &peers, const Executor
         Check(calls == 1, "operation executed twice");
     }
     return received;
+}
+
+/**
+ * 核对独立查询遇到在途归还、冲突记录或身份变化时的行为。
+ * @param mode 预期情形。查询不能重新执行归还，只有匹配的在途查询能订阅最终确认。
+ */
+void Lookup(const std::string &mode) {
+    ExecutorCommand cmd{ExecutorOp::EndRequest, {{7}, 3}};
+    cmd.reason = FinishReason::LENGTH;
+    const Message original{Kind::ExecutorCommand, sessionId, initial, WrapControl(initial, EncodeCommand(cmd))};
+    Message query{Kind::ExecutorCommand, sessionId, initial + 2, ReleaseQuery(original.payload)};
+    ControlReplay cache;
+    const auto receipt = Reply(cmd, 1, false);
+    const bool delayed = mode == "lookup_deferred";
+    cache.Dispatch(original, [&](const Bytes &) { return delayed ? Bytes{} : receipt; });
+
+    if (delayed) {
+        DeferredRelease pending(original, true);
+        pending.Join({Kind::ExecutorCommand, sessionId, initial + 1, original.payload});
+        pending.Join(query);
+        size_t count = 0;
+        pending.Finish(cache, receipt, [&](const Message &reply) {
+            Validate(reply, Kind::ExecutorReply, sessionId, initial + count);
+            Check(reply.payload == receipt, "wrong joined receipt");
+            ++count;
+        });
+        Check(count == 3, "missing deferred confirmation");
+        return;
+    }
+
+    if (mode == "lookup_stale") query.payload.at(32) ^= 1;
+    bool checked = false;
+    try {
+        cache.QueryRelease(query, [&](const ExecutorCommand &) {
+            checked = true;
+            return Reply(cmd, 2, false);
+        });
+    } catch (const std::runtime_error &e) {
+        const bool conflict = mode == "lookup_conflict";
+        Check(checked == conflict && std::string(e.what()) == (conflict ? "conflicting release history" :
+                                                                    "unmatched release query"), "wrong failure");
+        return;
+    }
+    throw std::runtime_error("invalid query accepted");
 }
 
 /**
@@ -268,6 +318,7 @@ int main(int argc, char **argv) {
         else if (mode == "once" || mode == "old_first" || mode == "new_first" || mode == "split" ||
                  mode == "split_body" || mode == "conflict" || mode == "query" || mode == "miss") Exercise(mode, 2);
         else if (mode == "twice" || mode == "timeout" || mode == "candidate") Exercise(mode, 3);
+        else if (mode == "lookup_stale" || mode == "lookup_conflict" || mode == "lookup_deferred") Lookup(mode);
         else Reject(mode);
         std::cout << ",\"status\":\"PASS\"}\n";
         return 0;

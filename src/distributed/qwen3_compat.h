@@ -57,6 +57,9 @@ public:
             throw std::runtime_error("invalid Qwen3 TP model plan");
     }
 
+    /** 返回加载时已确认的本卡能力，只能在当前适配器存活期间借用。 */
+    const FeatureSet &Features() const { return model.enabled; }
+
     /**
      * 旧指令不含 UUID。用会话和起始指令序号组成仅在该组内有效的 16 字节兼容键。
      * @param session 进程组会话，重启时变化。

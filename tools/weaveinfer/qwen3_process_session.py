@@ -22,7 +22,8 @@ from .tp_load import validate_load
 from .tp_session_io import SessionResponses, decode_session_object, encode_session_frame
 from . import worker_recovery
 from .qwen3_process_chat import (BACKEND, QWEN35_EXECUTORS, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
-                                 check_qwen35_process, gpu_memory_utilization, model_backend, qwen35_backend,
+                                 check_qwen35_process, gpu_memory_utilization, model_identity, qwen35_backend,
+                                 check_compat_features,
                                  check_model_features, graph_arguments, mtp_arguments, schedule_arguments)
 
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
@@ -227,7 +228,7 @@ class Qwen3ProcessSession:
             raise ValueError("devices must be distinct nonnegative indices")
         self.binary, self.worker, self.model = (Path(value).resolve() for value in (binary, worker, model))
         self.devices = device_ids
-        family = model_backend(self.model)
+        family, self._model_type = model_identity(self.model)  # 启动前固定兼容模型身份，供加载与卸载核对。
         self._family = family  # 从模型配置固定，启动、重建和关停都要核对。
         self._uses_executor = family in QWEN35_EXECUTORS  # 只决定公共消息格式，不选择模型内部计算。
         self._expert_routing = expert_routing  # 本次进程组的固定路由，None 表示普通单卡或 TP。
@@ -509,7 +510,15 @@ class Qwen3ProcessSession:
 
     def _check_graph(self, report, *, reset=False, decodes=None, cleared=False):
         key = "graph_after_unload" if reset else "graph"
-        if self._uses_executor and report.get("event") in ("ready", "shutdown"):
+        if not self._uses_executor and report.get("event") in ("ready", "shutdown"):
+            info = check_compat_features(report, self._model_type, len(self.devices),
+                                         graph=self.cuda_graph, prefix=self.prefix_cache)
+            if reset:
+                if info != self._model_features:
+                    raise RuntimeError("compatibility features changed during session")
+            else:
+                self._model_features = copy.deepcopy(info)
+        elif self._uses_executor and report.get("event") in ("ready", "shutdown"):
             self._check_features(report, reset=reset)
             actual = report.get("prefix_cache")
             if (actual != self._prefix_options or (actual is not None and (

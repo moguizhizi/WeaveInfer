@@ -2046,6 +2046,7 @@ struct ProcessGroup::Impl {
         }
         if (options.cudaGraph && !options.graphPadding) args.insert(args.end(), {"--cuda-graph-padding", "0"});
         if (options.batchInvariant) { args.push_back("--batch-invariant"); args.push_back("1"); }
+        if (options.reportCompatFeatures) { args.push_back("--report-compat-features"); args.push_back("1"); }
         if (options.reportDeviceMemory) { args.push_back("--report-device-memory"); args.push_back("1"); }
         if (options.pageSize) { args.push_back("--page-size"); args.push_back(std::to_string(options.pageSize)); }
         if (options.cacheTokens) { args.push_back("--tokens"); args.push_back(std::to_string(options.cacheTokens)); }
@@ -2221,6 +2222,8 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
             options.customAllReduce || options.batchInvariant || options.devices.size() < 2 ||
             options.startupModelType != "qwen3_5_moe" || (options.pageSize && options.pageSize != 128) ||
             (options.cacheTokens && options.cacheTokens != 2048))) ||
+        (options.reportCompatFeatures && (options.controlOnly || options.batchInvariant ||
+            !options.startupModelType.empty())) ||
         options.startupModelType.empty() != options.startupModelDir.empty() ||
         (!options.startupModelDir.empty() && options.startupModelDir.front() != '/') ||
         options.startupModelDir.find('\0') != std::string::npos ||
@@ -2921,15 +2924,29 @@ std::vector<ProcessModelInfo> ProcessGroup::LoadModel(const std::string &directo
                 throw std::invalid_argument("batch-invariant currently supports Qwen2 MoE only");
             auto replies = impl->Exchange(moe ? Kind::LoadQwenMoe : Kind::LoadQwen3, Kind::ModelLoaded, payload,
                                           Clock::now() + std::chrono::milliseconds(timeoutMs));
+            const bool features = impl->options.reportCompatFeatures && !moe;
             std::vector<ProcessModelInfo> results;
             for (const auto &reply : replies) {
                 const auto expectedConfig = MoeBatchInvariantConfig();
                 const size_t expectedSize = impl->options.batchInvariant ? 24 + 4 * expectedConfig.size() : 20;
-                if (reply.payload.size() != expectedSize || !Get32(reply.payload, 0) || (!Get64(reply.payload, 4) &&
+                if ((features ? reply.payload.size() <= expectedSize : reply.payload.size() != expectedSize) ||
+                    !Get32(reply.payload, 0) || (!Get64(reply.payload, 4) &&
                     (!std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") || !Get64(reply.payload, 12)))) {
                     throw std::runtime_error("invalid Qwen3 loading result");
                 }
                 results.push_back({Get32(reply.payload, 0), Get64(reply.payload, 4), Get64(reply.payload, 12)});
+                if (features) {
+                    try {
+                        auto local = ReadCompatFeatures(reply.payload, impl->options.cudaGraph, impl->options.prefixCache);
+                        const auto &root = results.front().enabled;
+                        if (results.size() > 1 && (root.size() != local.size() ||
+                            !std::is_permutation(root.begin(), root.end(), local.begin())))
+                            throw std::runtime_error("inconsistent compatibility model across ranks");
+                        results.back().enabled = std::move(local);
+                    } catch (const std::exception &e) {
+                        throw std::runtime_error("rank=" + std::to_string(results.size() - 1) + " " + e.what());
+                    }
+                }
                 if (impl->options.batchInvariant) {
                     if (Get32(reply.payload, 20) != 1)
                         throw std::runtime_error("worker did not enable requested batch-invariant mode");

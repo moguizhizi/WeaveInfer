@@ -650,7 +650,9 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
 
     // 上下文和生成长度是独立的执行能力约束，不影响输入本身的最低驻留量。
     backend.validate(prompt, options, confirmed.vocab);
-    if (options.temperature > 0) SamplingCapability(features).Require(options.temperature);
+    // 旧入口由协调器取得完整分数并校验 CPU 采样参数，Worker 没有设备随机采样能力。
+    if (options.temperature > 0 && !(backend.fusedPrefill && backend.sample))
+        SamplingCapability(features).Require(options.temperature);
     if (!backend.fusedPrefill && prompt.size() < prefill.tailMinimum)
         throw std::invalid_argument("prompt shorter than minimum Prefill tail");
     if (backend.fusedPrefill && prompt.size() > chunkSize)

@@ -164,6 +164,62 @@ inline bool ValidFeatures(const FeatureSet &features) {
     return true;
 }
 
+/**
+ * 在模型加载应答尾部追加公共能力段。名称和数目同时受限，空集合由允许缺省的调用方省略。
+ * @param out 本卡加载消息体，编码失败时不得发送。
+ * @param features 本次实际启用的能力，保留原始顺序。
+ */
+inline void PutModelFeatures(std::vector<uint8_t> &out, const FeatureSet &features) {
+    if (!ValidFeatures(features)) throw std::invalid_argument("invalid model features");
+    Put32(out, kModelFeatures);
+    Put32(out, uint32_t(features.size()));
+    for (const auto &name : features) {
+        Put32(out, uint32_t(name.size()));
+        out.insert(out.end(), name.begin(), name.end());
+    }
+    if (out.size() > kMaxPayload) throw std::invalid_argument("oversized feature report");
+}
+
+/**
+ * 读取单份能力段，拒绝无标记、空集、重复项、非法名称和越界字段。
+ * @param in 已定位到能力段标记的本卡回执，调用方负责核对结尾。
+ * @return 本次加载的有序能力副本，不借用原消息内存。
+ */
+inline FeatureSet ReadModelFeatures(BodyReader &in) {
+    if (in.U32() != kModelFeatures) throw std::runtime_error("missing model feature report");
+    const auto count = in.U32();
+    if (!count || count > 64) throw std::runtime_error("invalid model feature count");
+    FeatureSet features;
+    for (uint32_t i = 0; i < count; ++i) features.push_back(in.Text(64));
+    if (!ValidFeatures(features)) throw std::runtime_error("invalid model features");
+    return features;
+}
+
+/**
+ * 核对普通 TP 兼容生成的加载回执。固定头仍由调用方检查权重数量和字节数。
+ * 兼容入口仅回传本地词表分数，采样能力由调用方决定，禁止误报设备采样和调度图规格。
+ * @param data 旧权重头和已协商的公共能力段。
+ * @param graph 本组是否为逐请求解码启用图路径，实际捕获与回放由运行计数另行验证。
+ * @param prefix 本组是否允许复用完整前缀。
+ * @return 已核对的本卡能力。报告不完整或配置矛盾时抛异常。
+ */
+inline FeatureSet ReadCompatFeatures(const std::vector<uint8_t> &data, bool graph, bool prefix) {
+    BodyReader in(data);
+    in.U32();
+    in.U64();
+    in.U64();
+    auto features = ReadModelFeatures(in);
+    in.Finish();
+
+    FeatureSet expected{"text", "single_request", "host_logits"};
+    if (graph) expected.emplace_back("legacy_decode_graph");
+    if (prefix) expected.emplace_back("prefix_cache");
+    if (std::find(features.begin(), features.end(), "moe") != features.end()) expected.emplace_back("moe");
+    if (features.size() != expected.size() || !std::is_permutation(features.begin(), features.end(), expected.begin()))
+        throw std::runtime_error("inconsistent compatibility features");
+    return features;
+}
+
 /** 将抢占进度同时用于指令和应答，禁止将空批次或普通计算应答解释为归还确认。 */
 inline void PutReleasePoint(std::vector<uint8_t> &out, const ReleasePoint &point) {
     if (point.computed > 2048 || point.accepted > 2048)
@@ -682,16 +738,7 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
             Put32(out, reply.prefill->alignment);
             Put32(out, reply.prefill->tailMinimum);
         }
-        if (!reply.enabled.empty()) {
-            if (!ValidFeatures(reply.enabled)) throw std::invalid_argument("invalid model features");
-            Put32(out, kModelFeatures);
-            Put32(out, uint32_t(reply.enabled.size()));
-            for (const auto &feature : reply.enabled) {
-                Put32(out, uint32_t(feature.size()));
-                out.insert(out.end(), feature.begin(), feature.end());
-            }
-            if (out.size() > kMaxPayload) throw std::invalid_argument("oversized feature report");
-        }
+        if (!reply.enabled.empty()) PutModelFeatures(out, reply.enabled);
     } else if (!reply.weights.empty() || reply.kvPages || !reply.rankKVPools.empty() ||
                reply.prefill || !reply.enabled.empty()) {
         throw std::invalid_argument("weight receipt outside model load");
@@ -839,13 +886,7 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
                 if (!reply.prefill->Valid()) throw std::runtime_error("invalid loaded Prefill limits");
             }
         }
-        if (in.HasTag() && in.NextIs(kModelFeatures)) {
-            in.U32();
-            const auto count = in.U32();
-            if (!count || count > 64) throw std::runtime_error("invalid model feature count");
-            for (uint32_t i = 0; i < count; ++i) reply.enabled.push_back(in.Text(64));
-            if (!ValidFeatures(reply.enabled)) throw std::runtime_error("invalid model features");
-        }
+        if (in.HasTag() && in.NextIs(kModelFeatures)) reply.enabled = ReadModelFeatures(in);
     }
     if (cmd.draftCount) {
         if (in.U32() != kMtpResult || in.U32() != cmd.start || in.U32() != cmd.draftCount ||

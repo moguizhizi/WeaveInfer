@@ -71,9 +71,14 @@ public:
             !plan.vocabSize || plan.vocabSize > UINT32_MAX || !plan.vocabCount ||
             plan.vocabBegin >= plan.vocabSize || plan.vocabCount > plan.vocabSize - plan.vocabBegin)
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Worker, "mismatched Qwen3 TP plan"};
+        FeatureSet enabled{"text", "single_request", "host_logits"};
+        if (p.options.graph) enabled.emplace_back("legacy_decode_graph");
+        if (p.options.prefixCache) enabled.emplace_back("prefix_cache");
         if (p.options.precision != "float16" || !p.options.pageSize || p.options.pageSize != uint32_t(GetPageLen()) ||
             p.limits.slots || p.limits.bytes ||
-            std::any_of(p.required.begin(), p.required.end(), [](const auto &f) { return f != "text"; }))
+            std::any_of(p.required.begin(), p.required.end(), [&](const auto &f) {
+                return std::find(enabled.begin(), enabled.end(), f) == enabled.end();
+            }))
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported Qwen3 load options"};
 
         const uint64_t pages = DefaultKVPageCount(GetPageLen());
@@ -83,8 +88,10 @@ public:
             options = p.options;
             io.weights = std::make_unique<Qwen3DeviceWeights>(*source, io.stream, io.maxTensorBytes,
                                                               io.maxDeviceBytes, GetPageLen(), GetMaxTokens());
+            if (options.graph && io.weights->Offloaded())
+                throw std::runtime_error("CPU weight offload requires Eager execution");
             model = {p.modelType, std::string(plan.layerCount, 'F'), uint32_t(plan.vocabSize),
-                     uint32_t(plan.vocabBegin), uint32_t(plan.vocabCount), {pages, 0, 0}, {"text"}};
+                     uint32_t(plan.vocabBegin), uint32_t(plan.vocabCount), {pages, 0, 0}, std::move(enabled)};
             source.reset();
             return model;
         } catch (const std::exception &e) {

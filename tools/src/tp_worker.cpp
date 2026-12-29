@@ -103,6 +103,7 @@ struct DeviceRuntime {
     bool customAllReduce;   ///< 进程组初始化时选择归约后端。
     bool prefixCache;       ///< 允许跨请求复用完整前缀页。
     bool batchInvariant = false; ///< 仅用于现有 MoE 专用模式。
+    bool reportCompatFeatures = false; ///< 启动时由普通生成入口确定，仅向该连接返回兼容能力段。
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
     cudaStream_t stream = nullptr; ///< 本线程默认流，模型卸载后仍可复用。
     ncclComm_t comm = nullptr;     ///< 进程组通信句柄，最后一个模型卸载后才可销毁。
@@ -307,6 +308,19 @@ struct DeviceRuntime {
         if (moe || weights->Paging()) {
             layerExecutor = std::make_unique<weaveinfer::distributed::Qwen3LayerExecutor>(
                 *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
+        }
+        if (reportCompatFeatures && !moe) {
+            if (dense) {
+                PutModelFeatures(result, dense->Features());
+            } else {
+                // 旧加载入口也可能命中 Qwen2 MoE 的普通 TP 分片。它不持有稠密执行器。
+                if (cudaGraph && weights->Offloaded())
+                    throw std::runtime_error("CPU weight offload requires Eager execution");
+                FeatureSet enabled{"text", "single_request", "host_logits", "moe"};
+                if (cudaGraph) enabled.emplace_back("legacy_decode_graph");
+                if (prefixCache) enabled.emplace_back("prefix_cache");
+                PutModelFeatures(result, enabled);
+            }
         }
         if (batchInvariant) {
             Put32(result, 1);
@@ -785,10 +799,13 @@ int main(int argc, char **argv) {
             }
         }
         if (args.size() != 10 + args.count("--page-size") + args.count("--tokens") + args.count("--batch-invariant") +
-                           args.count("--report-device-memory") + args.count("--cuda-graph-padding") +
+                           args.count("--report-device-memory") + args.count("--report-compat-features") +
+                           args.count("--cuda-graph-padding") +
                            args.count("--executor-ep") + args.count("--audit-tp-sampling") ||
             args.at("--control-fd") != uint64_t(kWorkerFd) ||
             (args.count("--cuda-graph-padding") && (!args.at("--cuda-graph") || args.at("--cuda-graph-padding") > 1)) ||
+            (args.count("--report-compat-features") && (args.at("--report-compat-features") != 1 ||
+                args.at("--control-only") || args.count("--batch-invariant") || !modelType.empty())) ||
             (args.count("--report-device-memory") && (args.at("--report-device-memory") != 1 || args.at("--control-only"))) ||
             args.at("--world-size") == 0 || args.at("--world-size") > 1024 ||
             args.at("--rank") >= args.at("--world-size") || args.at("--device") > INT_MAX ||
@@ -850,6 +867,7 @@ int main(int argc, char **argv) {
         runtime.cudaGraph = args.at("--cuda-graph") != 0;
         runtime.customAllReduce = args.at("--custom-allreduce") != 0;
         runtime.prefixCache = args.at("--prefix-cache") != 0;
+        runtime.reportCompatFeatures = args.count("--report-compat-features") != 0;
         runtime.batchInvariant = args.count("--batch-invariant") && args.at("--batch-invariant") != 0;
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         for (const auto &name : {"--page-size", "--tokens"}) {

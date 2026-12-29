@@ -2888,3 +2888,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 执行器](../../src/distributed/qwen35_executor.cpp)用同一份本卡容量表为 20 个 FP16 中间张量计费、分配、逐行复核地址和容量。按加载时核准的最大验证宽度计费一次，使用本卡分片宽度，不乘请求数。卸载时先确认设备访问结束。
 - [C++ 稠密模型](../../src/models/qwen3_5.cpp)把各层临时结果写入[前向工作区](../../include/models/qwen3_5.h)。单次只借给一行验证，后续行在本卡流完成后复用。词嵌入、残差和最终归一化直接使用请求独占的隐藏状态，回退时仍可取到每个已确认位置。逐行递归的备用路径将结果写回固定存储。沿用原 CUDA C++ 算子，未开启验证图。
 - [Python 进程测试](../../test/distributed/run_mtp_process.py)沿用 `--mtp-process-only`。从模型配置独立核算单卡工作区字节数，检查每次验证的输入宽度、核准容量、复用次数与生成结果。只统计上述张量的逻辑分配，不作为设备峰值或吞吐结论。
+
+<a id="mtp-verification-kv-layout"></a>
+
+### 7.146 Qwen3.5 稠密进程的验证段 KV 布局与直接写页
+
+- [C++ 模型](../../src/models/qwen3_5.cpp)在非融合验证时把已拆出门控的临时区复用为转置后的 Q。保留连续的 K、V 原始布局 `[1,T,H,D]`，融合路径仍提供 `[H,T,D]`。T 表示本次验证宽度，H 和 D 分别为本卡 KV 头数和头宽。普通 Prefill 和 Decode 保持原路径。
+- [CUDA C++ 写页](../../src/devices/cuda/attention/fastllm-attention.cu)先核对两份输入的形状、步长和目标池，按头和位置的元素步长读取 K、V，对照设备页表写入 FP16。保留现有跨页、接受和回退边界。
+- [C++ 写页诊断](../../src/distributed/qwen35_paged_kv.cpp)按位置读取整行或跨头收集独立参考值。[Python 进程测试](../../test/distributed/run_mtp_process.py)固定两侧相同的融合阈值。[Python 缓存专项](../../test/distributed/run_mtp_cache.py)沿用 `--mtp-cache-only`，按头排列的参考行记录为 -1，按位置排列记录为 -2。尾页恰好填满和从新页开始两例要求融合，其他四例要求按位置写入。核对实际源布局、全部位置的位模式和最终保留的状态。

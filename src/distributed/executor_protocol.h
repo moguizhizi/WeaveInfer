@@ -133,7 +133,21 @@ inline constexpr uint32_t kMemoryStats = 0x314d454d; // MEM1
 /** 加载回执尾部的本卡逻辑页容量，旧版回执没有该段。 */
 inline constexpr uint32_t kKVCapacity = 0x3150564b; // KVP1
 inline constexpr uint32_t kKVLayerPages = 0x314c504b; // KPL1，每层按层号和 K、V 页数排列。
+inline constexpr uint32_t kKVSizedLayers = 0x324c504b; // KPL2，每层另带 K、V 每个物理页的 Token 数。
 inline constexpr size_t kKVLayerBytes = 4 + 8 + 8;
+inline constexpr size_t kKVSizedLayerBytes = kKVLayerBytes + 4 + 4;
+
+/**
+ * 核对物理池可寻址的位置范围。显式页长的合法性和逻辑页换算由整份报告另行检查。
+ * @param pair 本层 K 和 V 的独立物理上限。
+ * @return 两个池的最大位置都能用当前进程的有符号索引表示时为真。
+ */
+inline bool AddressableKVPools(const KVLayerPages &pair) {
+    const auto k = pair.keyPageTokens ? pair.keyPageTokens : 128u;
+    const auto v = pair.valuePageTokens ? pair.valuePageTokens : 128u;
+    return pair.keys <= INT32_MAX / k && pair.values <= INT32_MAX / v;
+}
+
 inline constexpr uint32_t kPrefillRules = 0x31524650; // PFR1
 
 inline constexpr uint32_t kModelFeatures = 0x31504143; // CAP1
@@ -641,17 +655,23 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         }
         if (!reply.rankKVPools.empty()) {
             const auto &pools = reply.rankKVPools.front();
+            const bool sized = !pools.empty() && pools.front().keyPageTokens;
+            const auto stride = sized ? kKVSizedLayerBytes : kKVLayerBytes;
             if (reply.rankKVPools.size() != 1 || !ValidKVPoolReport(pools, reply.kvPages) ||
-                out.size() > kMaxPayload - 8 || pools.size() > (kMaxPayload - 8 - out.size()) / kKVLayerBytes)
+                out.size() > kMaxPayload - 8 || pools.size() > (kMaxPayload - 8 - out.size()) / stride)
                 throw std::invalid_argument("invalid loaded KV pools");
-            Put32(out, kKVLayerPages);
+            Put32(out, sized ? kKVSizedLayers : kKVLayerPages);
             Put32(out, uint32_t(pools.size()));
             for (const auto &pair : pools) {
-                if (pair.keys > INT32_MAX / 128 || pair.values > INT32_MAX / 128)
+                if (!AddressableKVPools(pair))
                     throw std::invalid_argument("oversized loaded KV pool");
                 Put32(out, pair.layer);
                 Put64(out, pair.keys);
                 Put64(out, pair.values);
+                if (sized) {
+                    Put32(out, pair.keyPageTokens);
+                    Put32(out, pair.valuePageTokens);
+                }
             }
         }
         if (reply.prefill) {
@@ -791,15 +811,22 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
             reply.kvPages = in.U64();
             if (reply.kvPages < 16 || reply.kvPages > INT32_MAX / 128)
                 throw std::runtime_error("invalid loaded KV capacity");
-            if (in.HasTag() && in.NextIs(kKVLayerPages)) {
-                in.U32();
+            if (in.HasTag() && (in.NextIs(kKVLayerPages) || in.NextIs(kKVSizedLayers))) {
+                const bool sized = in.U32() == kKVSizedLayers;
+                const auto stride = sized ? kKVSizedLayerBytes : kKVLayerBytes;
                 const auto count = in.U32();
-                if (!count || count > data.size() / kKVLayerBytes)
+                if (!count || count > data.size() / stride)
                     throw std::runtime_error("invalid loaded KV pool count");
                 auto &pools = reply.rankKVPools.emplace_back();
                 for (uint32_t i = 0; i < count; ++i) {
                     KVLayerPages pair{in.U32(), in.U64(), in.U64()};
-                    if (pair.keys > INT32_MAX / 128 || pair.values > INT32_MAX / 128)
+                    if (sized) {
+                        pair.keyPageTokens = in.U32();
+                        pair.valuePageTokens = in.U32();
+                        if (!pair.keyPageTokens || !pair.valuePageTokens)
+                            throw std::runtime_error("missing KV physical page length");
+                    }
+                    if (!AddressableKVPools(pair))
                         throw std::runtime_error("oversized loaded KV pool");
                     pools.push_back(pair);
                 }

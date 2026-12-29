@@ -42,6 +42,9 @@ void ValidateMoe(const ExecutorCommand &cmd, const std::vector<int> &devices,
             for (const auto &pool : pools) {
                 if (pool.layer >= plan.layers.size() || !plan.layers[pool.layer].full)
                     throw std::runtime_error(where + "invalid MoE KV layer=" + std::to_string(pool.layer));
+                if ((pool.keyPageTokens || pool.valuePageTokens) &&
+                    (pool.keyPageTokens != 128 || pool.valuePageTokens != 128))
+                    throw std::runtime_error(where + "unexpected MoE KV page length");
                 if (std::max(pool.keys, pool.values) > 16ull * cmd.requestSlots)
                     throw std::runtime_error(where + "oversized MoE KV pool");
             }

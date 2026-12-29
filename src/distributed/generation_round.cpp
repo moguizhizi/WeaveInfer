@@ -1330,8 +1330,7 @@ void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEven
         auto &item = current->second;
         if (shrunk) {
             const auto required = limit.Required(item.prompt.size());
-            if (backend.expertWorld ? required > limit.pages :
-                pools.FirstExceeded([required](size_t) { return required; }).has_value()) {
+            if (!pools.FitsInput(item.prompt.size(), backend.expertWorld != 0)) {
                 item.result.kvRejection = std::make_shared<KVCapacityExceeded>(
                     uint32_t(item.prompt.size()), required, limit);
                 FinishWaiting(current->first, FinishReason::ERROR, &events);

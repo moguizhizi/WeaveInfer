@@ -12,7 +12,7 @@
 
 namespace weaveinfer::distributed {
 
-/** 无法组批时对单个请求下一输入位置的只读诊断。仅限整个历史常驻且各卡同页长的路径。 */
+/** 无法组批时对单个请求下一输入位置的只读诊断。仅限完整历史常驻且可按统一逻辑页记账的路径。 */
 enum class KVStepAvailability {
     Writable, ///< 本请求有可写尾页或每张卡均能再分配一页，不能把其他调度限制归因于缺页。
     Busy,     ///< 单独执行可容纳，目前至少有一个必需池的余量不足。
@@ -20,7 +20,7 @@ enum class KVStepAvailability {
 };
 
 /**
- * 调度器在模型加载后持有的本副本容量快照。同页长下，每卡的各个 K、V 池单独保存。
+ * 调度器在模型加载后持有的本副本容量快照。保存各卡各层物理上限，动态调度使用已验证的共同逻辑页单位。
  * 旧回执只提供卡内最小值。仅当每卡所需页数相同，才可用共同上限折算组批余量。
  * 普通请求活动不改变快照，模型卸载后整体清空。
  */
@@ -49,7 +49,7 @@ public:
         if (!layers.empty() && layers.size() != ranks)
             throw std::runtime_error("incomplete per-rank KV pools");
         for (size_t rank = 0; rank < layers.size(); ++rank) {
-            if (!ValidKVPoolReport(layers[rank], capacities[rank]))
+            if (!ValidKVPoolReport(layers[rank], capacities[rank], common.pageTokens))
                 throw std::runtime_error("inconsistent per-rank KV pools");
         }
     }
@@ -60,23 +60,47 @@ public:
     /** 借用加载期确认的每卡上限。仅 EP 组批将它们视为可独立分配的容量。 */
     const std::vector<uint64_t> &Capacities() const { return capacities; }
 
-    /** 本卡所有同布局必需池的单池上限。编号越界表示缺少容量证据。 */
+    /** 本卡所有必需池可共同覆盖的逻辑页上限。编号越界表示缺少容量证据。 */
     uint64_t Capacity(size_t rank) const { return capacities.at(rank); }
 
-private:
-    /** 核对单卡全部必需池。旧格式只保留各池共同上限。 */
-    bool Exceeds(size_t rank, uint64_t need) const {
-        if (layers.empty()) return need > capacities.at(rank);
-        for (const auto &pool : layers.at(rank))
-            if (need > pool.keys || need > pool.values) return true;
-        return false;
+    /**
+     * 按单张卡实际页长核算完整驻留需求，旧协议使用已核实的卡内共同上限。
+     * @param rank 本次加载的组内编号，越界时抛异常。
+     * @param tokens 完整历史位置数，包含命中的前缀。
+     * @return 该卡的每个必需池均能容纳时为真。
+     */
+    bool FitsRank(size_t rank, uint64_t tokens) const {
+        const auto needed = common.Required(tokens);
+        if (layers.empty()) return needed <= Capacity(rank);
+        for (const auto &pool : layers.at(rank)) {
+            if (!pool.keyPageTokens) {
+                // 旧帧在加载时已核实同页长，同卡所有层共用一次取整。
+                if (needed > pool.keys || needed > pool.values) return false;
+            } else if (!pool.Fits(tokens)) return false;
+        }
+        return true;
     }
 
-public:
+    /**
+     * 对照加载快照检查请求能否驻留，不查询 Worker 或扣减动态额度。
+     * @param tokens 完成整个输入需要同时保留的 Token 数量。
+     * @param independent 仅 EP 使用任一归属卡可容纳的规则。普通 TP 要求所有卡均可容纳。
+     * @return 能容纳时为真。尚无有效快照时抛异常，禁止按容量不足拒绝请求。
+     */
+    bool FitsInput(uint64_t tokens, bool independent) const {
+        if (capacities.empty()) throw std::logic_error("missing per-rank KV capacity");
+        for (size_t rank = 0; rank < capacities.size(); ++rank) {
+            const bool fits = FitsRank(rank, tokens);
+            if (independent && fits) return true;
+            if (!independent && !fits) return false;
+        }
+        return !independent;
+    }
+
     /**
      * 抢占试算无解时分别核对下一位置的最低驻留量和实际增量，不扩大首次准入的检查范围。
      * @param computed 当前分配已确认的输入长度，包含已恢复的前缀。
-     * @param occupied 副本内每个等价池的已占用物理页数，已扣除重复引用，不含逻辑预留。
+     * @param occupied 副本内已占用的逻辑页数，已扣除重复引用，不含逻辑预留。
      * @param count 最小可执行的实际输入数，普通 Decode 默认为一步。
      * @param owner EP 的实际归属卡。普通 TP 留空，要求整个副本都能容纳。
      * @return 单步可执行性。未加载或账目矛盾时抛出异常，不能误报为容量超限。
@@ -85,12 +109,13 @@ public:
                                  std::optional<size_t> owner = std::nullopt) const {
         if (!count) throw std::logic_error("missing minimum KV step");
         const auto held = common.Required(computed);
-        const auto next = common.Required(uint64_t(computed) + count);
+        const auto tokens = uint64_t(computed) + count;
+        const auto next = common.Required(tokens);
         const auto limit = owner ? Capacity(*owner) : common.pages;
         if (occupied < held || occupied > limit)
             throw std::logic_error("inconsistent KV occupancy");
-        if (owner ? Exceeds(*owner, next) : FirstExceeded([next](size_t) { return next; }).has_value())
-            return KVStepAvailability::Exceeded;
+        const bool fits = owner ? FitsRank(*owner, tokens) : FitsInput(tokens, false);
+        if (!fits) return KVStepAvailability::Exceeded;
         return limit - occupied < next - held ? KVStepAvailability::Busy : KVStepAvailability::Writable;
     }
 
@@ -103,7 +128,7 @@ public:
     std::optional<size_t> FirstExceeded(Required required) const {
         if (capacities.empty()) throw std::logic_error("missing per-rank KV capacity");
         for (size_t rank = 0; rank < capacities.size(); ++rank)
-            if (Exceeds(rank, required(rank))) return rank;
+            if (required(rank) > Capacity(rank)) return rank;
         return std::nullopt;
     }
 };

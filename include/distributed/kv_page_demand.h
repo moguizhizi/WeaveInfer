@@ -45,31 +45,57 @@ struct ResidentKVLimit {
 };
 
 /**
- * 一张卡上同页长的两个全注意力池。只保存初始化后可供请求使用的物理页数。
- * 加载期间扣完固定保留页再发布，正常分配、抢占或回收不改变这份上限。
+ * 单卡单层 K、V 池扣除固定预留后的物理上限。随本次加载发布，正常分配和归还不改变。
+ * 显式页长按池记录，不能跨池借页。旧格式两个页长都为零，沿用执行路径的逻辑页长。
  */
 struct KVLayerPages {
-    uint32_t layer{};       ///< 模型逻辑层号，按升序上报，不含没有 KV 的层。
-    uint64_t keys{};        ///< 本层 K 池最大可用页数，不含计算图的占用。
-    uint64_t values{};      ///< 本层 V 池最大可用页数，不能与 K 池相互抵扣。
+    uint32_t layer{};           ///< 模型逻辑层号，按升序上报，不含没有 KV 的层。
+    uint64_t keys{};            ///< 本层 K 池可用于请求的物理页数。
+    uint64_t values{};          ///< 本层 V 池可用于请求的物理页数。
+    uint32_t keyPageTokens{};   ///< 每个 K 页覆盖的输入位置数，显式格式必须为正。
+    uint32_t valuePageTokens{}; ///< 每个 V 页覆盖的输入位置数，显式格式必须为正。
+
+    /**
+     * 用完整历史长度检查两个已验证的显式页长物理池，分别向上取整。
+     * @param tokens 本请求需要同时驻留的完整历史长度。
+     * @return 两个池都足够时为真。
+     */
+    bool Fits(uint64_t tokens) const {
+        const ResidentKVLimit k{keys, keyPageTokens};
+        const ResidentKVLimit v{values, valuePageTokens};
+        return k.Required(tokens) <= keys && v.Required(tokens) <= values;
+    }
 };
 using KVPoolReport = std::vector<KVLayerPages>;
 
 /**
- * 校验同页长的本卡逐池证据，明细不齐或最小值和兼容字段不符时拒绝使用。
- * @param report 一卡一次加载提交的全部必需池，逻辑层号不可重复。
- * @param common 已扣除固定保留的本卡共同页数。
- * @return 各池都有证据且最小值正确时为真。具体层集合由模型加载校验独立检查。
+ * 校验逐池上限和请求调度使用的逻辑页单位。动态预算仍以完整逻辑页为单位，只有每个逻辑页
+ * 都能映射为整数个物理页且最小物理上限恰好落在逻辑页边界时，才可无损复用该预算。
+ * 按商和余数比较，避免物理页数乘页长溢出。不可表达的布局在加载时拒绝，不向下截断容量。
+ * @param report 单卡全部必需池，层号严格递增。同一份报告统一使用显式或隐式页长。
+ * @param common 扣除固定预留后的本卡共同逻辑页数。
+ * @param logical 每个逻辑页覆盖的输入位置数，现行进程协议为 128。
+ * @return 所有物理池覆盖共同上限且至少一个池精确达到上限时为真。
  */
-inline bool ValidKVPoolReport(const KVPoolReport &report, uint64_t common) {
-    if (!common || report.empty()) return false;
-    uint64_t smallest = UINT64_MAX;
+inline bool ValidKVPoolReport(const KVPoolReport &report, uint64_t common, uint32_t logical = 128) {
+    if (!common || !logical || report.empty()) return false;
+    const bool sized = report.front().keyPageTokens != 0;
+    bool exact = false;
+    const auto check = [&](uint64_t pages, uint32_t width) {
+        if (sized != bool(width)) return false;
+        if (!width) width = logical;
+        if (logical % width) return false;
+        const auto ratio = logical / width;
+        const auto groups = pages / ratio;
+        if (groups == common && pages % ratio == 0) exact = true;
+        return groups >= common;
+    };
     for (std::size_t i = 0; i < report.size(); ++i) {
         const auto &pair = report[i];
-        if (i && report[i - 1].layer >= pair.layer) return false;
-        smallest = std::min({smallest, pair.keys, pair.values});
+        if ((i && report[i - 1].layer >= pair.layer) || !check(pair.keys, pair.keyPageTokens) ||
+            !check(pair.values, pair.valuePageTokens)) return false;
     }
-    return smallest == common;
+    return exact;
 }
 
 } // namespace weaveinfer::distributed

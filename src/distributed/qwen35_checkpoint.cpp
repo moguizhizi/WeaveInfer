@@ -576,6 +576,10 @@ void ValidateWeightReports(const ExecutorCommand &cmd, const std::vector<int> &d
                     if (config.layers[layer] != 'F') continue;
                     Require(index < pools.size() && pools[index].layer == layer,
                             "missing KV pools for layer=" + std::to_string(layer));
+                    const auto &pool = pools[index];
+                    Require((!pool.keyPageTokens && !pool.valuePageTokens) ||
+                            (pool.keyPageTokens == 128 && pool.valuePageTokens == 128),
+                            "unexpected dense KV page length at layer=" + std::to_string(layer));
                     ++index;
                 }
                 Require(index == pools.size(), "unexpected KV pool layer");

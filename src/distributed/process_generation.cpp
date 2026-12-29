@@ -633,8 +633,7 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
     if (const auto limit = InputLimit(); limit.pages) {
         // 分层缓存只改变完整页来源。当前执行器仍要在一次 Prefill 结束时持有全部输入页。
         const auto required = limit.Required(prompt.size());
-        const bool exceeded = backend.expertWorld ? required > limit.pages :
-            pools.FirstExceeded([required](size_t) { return required; }).has_value();
+        const bool exceeded = !pools.FitsInput(prompt.size(), backend.expertWorld != 0);
         if (TraceGenerationProgress()) {
             const auto id = RequestIdText(request.Key().uuid);
             std::fprintf(stderr, "WEAVEINFER_KV_RESIDENCY %s %zu %u %u %llu %llu %d\n", id.data(), prompt.size(),

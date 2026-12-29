@@ -9,7 +9,7 @@ from weaveinfer.qwen3_process_chat import check_mtp_report
 
 PROGRESS = "WEAVEINFER_GENERATION_PROGRESS"
 BATCH = "WEAVEINFER_GENERATION_BATCH"
-VALID = ("mixed", "three", "single", "four", "reject", "reorder")
+VALID = ("mixed", "three", "single", "four", "reject", "reorder", "parallel_slots")
 FAULTS = {
     "owner": "debit", "charge": "debit", "slots": "prediction charge", "pages": "prediction charge",
     "repeat": "unique plan", "unknown": "unique plan", "late": "balance", "zero": "prediction charge",
@@ -18,8 +18,10 @@ FAULTS = {
     "generation": "generation", "count": "draft", "wrong_input": "input", "page": "cache",
     "tail": "cache", "prefix": "prefix", "invalid": "draft", "range": "range",
     "limit": "draft", "foreign": "context", "progress": "start", "resumed": "verification",
+    "slot_alias": "slot overlap", "slot_range": "slot range", "slot_gap": "slot sequence",
+    "slot_missing": "missing slot", "slot_count": "slot width", "slot_duplicate": "duplicate slot",
 }
-DEVICE = {f"tp{world}_tokens{budget}": (world, budget) for world in (1, 2, 4) for budget in (3, 5)}
+DEVICE = {f"tp{world}_tokens{budget}": (world, budget) for world in (1, 2, 4) for budget in (3, 5, 15)}
 
 
 def inspect(log, world, limits, outputs, contexts, vocab, row):
@@ -36,6 +38,9 @@ def inspect(log, world, limits, outputs, contexts, vocab, row):
     rounds = row["budgets"] = audit_budget(log, limits)
     frames, plans, submitted = [], [], []
     evidence = [{} for _ in range(world)]
+    slots = [{} for _ in range(world)]
+    uses = [[0] * limits[0] for _ in range(world)]
+    row["slot_uses"] = uses
     for line in log.splitlines():
         if line.startswith(BATCH + " "):
             frames.append(tuple(map(int, line.split()[1:])))
@@ -49,6 +54,12 @@ def inspect(log, world, limits, outputs, contexts, vocab, row):
         elif line.startswith(TAG + " submit "):
             plans.append(submitted)
             submitted = []
+        elif line.startswith("QWEN35_VERIFY_SLOT "):
+            rank, ctx, generation, step, slot, use, count = map(int, line.split()[1:])
+            require(0 <= rank < world and ctx in contexts and generation == 1, "slot identity")
+            index = contexts[ctx], step
+            require(index not in slots[rank], "duplicate slot")
+            slots[rank][index] = slot, use, count
         elif line.startswith("QWEN35_MTP"):
             tag, *fields = line.split()
             values = list(map(int, fields))
@@ -71,6 +82,7 @@ def inspect(log, world, limits, outputs, contexts, vocab, row):
     bindings = {}
     retained = row["retained"] = []
     competing = set()
+    parallel = False
     for events, batch in zip(rounds, plans, strict=True):
         ids = [entry[1] for entry in events if entry[0] == "planned"]
         require(len(ids) == len(batch), "missing plan")
@@ -80,6 +92,8 @@ def inspect(log, world, limits, outputs, contexts, vocab, row):
         debit = {e[1]: events[i-1][3] - e[3] for i, e in enumerate(events) if e[0] == "prediction"}
         require(sum(cmd[3] for cmd in batch) == limits[1] - events[-1][3], "debit sum")
         decode = [cmd[3] for cmd in batch if cmd[1] == "decode"]
+        occupied = [set() for _ in range(world)]
+        parallel |= sum(width > 1 for width in decode) == 3
         if len(decode) == 3 and 1 in decode and sum(decode) == limits[1]:
             competing.update((key, len(history[key])) for key, phase, _, width, _, _ in batch
                              if phase == "decode" and width == 1)
@@ -114,11 +128,25 @@ def inspect(log, world, limits, outputs, contexts, vocab, row):
             require(tokens[step-1:last] == drafts[:accepted] and
                     (accepted == len(drafts) or tokens[last] != drafts[accepted]), "accepted prefix")
             require(world == 1 or all(result == tokens[last] for result, _ in records), "broadcast")
-            retained.append(dict(uuid=key, step=step, ranks=records))
+            # 槽号属于本卡，不能要求不同 Rank 或同一请求的不同轮次使用相同编号。
+            require(all(index in part for part in slots), "missing slot")
+            assigned = [part.pop(index) for part in slots]
+            for rank, (slot, use, count) in enumerate(assigned):
+                require(0 <= slot < limits[0], "slot range")
+                require(slot not in occupied[rank], "slot overlap")
+                occupied[rank].add(slot)
+                require(count == len(drafts), "slot width")
+                uses[rank][slot] += 1
+                require(use == uses[rank][slot], "slot sequence")
+            retained.append(dict(uuid=key, step=step, ranks=records, slots=assigned))
             done[key] = end
 
     require(not any(evidence), "extra verification")
     require(all(done[key] == len(req["token_ids"]) + len(ids) - 1 for key, (req, ids) in outputs.items()), "progress")
+    require(not any(slots), "extra slot")
+    if limits[1] == 15:
+        require(parallel and all(max(values) > 1 for values in uses), "missing parallel slots or reuse")
+        return
     require(competing, "missing competing Decode rows")
     require(any(max(history[key][index:]) > 1 for key, index in competing), "no resumption")
 
@@ -126,12 +154,13 @@ def inspect(log, world, limits, outputs, contexts, vocab, row):
 def fixture(directory, name, row):
     """/** 三个请求在不同步结束，故障用例分别修改账本、执行区间或某一张卡的证据。 */"""
     world = {"single": 1, "four": 4}.get(name, 2)
-    budget = 3 if name == "three" else 5
+    budget = 15 if name == "parallel_slots" or name.startswith("slot_") else 3 if name == "three" else 5
     outputs = {str(i): (dict(token_ids=[1], max_new_tokens=n), [i] * n)
                for i, n in enumerate((4, 6, 10), 1)}
     contexts = {int(k): k for k in outputs}
     done = dict.fromkeys(outputs, 0)
-    log, proofs = [], []
+    log, proofs, storage = [], [], []
+    uses = [[0] * 3 for _ in range(world)]
     while True:
         active = [key for key, (_, tokens) in outputs.items() if done[key] < len(tokens)]
         if not active:
@@ -143,7 +172,7 @@ def fixture(directory, name, row):
             free -= 1
             log.append(f"{TAG} planned {key} 0 {free} 4 0")
         items = []
-        for key in active:
+        for ordinal, key in enumerate(active):
             _, tokens = outputs[key]
             start = done[key]
             k = 0 if prefill else min(4, free, len(tokens) - start - 1)
@@ -160,6 +189,10 @@ def fixture(directory, name, row):
                 if reject:
                     fields[8] += 1
                 proofs.append(fields)
+                for rank in range(world):
+                    slot = (ordinal + rank) % 3
+                    uses[rank][slot] += 1
+                    storage.append([rank, int(key), 1, start + 1, slot, uses[rank][slot], k])
 
         log.extend(items)
         log.append(f"{TAG} submit 0 0 {free} 4 0")
@@ -220,6 +253,19 @@ def fixture(directory, name, row):
                     data[-1] += 1
             tag = "QWEN35_MTP" if world == 1 else f"QWEN35_MTP_RANK {rank} {token}"
             log.append(tag + " " + " ".join(map(str, data)))
+    if name == "slot_alias":
+        storage[2][4] = storage[0][4]
+    if name == "slot_range":
+        storage[0][4] = 3
+    if name == "slot_gap":
+        storage[-1][5] += 1
+    if name == "slot_missing":
+        storage.pop()
+    if name == "slot_count":
+        storage[0][6] += 1
+    if name == "slot_duplicate":
+        storage.append(storage[0])
+    log.extend("QWEN35_VERIFY_SLOT " + " ".join(map(str, fields)) for fields in reversed(storage))
     text = "\n".join(log)
     (directory / "native.stderr.log").write_text(text)
     try:

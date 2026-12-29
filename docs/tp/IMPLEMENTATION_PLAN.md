@@ -3165,3 +3165,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 调度器](../../src/distributed/generation_round.cpp)在有运行请求可执行、另一个请求的下一次 Decode 超过原归属池时，复核确认进度与完整历史所需页数。只有普通 TP 的必需池上限或专家组任一合法归属都无法容纳下一位置时，才在该轮将超限请求单独标记为错误。另有可容纳历史的卡时暂不提前裁决。所有请求均无法推进时仍按归还、抢占试算和实际归属诊断的原顺序处理。
 - 本轮保持原槽和物理页占用，其他已选行照常提交。超限行不再提交，按原有归还确认交付已接受的 Token 与增长错误。保留既有取消、超时、EOS 和长度结束判定。
 - [C++ 主机用例](../../test/distributed/expert_group_check.cpp)通过正式连续生成入口模拟 Worker，检查双卡各自占用、输出顺序、结束原因和回收时机。[Python 用例清单](../../test/distributed/run_expert_capacity.py)通过后台入口 `--expert-capacity-only --build` 调用已有检查器。生产配置若保证完整上下文常驻，则可能无法用普通输入触发此边界。
+
+<a id="session-json"></a>
+
+### 7.179 服务请求与应答的 JSON 校验
+
+- [C++ 公共解码](../../tools/src/tp_session_json.h)检查完整对象、UTF-8 文本和数值范围。合法 JSON 每个字符串外的冒号对应一个字段，逐层统计解析后保留的键数，识别重复键造成的覆盖。检查发生在[常驻消息分发](../../tools/src/tp_service_io.h)、[单次请求读取](../../tools/src/tp_generate.cpp)和[既有 MoE 通道](../../tools/src/moe_generate.cpp)交给业务逻辑之前。各模型保留自己的执行器和请求参数约束。
+- [Python 会话收发](../../tools/weaveinfer/tp_session_io.py)在登记前完成请求编码和长度检查。同步与并发响应及[单次报告](../../tools/weaveinfer/qwen3_process_chat.py)都在分发前拒绝重复键、非有限值和非法文本。[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)和[专家会话](../../tools/weaveinfer/qwen_moe_process_session.py)制作本地请求副本时也核对序列化后的字段。长度头、取消标识和提交顺序不变。
+- [Python 检查](../../test/distributed/run_session_json.py)经 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--session-json-only`。添加 `--fixtures-only` 运行 29 项 Python 检查，或用 `--build` 指向已有 [C++ 检查器](../../tools/src/tp_check.cpp)运行 12 项主机检查。全模型双向联调独立验收。

@@ -965,6 +965,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q13c](#tp-04q13c) | [协调器接收请求和取消的编码检查](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 已接 C++ 常驻服务和单次请求解码 | 待编译及主机运行 0/12 | 未验收 | 验证按原始字节拒绝重复键、非法文本和非有限数 |
 | [TP-04Q13d](#tp-04q13d) | [并发会话慢回调与收包时限](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | Python 读者记录交付时刻 | 4/4 套接字检查通过 | 验收成功 | 仅覆盖按时、缺失、恰好到期和迟到应答 |
 | [TP-04Q13e](#tp-04q13e) | [生成回执的采样参数精度](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 单次和常驻 C++ 回执已接入 | 待编译及主机运行 0/1 | 未验收 | 对照网络序帧长、正文与 Python 原请求，独立于 GPU 采样结果 |
+| [TP-04Q13f](#tp-04q13f) | [Python 提交与回显的精度、类型一致性](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 已接单次与常驻生成 | 5/5 新增模拟通过 | 验收成功 | 仅覆盖 Python 入口，原生收发仍见 TP-04Q13e |
 | [TP-04Q14](#tp-04q14) | [10.3 C++ 协调器与 GPU Worker 的指令和应答编码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding) | 公共指令和应答已用二进制，批次专项见 [TP-04Q14b](#tp-04q14b) | 待多模型联调 | 未验收 | 核对各模型共用编解码逻辑，收发双方对指令、请求归属及应答内容的解释一致 |
 | [TP-04Q14a](#tp-04q14a) | [混排指令的独立二进制样本](../docs/tp/IMPLEMENTATION_PLAN.md#batch-plan-fields) | 已补单项、混排、逆序和 MTP 样本 | Python 布局检查 4/4 | 验收成功 | 只核对样本中的字段偏移和扩展字节 |
 | [TP-04Q14b](#tp-04q14b) | [混排指令的主机收发](../docs/tp/IMPLEMENTATION_PLAN.md#batch-plan-fields) | 已统一单项与批次校验 | 待编译和主机运行 0/26 | 未验收 | 核对 16 项线上收帧及 10 项本地下发约束，另复查图选择的两项非法输入 |
@@ -5034,6 +5035,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04q13e"></a>
 
 **TP-04Q13e｜生成回执的采样参数精度**　[C++ 检查器](../tools/src/tp_check.cpp)以原始 JSON 输入极小非零温度、三分之一概率、接近 1 的重复惩罚及整数种子。用单次报告编码核对常驻应答帧及长度，由 [Python 检查](../test/distributed/run_session_json.py)再次解码对比。2026-12-29 回归会话 JSON 33 项、并发收发 17 项、生成 31 项、常驻加载 25 项均为 Python 离线检查，未执行原生往返。
+
+<a id="tp-04q13f"></a>
+
+**TP-04Q13f｜提交与回显的精度及类型**　2026-12-29 修复前，[单次模拟](../test/distributed/run_qwen35_tp_generate.py) 3 项、[并发模拟](../test/distributed/run_session_json.py) 2 项失败。19 位整数形式的温度或重复惩罚经双精度回传后误报请求不匹配，另外布尔值和浮点 ID 可冒充等值的合法字段。修复后后台 `20261229T204142Z_qwen35_tp_generate_8d22ce56` 43/43、`20261229T204142Z_session_json_1f6bf7ad` 35/35，覆盖保留 18 位整数、原请求不变、同组另一请求正常收尾和错误回显隔离。另回归并发收发 17、取消与拒绝 41、KV 准入 13、时限 30、组恢复 37 项。仅验证 Python 与模拟协调器，本地证据按最近 5 条轮换。
 
 <a id="tp-04q14"></a>
 

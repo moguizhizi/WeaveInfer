@@ -885,7 +885,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q6d](#tp-04q6d) | 采样参数归属记录判定 | Python 合成记录 | 新增 14/14 预期拒绝通过 | 验收成功 | 仅核对错请求、错代次、参数串用、精度丢失、记录异常和重复采样的判定 |
 | [TP-04Q7](#tp-04q7) | [10.1.3 批次执行反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-batch-reply) | 已接单卡及普通 TP 逐卡进度交接，最终结果仍核对本轮依赖，待多卡验证 | 待验证 | 未验收 | 按批内请求核对实际进度、必要的资源变化和异常。采样结果按请求和生成步只回报一次，未产生输出的分块无需等待采样结果 |
 | [TP-04Q8](#tp-04q8) | [10.1.5 公共指令的自动重试条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-timeout-retry) | 已接[按连接补发及迟到确认处理](../docs/tp/IMPLEMENTATION_PLAN.md#tp-control-retry)，已接[进行中反馈](../docs/tp/IMPLEMENTATION_PLAN.md#tp-release-progress)，独立事务交错下发待接 | 待验证 | 未验收 | 核对七条指令的重试条件，仅向未确认的 Worker 安全重试。新指令序号仍对应原操作，回收防重见 [TP-04S15](#tp-04s15) |
-| [TP-04Q9](#tp-04q9) | [10.1.5 资源归还的重试次数与总时限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-retry-candidates) | 已接显式间隔、次数和总时限，默认参数未定 | 首版候选参数待验证 | 未验收 | 核对回收进行中不重复发送，重试不延长总时限，已确认故障立即转入恢复。不得因超时恢复资源额度或阻塞独立任务 |
+| [TP-04Q9](#tp-04q9) | [10.1.5 资源归还的重试次数与总时限](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-retry-candidates) | 已接[常驻入口显式间隔、次数和总时限](../docs/tp/IMPLEMENTATION_PLAN.md#release-recovery-query)，默认关闭，候选值未定 | 首版候选参数待验证 | 未验收 | 核对回收进行中不重复发送，重试不延长总时限，已确认故障立即转入恢复。不得因超时恢复资源额度或阻塞独立任务 |
 | [TP-04Q9a](#tp-04q9a) | 重试报告判定 | 已接 Python 合成报告核对 | 20 例后台通过 | 验收成功 | 仅验证逐卡次数、目标范围、时间和错误证据的判断 |
 | [TP-04Q9b](#tp-04q9b) | 重发条件与原始应答复用 | 已接 C++ 策略和 Worker 回执检查 | 待编译及运行 | 未验收 | 11 例核对禁止重发的五种操作、配置边界及跨会话、代次和原因冲突 |
 | [TP-04Q9c](#tp-04q9c) | 独立连接重发、截止时刻与故障 | 已接 C++ 主机流式连接检查 | 待编译及运行 | 未验收 | 16 例核对指定卡、迟到应答、半帧、断连和总超时 |
@@ -1096,10 +1096,13 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AB](#tp-04ab) | [正常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-transitions) | 已接[逐卡回收记录](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-resources)及[在途状态异步交接](../docs/tp/IMPLEMENTATION_PLAN.md#tp-rank-draining) | 待编译及验证 | 未验收 | 按卡核对有无在途访问的两条路径。可跳过 `DRAINING`，归还前必须确认 `QUIESCENT`，同一次分配结束后不能重新进入 `IN_USE` |
 | [TP-04ABa](#tp-04aba) | [在途回收与最终归还的交接](../docs/tp/IMPLEMENTATION_PLAN.md#tp-rank-draining) | C++ 主机用例已接正式协议与控制线程 | 待编译及验证 | 未验收 | 普通与交错回收、补发、故障和预算隔离 |
 | [TP-04ABb](#tp-04abb) | 单卡在途通知与独立归还报告判读 | Python 模拟 | 54/54 通过 | 验收成功 | 仅验证回收进度和交错批次合成报告 |
-| [TP-04AB1](#tp-04ab1) | [异常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-unknown) | 已接隔离及[本代逐卡回执核实](../docs/tp/IMPLEMENTATION_PLAN.md#tp-release-progress)，独立恢复查询仍待接入 | 待编译及验证 | 未验收 | 核对进入 `UNKNOWN` 的条件及核实后的三种转换。无法确认安全时隔离资源，禁止仅凭超时或恢复通信判定已归还 |
+| [TP-04AB1](#tp-04ab1) | [异常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-unknown) | 已接隔离及[本代逐卡回执核实](../docs/tp/IMPLEMENTATION_PLAN.md#tp-release-progress)及[原会话归还记录查询](../docs/tp/IMPLEMENTATION_PLAN.md#release-recovery-query) | 待编译及验证 | 未验收 | 核对进入 `UNKNOWN` 的条件及核实后的三种转换。无法确认安全时隔离资源，禁止仅凭超时或恢复通信判定已归还 |
 | [TP-04AB1a](#tp-04ab1a) | [EP 归属卡回收进度与补发](../docs/tp/IMPLEMENTATION_PLAN.md#ep-release-owner) | 已接 C++ 定向归还 | 待编译及主机运行 0/2 | 未验收 | 首发与补发只到归属卡，原事务单独交付最终回执 |
 | [TP-04AB1b](#tp-04ab1b) | [EP 收尾期间的资源归属](../docs/tp/IMPLEMENTATION_PLAN.md#ep-release-owner) | 已接 C++ 调度线程 | 待编译及主机运行 0/5 | 未验收 | 非零编号、错卡、代次不符、重复及提前确认 |
 | [TP-04AB1c](#tp-04ab1c) | EP 定向回收报告判定 | Python 模拟报告 | 4/4 后台通过 | 验收成功 | 仅核实首发、重取、错卡和缺失最终页数的报告判定 |
+| [TP-04AB1d](#tp-04ab1d) | [归还重试参数与握手](../docs/tp/IMPLEMENTATION_PLAN.md#release-recovery-query) | Python 服务入口与模拟协调器 | 7/7 后台通过 | 验收成功 | 仅覆盖参数成对传递、时限边界与回显校验 |
+| [TP-04AB1e](#tp-04ab1e) | 本代归还记录只读查询 | C++ 执行器回收历史 | 待编译及主机运行 0/6 | 未验收 | 正常记录、缺失、代次错误、未指定代次、抢占及卸载 |
+| [TP-04AB1f](#tp-04ab1f) | 原会话归还核实协议 | C++ 通信线程和 Worker | 待编译及主机运行 0/3 | 未验收 | 核实与进行中交错、原记录冲突、错代查询。四卡重试另见 [TP-04Q9a](#tp-04q9a) |
 | [TP-04AB2](#tp-04ab2) | [抢占后重新分配与资源代次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-generation) | 已接[原代保留及整代重分配](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)及[单卡抢占释放](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-preempt-release)，已接[多卡控制回执](../docs/tp/IMPLEMENTATION_PLAN.md#tp-group-control)，多卡实机接入待完成 | 待编译及验证 | 未验收 | 核对保留原资源时代次不变，归还后重新分配时代次递增。旧代次的迟到确认不得改变当前代次的资源状态或触发重复归还 |
 | [TP-04AB2a](#tp-04ab2a) | 单卡抢占重入记录判定 | Python 合成记录 | 5/5 通过 | 验收成功 | 仅覆盖记录判定，含重算步骤、漏行及错误采样注入 |
 | [TP-04AB2b](#tp-04ab2b) | 抢占释放指令与应答关联 | 已接 C++ 协议和 12 项主机用例 | 待编译及验证 | 未验收 | 核对释放前置条件、帧边界、归还进度、零占用与代次 |
@@ -5506,7 +5509,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04ab1a"></a>
 
-**TP-04AB1a｜定向归还**　[两条本地连接](../test/distributed/release_progress_check.cpp)仅向卡 1 下发，检查首发、重取、迟到进度及最终页数，卡 0 不收到归还指令。沿用现有重试配置，未增加故障后独立查询。
+**TP-04AB1a｜定向归还**　[两条本地连接](../test/distributed/release_progress_check.cpp)仅向卡 1 下发，检查首发、重取、迟到进度及最终页数，卡 0 不收到归还指令。本例仅设置一次重试。两次以上的归还记录核实另见 [TP-04AB1f](#tp-04ab1f)。
 
 <a id="tp-04ab1b"></a>
 
@@ -5515,6 +5518,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ab1c"></a>
 
 **TP-04AB1c｜报告判定**　后台 `20261229T115520Z_expert_capacity_b7918e38` 的[模拟入口](../test/distributed/run_expert_capacity.py)共 21 项，含本项 4 项和原有容量与增长 17 项。另回归原回收进度 26 项、交错批次 28 项、专家组 17 项。未运行 C++ 检查器或设备推理。
+
+<a id="tp-04ab1d"></a>
+
+**TP-04AB1d｜服务参数**　2026-12-29 后台 `20261229T123507Z_resident_load_03a29c5a` 的[常驻服务模拟](../test/distributed/run_resident_load.py)共 24 项，新增 7 项检查两种合法配置、两种缺参、达到总时限、缺失回显及布尔值冒充整数。另回归专家协调与组恢复 47 项。仅验证 Python 入口与模拟握手，本地结果按最近 5 条轮换。
+
+<a id="tp-04ab1e"></a>
+
+**TP-04AB1e｜回收历史**　[主机检查](../test/distributed/release_history_check.cpp)核对原代使用权、引用、页数和零占用，检查拒绝路径不修改历史。后台 `20261229T123551Z_release_history_1d148b8e` 仅执行原 10 项报告判定。
+
+<a id="tp-04ab1f"></a>
+
+**TP-04AB1f｜原会话核实**　[控制重试检查](../test/distributed/control_retry_check.cpp)验证核实不再次执行归还，错误代次不能访问原记录。四连接检查另核对最后一次重试的实际操作类型。后台 `20261229T123551Z_control_retry_1056cbed` 及 `20261229T123551Z_release_progress_88ae5296` 分别完成 20、26 项模拟报告核对，未运行原生检查器、真实进程或 GPU。
 
 <a id="tp-04ab2"></a>
 

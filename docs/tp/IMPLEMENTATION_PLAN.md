@@ -1879,13 +1879,13 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | 模块与技术 | 行为和边界 |
 | --- | --- |
 | [重试参数](../../include/distributed/control_retry.h)和[通信线程](../../src/distributed/process_group.cpp)，C++、非阻塞 Unix 流套接字 | 已确认的连接停止参与本次收发，继续监视进程退出。每次补发使用更大的指令序号，保留各卡读到的半帧。已到总时限、断连、帧损坏或进程退出时交给原故障路径，禁止恢复未确认资源额度 |
-| [回执记录](../../src/distributed/control_replay.h)和 [Worker 入口](../../tools/src/tp_worker.cpp)，C++ | 同一会话下的首发与补发都携带 RTY1、首次非零序号和原始控制体。重复帧须逐字节匹配。Worker 只执行一次，重取时返回原始回执，保留当时的共享引用和页数。下一事务到达同一连接后可以清除短期帧副本。模型内按代次保留的归还记录独立于该副本 |
+| [回执记录](../../src/distributed/control_replay.h)和 [Worker 入口](../../tools/src/tp_worker.cpp)，C++ | 同一会话下的首发与幂等补发都携带 RTY1、首次非零序号和原始控制体。最后一次机会可用于[归还记录核实](#release-recovery-query)。重复帧须逐字节匹配。Worker 只执行一次，重取时返回原始回执，保留当时的共享引用和页数。下一事务到达同一连接后可以清除短期帧副本。模型内按代次保留的归还记录独立于该副本 |
 | [控制接收](../../src/distributed/process_protocol.h)和[进程组](../../src/distributed/process_group.cpp)，C++ | 任一次有效确认均可完成本卡操作。对其他已发送序号保留记录，无需在成功路径等齐重发应答。在后续单卡、整组或关闭操作中只消费同卡、同会话、已登记序号且内容一致的迟到副本。冲突或未知应答仍触发隔离。连接按序传输，后续事务的应答到达后可撤销之前的记录 |
 | [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash 和[报告核对](../../test/distributed/run_control_retry.py)，Python | `--control-retry-only --fixtures-only` 独立检查 20 份模拟报告。缺失参与卡、额外发送、查询广播、错过时限或执行失败均不得判为成功 |
-| [主机连接检查](../../test/distributed/control_retry_check.cpp)，C++ | `--control-retry-only --build <已有产物目录>` 调用已构建的 `weaveinfer_control_retry_check`，16 例用四对 Unix 套接字覆盖丢失、先后顺序、截断到半帧再续读、断连及超时。其中一例按候选时限实际等待。另 11 例核对策略、只允许两种操作及拒绝冲突重放 |
+| [主机连接检查](../../test/distributed/control_retry_check.cpp)，C++ | `--control-retry-only --build <已有产物目录>` 调用已构建的 `weaveinfer_control_retry_check`，16 例用四对 Unix 套接字覆盖丢失、先后顺序、截断到半帧再续读、断连及超时。其中一例按候选时限实际等待。另 11 例核对策略、只允许两种操作及拒绝冲突重放，3 例核对在途归还、错代和历史冲突 |
 | [稠密多卡检查](../../test/distributed/qwen35_group_check.cpp)，C++ 与真实 GPU Worker | 对 TP2、TP4 显式使用候选配置，核对查询、未命中、归还和继续计算。正常回执成功不能证明丢失应答时的设备行为 |
 
-[进行中反馈与最终回执](#tp-release-progress)由同一连接跟踪。同副本在等待确认期间跨事务交错下发独立计算、故障恢复后的状态核对仍需单独接入。重试不适用于加载、创建、批次计算、抢占释放、清缓存或卸载。尚未改变服务默认配置。
+[进行中反馈与最终回执](#tp-release-progress)由同一连接跟踪。同副本可在[归还期间交错下发独立计算](#tp-release-batch)。仅在原会话仍有效时允许按卡核实归还记录。重试不适用于加载、创建、批次计算、抢占释放、清缓存或卸载。尚未改变服务默认配置。
 
 <a id="tp-release-history"></a>
 
@@ -1934,9 +1934,21 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 
 [C++ 控制线程](../../src/distributed/generation_round.cpp)按[原事务的逐卡事件](../../include/distributed/scheduler_wake.h)核实普通归还。显式配置补发时，首次补发前仅将没有收到反馈的卡标为 `UNKNOWN`，原结束原因与占用保持不变。迟到的在途报告可以转为 `DRAINING`。原序号或已发送的补发序号返回经核验的最终零占用回执后，才允许[本代结清](../../include/distributed/request_lifecycle.h)。组故障会撤销本次核实资格。已确认的卡不重复归还。请求查无记录、进度通知和单卡完成均不能恢复整组额度。
 
-此路径使用原指令的回执记录，不重新执行回收，不增加正常查询或改变默认重试配置。[C++ 调度检查](../../test/distributed/kv_release_check.cpp)覆盖单卡、多卡、超时和同时下发独立计算时的核实。断连后不向新组查询旧代资源，旧组仍按[故障回收](#idle-group-failure)单独核实。
+幂等补发使用原指令的回执记录。[异常核实](#release-recovery-query)通过执行器查询本代归还记录。两者都不重新执行回收，不增加正常查询或改变默认重试配置。[C++ 调度检查](../../test/distributed/kv_release_check.cpp)覆盖单卡、多卡、超时和同时下发独立计算时的核实。断连后不向新组查询旧代资源，旧组仍按[故障回收](#idle-group-failure)单独核实。
 
 Worker 进度检查允许处理其他活动请求的普通计算、只读查询和心跳。常驻调度器可在[轮末下发独立计算](#tp-release-batch)并在[确认后逐批追加](#release-stream)，最终归还保留设备同步。端到端交错执行及其收益尚未验证。无新数据时，事件循环在归还进行中以 1 毫秒的轮询超时检查进度。原归还完成后不再轮询。
+
+<a id="release-recovery-query"></a>
+
+#### 归还确认缺失时按卡核实
+
+常驻执行器默认关闭归还重试。显式设置 `--release-retry-limit 2 --release-retry-interval-ms 10000` 可评估[候选参数](QWEN35_PROCESS_MIGRATION.md#ipc-retry-candidates)。两个值须为正整数，次数乘间隔严格小于 30000 毫秒。[Python 服务适配](../../tools/weaveinfer/qwen3_process_session.py)传递参数并核对启动应答，[C++ 协调器](../../tools/src/tp_generate.cpp)独立校验，沿用 30 秒总时限。组重建次数另行配置。
+
+1. [C++ 通信线程](../../src/distributed/process_group.cpp)仅跟踪未确认的参与卡。若连接健康且始终无反馈，上例第 10 秒幂等补发，第 20 秒以最后一次重试机会查询本次归还。仅允许一次重试时只补发。已报告进行中的卡继续等原操作，部分初始化回滚仍用原凭证。
+2. [C++ Worker](../../tools/src/tp_worker.cpp)按[原会话和首发序号](../../src/distributed/control_replay.h)匹配带 REL1 标记的只读查询，校验请求 UUID、资源代次和原因。若查询与进行中反馈交错，只订阅原回收句柄的最终回执。
+3. [C++ 执行器适配](../../src/distributed/executor_worker.cpp)要求本卡已核销活动记录，并通过统一状态接口读取[本代模型回执](../../src/distributed/release_history.h)。Qwen3.5 稠密、MoE 及兼容执行器各自持有回收历史。回执须与首次结果一致，查询不续期。查无记录、抢占记录或回执冲突都不能解锁额度。断连、超时仍走隔离与故障处理，禁止向新组追认旧组资源。
+
+[常驻入口模拟](../../test/distributed/run_resident_load.py)核对参数和握手。[回执历史](../../test/distributed/release_history_check.cpp)与[连接重试](../../test/distributed/control_retry_check.cpp)分别检查本代查询和协议匹配，需编译后单独运行。设备故障注入与参数定值仍待验证。
 
 <a id="ep-release-owner"></a>
 

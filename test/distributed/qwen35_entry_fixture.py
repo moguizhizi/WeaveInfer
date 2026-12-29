@@ -642,6 +642,11 @@ def serve(args, report, children, stack):
                     report["model_features"]["extra"] = []
                 elif fault == "missing":
                     ranks[-1].remove("gpu_sampling")
+                elif fault == "expert":
+                    ranks[-1].append("expert_parallel")
+                elif fault == "release":
+                    ranks[-1].remove("preempt_release")
+                    report["model_features"]["common"].remove("preempt_release")
                 elif fault == "prefix":
                     ranks[-1].remove("prefix_cache")
                     # 公共能力必须与实际交集一致，才能单独检验该卡遗漏前缀能力时的拒绝。
@@ -882,7 +887,7 @@ def main():
                       gpu_memory_utilization=args.get("--gpu-memory-utilization", "0.90"),
                       coordinator_pid=os.getpid(), workers=workers)
         if args.get("--cuda-graph") == "1":
-            names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "decode_graph_1"]
+            names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "preempt_release", "decode_graph_1"]
             ranks = [list(names) for _ in devices]
             common = list(names)
             report.update(backend=f"qwen35_process_tp{len(devices)}_decode_graph", execution="decode_cuda_graph",
@@ -996,6 +1001,8 @@ def main():
             if model.name == "resident_load_moe_ep_members":
                 report["model_features"]["ranks"][-1].remove("expert_parallel")
                 report["model_features"]["common"].remove("expert_parallel")
+            elif model.name.startswith("resident_load_moe_ep_partial_"):
+                report["model_features"]["ranks"][-1].append(model.name.removeprefix("resident_load_moe_ep_partial_"))
             elif model.name == "resident_load_moe_ep_policy":
                 report["dp_routing"] = "bogus"
             elif model.name == "resident_load_moe_ep_count":

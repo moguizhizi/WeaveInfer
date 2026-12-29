@@ -21,6 +21,8 @@ BAD_FLAGS = {"graph": (("--cuda-graph",), "Eager EP"), "invariant": (("--batch-i
              "prefix": (("--prefix-cache", "true"), "prefix cache"), "mtp": (("--mtp", "1"), "GPU executor")}
 BAD_REPORT = {"policy": "topology or routing", "attention": "topology or routing", "count": "topology or routing",
               "members": "expert capabilities", "stats": "resident load telemetry"}
+BAD_REPORT.update({"partial_" + name: "invalid Qwen3.5 MoE capability report at rank 1"
+                   for name in ("prefix_cache", "host_prefix", "disk_prefix")})
 VALID_LOAD = ("idle_peer", "balanced", "limit", "multi_pool", "both_full", "rank_empty")
 LOAD = VALID_LOAD + ("empty", "overflow", "root_over", "drift", "pressure", "bad_tp")
 

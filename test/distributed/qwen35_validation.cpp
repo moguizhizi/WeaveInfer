@@ -174,16 +174,19 @@ void AlterFeatures(const std::string &mode, FeatureSet &names, FeatureSet &reaso
                                 mode == "caps_chunk" ? "chunked_prefill" : "preempt_release";
         remove(key);
         reason = {"unsupported model feature: " + key};
+    } else if (mode == "caps_expert") {
+        names.emplace_back("expert_parallel");
+        reason = {"unexpected expert parallel capability on dense model"};
     } else if (mode == "caps_unasked") {
         names.emplace_back("prefix_cache");
         reason = {"inconsistent model feature: prefix_cache"};
     } else if (mode == "caps_disk_without_host") {
         names.emplace_back("disk_prefix");
         reason = {"disk_prefix requires host_prefix"};
-    } else if (mode == "caps_disk_partial") {
+    } else if (mode == "caps_disk_partial" || mode == "caps_disk_shortage") {
         remove("disk_prefix");
         reason = {"inconsistent model feature: disk_prefix"};
-    } else if (mode == "caps_mixed") {
+    } else if (mode == "caps_mixed" || mode == "caps_host_shortage") {
         names.emplace_back("host_prefix");
         reason = {"inconsistent model feature: host_prefix"};
     } else if (mode == "caps_optional" || mode == "caps_greedy") {
@@ -300,7 +303,8 @@ void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode
     std::vector<std::string> reason;
     std::vector<FeatureSet> expected;
     const bool caps = mode.rfind("caps_", 0) == 0;
-    const bool mixed = mode == "kv_slots" || mode == "kv_conflict";
+    const bool mixed = mode == "kv_slots" || mode == "kv_conflict" ||
+                       mode == "caps_host_shortage" || mode == "caps_disk_shortage";
     for (uint32_t rank = 0; rank < world; ++rank) {
         devices.push_back(3 + int(rank));
         auto reply = Read(cmd, {devices.back(), rank, world}, mode);
@@ -352,7 +356,7 @@ void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode
         if (mode == "truncated") reply.enabled.clear();
         if (caps) {
             if (cmd.prefix) reply.enabled.emplace_back("prefix_cache");
-            if (mode == "caps_disk" || mode == "caps_disk_partial") {
+            if (mode == "caps_disk" || mode == "caps_disk_partial" || mode == "caps_disk_shortage") {
                 reply.enabled.emplace_back("host_prefix");
                 reply.enabled.emplace_back("disk_prefix");
             }
@@ -455,7 +459,8 @@ int main(int argc, char **argv) {
         ExecutorCommand cmd{ExecutorOp::LoadModel};
         cmd.modelType = "qwen3_5";
         cmd.modelDir = argv[1];
-        if (mode == "caps_prefix" || mode == "caps_mixed" || mode.rfind("caps_disk", 0) == 0)
+        if (mode == "caps_prefix" || mode == "caps_mixed" || mode == "caps_host_shortage" ||
+            mode.rfind("caps_disk", 0) == 0)
             cmd.prefix = PrefixOptions{};
         if (mode.rfind("kv_", 0) == 0 || mode.rfind("caps_", 0) == 0) {
             cmd.requestSlots = 4;

@@ -84,7 +84,11 @@ def fixture(directory, name, row):
 def probe(args, directory, row, *, peer=False):
     """/** 使用已有 C++ 校验入口，通过真实分片生成回执并检查整组回滚及请求准入。 */"""
     mode = row["case"]
-    world = 1 if mode in ("caps_single", "caps_greedy", "caps_sample") else 4 if mode == "caps_optional" else 2
+    world = 2
+    if mode in ("caps_single", "caps_greedy", "caps_sample"):
+        world = 1
+    elif mode in ("caps_optional", "caps_host_shortage", "caps_disk_shortage"):
+        world = 4
     model = directory / "model"
     checkpoint(model, world, "valid")
     row.update(check_fixture(model, world, "valid"))

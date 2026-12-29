@@ -473,6 +473,10 @@ elif [[ ${1:-} == --kv-room-only ]]; then
     shift
     name=kv_room
     runner=run_kv_room.py
+elif [[ ${1:-} == --family-features-only ]]; then
+    shift
+    name=family_features
+    runner=run_family_features.py
 elif [[ ${1:-} == --model-features-only ]]; then
     shift
     name=model_features

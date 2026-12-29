@@ -8,7 +8,10 @@
 #include "worker_memory.h"
 #include "weight_transfer.h"
 #include <algorithm>
+#include <charconv>
 #include <climits>
+#include <cstdlib>
+#include <string_view>
 #include <limits>
 #include <new>
 
@@ -31,6 +34,36 @@ struct Request {
     uint64_t step;           ///< 下一次应交给采样器的生成步，从一开始。
 };
 
+/** 仅在显式生成进度诊断下，对指定卡的第二个并存请求模拟一次主机登记失败。 */
+enum class RegistrationProbe {
+    None,   ///< 默认禁用，触发后立即恢复此值。
+    Before, ///< 已取得缓存槽，尚未登记活动表。
+    After   ///< 已登记活动表，尚未生成可见的成功回执。
+};
+
+/**
+ * 加载时解析登记异常诊断，常规生成不读取环境变量。
+ * @param group 只在指定归属卡启用，其他卡仍校验配置。
+ * @return 本次加载的故障点。未开启跟踪、编号越界或模式错误时拒绝加载。
+ */
+RegistrationProbe RegistrationDiagnostic(const ParallelConfig &group) {
+    const auto *text = std::getenv("WEAVEINFER_QWEN35_MOE_TEST_REGISTER");
+    if (!text) return RegistrationProbe::None;
+    const auto *trace = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
+    const std::string_view setting(text);
+    const auto colon = setting.find(':');
+    uint32_t rank = 0;
+    if (!trace || std::string_view(trace) != "1" || !colon || colon == setting.npos)
+        throw std::invalid_argument("invalid MoE registration diagnostic");
+    const auto parsed = std::from_chars(text, text + colon, rank);
+    const auto stage = setting.substr(colon + 1);
+    if (parsed.ec != std::errc{} || parsed.ptr != text + colon || rank >= group.world ||
+        (stage != "before" && stage != "after"))
+        throw std::invalid_argument("invalid MoE registration target");
+    if (rank != group.rank) return RegistrationProbe::None;
+    return stage == "before" ? RegistrationProbe::Before : RegistrationProbe::After;
+}
+
 /** 一次加载的本卡资源。待完成对象和分数视图均保留实例，不能提前销毁其显存。 */
 struct Runtime {
     CudaMemoryDriver driver;                ///< 只操作本 Worker 已绑定设备。
@@ -51,6 +84,25 @@ struct Runtime {
     uint32_t chunk = 0;                     ///< 单请求每次追加的最大输入长度。
     bool pending = false;                   ///< 从进入设备写入期到完成回执消费期间禁止复用。
     bool isolated = false;                  ///< 未能确认设备访问或运算失败时隔离本实例。
+    RegistrationProbe registration = RegistrationProbe::None; ///< 本次加载独有，仅在指定的首次登记失败时消费。
+
+    /**
+     * 逐项核对保留请求的代次和句柄，避免只凭计数相等发布零占用。
+     * @param uuid 本次尚未对外可见的请求标识。
+     * @return 槽表和所有保留请求相符时为真，无法确认时交给调用者隔离本卡。
+     */
+    bool RegistrationCleared(const RequestId &uuid) const {
+        if (active.count(uuid) || !cache->RegistrationCleared(uuid, active.size())) return false;
+        try {
+            for (const auto &[id, req] : active) {
+                if (id != req.key.uuid) return false;
+                cache->Query(req.key, req.context);
+            }
+        } catch (...) {
+            return false;
+        }
+        return true;
+    }
 
     Runtime(const LoadParams &p, const Qwen35MoeShardLoader &loader, ncclComm_t group)
         : driver(p.parallel.device), experts(group),
@@ -356,6 +408,7 @@ public:
                 feature != "preempt_release" && !(experts && feature == "expert_parallel"))
                 return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported MoE feature " + feature};
         try {
+            const auto diagnostic = RegistrationDiagnostic(group);
             std::unique_ptr<Qwen35MoeShardLoader> loader;
             if (prepared && prepared->loader && prepared->directory == p.modelDir &&
                 prepared->loader->Plan().rank == int(group.rank) && prepared->loader->Plan().world == int(group.world))
@@ -363,6 +416,7 @@ public:
             if (!loader) loader = std::make_unique<Qwen35MoeShardLoader>(p.modelDir, group.rank, group.world);
             auto next = std::make_shared<Runtime>(p, *loader, experts);
             next->Warmup(p, *loader);
+            next->registration = diagnostic;
             // 扩池可能更换整个缓存实例，只公布预热结束时仍在所有者手中的物理页池。
             next->info.kvPools = next->cache->PoolReport(loader->Plan());
             ModelInfo response = next->info;
@@ -401,10 +455,17 @@ public:
             acquired = r.cache->Acquire(p.key, p.capacityTokens);
             info.context = acquired;
             bool inserted = false;
+            auto probe = RegistrationProbe::None;
+            if (r.registration != RegistrationProbe::None && p.key.generation == 1 && r.active.size() == 1) {
+                probe = r.registration;
+                r.registration = RegistrationProbe::None;
+            }
             try {
+                if (probe == RegistrationProbe::Before) throw std::bad_alloc();
                 inserted = r.active.emplace(p.key.uuid, Request{p.key, acquired, std::move(p.input),
                                                                p.capacityTokens, p.accepted + 1}).second;
                 if (!inserted) throw std::logic_error("duplicate MoE request registration");
+                if (probe == RegistrationProbe::After) throw std::bad_alloc();
                 return Completion<BeginInfo>(std::move(info));
             } catch (...) {
                 if (inserted) r.active.erase(p.key.uuid);
@@ -413,14 +474,16 @@ public:
                 throw;
             }
         } catch (const std::bad_alloc &) {
-            if (p.key.generation == 1 && !acquired && !r.active.count(p.key.uuid))
+            if (p.key.generation == 1 && !acquired && r.RegistrationCleared(p.key.uuid))
                 return Completion<BeginInfo>(ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Request,
                     "MoE request registration failed", p.key, std::nullopt, ResourceUsage{}});
             r.isolated = true;
             return Completion<BeginInfo>(ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker,
                                                        "unconfirmed MoE slot cleanup", p.key});
         } catch (const std::exception &e) {
-            return Completion<BeginInfo>(ExecutorError{Code::INTERNAL_ERROR, Scope::Worker, e.what(), p.key});
+            r.isolated = true;
+            return Completion<BeginInfo>(ExecutorError{acquired ? Code::RESOURCE_UNKNOWN : Code::INTERNAL_ERROR,
+                                                       Scope::Worker, e.what(), p.key});
         }
     }
 

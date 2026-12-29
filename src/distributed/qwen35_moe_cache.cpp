@@ -271,6 +271,23 @@ void Cache::Release(const RequestKey &key, ContextRef context) {
     slot.key = {};
 }
 
+bool Cache::RegistrationCleared(const RequestId &uuid, size_t retained) const {
+    if (impl->active.size() != retained) return false;
+    size_t occupied = 0;
+    for (const auto &slot : impl->slots) {
+        if (slot.context) {
+            const auto found = impl->active.find(slot.context);
+            if (slot.key.uuid == uuid || found == impl->active.end() || found->second != &slot) return false;
+            ++occupied;
+            continue;
+        }
+        if (!(slot.key == RequestKey{}) || slot.capacity || slot.completed || slot.count ||
+            slot.stage != Stage::Idle || std::any_of(slot.pages.begin(), slot.pages.end(),
+                [](const auto &pages) { return !pages.empty(); })) return false;
+    }
+    return occupied == retained;
+}
+
 Occupancy Cache::Query(const RequestKey &key, ContextRef context) const {
     const auto &slot = impl->Find(key, context);
     return {uint32_t(&slot - impl->slots.data()), slot.completed, uint32_t(slot.pages.front().size()),

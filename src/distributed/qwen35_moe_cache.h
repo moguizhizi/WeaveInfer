@@ -61,6 +61,13 @@ public:
     /** 只在没有在途设备访问时归还本代次所持的槽和页面。 */
     void Release(const RequestKey &key, ContextRef context);
     /**
+     * 登记失败后只读核对槽表与句柄索引。无需新建容器或访问设备。
+     * @param uuid 不能仍有本卡上下文的请求 UUID。
+     * @param retained 执行器仍持有的请求数，不含本次失败的登记。
+     * @return 空槽无残留页、其他槽与索引双向一致且该请求不占槽时为真。
+     */
+    bool RegistrationCleared(const RequestId &uuid, size_t retained) const;
+    /**
      * 在预热和扩池完成后读取本卡各层物理上限。
      * @param config 构建本实例的文本层计划，只为全注意力层报告页池。
      * @return 与实际分配顺序对应的独立快照，层数或容量不一致时抛出异常。

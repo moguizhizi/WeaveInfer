@@ -3073,3 +3073,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - 通信线程只向成功卡发送同一代的错误归还。保留全部进程的退出监听，归还沿用原重试上限、在途反馈和尾帧校验。未收齐最终零占用回执前不允许撤销本次占用。未分配卡无需响应归还。
 - [C++ 请求级拒绝](../../include/distributed/executor_command.h)只在协调进程内携带按卡归还记录。[协议层](../../src/distributed/executor_failure.h)不允许 Worker 发送组级凭据。[请求生命周期](../../include/distributed/request_lifecycle.h)在[连续调度](../../src/distributed/generation_round.cpp)与[直接生成](../../src/distributed/process_generation.cpp)中分别登记未分配与已停止访问、已归还，不改写先裁定的终止原因。
 - [Python 检查入口](../../test/distributed/run_begin_partial.py) 使用 `--begin-partial-only`。[Python 对端](../../test/distributed/batch_peer_worker.py)独立模拟两张卡。[C++ 检查器](../../test/distributed/begin_rejection_check.cpp)分别验证通信、调度和真实 TP2、TP4 设备复用。见 [TP-04S4n](../../project/TODO.md#tp-04s4n) 至 [TP-04S4q](../../project/TODO.md#tp-04s4q)。
+
+<a id="moe-registration"></a>
+
+### 7.168 MoE 归属卡请求登记失败后的槽位复用
+
+- [MoE 本卡缓存](../../src/distributed/qwen35_moe_cache.cpp)以 C++ 核对撤销后的槽、句柄映射和空槽页表。[C++ 执行器](../../src/distributed/qwen35_moe_executor.cpp)核实原有请求的 UUID、代次和上下文后才报告零占用。核对失败时隔离本卡。检查只读取主机元数据，不发起 CUDA 或专家通信。
+- 默认关闭故障注入。仅当 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1` 且设置 `WEAVEINFER_QWEN35_MOE_TEST_REGISTER=<rank>:before` 或 `<rank>:after` 时，在指定卡已有一个活动请求且下一个新请求刚取得槽位时触发一次。两个位置分别位于插入活动表之前和之后，均在登记成功回执之前。重算与预热不消费注入。
+- [C++ 进程组检查器](../../test/distributed/expert_group_check.cpp)走正式单卡及专家组入口。保留旧请求首步结果，检查登记失败后的本卡查询、槽位重用和清空。后续沿用正式 CUDA C++ 前向和 GPU 采样。[Python 专项](../../test/distributed/run_qwen35_moe_registration.py) 通过 `--qwen35-moe-registration-only` 组织小模型和证据，复用[逐请求生成比较](../../test/distributed/run_expert_group.py)。范围见 [TP-04S4r](../../project/TODO.md#tp-04s4r) 至 [TP-04S4t](../../project/TODO.md#tp-04s4t)。

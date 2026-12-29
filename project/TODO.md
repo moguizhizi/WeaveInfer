@@ -877,11 +877,14 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S4j](#tp-04s4j) | [首次独占分配失败的主机协议](../docs/tp/IMPLEMENTATION_PLAN.md#begin-allocation) | C++ 已接立即完成与拒绝帧校验 | 待编译与主机运行 0/17 | 未验收 | 逐卡核对分配失败身份、占用、未提交、全组一致性和故障隔离 |
 | [TP-04S4k](#tp-04s4k) | [零占用拒绝后的请求调度](../docs/tp/IMPLEMENTATION_PLAN.md#begin-allocation) | C++ 同步与异步调度检查已接 | 待编译与主机运行 0/5 | 未验收 | A、C 正常采样归还，B 失败或已取消，无重复释放和 Token 扣费 |
 | [TP-04S4l](#tp-04s4l) | [稠密模型私有描述符失败后复用](../docs/tp/IMPLEMENTATION_PLAN.md#begin-allocation) | 已接诊断和独立 GPU 进程入口 | 待编译与 GPU 验证 0/2 | 未验收 | TP1、TP2 在 A 未归还时让 C 复用 B 撤销的槽，核对 A 的真实采样和进度 |
-| [TP-04S4m](#tp-04s4m) | [MoE 本卡登记失败时撤回槽位](../docs/tp/IMPLEMENTATION_PLAN.md#begin-allocation) | C++ 已接本卡请求索引及槽位回滚 | 待编译与 GPU 验证 | 未验收 | 核对从领取槽到登记完成期间的失败、归属卡旧请求不变和立即复用 |
+| [TP-04S4m](#tp-04s4m) | [MoE 本卡登记失败时撤回槽位](../docs/tp/IMPLEMENTATION_PLAN.md#begin-allocation) | C++ 已接回滚和逐槽归属核对 | [单卡](#tp-04s4s)及[专家组](#tp-04s4t)待编译和 GPU 运行 | 未验收 | 核对从领取槽到登记完成期间的失败、归属卡旧请求不变和立即复用 |
 | [TP-04S4n](#tp-04s4n) | [双卡定向归还的模拟协议](../docs/tp/IMPLEMENTATION_PLAN.md#begin-partial) | Python 两个独立协议对端已接 | 22/22 模拟通过 | 验收成功 | 仅核对成功卡与拒绝卡互换、进行中、重试及错误注入 |
 | [TP-04S4o](#tp-04s4o) | [普通 TP 首次申请部分成功的通信回滚](../docs/tp/IMPLEMENTATION_PLAN.md#begin-partial) | C++ 已接通信线程及按卡回滚 | 待编译与主机运行 0/22 | 未验收 | 实际收发范围、归还凭据、重试尾帧和异常隔离 |
 | [TP-04S4p](#tp-04s4p) | [首次申请回滚后的调度与取消](../docs/tp/IMPLEMENTATION_PLAN.md#begin-partial) | C++ 已接按卡生命周期和单请求、组批入口 | 待编译与主机运行 0/4 | 未验收 | A、C 同轮执行，B 只结束一次且保留先裁定的取消 |
 | [TP-04S4q](#tp-04s4q) | [稠密模型部分成功后复用槽位](../docs/tp/IMPLEMENTATION_PLAN.md#begin-partial) | 已补 TP2 和 TP4 设备用例 | 待编译与 GPU 运行 0/2 | 未验收 | 核对原 PID 和旧请求进度、各卡归还、替代请求及后续采样 |
+| [TP-04S4r](#tp-04s4r) | [MoE 登记回滚的模拟判读](../docs/tp/IMPLEMENTATION_PLAN.md#moe-registration) | 已补原请求证据和复用判读 | 20/20 模拟通过 | 验收成功 | 仅覆盖证据格式、进程身份、页与槽位、归属卡和输出比较 |
+| [TP-04S4s](#tp-04s4s) | [MoE 单卡登记前后故障](../docs/tp/IMPLEMENTATION_PLAN.md#moe-registration) | 已补指定卡单次故障注入 | 待编译与 GPU 运行 0/2 | 未验收 | 取得槽位后、活动表发布前后均保留 A，C 可接用空位并归还 |
+| [TP-04S4t](#tp-04s4t) | [MoE 专家组归属卡登记回滚](../docs/tp/IMPLEMENTATION_PLAN.md#moe-registration) | 已补 EP2 两个归属卡和 EP4 末卡 | 待编译与 GPU 运行 0/6 | 未验收 | B 只在目标卡失败，不建立错误归属，原进程和所有其他请求继续推进 |
 | [TP-04S5](#tp-04s5) | [在途批次中取消单个请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已接稠密普通 TP 整批身份核对、迟到输出丢弃和逐卡实际占用诊断 | 待编译及 TP2、TP4 验证 | 未验收 | 在途取消一行，各卡完成本轮，其他两行与独立生成逐请求对照 |
 | [TP-04S5a](#tp-04s5a) | 取消行和同批输出的证据判定 | Python 合成记录 | 32/32 通过 | 验收成功 | 覆盖漏卡、代次和占页错误、提前交付、迟到输出与同伴采样错配 |
 | [TP-04S5b](#tp-04s5b) | 多卡回执期间取消的主机控制流 | 已写 C++ 调度和逐卡协议用例 | 待编译及运行 | 未验收 | 首、中、末行取消，缺卡或末卡占页错误时拒绝整批 |
@@ -4500,7 +4503,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04s4m"></a>
 
-**TP-04S4m｜MoE 本卡登记失败时撤回槽位**　[MoE 执行器](../src/distributed/qwen35_moe_executor.cpp)在登记未发布时只删除本次插入的映射，释放实际取得的句柄。归还不明时隔离。须单独验证执行器注入与 EP 归属卡路径。
+**TP-04S4m｜MoE 本卡登记失败时撤回槽位**　[MoE 执行器](../src/distributed/qwen35_moe_executor.cpp)在登记未发布时只删除本次插入的映射，释放实际取得的句柄。归还不明时隔离。回滚后复核槽表和保留请求的所有句柄，见[单卡](#tp-04s4s)与[专家组](#tp-04s4t)。
 
 <a id="tp-04s4n"></a>
 
@@ -4517,6 +4520,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s4q"></a>
 
 **TP-04S4q｜稠密模型部分成功后复用槽位**　在保持原请求 A 活动时，B 的第二次槽位领取在 TP2 的卡 0 或 TP4 的卡 1、3 失败。C 应在 A 归还前使用新空位，A 继续成功解码。只覆盖无前缀初次准入。
+
+<a id="tp-04s4r"></a>
+
+**TP-04S4r｜MoE 登记回滚的模拟判读**　后台 `20261229T052200Z_qwen35_moe_registration_90d3b711` 检查 8 份有效证据和 12 份异常证据。首次运行有用例目录与后台 PID 记录重名，修正后全量重跑。只验证 [Python 判读](../test/distributed/run_qwen35_moe_registration.py)。
+
+<a id="tp-04s4s"></a>
+
+**TP-04S4s｜MoE 单卡登记前后故障**　以[正式进程入口](../test/distributed/expert_group_check.cpp)在已完成 Prefill 的 A 旁分别注入写入活动表前、写入后且成功回执生成前的登记失败。确认 B 无占用、C 可立即占用和归还，A 后续生成逐请求比较。
+
+<a id="tp-04s4t"></a>
+
+**TP-04S4t｜MoE 专家组归属卡登记回滚**　沿用单卡入口，检查 EP2 各卡和 EP4 的卡 3。所有参与卡保持 PID、原有进度和独立页占用，B 不能残留绑定，C 在其目标卡复用，A 等原有请求完成后统一卸载。
 
 <a id="tp-04s5"></a>
 

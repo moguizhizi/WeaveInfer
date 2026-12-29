@@ -746,6 +746,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L21n](#tp-04l21n) | [8.6.3 抢占无效时的原因检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-progress) | 已接[常驻页增长诊断](../docs/tp/IMPLEMENTATION_PLAN.md#kv-progress-check)及请求级收尾，异构池待补 | 待编译及主机和设备验证 | 未验收 | 区分暂时缺页、最低需求超过副本容量及资源异常 |
 | [TP-04L21n1](#tp-04l21n1) | 常驻页增长失败的会话回执 | Python 正式会话与模拟协调器 | 15/15 通过 | 验收成功 | 仅覆盖回执核实、流式进度、会话复用及错误隔离，不含 C++ 判定与 GPU 生成 |
 | [TP-04L21n2](#tp-04l21n2) | [混合批次的单请求增长上限](../docs/tp/IMPLEMENTATION_PLAN.md#growth-with-progress) | 已接 C++ 调度和独立归还 | 待编译和主机运行 0/7 | 未验收 | 核对并行推进、临时占用与真实增长失败的分界 |
+| [TP-04L21n3](#tp-04l21n3) | [同步生成的单步增长上限](../docs/tp/IMPLEMENTATION_PLAN.md#kv-progress-check) | 已接 C++ 单请求下发前检查 | 待编译和主机运行 0/3 | 未验收 | 不依赖动态余量回执，核对尾页、超限收尾及会话复用 |
 | [TP-04L22a](#tp-04l22a) | [8.7.1 最低 KV 驻留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-minimum-pages) | 已接稠密路径入队前判定及 TP2 输入、输出边界检查 | 待编译及验证 | 未验收 | 按完成 Prefill 并得到首个输出所需的页数核算，不计入全部最大生成量 |
 | [TP-04L22b](#tp-04l22b) | [8.7.1 分块 Prefill 的累计页需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-minimum-pages) | 已接 TP2 两种分块大小及逐卡累计页表检查 | 待编译及验证 | 未验收 | 调整分块大小只改变每轮追加量，完整历史常驻时按完整输入核算 |
 | [TP-04L22c](#tp-04l22c) | [8.7.1 共享前缀页的驻留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-minimum-pages) | 已接 TP2 驻留命中与清空后重算对照 | 待编译及验证 | 未验收 | 已驻留的共享前缀计入请求所需容量，不重复申请 |
@@ -4138,6 +4139,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l21n2"></a>
 
 **TP-04L21n2｜混合批次的单请求增长上限**　[主机调度用例](../test/distributed/expert_group_check.cpp)在双卡容量为 2、3 页时分别覆盖整组耗尽、入队顺序互换、尾页最后一个位置、仅本卡不足、同卡暂时占用、轮间取消和正常长度结束。确认先归还再交付，短请求持续获得自己的全部 Token。既有会话和预算模拟只能验证接收端，不能替代此项。
+
+<a id="tp-04l21n3"></a>
+
+**TP-04L21n3｜同步生成的单步增长上限**　[主机检查器](../tools/src/tp_preemption_check.h)向正式同步入口注入 TP4 各卡容量 8、7、1、6 页，每页 128 个位置。关闭前缀缓存、仅反馈立即可用页、同时反馈安全余量时均应允许输入 127 个 Token 并交付两步，第三步不下发，按错误归还一次。随后同一会话执行另一请求，输出两步后按长度正常结束。[后台入口](../test/distributed/run_kv_progress.py)核对执行和归还次数。接收端模拟未执行 C++ 生成逻辑。
 
 <a id="tp-04l22a"></a>
 

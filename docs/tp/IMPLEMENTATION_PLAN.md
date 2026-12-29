@@ -1827,7 +1827,8 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [常驻页池](../../include/distributed/generation_budget.h)与[调度器](../../src/distributed/generation_round.cpp)，C++ | 按卡核对下一输入位置和物理占用，先检查全部请求的已确认进度。账目矛盾、进度不可信和缺失回执走故障处理。若仅暂时不足又没有可等待的归还来源，保留分配并报告无进展，不反复空转 |
 | [常驻服务](../../tools/src/tp_generate.cpp)，C++ | 已经产生输出的请求增长超限时以 ERROR 收尾，归还确认后保留已交付步骤和准入事实，其他排队请求可继续。回收失败时沿用故障隔离。只有首次输入超限才走现有的入队前容量拒绝路径 |
 | [会话适配](../../tools/weaveinfer/qwen3_process_session.py)，Python | 核对请求、步骤、停止条件及已确认的单池上限。普通自回归第一个无法追加的位置应满足输入数加已采样数等于容量加一。证据矛盾时隔离，不发布输入超限提示 |
-| [主机检查器](../../tools/src/tp_preemption_check.h)，C++ | `--kv-progress-only --build <已有产物目录>` 分别验证 8 项单步诊断。第 7.22 节的四卡单请求用例还验证下一条等待请求正常完成。小容量加载回执由检查器注入 |
+| [同步生成](../../src/distributed/process_generation.cpp)，C++ | 初次准入仅检查完整输入。后续每步先按加载上限检查下一输入位置，再试算动态余量和 MTP 增量。普通 TP 取各卡共同上限，EP 看本代归属卡。即使关闭前缀缓存也不下发超限计算。已交付的 Token 保留，出错请求确认归还后允许会话复用 |
+| [主机检查器](../../tools/src/tp_preemption_check.h)，C++ | `--kv-progress-only --build <已有产物目录>` 检查 8 项单步诊断及 3 项同步生成边界。模拟 TP4 最小池仅 1 页，输入 127 个位置后可再写入 1 个位置，第三次采样所需输入超限。覆盖关闭缓存、仅报告立即可用页和同时报告安全余量。小容量加载回执由检查器注入 |
 | [模拟协调器](../../test/distributed/qwen35_entry_fixture.py)和[会话检查](../../test/distributed/run_kv_progress.py)，Python，及[后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash | `--kv-progress-only --fixtures-only` 覆盖 TP1、TP4、流式部分输出和错误证据。只验证接收方，不能据此推断实际设备允许超出模型上下文 |
 
 模型上下文限制仍独立生效。生产配置若已确保整个可用上下文都能常驻，正常输入不会触发本节的单步超限。

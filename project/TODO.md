@@ -329,6 +329,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B10i](#tp-04b10i) | [单卡 Decode 拒绝的主机回执](../docs/tp/IMPLEMENTATION_PLAN.md#tp-decode-rejection) | 已接 C++ 完成路径及协议检查 | 待编译及主机验证 | 未验收 | 15 项，含整批拒绝、混排、错误进度与映射、非法通信场景 |
 | [TP-04B10j](#tp-04b10j) | [稠密单卡 Decode 容量隔离](../docs/tp/IMPLEMENTATION_PLAN.md#tp-decode-rejection) | 已接稠密执行器及进程用例 | 待编译及 GPU 验证 | 未验收 | 检查拒绝行原占用、其余两行连续采样、独立归还与正常退出 |
 | [TP-04B10k](#tp-04b10k) | [MoE 单卡 Decode 容量隔离](../docs/tp/IMPLEMENTATION_PLAN.md#tp-decode-rejection) | 已接 MoE 执行器及独立小模型用例 | 待编译及 GPU 验证 | 未验收 | 核对紧凑输入排列及拒绝前后各行的采样、页数和归还 |
+| [TP-04B10l](#tp-04b10l) | [MoE 共享前缀时拒绝行的证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-rejection) | Python 已覆盖已有整页及拒绝后续算 | 合成 24/24，含原 21 项 | 验收成功 | 仅判读逻辑 |
+| [TP-04B10m](#tp-04b10m) | [MoE 共享前缀时的 Prefill 行拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-rejection) | 已接入进程预检及批末页数回报 | 0/3 待编译与 GPU 验证 | 未验收 | 中间行、末行及整批拒绝 |
+| [TP-04B10n](#tp-04b10n) | [MoE 共享前缀时的 Decode 容量隔离](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-rejection) | 已接普通 Decode 预检与续算 | 0/1 待编译与 GPU 验证 | 未验收 | 保持已共享整页及独立尾页 |
 | [TP-04B11](#tp-04b11) | [11.4 异步完成句柄](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-completion) | 公共 Worker 已接初始化、批次、抢占及普通归还跟踪，稠密前向末段已接非阻塞完成查询 | 待验证 | 未验收 | 核对初始化、批次计算和请求回收的立即完成、延迟完成与失败分支，最终结果只消费一次 |
 | [TP-04B11a](#tp-04b11a) | 本卡提交与完成的事件序列 | 已补独立 Python 合成检查 | 20/20 通过 | 验收成功 | 仅涵盖事件顺序和错误证据 |
 | [TP-04B11b](#tp-04b11b) | 初始化完成与槽位发布 | 已补 C++ 主机检查 | 未编译 | 未验收 | 核对立即、延迟、失败、重入、换代和占槽 |
@@ -2340,6 +2343,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04b10k"></a>
 
 **TP-04B10k｜MoE 单卡 Decode 容量隔离**　设备组采用独立小模型权重。三条请求首步都保留分数，后续仅第一和第三个请求各产生两个采样记录。拒绝行无新采样且保留原页直至归还。
+
+<a id="tp-04b10l"></a>
+
+**TP-04B10l｜MoE 共享前缀时拒绝行的证据判读**　2026-12-29 [Python 离线检查](../test/distributed/run_qwen35_moe_rejection.py)记录 `20261229T140425Z_qwen35_moe_rejection_6326e98d`。新场景区分保留 128 个位置和仅写一个位置的两种一页占用，核对未受影响的请求输出。未调用 GPU。
+
+<a id="tp-04b10m"></a>
+
+**TP-04B10m｜MoE 共享前缀时的 Prefill 行拒绝**　[单卡进程检查](../test/distributed/input_rejection_check.cpp)用第一行发布快照，第二、三行共享该页。检查拒绝项不占用新页，末行拒绝仍上报整批可用页，整批拒绝不产生采样，逐项归还不干扰其他行。
+
+<a id="tp-04b10n"></a>
+
+**TP-04B10n｜MoE 共享前缀时的 Decode 容量隔离**　[设备采样检查](../test/distributed/run_decode_rejection.py)在三条请求都已生成首个 Token 后，让第二条在第 130 个输入位置耗尽容量。确认它保留两页且没有新增采样，另外两条可继续生成并归还。
 
 <a id="tp-04b11"></a>
 

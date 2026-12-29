@@ -3034,7 +3034,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - C++ [MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)沿用 Worker 允许的单卡普通批次范围。按[公共分块与采样边界](#batch-input-rejection)逐项拒绝超出提示词或分块上限、中途要求采样、末块遗漏采样的 Prefill 行，回报原有槽和页。原始偏移、身份、代次、完成位置和采样步仍须逐项核对，失败时整批不提交。
 - CUDA C++ 前向与采样继续使用原实现。仅有效项按紧凑偏移传给本卡缓存和设备，回执按原计划顺序交付。单卡全拒绝不提交设备计算。多卡专家组禁止独立删行，空载卡仍参加必要通信。
-- [C++ 进程组检查](../../test/distributed/input_rejection_check.cpp)复用正式批次和查询接口。[Python 检查](../../test/distributed/run_qwen35_moe_rejection.py)通过后台入口 `--qwen35-moe-rejection-only` 生成小模型，逐请求对照独立标量参考并保留三级判读。模拟 21 项与单卡 8 项分别记录在 [TP-04B10f](../../project/TODO.md#tp-04b10f) 和 [TP-04B10g](../../project/TODO.md#tp-04b10g)。
+- [C++ 进程组检查](../../test/distributed/input_rejection_check.cpp)复用正式批次和查询接口。[Python 检查](../../test/distributed/run_qwen35_moe_rejection.py)通过后台入口 `--qwen35-moe-rejection-only` 生成小模型，逐请求对照独立标量参考并保留三级判读。未启用前缀的模拟 21 项与单卡 8 项分别记录在 [TP-04B10f](../../project/TODO.md#tp-04b10f) 和 [TP-04B10g](../../project/TODO.md#tp-04b10g)。
+
+<a id="moe-prefix-rejection"></a>
+
+#### 已恢复完整前缀页时拒绝单行
+
+- 单卡普通批次中，[C++ MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)在预检发现 Prefill 越界或[普通 Decode 容量耗尽](#tp-decode-rejection)时，保留该请求已确认的位置、共享页引用及私有页。仅合法行进入分段前向和快照发布。若整批均被拒绝，仍在末项上报本卡可用页和安全回收后的容量。引用按正常归还回执扣减。身份、代次、页归属不可信时继续中止批次，专家组、图回放和候选验证不独立删行。
+- CUDA C++ 沿用原有前向和采样。[C++ 进程用例](../../test/distributed/input_rejection_check.cpp)让三个请求共用首个 128 Token 的页，逐项检查共享来源、批末容量、拒绝前后的进度及释放次序。[Python Prefill 对照](../../test/distributed/run_qwen35_moe_rejection.py)从完整输入逐位置计算参考输出，[Decode 对照](../../test/distributed/run_decode_rejection.py)核对拒绝前后的设备采样槽与真实分数。沿用两个后台入口的独立报告，分见 [TP-04B10l](../../project/TODO.md#tp-04b10l) 至 [TP-04B10n](../../project/TODO.md#tp-04b10n)。
 
 <a id="mtp-graph-plan"></a>
 

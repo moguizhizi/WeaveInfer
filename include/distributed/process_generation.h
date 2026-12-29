@@ -396,8 +396,12 @@ private:
     bool CanRebuildHistory(const Waiting &item) const;
     /** 副本内逐卡试算完整名单。没有能继续执行的保留请求时返回空。 */
     std::vector<uint64_t> PreemptionPlan() const;
-    /** 抢占无解后核对单请求真实增长上限，只有确认超过上限才按请求级错误收尾。 */
-    void DiagnoseKVBlockage();
+    /**
+     * 按已确认的常驻上限区分临时缺页和无法继续的单请求增长。
+     * @param peersSelected 已有其他请求可以推进时，仅检查整个副本都无法容纳的增长。
+     *                      全部停滞时，在抢占试算无解后核实各自实际归属池。
+     */
+    void DiagnoseKVBlockage(bool peersSelected);
     /** 在完整方案中执行第一项，归还确认后重建预算并复核是否还需要抢占。 */
     void PreemptOne(uint64_t order, const GenerationEvents &events);
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */

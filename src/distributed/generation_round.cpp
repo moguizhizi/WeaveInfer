@@ -384,13 +384,14 @@ std::vector<uint64_t> ProcessGeneration::PreemptionPlan() const {
 }
 
 /**
- * 抢占试算没有可行方案且正常收尾未释放容量时，复查各卡共同确认的进度。
+ * 在提交本轮计算前，复查各卡共同确认的进度并隔离已无法增长的请求。
  *
  * 先核对全体账目，再单独裁决已经产生输出且连下一位置也无法常驻的请求。
  * 输入能生成首个 Token 就不走入队前拒绝路径。仍只是暂时不足时保留现场供诊断，
  * 当前同步轮次没有其他在途归还可等待，禁止空转。未确认的回执直接走事务故障处理。
+ * @param peersSelected 有可执行请求时不触发抢占，也不把仅当前归属卡超限的请求提前结束。
  */
-void ProcessGeneration::DiagnoseKVBlockage() {
+void ProcessGeneration::DiagnoseKVBlockage(bool peersSelected) {
     uint64_t logical = 0;
     for (const auto &entry : running) {
         const auto &item = entry.second;
@@ -403,11 +404,14 @@ void ProcessGeneration::DiagnoseKVBlockage() {
     }
     if (logical < sharedPages) throw std::logic_error("inconsistent KV occupancy");
 
+    const auto upper = InputLimit();
     std::vector<Waiting *> exceeded;
     for (auto &entry : running) {
         auto &item = entry.second;
         const auto counts = item.request.Counts();
         const auto count = prefill.Next(counts.computed, item.request.PrefillEnd());
+        // 同批仍能推进时，仅无法在任何合法归属上重算的增长可以立即确定失败。
+        if (peersSelected && upper.Required(uint64_t(counts.computed) + count) <= upper.pages) continue;
         // EP 的下一位置只受本卡状态池约束，其他卡无须为这个请求分配页。
         auto check = [&] {
             if (!backend.expertWorld) return pools.CheckNext(counts.computed, logical - sharedPages, count);
@@ -426,6 +430,7 @@ void ProcessGeneration::DiagnoseKVBlockage() {
         exceeded.push_back(&item);
     }
     if (exceeded.empty()) {
+        if (peersSelected) return;
         uncertain = false;
         throw std::runtime_error("no viable generation under confirmed KV capacity");
     }
@@ -480,6 +485,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                                                       std::vector<ExecutorCommand> &commands,
                                                       GenerationBudget &room) {
     std::vector<uint64_t> selected;
+    bool checkGrowth = false;
     auto plan = [&](uint64_t order, const AdmissionRoom *available, Continuation *candidate) {
         auto &item = running.at(order);
         const auto start = item.request.Counts().computed;
@@ -488,6 +494,10 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         const auto size = available ? room.Allowance(start, *available, end, item.expertOwner, true) :
                                       room.Continuation(start, end, 0, item.expertOwner);
         if (!size) {
+            // 只有已确认进入 Decode 且连单独执行也放不下下一位置时，才需要额外复核。
+            if (!available && start >= end && ResidentLimit().Required(uint64_t(start) + 1) >
+                (item.expertOwner ? pools.Capacity(*item.expertOwner) : ResidentLimit().pages))
+                checkGrowth = true;
             room.Debit(start, 0, capacity, available != nullptr, end, item.expertOwner);
             return;
         }
@@ -506,6 +516,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
     // 每次重试前至少有一项已确认归还。禁止预支计划中的页或抢占最后一个请求。
     const size_t attempts = std::max<size_t>(1, running.size());
     for (size_t attempt = 0; attempt < attempts; ++attempt) {
+        checkGrowth = false;
         for (const auto &entry : running)
             room.Hold(entry.second.request.Counts().computed, entry.second.expertOwner);
 
@@ -527,7 +538,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             const auto before = running.size();
             FinishRound(events);
             if (running.size() == before) {
-                if (proposal.empty()) DiagnoseKVBlockage();
+                if (proposal.empty()) DiagnoseKVBlockage(false);
                 else PreemptOne(proposal.front(), events);
                 FinishRound(events);
             }
@@ -535,6 +546,9 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             room = NewBudget();
             continue;
         }
+
+        // 只标记错误，槽位与 KV 仍由原请求持有。本轮其他行照常下发，按归还回执交付。
+        if (checkGrowth) DiagnoseKVBlockage(true);
 
         // 抢占确认后的这一轮先让保留请求取得进展，避免立即把刚释放的页还给被抢占者。
         if (attempt || slotsBlocked || waiting.empty() || running.size() == budget.maxBatch) return selected;

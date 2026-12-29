@@ -532,6 +532,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Fd](#tp-04fd) | 单次生成的逐步记录与最终输出 | 已接 Python 入口 | 4/4 模拟通过 | 验收成功 | 仅验证缺失、数量、ID 类型和取值冲突的拒绝 |
 | [TP-04Fe](#tp-04fe) | 常驻生成的成功回执一致性 | 已接 Python 会话 | 3/3 模拟通过 | 验收成功 | 仅验证未准入、缺步或混入其他请求的记录导致会话隔离 |
 | [TP-04Ff](#tp-04ff) | [连续批处理的普通拒绝与会话复用](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-entry-identity) | 已接 Python 会话 | 12/12 模拟通过 | 验收成功 | 限请求级失败的进度、归属、复用与损坏应答隔离。原生执行待验证 |
+| [TP-04Fg](#tp-04fg) | [生成结果的词表边界](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-entry-identity) | 已接 Python 单次与常驻入口 | 5/5 模拟通过 | 验收成功 | 仅验证最后一个合法 ID 及四种越界回执的处理，设备生成见 [TP-04F](#tp-04f) |
 | [TP-04G](#tp-04g) | Qwen3.5-4B 双卡进程文本生成 | 已接[显式单次生成入口](../docs/tp/IMPLEMENTATION_PLAN.md#tp-dense-generate)和 TP1 对照 | 待编译及设备验证 | 未验收 | 核对两类注意力分片，取得单卡基准后比对 TP2 输出 |
 | [TP-04Ga](#tp-04ga) | 多卡单次生成的启动身份与退出回执 | Python 子进程模拟及异常回执 | 21/21 通过 | 验收成功 | 仅覆盖入口判定，逐卡核对顺序、进程身份、容量、重试及回收 |
 | [TP-04Gb](#tp-04gb) | Qwen3.5-4B 四卡进程文本生成 | 已接显式单次生成和 TP1 对照 | 待编译及 TP4 验证 | 未验收 | 短输入和分块输入各生成 16 个 Token，保留三级判定和原始输出 |
@@ -3235,6 +3236,13 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ff"></a>
 
 **TP-04Ff｜普通拒绝与会话复用**　2026-12-29 [取消与拒绝用例](../test/distributed/run_generation_cancel.py)在修复前的 `20261229T184316Z_generation_cancel_3a6ba5b7` 中，9 种损坏的拒绝回执未及时隔离，另一请求等到超时。修复后 `20261229T184453Z_generation_cancel_0cd3d6b7` 共 40 项通过，退出码 0。其中 9 项核对会话隔离，3 项核对入队前拒绝、已准入尚未输出及已输出部分结果时，另一请求仍能完成。其余 28 项为取消回归。仅使用 Python 客户端与模拟协调器。
+
+<a id="tp-04fg"></a>
+
+**TP-04Fg｜生成结果的词表边界**　2026-12-29 修复前，词表大小为 16 的常驻请求将 ID 16 交给了流式回调。单次输出、常驻非流式结果和失败步骤也能接受越界 ID。修复后以下 Python 模拟套件退出码均为 0。
+
+- [单次生成](../test/distributed/run_qwen35_tp_generate.py) `20261229T185552Z_qwen35_tp_generate_a88d3e60` 核对同一 ID 3 在词表大小为 4 时通过、为 3 时拒绝。逐步记录和最终输出一致也不能放行越界 ID。
+- [常驻收发](../test/distributed/run_session_io.py) `20261229T185553Z_session_io_725b3c9d` 与[拒绝回执](../test/distributed/run_generation_cancel.py) `20261229T185553Z_generation_cancel_646c94c3` 分别核对流式事件、非流式结果和失败步骤越界。三种情况均隔离会话并唤醒另一请求，越界事件没有交给回调。
 
 <a id="tp-04g"></a>
 

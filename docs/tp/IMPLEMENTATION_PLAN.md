@@ -576,6 +576,7 @@ test/distributed/launch_qwen35_process.sh --peer-only --build "$BUILD" --model "
 | --- | --- |
 | [协调器](../../tools/src/tp_generate.cpp) | C++ 在模型加载成功后将模型类型和自身 PID 写入报告。Worker 身份来自实际进程组。单次结果、常驻就绪与关闭回执共用这些信息 |
 | [入口校验](../../tools/weaveinfer/qwen3_process_chat.py) | Python 对照本次启动的子进程 PID，检查后端、模型类型、执行模式、唯一 Worker、Rank 0 及逻辑设备编号。仅在常驻启动时核实 Worker 属于协调器进程组。单次调用返回时进程已退出，不再查询旧 PID |
+| [生成 Token 的词表边界](../../project/TODO.md#tp-04fg) | Python 启动时从本地文本配置读取完整词表大小。单次生成、常驻成功结果及连续批处理的失败步骤均按全局 ID 校验。流式事件在交给回调前检查，越界即隔离会话，禁止交给分词器。旧配置缺少词表时仅检查无符号 32 位范围。C++ 采样和跨卡同步流程保持不变 |
 | [生成成功回执](../../tools/weaveinfer/qwen3_process_chat.py) | Python 核对 C++ 协调器发送的逐步 Token 与最终序列，顺序、数量和整数 ID 必须一致。Qwen3.5 单次调用必须同时提供逐步记录、生成后和卸载后的逐卡零占用证明，单卡 Eager 同样适用。常驻会话显式返回准入标记时，成功要求已准入且逐步记录完整。兼容旧会话同时省略这两个字段 |
 | [常驻拒绝回执](../../tools/weaveinfer/qwen3_process_session.py) | C++ [入队检查](../../tools/src/tp_generation_queue.h)拒绝请求时上报未准入、空步骤和错误信息。执行中失败由[协调器](../../tools/src/tp_generate.cpp)附上原请求、结束原因和已交付步骤。Python 只在核对进度、错误信息和资源归还凭据后允许复用会话。证据矛盾时关闭连接并通知同组等待者。取消、超时和 KV 容量拒绝仍按各自规则检查 |
 | [常驻会话](../../tools/weaveinfer/qwen3_process_session.py) | Python 核对通过后才发布就绪状态。退出时核对原协调器与 Worker 身份。启动或关闭失败均沿用进程组回收逻辑。旧版 Qwen3.5 协调器缺少身份字段时会显式失败，须配套更新。其他模型的应答要求不变 |

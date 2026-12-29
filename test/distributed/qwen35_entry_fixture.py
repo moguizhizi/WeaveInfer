@@ -188,6 +188,16 @@ def concurrent(channel, model, report, cache):
     if case.startswith("mux_round_deadline_") and case != "mux_round_deadline_legacy":
         ready["request_deadline"] = True if case.endswith("_capability") else "monotonic_ns"
     send(channel, ready)
+    if case in ("mux_round_qwen3_supervised", "mux_round_qwen2_moe_supervised"):
+        # 首个模拟协调器在就绪后按测试信号断开，子进程随上下文退出。重建组正常接单。
+        marker = model / "disconnect"
+        if not marker.exists():
+            deadline = time.monotonic() + 8
+            while not marker.exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("no recovery trigger")
+                time.sleep(0.01)
+            return
     with channel.makefile("rb") as reader:
         def receive():
             size = struct.unpack("!I", reader.read(4))[0]

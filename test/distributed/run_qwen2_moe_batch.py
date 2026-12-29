@@ -4,11 +4,11 @@
 from functools import partial
 
 from run_generation_rounds import audit_device
-from run_qwen3_batch import HOST, fixture, probe
+from run_qwen3_batch import ENTRIES, HOST, fixture, probe
 from run_qwen35_batch import run_suite
 
 FIXTURES = tuple("mux_round_qwen2_moe_" + name for name in (
-    "tp1", "tp2", "dense", "expert", "ep", "identity", "sampling", "default", "prefix", "graph"))
+    "tp1", "tp2", "dense", "expert", "ep", "identity", "sampling", "default", "prefix", "graph", *ENTRIES))
 
 
 if __name__ == "__main__":

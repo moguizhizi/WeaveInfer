@@ -5,7 +5,6 @@
 #include "startup_cache.h"
 #include "worker_cuda.h"
 #include "worker_cuda_graph.h"
-#include <array>
 #include "worker_nccl.h"
 #include "release_history.h"
 #include "worker_memory.h"
@@ -19,6 +18,7 @@
 #include <string_view>
 #include <limits>
 #include <new>
+#include <map>
 
 namespace weaveinfer::distributed::qwen35_moe {
 namespace {
@@ -71,6 +71,12 @@ RegistrationProbe RegistrationDiagnostic(const ParallelConfig &group) {
     return stage == "before" ? RegistrationProbe::Before : RegistrationProbe::After;
 }
 
+/** 本卡一个固定规格的主模型前向。图只借用本次加载的设备表、工作区和模型。 */
+struct ForwardGraph {
+    WorkerCudaGraph graph; ///< 预热时捕获，提交后等待同流完成，卸载时先于固定缓冲区销毁。
+    uint64_t replays = 0;  ///< 设备返回成功、缓存写入完成后才计数，不含捕获或失败批次。
+};
+
 /** 一次加载的本卡资源。待完成对象和分数视图均保留实例，不能提前销毁其显存。 */
 struct Runtime {
     CudaMemoryDriver driver;                ///< 只操作本 Worker 已绑定设备。
@@ -80,9 +86,8 @@ struct Runtime {
     CacheStorage storage{};                 ///< 当前实际的三个常驻池字节数。
     std::unique_ptr<Cache> cache;           ///< 归属卡请求槽和物理页。
     std::unique_ptr<BatchIndex> index;      ///< 唯一在途批次的行及状态映射。
-    std::array<WorkerCudaGraph, 5> graphs; ///< 按真实请求数选择，索引零保留给普通执行，未捕获的槽为空。
-    std::array<uint64_t, 5> replays{};      ///< 各规格已确认成功的回放次数，预热和失败不计入。
-    uint32_t launched = 0;                  ///< 在途回放规格，仅在完成事件与设备状态均确认后清零。
+    std::map<std::pair<uint32_t, uint32_t>, ForwardGraph> graphs; ///< 按请求数、每请求位置数精确索引，宽度一为普通解码。
+    ForwardGraph *launched = nullptr;      ///< 借用在途回放的稳定节点，完成确认后清空，推理期间不增删节点。
     std::map<RequestId, Request> active;    ///< 按 UUID 找本卡上下文，操作前另查代次。
     cudaStream_t stream = cudaStreamPerThread; ///< 绑定 Worker 执行线程，采样后由同一线程续算。
     cublasHandle_t blas = nullptr;          ///< 仅在本流使用的投影句柄。
@@ -127,7 +132,8 @@ struct Runtime {
     ~Runtime() {
         if (pending || isolated) cudaStreamSynchronize(stream);
         // 加载中断时回收已经成功实例化的规格。正常卸载由调用者先显式确认图销毁。
-        for (auto &graph : graphs) {
+        for (auto &entry : graphs) {
+            auto &graph = entry.second.graph;
             if (graph.Active()) {
                 try { graph.Invalidate(); } catch (...) { /* 异常退出时由 Worker 隔离本实例。 */ }
             }
@@ -243,11 +249,13 @@ struct Runtime {
     bool Start(const std::vector<BatchItem> &items, std::vector<uint32_t> &tokens, uint32_t expertRows,
                bool warmup = false, uint32_t graphRows = 0) {
         driver.CheckDevice();
+        ForwardGraph *selected = nullptr;
         if (graphRows) {
-            auto &graph = graphs.at(graphRows);
-            if (graph.Active() == warmup || graphRows != items.size() || expertRows || launched)
+            if (graphRows != items.size() || expertRows || launched)
                 throw std::logic_error("invalid MoE graph submission");
-            graph.RequireWritable(stream);
+            selected = &graphs.at({graphRows, items.front().count});
+            if (selected->graph.Active() == warmup) throw std::logic_error("invalid MoE graph state");
+            selected->graph.RequireWritable(stream);
         }
         if (!cache->TryReserve(items)) return false;
         pending = true;
@@ -262,17 +270,17 @@ struct Runtime {
             Forward(model, *index, expertRows ? expertRows : index->Rows(), blas, workspace, scratch,
                     Logits(), scores, Failure(), Targets());
         };
-        if (!graphRows) {
+        if (!selected) {
             forward();
-        } else if (index->Rows() != graphRows || index->Samples() != graphRows) {
+        } else if (index->Rows() != graphRows * items.front().count || index->Samples() != index->Rows()) {
             throw std::logic_error("invalid MoE graph shape");
         } else if (warmup) {
-            graphs[graphRows].Capture(stream, forward, [&] {
+            selected->graph.Capture(stream, forward, [&] {
                 RequireWorkerCuda(cudaStreamSynchronize(stream), "finish MoE graph warmup");
             });
         } else {
-            graphs[graphRows].Launch(stream);
-            launched = graphRows;
+            selected->graph.Launch(stream);
+            launched = selected;
         }
         if (draft && !(warmup && graphRows)) for (const auto &item : items) Align(item, warmup);
         RequireWorkerCuda(cudaMemcpyAsync(status, Failure(), sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
@@ -292,9 +300,9 @@ struct Runtime {
             if (!cache->Complete(item, !*status)) throw std::logic_error("missing MoE slot event");
         if (*status) throw std::runtime_error("invalid MoE input or nonfinite output");
         if (launched) {
-            graphs[launched].Confirm();
-            ++replays[launched];
-            launched = 0;
+            launched->graph.Confirm();
+            ++launched->replays;
+            launched = nullptr;
         }
         pending = false;
         return true;
@@ -360,37 +368,56 @@ struct Runtime {
     }
 
     /**
-     * 用临时槽捕获本卡普通单步 Decode。输入 ID、页指针和状态指针均在设备表中，
-     * 捕获时保留的只有表地址、行数及各层固定跨度。每个规格发布前必须归还临时槽。
-     * @param count 本规格的真实请求数，每个请求一个输入位置和一个采样行。
+     * 用临时槽捕获本卡普通解码或等长验证。仅捕获主模型前向，真实候选由图外预测。
+     * 预热从位置零开始，直接提供占位输入。每次回放重新上传位置、页表和状态映射。
+     * @param count 真实请求数，不补齐。
+     * @param width 每请求输入位置数，普通解码为一，验证为真实输入加候选数。
      */
-    void CaptureDecode(uint32_t count) {
+    void CaptureDecode(uint32_t count, uint32_t width) {
+        if (!graphs.try_emplace(std::make_pair(count, width)).second)
+            throw std::logic_error("duplicate MoE graph shape");
         std::vector<BatchItem> items(count);
-        std::vector<uint32_t> tokens(count, 0);
+        std::vector<uint32_t> tokens(count * width, 0);
         for (uint32_t i = 0; i < count; ++i) {
             auto &item = items[i];
             item.key.uuid[0] = uint8_t(i + 1);
             item.key.generation = 1;
             item.context = cache->Acquire(item.key, positions);
-            item.offset = i;
-            item.count = 1;
+            item.offset = i * width;
+            item.count = width;
+            item.phase = Phase::Decode;
+            item.draftCount = width - 1;
+            item.prepareDraft = width > 1;
             item.sampleStep = 1;
         }
         if (!Start(items, tokens, 0, true, count)) throw std::length_error("no MoE graph warmup pages");
         RequireWorkerCuda(cudaEventSynchronize(done), "confirm MoE graph capture");
         if (!Poll(items)) throw std::logic_error("unfinished MoE graph warmup");
-        for (const auto &item : items) cache->Release(item.key, item.context);
-        info.enabled.emplace_back("decode_graph_" + std::to_string(count));
-        std::fprintf(stderr, "QWEN35_MOE_GRAPH ready rows=%u\n", count);
+        for (const auto &item : items) {
+            if (item.draftCount) cache->Retain(item, item.start + item.count);
+            cache->Release(item.key, item.context);
+        }
+        if (width == 1) {
+            info.enabled.emplace_back("decode_graph_" + std::to_string(count));
+            std::fprintf(stderr, "QWEN35_MOE_GRAPH ready rows=%u\n", count);
+        } else {
+            info.enabled.emplace_back("mtp_graph_" + std::to_string(count) + "_" + std::to_string(width));
+            std::fprintf(stderr, "QWEN35_MOE_VERIFY_GRAPH ready rows=%u width=%u\n", count, width);
+        }
     }
 
     /** 输出消费者、流和请求均已结束时才允许释放图，卸载回报不含预热和失败次数。 */
     void ReleaseGraphs() {
-        for (uint32_t n = 1; n < graphs.size(); ++n) {
-            if (!graphs[n].Active()) continue;
-            graphs[n].Invalidate();
-            std::fprintf(stderr, "QWEN35_MOE_GRAPH unloaded rows=%u replays=%llu\n", n,
-                         static_cast<unsigned long long>(replays[n]));
+        for (auto &[shape, entry] : graphs) {
+            if (!entry.graph.Active()) continue;
+            entry.graph.Invalidate();
+            const auto [count, width] = shape;
+            const auto calls = static_cast<unsigned long long>(entry.replays);
+            if (width == 1)
+                std::fprintf(stderr, "QWEN35_MOE_GRAPH unloaded rows=%u replays=%llu\n", count, calls);
+            else
+                std::fprintf(stderr, "QWEN35_MOE_VERIFY_GRAPH unloaded rows=%u width=%u replays=%llu\n",
+                             count, width, calls);
         }
     }
 
@@ -508,8 +535,16 @@ struct Runtime {
         cache->Release(item.key, item.context);
         observe();
         if (p.options.graph) {
-            for (uint32_t count = 1; count <= slots && count < graphs.size(); ++count) {
-                CaptureDecode(count);
+            for (uint32_t count = 1; count <= std::min(slots, 4u); ++count) {
+                CaptureDecode(count, 1);
+                observe();
+                if (!c.draftLimit) continue;
+                // 最大验证长度始终捕获，多请求另保留两候选规格。其他长度由公共计划在提交前选 Eager。
+                if (count > 1 && c.draftLimit >= 4) {
+                    CaptureDecode(count, 3);
+                    observe();
+                }
+                CaptureDecode(count, c.draftLimit + 1);
                 observe();
             }
         }
@@ -821,13 +856,18 @@ public:
         if (input.localTokens || input.tokens.data || input.tokens.bytes || input.tokens.wait ||
             input.positions.data || input.positions.bytes || input.positions.wait || input.uncachedPosition)
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported MoE input"};
-        if (input.graphRows && (experts || input.release || input.allowInputRejection ||
-            input.graphRows != input.items.size() || input.graphRows >= runtime->graphs.size() ||
-            !runtime->graphs[input.graphRows].Active() ||
-            std::any_of(input.items.begin(), input.items.end(), [](const BatchItem &item) {
-                return item.phase != Phase::Decode || item.count != 1 || !item.sampleStep || item.draftCount;
-            })))
-            return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "unavailable MoE decode graph"};
+        if (input.graphRows) {
+            if (experts || input.release || input.allowInputRejection || input.graphRows != input.items.size())
+                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "invalid MoE graph batch"};
+            const auto width = input.items.front().count;
+            const auto spec = runtime->graphs.find({input.graphRows, width});
+            if (spec == runtime->graphs.end() || !spec->second.graph.Active() ||
+                std::any_of(input.items.begin(), input.items.end(), [width](const BatchItem &item) {
+                    return item.phase != Phase::Decode || item.count != width || !item.sampleStep ||
+                           item.draftCount != width - 1;
+                }))
+                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "unavailable MoE graph shape"};
+        }
         if (input.release) {
             if (!input.items.empty()) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "mixed MoE release"};
             auto result = Retire(input.release->key, input.release->point);

@@ -179,7 +179,7 @@ public:
      * @param count 协商选中的完整页数。
      * @param targets 请求持有的全新 K/V 描述符，顺序与页池一致。
      * @param prepare 已保护驻留段后复核每个池的回载与后续最小输入需求。仅为回载补缺，返回 false 时不淘汰。
-     * @return 容量不足返回 false，领取中途出现不一致则抛出异常，交给 Worker 隔离。
+     * @return 容量不足时解除本次页池绑定并返回 false，领取中途出现不一致则抛出异常，交给 Worker 隔离。
      */
     template<class Prepare>
     bool Claim(const Plan &plan, size_t count, const std::vector<Data *> &targets, Prepare prepare) const {
@@ -195,7 +195,14 @@ public:
             dst->pageIndex.reserve(count);
         }
         if (!prepare(reload)) {
-            for (auto *dst : targets) ReleasePagedCacheReferences(*dst, true);
+            // 即使驻留页为零，恢复也已绑定页池和形状。先按原池归还引用，再恢复空槽供缩短重试。
+            for (auto *dst : targets) {
+                ReleasePagedCacheReferences(*dst, true);
+                dst->strides.clear();
+                dst->expansionDims.clear();
+                dst->isPagedKVCache = false;
+                dst->pagedKVCacheData = nullptr;
+            }
             return false;
         }
 

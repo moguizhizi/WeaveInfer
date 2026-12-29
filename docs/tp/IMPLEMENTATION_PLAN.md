@@ -3149,3 +3149,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [等待队列](../../include/distributed/admission_queue.h)只在保护对象无法准入时计算逻辑预留。名额、模型状态槽和 Token 继续统一保留。普通 TP 维持共同页约束。
 - C++ [预算](../../include/distributed/generation_budget.h)在可以独立容纳保护对象完整历史的卡中选取当前余量最大的一张，仅在试算时扣除一份首块页需求，最多扣至该卡扣除运行项及增长后的余量。其他卡的独立页可用于新请求。[组批](../../src/distributed/generation_round.cpp)每轮重新确定余量，实际分配仍由原路由执行。期间不改归属、不领页、不额外查询 Worker。
 - Bash 后台入口 `--expert-capacity-only` 使用 [Python 驱动](../../test/distributed/run_expert_capacity.py)。指定已有构建目录时由 [C++ 程序](../../test/distributed/expert_group_check.cpp)执行 9 个 `budget_guard_` 主机用例。模拟模式仅覆盖原有回执判读。
+
+<a id="lookahead-perf"></a>
+
+### 7.177 队首受阻时的搜索上限对照
+
+- [C++ 主机微基准](../../test/distributed/admission_lookahead_bench.cpp)调用[正式队列](../../include/distributed/admission_queue.h)与[首块预算](../../include/distributed/generation_budget.h)。同一时刻到达 40 个请求，前 6 个和第 10 至 15 个为 1025 Token，其余为 4 Token。两池各有 8、80 页，每页 128 Token，首个合格池模拟归属回执。每轮可准入 8 个新请求，共 8200 个计算位置，本轮完成的申请下一轮全部归还。对照组两池均可用，受阻组前四轮由背景请求占满大池。每轮逻辑时间推进 1 毫秒，保持默认 5 秒等待保护。
+- [Python 判读和报告](../../test/distributed/run_lookahead_perf.py)按 FCFS 顺序独立推导每轮应试算和准入的请求。每种负载独立对照 0、8、16、32，受阻组首轮应分别放行 0、3、5、8 个短请求。第 5 轮恢复长请求。检查数按实际调用最低需求试算统计。真实主机执行预热 2 轮，独立采集 7 轮，每轮排空 256 次。仅计准入扫描和扣账，另存逐轮检查与准入顺序。用相同负载零搜索的排空耗时中位数除以当前中位数。报告提供 P95、CV、每秒准入数和按轮计的等待分布。
+- [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--lookahead-perf-only`，`--fixtures-only` 只运行合成判读，`--build` 指向已有主机产物目录。CMake 目标 `weaveinfer_admission_lookahead_bench` 需单独构建。微基准未执行 GPU、模型或跨进程通信。模拟通过不产生性能结论，实际请求排队时长和模型吞吐需在同一硬件和模型上另测。

@@ -65,6 +65,7 @@ def exercise(model, root, name, row):
             (root / "trigger").touch()
             if name == "observer_delay":
                 require(observed.wait(4) and not first.worker_recovering, "missing observer window")
+                require(model.replicas[0].state == "recovering", "isolated replica reported ready")
             else:
                 wait(lambda: first.worker_recovering and (not pending or model.state == "recovering"), "isolation")
         return original(message, *args, **kwargs)

@@ -49,6 +49,15 @@ def check_recovery(model, root, name, row):
     sessions = [r.session for r in model.replicas] if dp else [model.session]
     target = sessions[0]
     before = row["before"] = [s.ready for s in sessions]
+    if dp:
+        # 直接在通知时读取提交状态，避免监督线程较晚运行或健康查询补刷使竞态被掩盖。
+        changes = row["notifications"] = [[] for _ in sessions]
+        for rank, session in enumerate(sessions):
+            def observe(rank=rank, session=session, wake=session.worker_observer):
+                changes[rank].append((session.ready["worker_epoch"], session.generation_suspended))
+                wake()
+
+            session.worker_observer = observe
     if name == "slow":
         target.load_observer = lambda state: None
 
@@ -90,8 +99,15 @@ def check_recovery(model, root, name, row):
 
     epoch = 2 if name == "skip" else 1
     wait(lambda: all(s.ready["worker_epoch"] == (0 if i and name == "dp" else epoch) and
-                     not s.worker_recovering for i, s in enumerate(sessions)), "replacement ready")
+                     not s.generation_suspended for i, s in enumerate(sessions)), "replacement ready")
     after = row["after"] = [s.ready for s in sessions]
+    if dp:
+        changed = 1 if name == "dp" else len(sessions)
+        wait(lambda: all(len(events) >= 2 for events in changes[:changed]), "missing recovery notification")
+        require(changes == [[(0, True), (epoch, False)]] * changed + [[]] * (len(sessions) - changed),
+                "worker notification precedes admission state change")
+        # 不触发模型状态查询或生成。监督线程只能依靠原有唤醒主动更新已发布的身份。
+        wait(lambda: [r["ready"] for r in model.ready["replicas"]] == after, "stale idle replica identity")
     require(model.state == "ready", "service not restored")
     for i, (old, new) in enumerate(zip(before, after, strict=True)):
         if i and name == "dp":
@@ -321,7 +337,7 @@ def exercise(config, tp, dp, row, *, fixture_root=None):
 
         if fixture_root:
             (fixture_root / "resume").touch()
-        wait(lambda: not target.worker_recovering or target.coordinator_fault(), "reload", 600 if not fixture_root else 6)
+        wait(lambda: not target.generation_suspended or target.coordinator_fault(), "reload", 600 if not fixture_root else 6)
         require(model.state == "ready" and not target.coordinator_fault(), "recovery failed")
         require(json.loads((target.output / "ready.json").read_text()) == before[0], "overwritten startup evidence")
         after = row["after"] = [s.ready for s in sessions]

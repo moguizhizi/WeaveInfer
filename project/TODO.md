@@ -762,12 +762,15 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04M2a](#tp-04m2a) | [指令与本卡前向的关联检查](../docs/tp/IMPLEMENTATION_PLAN.md#forward-plan) | Python 合成记录 | 26/26 通过 | 验收成功 | 仅验证检查器对合法和错误记录的判定 |
 | [TP-04M2b](#tp-04m2b) | [Qwen3 稠密双卡前向边界](../docs/tp/IMPLEMENTATION_PLAN.md#forward-plan) | 已接兼容指令和逐层记录 | 待 TP2 Eager 验证 | 未验收 | 一次 Prefill、两次 Decode 的区间、层序及各卡归约 |
 | [TP-04M2c](#tp-04m2c) | [Qwen3.5 稠密双卡前向边界](../docs/tp/IMPLEMENTATION_PLAN.md#forward-plan) | 已接公共批次与混合层序 | 待 TP2 Eager 验证 | 未验收 | 每个计算区间各卡均按配置执行完整层序，不逐层发令 |
-| [TP-04N](#tp-04n) | 采样与具体模型解耦 | 已抽取 [C++ 公共 CPU 规则](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-cpu-reference)，普通 TP、MoE 及两条 PD 路径已接入，稠密 TP1 已接公共 GPU 采样器 | 待验证 | 未验收 | 核对各模型的公共采样入口、采样语义和请求间状态隔离 |
+| [TP-04N](#tp-04n) | 采样与具体模型解耦 | 已抽取 [C++ 公共 CPU 规则](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-cpu-reference)，普通 TP、MoE 及两条 PD 路径已接入，稠密单卡与普通 TP 已接公共 GPU 采样器 | 待验证 | 未验收 | 核对各模型的公共采样入口、采样语义和请求间状态隔离 |
 | [TP-04O](#tp-04o) | [12.1 默认 GPU 采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 已接[稠密单卡](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-device-random)与[普通 TP 广播](#tp-04ob3)，独立采样待验证 | 待验证 | 未验收 | 核对 C++ 协调器管理采样参数并接收结果，普通生成在设备端选出 Token |
-| [TP-04Oa](#tp-04oa) | [CPU 参考采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 已接公共参考模块和单卡贪心、随机采样的同输入诊断 | 待验证 | 未验收 | 在相同输入、采样参数和随机数条件下核对 GPU 与 CPU 结果 |
+| [TP-04Oa](#tp-04oa) | [CPU 参考采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-placement) | 已接单卡及[普通 TP](#tp-04oa5)贪心、随机同输入诊断 | 待验证 | 未验收 | 在相同输入、采样参数和随机数条件下核对 GPU 与 CPU 结果 |
 | [TP-04Oa1](#tp-04oa1) | CPU 参考记录判定 | Python 合成记录 | 7/7 预期拒绝通过，复验 14/14 映射用例 | 验收成功 | 仅验证参考记录的身份、步号、代次、完整性和输出判定 |
 | [TP-04Oa2](#tp-04oa2) | 公共 CPU 参考采样边界 | 已将原 24 项主机黄金用例接到公共 C++ 接口 | 待编译及运行 | 未验收 | 逐项核对同分、温度、Top-K、Top-P、抽样边界和非法输入 |
 | [TP-04Oa3](#tp-04oa3) | 稠密单卡贪心与 CPU 同输入对照 | 已接 Worker 显式诊断和 Python 证据检查 | 待编译及 GPU 验证 | 未验收 | 混排及独立执行中每步 CPU 参考与 GPU 实际采样 ID 完全相同 |
+| [TP-04Oa4](#tp-04oa4) | [普通 TP 同输入参考证据判定](../docs/tp/IMPLEMENTATION_PLAN.md#tp-sampling-reference) | 已接 Python 离线判读 | 32/32 离线通过 | 验收成功 | 广播和逐卡模式的身份、参数、随机数、槽位、分数及输出核对，仅验判读 |
+| [TP-04Oa5](#tp-04oa5) | [普通 TP 广播路径的 CPU 同输入参考](../docs/tp/IMPLEMENTATION_PLAN.md#tp-sampling-reference) | 已接根卡诊断和逐卡回执 | 待编译及 GPU 验证 | 未验收 | TP2、TP4 各跑贪心和随机，根卡参考与交付 ID 逐步相同，其他卡不抽样 |
+| [TP-04Oa6](#tp-04oa6) | [普通 TP 逐卡采样的 CPU 同输入参考](../docs/tp/IMPLEMENTATION_PLAN.md#tp-sampling-reference) | 已接每卡独立记录和跨卡核对 | 待编译及 GPU 验证 | 未验收 | TP2、TP4 各跑贪心和随机，逐卡逐步核对汇总行、抽样值、参考 ID 及交付 ID |
 | [TP-04Ob](#tp-04ob) | [普通 TP 各卡一致性 GPU 采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#tp-sampling) | 已接[独立检查器](../docs/tp/IMPLEMENTATION_PLAN.md#tp-sampling-group)和[常驻逐步诊断](#tp-04ob6)，正式部署待一致性验证 | 待验证 | 未验收 | TP2、TP4 逐请求逐步核对各卡独立采样及实际续算的 Token ID 完全一致，采样后无额外 Token 广播 |
 | [TP-04Ob1](#tp-04ob1) | [AllGather 汇总全词表 Logits](../docs/tp/QWEN35_PROCESS_MIGRATION.md#tp-sampling) | [已接稠密多卡生成](../docs/tp/IMPLEMENTATION_PLAN.md#tp-vocabulary-logits)，[已补逐卡取证](#tp-04oc3) | 待验证 | 未验收 | 各卡按全局 Token ID 获得相同的完整分数，跨分片候选和填充项处理符合全词表语义 |
 | [TP-04Ob1a](#tp-04ob1a) | 全词表分片参考与证据判定 | Python 夹具 | 26/26 通过 | 验收成功 | 仅核对参考、分片、贪心和固定抽样证据及故障检出 |
@@ -4109,6 +4112,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04oa3"></a>
 
 **TP-04Oa3｜稠密单卡贪心与 CPU 同输入对照**　沿[同输入对照流程](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-cpu-reference)逐项核对 6 个本卡上下文的 16 次有效采样。按同一行 FP32 输入验证设备贪心结果、CPU 参考值及独立最大值检查。另按 [TP-04O1c](#tp-04o1c) 检查设备续算。
+
+<a id="tp-04oa4"></a>
+
+**TP-04Oa4｜普通 TP 同输入参考证据判定**　离线报告 `20261229T074127Z_tp_sampling_reference_7463ce2f` 覆盖 8 项正向、24 项错误注入。另复验独立采样判读 23 项及通信取证 35 项。不含设备运行。
+
+<a id="tp-04oa5"></a>
+
+**TP-04Oa5｜普通 TP 广播路径的 CPU 同输入参考**　正式稠密 Eager 会话，16 个提示位置，固定输出 8 步。根卡复用本步实际有效分数，CPU 不另取随机数。每卡续算 ID 与根卡输出一致。
+
+<a id="tp-04oa6"></a>
+
+**TP-04Oa6｜普通 TP 逐卡采样的 CPU 同输入参考**　诊断会话按卡保存原始记录，允许各卡使用不同上下文编号和槽位。额外分数回读和核对通信均独立计量，不用于性能结论。
 
 <a id="tp-04ob"></a>
 

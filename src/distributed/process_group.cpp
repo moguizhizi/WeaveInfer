@@ -547,6 +547,50 @@ struct ControlAttempts {
     }
 };
 
+/** 普通 TP 在计算等待期间发起的一次全组心跳。仅通信线程读写，跨批次返回保留半帧。 */
+struct HeartbeatProbe {
+    uint64_t sequence;                 ///< 首张卡可探测时分配，其他卡沿用同一序号。
+    Deadline deadline;                 ///< 首次发送时确定，批次结束不能延长。
+    std::vector<uint8_t> sent;         ///< 每卡成功发送后置一，恢复时仅补发未发送的卡。
+    std::vector<uint8_t> confirmed;    ///< 仅本卡完整 Pong 经校验后置一。
+    std::vector<PendingFrame> readers; ///< 分别持有应答读取位置，完成批次后转交普通收帧循环。
+    std::vector<Message> replies;      ///< 与 readers 按连接一一对应，不与原计算共用。
+
+    HeartbeatProbe(uint64_t id, Deadline end, size_t ranks)
+        : sequence(id), deadline(end), sent(ranks), confirmed(ranks), readers(ranks), replies(ranks) {}
+
+    /**
+     * 只在本卡上一条操作已确认后发送。发送失败由外层隔离整个会话。
+     * @param watch 当前副本控制连接和退出句柄。
+     * @param rank 目标连接在本组的下标。
+     * @param limit 当前批次或恢复阶段的绝对时限。
+     */
+    void StartRank(const WaitContext &watch, size_t rank, Deadline limit) {
+        if (sent[rank]) return;
+        Send(watch.workers[rank].fd, {Kind::Ping, watch.session, sequence, {}}, std::min(limit, deadline), &watch);
+        sent[rank] = 1;
+    }
+
+    /**
+     * 在就绪的连接上推进一次收帧。保留未读完的头和正文，已知补发尾帧不计作心跳。
+     * @param worker 本张卡的连接和尾帧核销记录。
+     * @param rank 当前应答在本次探测中的下标。
+     * @param session 本次启动的会话编号，旧会话的消息必须拒绝。
+     */
+    void ReadRank(const WorkerWatch &worker, size_t rank, uint64_t session) {
+        auto &reply = replies[rank];
+        if (!readers[rank].Read(worker.fd, reply)) return;
+        if (worker.tail && worker.tail->Consume(reply)) {
+            readers[rank] = PendingFrame{};
+            return;
+        }
+        Validate(reply, Kind::Pong, session, sequence);
+        confirmed[rank] = 1;
+    }
+};
+
+using HeartbeatMonitor = std::function<Deadline(std::vector<pollfd> &, bool, Deadline)>;
+
 /**
  * 多卡同一指令按连接就绪顺序读取和校验，输出保持原有 Rank 布局。
  * @param context 当前指令借用的连接、退出监听及可选取消通知。
@@ -558,6 +602,8 @@ struct ControlAttempts {
  * @param shutdown 仅关闭时允许已发送完整回执的进程先退出，退出码由回收阶段核验。
  * @param waiting 提前续算窗口在每次监听前复核各连接是否仍需读取，已读半帧仍由原读者持有。
  * @param query 普通批次及整组归还可在本卡操作均确认后接收队首只读查询。传入零事件时选择描述符，非零时处理就绪事件。
+ * @param heartbeat 普通批次额外监听已空闲卡的心跳。监听前更新描述符和唤醒时间，返回后只收就绪帧。
+ * @param resume 批次先完成时交回同一次心跳的读取进度。已确认的卡不再监听。
  * @return 按 Worker 顺序排列的完整回复，任一失败由调用方隔离进程组。
  */
 std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline,
@@ -566,21 +612,30 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
                                   const std::function<bool(size_t, Message&)> &paired = nullptr,
                                   uint32_t limit = kMaxPayload, bool shutdown = false,
                                   const std::function<bool(size_t)> &waiting = nullptr,
-                                  const QueryMonitor &query = nullptr) {
+                                  const QueryMonitor &query = nullptr,
+                                  const HeartbeatMonitor &heartbeat = nullptr, HeartbeatProbe *resume = nullptr) {
     const size_t size = context.workers.size();
-    std::vector<PendingFrame> pending(size);
-    std::vector<Message> messages(size);
+    auto pending = resume ? std::move(resume->readers) : std::vector<PendingFrame>(size);
+    auto messages = resume ? std::move(resume->replies) : std::vector<Message>(size);
     std::vector<pollfd> fds;
-    fds.reserve(2 * size + 1);
+    fds.reserve((heartbeat ? 3 : 2) * size + 1);
     for (const auto &w : context.workers) fds.push_back({w.fd, POLLIN, 0});
     // 关闭时先读尽各连接已缓冲的尾帧和 Bye。提前断连仍会报错，不能用进程退出替代回执。
     for (const auto &w : context.workers) fds.push_back({shutdown ? -1 : w.pidfd, POLLIN, 0});
     if (query && (context.cancelFd >= 0 || (waiting && !attempts) || shutdown ||
                   (attempts && (!attempts->release || attempts->target)) || (paired && !attempts)))
         throw std::logic_error("unexpected worker query window");
+    if (heartbeat) fds.resize(3 * size, pollfd{-1, POLLIN, 0});
     fds.push_back({context.cancelFd, POLLIN, 0});
 
     size_t remaining = size;
+    if (resume) {
+        for (size_t i = 0; i < size; ++i) {
+            if (!resume->confirmed[i]) continue;
+            fds[i].fd = -1;
+            --remaining;
+        }
+    }
     if (attempts && attempts->target) {
         remaining = 1;
         for (size_t i = 0; i < size; ++i)
@@ -598,15 +653,17 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
             }
             if (!remaining) break;
         }
+        const auto wake = heartbeat ? heartbeat(fds, false, deadline) : deadline;
         if (query) fds.back().fd = query(fds, 0, deadline);
         const auto now = Clock::now();
         if (now >= deadline) throw std::runtime_error("process TP control timeout");
-        const auto until = attempts ? attempts->next : deadline;
+        const auto until = attempts ? attempts->next : wake;
         const auto ms = std::chrono::ceil<std::chrono::milliseconds>(until - now).count();
         auto ready = poll(fds.data(), fds.size(), int(std::clamp<int64_t>(ms, 0, INT_MAX)));
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) throw std::runtime_error(std::string("process TP poll: ") + strerror(errno));
         if (Clock::now() >= deadline) throw std::runtime_error("process TP control timeout");
+        if (heartbeat) heartbeat(fds, true, deadline);
         if (query && fds.back().revents) {
             query(fds, fds.back().revents, deadline);
         } else if (fds.back().revents) {
@@ -1086,9 +1143,13 @@ struct ProcessGroup::Impl {
     struct Task {
         std::function<void(bool)> run;       ///< 仅调用一次，传假通知未执行或已失去连接。
         std::shared_ptr<WorkerQuery> query;  ///< 只有单卡查询才附带，完成前由任务和结果处理函数共同持有。
+        bool ping{};                        ///< 仅显式心跳置位，允许在队首提前发送到已确认的卡。
     };
     using Queue = std::deque<Task>;
     Task activeQuery;                         ///< 已出队的提前查询，批次先完成时在下一次出队前续读。
+    Deadline heartbeat{};                    ///< 通信线程下一次自动探测时刻，启动时重设。
+    std::optional<HeartbeatProbe> probe;      ///< 仅通信线程持有，整组确认或故障清理后销毁。
+    Task activePing;                          ///< 显式心跳已从队首取出时保存其完成凭据，自动心跳为空。
     Queue pending;                            ///< 按提交顺序出队，false 仅通知未发送任务终止。
     bool closing = true;                     ///< 启动成功后清除，关闭或故障时停止收件。
     ProcessGroupState visibleState = ProcessGroupState::Stopped; ///< 已公布的生命周期状态。
@@ -1140,15 +1201,19 @@ struct ProcessGroup::Impl {
      * @param receipt 服务路径可附带本次事务的通知凭据，先完成 future 再唤醒调度器。
      * @param initial 双帧窗口在未发送或首帧异常时也要唤醒首轮等待者。
      * @param query 只读目标及消息体，非空时可在普通批次等待其他卡时提前收发。
+     * @param ping 仅全组心跳允许提前向已完成批次的卡发出同序号探测。
      * @return 未发送的事务在停止或故障时也会收到异常，不能跨会话重放。
      */
     template<class Run>
     auto Submit(Run run, std::shared_ptr<WorkerReceipt> receipt = nullptr,
-                std::shared_ptr<WorkerReceipt> initial = nullptr, std::shared_ptr<WorkerQuery> query = nullptr) {
+                std::shared_ptr<WorkerReceipt> initial = nullptr, std::shared_ptr<WorkerQuery> query = nullptr,
+                bool ping = false) {
         if (owner == this) throw std::logic_error("recursive process TP communication");
         using Result = std::invoke_result_t<Run &>;
         auto task = std::make_shared<std::packaged_task<Result(bool)>>(
-            [run = std::move(run), query](bool send) mutable -> Result {
+            [run = std::move(run), query, ping, this](bool send) mutable -> Result {
+                if (!send && ping && owner == this && probe)
+                    throw std::runtime_error(error);
                 if (!send && query && query->sequence)
                     throw std::runtime_error("process TP group failed during worker query");
                 if (!send) throw std::runtime_error("process TP group closed before dispatch");
@@ -1165,7 +1230,7 @@ struct ProcessGroup::Impl {
                 (*task)(send);
                 if (initial) initial->Publish();
                 if (receipt) receipt->Publish();
-            }, std::move(query)});
+            }, std::move(query), ping});
         }
         return reply;
     }
@@ -1320,6 +1385,8 @@ struct ProcessGroup::Impl {
         if (!ReapAll(true)) error += "; worker reap timeout";
         Publish();
         if (activeQuery.run) std::exchange(activeQuery, Task{}).run(false);
+        if (activePing.run) std::exchange(activePing, Task{}).run(false);
+        probe.reset();
         for (auto &task : abandoned) task.run(false);
     }
 
@@ -1393,6 +1460,9 @@ struct ProcessGroup::Impl {
                 inspect = false;
                 return wakeFd;
             }
+            // 心跳可能恰好在本轮探测检查之后入队，保留这次信箱通知。
+            if (pending.front().ping) return wakeFd;
+            if (options.queryRetry.retries) return -1;
             const auto &candidate = pending.front().query;
             if (!candidate || candidate->rank >= children.size() || fds[candidate->rank].fd >= 0) return -1;
             activeQuery = std::move(pending.front());
@@ -1410,10 +1480,68 @@ struct ProcessGroup::Impl {
         return fd;
     }
 
-    /** 仅普通多卡、无查询补发时借用本次事务的空闲连接。每轮重新检查队首一次。 */
-    QueryMonitor Queries() {
-        if (children.size() < 2 || options.expertParallel || options.queryRetry.retries) return {};
+    /**
+     * 仅在本卡完成普通批次后允许心跳提前使用本卡连接。一个批次最多交错一次全组探测。
+     * 已经出队的定向查询先读完。显式探测只取队首，自动探测仍按既有周期触发。
+     * @param watch 当前批次借用的连接、会话和退出句柄。
+     * @param fds 前两组为计算及退出，第三组专供心跳，尾项保留给信箱或单卡查询。
+     * @param ready 监听后为真，只消费就绪帧。监听前为假，向新空闲的卡发送。
+     * @param end 原批次时限，探测不可延长原批次。
+     * @return 下一个唤醒时刻，包括没有新应答时到期的自动探测。
+     */
+    Deadline MonitorHeartbeat(const WaitContext &watch, std::vector<pollfd> &fds, bool ready, Deadline end) {
+        const auto n = children.size();
+        if (activeQuery.run) return end;
+        if (!probe) {
+            if (ready || std::none_of(fds.begin(), fds.begin() + n, [](const auto &p) { return p.fd < 0; }))
+                return end;
+            {
+                std::lock_guard<std::mutex> lock(mailbox);
+                if (closing) return end;
+                if (!pending.empty() && pending.front().ping) {
+                    activePing = std::move(pending.front());
+                    pending.pop_front();
+                } else if (Clock::now() < heartbeat) return std::min(end, heartbeat);
+            }
+            if (sequence == UINT64_MAX) throw std::overflow_error("worker heartbeat sequence exhausted");
+            probe.emplace(++sequence, Clock::now() + std::chrono::milliseconds(options.operationTimeoutMs), n);
+        }
+
+        if (Clock::now() >= probe->deadline) throw std::runtime_error("worker heartbeat timeout");
+        for (size_t i = 0; i < n; ++i) {
+            auto &slot = fds[2 * n + i];
+            if (!ready) {
+                if (fds[i].fd < 0) probe->StartRank(watch, i, end);
+                slot.fd = probe->sent[i] && !probe->confirmed[i] ? children[i].fd : -1;
+            } else if (slot.revents) {
+                try {
+                    probe->ReadRank(watch.workers[i], i, session);
+                } catch (const std::exception &e) {
+                    CheckWorkerExits(watch);
+                    throw std::runtime_error("heartbeat rank " + std::to_string(i) + ": " + e.what());
+                }
+            }
+        }
+        return std::min(end, probe->deadline);
+    }
+
+    /** 批次已向调用方交付，继续原心跳的半帧和剩余连接。成功后才重新计时。 */
+    void FinishHeartbeat() {
+        auto watch = WatchWorkers();
+        for (size_t i = 0; i < children.size(); ++i)
+            probe->StartRank(watch, i, probe->deadline);
+        ReceiveGroup(watch, probe->deadline, [&](size_t, const Message &message) {
+            Validate(message, Kind::Pong, session, probe->sequence);
+        }, nullptr, nullptr, kMaxPayload, false, nullptr, nullptr, nullptr, &*probe);
+        probe.reset();
+        heartbeat = Clock::now() + std::chrono::milliseconds(options.heartbeatIntervalMs);
+    }
+
+    /** 普通多卡复用信箱唤醒。已开始全组探测时不插入更高序号的查询。 */
+    QueryMonitor Queries(bool allowPing = false) {
+        if (children.size() < 2 || options.expertParallel || (!allowPing && options.queryRetry.retries)) return {};
         return [this, inspect = true](const auto &fds, short events, Deadline deadline) mutable {
+            if (probe) return -1;
             return MonitorQuery(fds, events, deadline, inspect);
         };
     }
@@ -1430,7 +1558,7 @@ struct ProcessGroup::Impl {
      * @param cancelled 由会话过滤过期 ID，命中本请求才转发给全组。
      * @param forwarded 本次是否已转发取消，仅可取消 Begin 提供。
      * @param onValidated 多卡应答通过信封校验后在通信线程内同步调用，回调自行校验消息体。
-     * @param allowQuery 仅普通多卡执行批次或抢占归还允许已回复的连接处理队首的单卡只读查询。
+     * @param allowQuery 普通多卡执行批次或抢占归还允许已回复的连接交错处理只读查询和心跳。
      * @return 按 rank 排列的响应；失败包含 rank 信息并抛异常。
      */
     std::vector<Message> Exchange(Kind kind, Kind reply, const std::vector<uint8_t> &payload,
@@ -1489,10 +1617,16 @@ struct ProcessGroup::Impl {
             received = message.kind;
         };
         if (children.size() > 1) {
+            HeartbeatMonitor monitor;
+            if (allowQuery && !options.expertParallel) {
+                monitor = [&](auto &fds, bool ready, Deadline end) {
+                    return MonitorHeartbeat(context, fds, ready, end);
+                };
+            }
             return ReceiveGroup(context, deadline, [&](size_t i, const Message &message) {
                 validate(uint32_t(context.workers[i].rank), message);
                 if (onValidated) onValidated(i, message);
-            }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown, nullptr, allowQuery ? Queries() : QueryMonitor{});
+            }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown, nullptr, allowQuery ? Queries(true) : QueryMonitor{}, monitor);
         }
 
         // 单连接仍须先核对重试尾帧。
@@ -1832,8 +1966,13 @@ struct ProcessGroup::Impl {
         std::vector<pollfd> handles{{wakeFd, POLLIN, 0}};
         for (const auto &child : children) handles.push_back({child.pidfd, POLLIN, 0});
 
-        auto heartbeat = Clock::now() + std::chrono::milliseconds(options.heartbeatIntervalMs);
+        heartbeat = Clock::now() + std::chrono::milliseconds(options.heartbeatIntervalMs);
         while (state == ProcessGroupState::Ready) {
+            if (probe) {
+                if (activePing.run) std::exchange(activePing, Task{}).run(true);
+                else FinishHeartbeat();
+                continue;
+            }
             if (activeQuery.run) {
                 std::exchange(activeQuery, Task{}).run(true);
                 continue;
@@ -2040,13 +2179,14 @@ std::future<void> ProcessGroup::PingAsync() {
             throw std::runtime_error("process TP group not ready: " + impl->error);
         }
         try {
+            if (impl->probe) return impl->FinishHeartbeat();
             impl->Exchange(Kind::Ping, Kind::Pong, {},
                            Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs));
         } catch (const std::exception &e) {
             impl->Fail(e.what());
             throw std::runtime_error(impl->error);
         }
-    });
+    }, nullptr, nullptr, nullptr, true);
 }
 
 std::vector<float> ProcessGroup::CheckAllReduce(uint32_t count, uint32_t salt) {
@@ -2135,7 +2275,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                 protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload,
                                                target, progress.get(), impl->Queries()) :
                 impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload, deadline, -1, {}, nullptr,
-                               partial, command.release.has_value());
+                               partial, command.op == ExecutorOp::ExecuteBatch);
             if (!messages.empty() && messages.front().kind == Kind::ExecutorRejected) {
                 if (command.op == ExecutorOp::BeginRequest)
                     throw ConfirmBeginRejection(command, messages, impl->session, impl->sequence, impl->children.size());

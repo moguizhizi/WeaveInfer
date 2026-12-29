@@ -345,7 +345,7 @@ struct SampleBindings {
  * @param results 本卡加载期分配的 FP32[capacity]。本轮前向完成前不写入新结果。
  * @param capacity 本卡采样槽总数。
  * @param mtpLimit 本次加载允许的候选上限。普通解码和可撤销提前提交传零。
- * @param bindings 正式提交时保存目标槽。仅预检提前计划时允许省略，发生异常时丢弃本次快照。
+ * @param bindings 整批预检通过后保存目标槽。仅预检提前计划时允许省略，异常时不覆盖调用方快照。
  * @return 保留到完成时的提交快照。仅 Decode 项引用本代上一步已确认的设备采样结果。
  */
 inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active,
@@ -354,43 +354,52 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
     if (!results) throw std::runtime_error("missing worker sample storage");
     FirstFreeSlot(active, capacity);
     if (plans.size() > capacity) throw std::runtime_error("batch exceeds worker sample capacity");
-    if (bindings) *bindings = SampleBindings{results, capacity, plans.size()};
+    SampleBindings next{results, capacity, plans.size()};
 
     BatchInput batch;
     batch.items.reserve(plans.size());
     uint32_t offset = 0;
     for (const auto &cmd : plans) {
         const auto found = active.find(cmd.key.uuid);
-        if (cmd.release || found == active.end() || !(found->second.begin.key == cmd.key) ||
-            found->second.outputInvalid || !found->second.begin.context || found->second.begin.declinedPrefix ||
-            cmd.start != found->second.computed)
-            throw std::runtime_error("invalid worker execution key or position");
-
+        if (cmd.release)
+            throw ExecutorFailure({ExecutorCode::INVALID_ARGUMENT, ErrorScope::Request, "release in compute batch", cmd.key});
+        if (found == active.end())
+            throw ExecutorFailure({ExecutorCode::REQUEST_NOT_FOUND, ErrorScope::Request, "unknown worker request", cmd.key});
         const auto &req = found->second;
+        if (!(req.begin.key == cmd.key))
+            throw ExecutorFailure({ExecutorCode::GENERATION_MISMATCH, ErrorScope::Request,
+                                   "stale worker generation", cmd.key});
+        if (req.outputInvalid || !req.begin.context || req.begin.declinedPrefix || cmd.start != req.computed)
+            throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request,
+                                   "invalid worker execution key or position", cmd.key});
+
         BatchItem item{cmd.key, req.begin.context, cmd.phase, offset, cmd.count, cmd.start, std::nullopt};
         item.prepareDraft = mtpLimit && req.guard.has_value() && req.sampling.temperature == 0;
         if (cmd.step) {
-            if (cmd.step - 1 != req.accepted) throw std::runtime_error("unexpected worker sample step");
+            if (cmd.step - 1 != req.accepted)
+                throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request, "unexpected worker sample step", cmd.key});
             item.sampleStep = cmd.step;
         }
         if (cmd.draftCount) {
             if (cmd.draftCount > mtpLimit || cmd.draftCount > req.nextDraftLimit || cmd.phase != Phase::Decode || cmd.trace || !req.guard ||
                 req.sampling.temperature != 0 || !cmd.start || uint64_t(cmd.start) + cmd.count > 2048)
-                throw std::runtime_error("unsupported worker mtp plan");
+                throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Request, "unsupported worker mtp plan", cmd.key});
             item.draftCount = cmd.draftCount;
         }
         if (req.restoredToken && (cmd.phase != Phase::Decode || cmd.draftCount))
-            throw std::runtime_error("expected ordinary decode after full restoration");
+            throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request, "expected ordinary decode after full restoration", cmd.key});
         if (cmd.phase == Phase::Decode) {
             if (!req.DecodeInput() || !req.accepted || !cmd.step || uint64_t(cmd.draftCount) + 1 != cmd.count)
-                throw std::runtime_error("missing per-request decode token");
+                throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request, "missing per-request decode token", cmd.key});
             item.decodeToken = results + req.resultSlot;
             item.decodeId = req.DecodeInput();
         }
-        if (bindings) bindings->slots[batch.items.size()] = req.resultSlot;
+        if (bindings) next.slots[batch.items.size()] = req.resultSlot;
         batch.items.push_back(std::move(item));
         offset += cmd.count;
     }
+    // 仅整批身份、依赖和代次都通过校验后发布，拒绝尾行时保留调用方原有快照。
+    if (bindings) *bindings = next;
     return batch;
 }
 

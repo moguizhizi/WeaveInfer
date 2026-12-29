@@ -107,8 +107,7 @@ public:
         };
         if (!io.weights || isolated) return reject(Code::NOT_READY, "model unavailable");
         if (p.accepted) return reject(Code::UNSUPPORTED, "Qwen3 compatibility path cannot replay generated history");
-        if (current) return reject(current->begin.key.uuid == p.key.uuid ? Code::REQUEST_EXISTS : Code::BUSY,
-                                   "Qwen3 request already active");
+        if (current) return reject(BeginConflict(current->begin.key, p.key), "Qwen3 request already active");
         if (released.AlreadyReleased(p.key))
             return reject(Code::GENERATION_MISMATCH, "already released generation");
         if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
@@ -231,9 +230,15 @@ public:
             return released.QueryRelease(p);
         }
         if (p.scope == QueryScope::Request) {
-            if (!p.uuid) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "missing UUID"};
-            RequestKey key{*p.uuid, p.generation.value_or(current ? current->begin.key.generation : 0)};
-            if (auto error = Check(key)) return *error;
+            if (!p.uuid || *p.uuid == RequestId{} || (p.generation && !*p.generation))
+                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "invalid Qwen3 query"};
+            const RequestKey asked{*p.uuid, p.generation.value_or(0)};
+            if (!state.loaded) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable", asked};
+            if (!current || current->begin.key.uuid != asked.uuid)
+                return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Operation, "unknown Qwen3 request", asked};
+            const auto key = current->begin.key;
+            if (p.generation && !(key == asked))
+                return ExecutorError{Code::GENERATION_MISMATCH, Scope::Operation, "stale Qwen3 query", asked};
             state.request = RequestProgress{key, current->computed};
             state.usage = ResourceUsage{Pages(current->computed), 0, 0};
         } else if (p.uuid || p.generation) {

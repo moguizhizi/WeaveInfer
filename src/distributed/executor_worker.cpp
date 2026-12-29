@@ -459,8 +459,7 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
         slot = current->second.resultSlot;
     } else {
         if (current != active.end()) {
-            const auto code = current->second.begin.key == cmd.key ? ExecutorCode::REQUEST_EXISTS :
-                                                                    ExecutorCode::GENERATION_MISMATCH;
+            const auto code = BeginConflict(current->second.begin.key, cmd.key);
             if (cmd.key.generation == 1) throw BeginRejected(cmd.key, code, "busy worker request slot");
             throw ExecutorFailure({code, ErrorScope::Request, "busy worker request slot", cmd.key});
         }

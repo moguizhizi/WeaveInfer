@@ -90,6 +90,17 @@ enum class ExecutorCode {
     SLOT_CAPACITY    ///< 权重、基础页池与单槽可用，额外状态槽或合并采样行无法同时驻留。
 };
 
+/**
+ * 初始化时核对已占用上下文的身份。只读判断，不覆盖活动记录或改变代次。
+ * @param active 已持有目标上下文的请求。
+ * @param asked 原始初始化指令的请求键。
+ * @return 同一分配返回重复初始化，同一 UUID 的其他代次返回代次不符，其他请求占用返回忙。
+ */
+inline ExecutorCode BeginConflict(const RequestKey &active, const RequestKey &asked) {
+    if (active.uuid != asked.uuid) return ExecutorCode::BUSY;
+    return active == asked ? ExecutorCode::REQUEST_EXISTS : ExecutorCode::GENERATION_MISMATCH;
+}
+
 /** 各池独立统计，容量和占用均以本卡为单位。 */
 struct ResourceUsage {
     uint64_t pages{};  ///< 本卡 KV 逻辑页数，不按层重复计数。

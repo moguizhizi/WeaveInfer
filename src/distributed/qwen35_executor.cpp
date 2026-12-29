@@ -1754,8 +1754,10 @@ public:
         const bool initial = !p.retryPrefix && p.key.generation == 1;
         if (p.retryPrefix) {
             const auto it = active.find(p.key.uuid);
-            if (it == active.end() || !(it->second->params.key == p.key) || !prefixes ||
-                p.input || p.capacityTokens || p.accepted || p.positionBegin || p.cancelled)
+            if (it == active.end()) return reject(Code::REQUEST_NOT_FOUND, "missing prefix request");
+            if (!(it->second->params.key == p.key))
+                return reject(Code::GENERATION_MISMATCH, "stale prefix rollback");
+            if (!prefixes || p.input || p.capacityTokens || p.accepted || p.positionBegin || p.cancelled)
                 return reject(Code::INVALID_STATE, "invalid prefix rollback");
             const auto &old = *it->second;
             const auto end = old.position.Confirmed();
@@ -1794,7 +1796,8 @@ public:
             p = std::move(retry);
         }
 
-        if (active.count(p.key.uuid)) return reject(Code::REQUEST_EXISTS, "request already active");
+        if (const auto it = active.find(p.key.uuid); it != active.end())
+            return reject(BeginConflict(it->second->params.key, p.key), "request already active");
         if (active.size() >= plan.capacity.slots) return reject(Code::BUSY, "no free request slot");
         if (p.positionBegin || p.cancelled || (p.restore && (!prefixes || !p.restore->sources.empty())))
             return reject(Code::UNSUPPORTED, "expected local prefix lookup from position zero");
@@ -3729,18 +3732,20 @@ public:
             return released.QueryRelease(p);
         }
         if (p.scope == QueryScope::Request) {
-            if (!p.uuid) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "missing UUID"};
+            if (!p.uuid || *p.uuid == RequestId{} || (p.generation && !*p.generation))
+                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "invalid request query"};
+            const RequestKey asked{*p.uuid, p.generation.value_or(0)};
             // 显式按代次诊断时，即使所有请求已离开，也要排除页池中无法解释的残留引用。
             // 允许只读前缀仍被其他请求持有，或由缓存索引保留为零活动引用的可淘汰页。
             if (p.generation && (!model || !CheckOwnership(true)))
                 return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unconfirmed query ownership"};
             const auto found = active.find(*p.uuid);
             if (found == active.end())
-                return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Operation, "unknown UUID"};
+                return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Operation, "unknown UUID", asked};
             const auto *current = found->second.get();
             snapshot.usage = ResourceUsage{current->pages.size(), 1, 0};
             if (p.generation && current->params.key.generation != *p.generation)
-                return ExecutorError{Code::GENERATION_MISMATCH, Scope::Operation, "stale generation"};
+                return ExecutorError{Code::GENERATION_MISMATCH, Scope::Operation, "stale generation", asked};
             snapshot.request = RequestProgress{current->params.key, current->position.Confirmed()};
         } else if (p.uuid || p.generation) {
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "unexpected request key"};

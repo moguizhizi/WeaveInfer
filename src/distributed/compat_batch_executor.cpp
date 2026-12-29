@@ -199,10 +199,12 @@ class FullAttentionBatchExecutor final : public IModelExecutor {
             if (found == r.active.end())
                 return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Request, "unknown TP batch request", item.key};
             const auto &req = found->second;
+            if (!(req.key == item.key))
+                return ExecutorError{Code::GENERATION_MISMATCH, Scope::Request, "stale TP batch request", item.key};
             const auto length = req.input->size();
             const uint64_t end = uint64_t(item.start) + item.count;
             const bool prefill = item.start < length;
-            if (!(req.key == item.key) || req.context != item.context || !owners.insert(item.context).second ||
+            if (req.context != item.context || !owners.insert(item.context).second ||
                 item.offset != offset || !item.count || item.count > UINT32_MAX - offset || item.start != req.computed ||
                 item.draftCount || item.prepareDraft || !item.pageMap.empty() ||
                 item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
@@ -315,8 +317,10 @@ public:
             (p.accepted && p.key.generation == 1) ||
             std::any_of(p.input->begin(), p.input->end(), [&](uint32_t id) { return id >= r.info.vocabSize; }))
             return reject(Code::INVALID_ARGUMENT, "invalid TP request");
-        if (r.active.count(p.key.uuid) || released.AlreadyReleased(p.key))
-            return reject(Code::REQUEST_EXISTS, "duplicate TP request");
+        if (const auto it = r.active.find(p.key.uuid); it != r.active.end())
+            return reject(BeginConflict(it->second.key, p.key), "active TP request");
+        if (released.AlreadyReleased(p.key))
+            return reject(Code::GENERATION_MISMATCH, "already released TP generation");
         if (r.active.size() >= r.info.capacity.slots || r.serial == UINT64_MAX)
             return reject(Code::BUSY, "no free TP context");
 
@@ -381,13 +385,15 @@ public:
         const auto &r = *runtime;
         if (p.scope == QueryScope::Release) return released.QueryRelease(p);
         if (p.scope == QueryScope::Request) {
-            if (!p.uuid || p.cacheStorage || (p.generation && !*p.generation))
+            if (!p.uuid || *p.uuid == RequestId{} || p.cacheStorage || (p.generation && !*p.generation))
                 return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "invalid TP query"};
             const auto it = r.active.find(*p.uuid);
-            if (it == r.active.end()) return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Operation, "unknown TP request"};
+            const RequestKey asked{*p.uuid, p.generation.value_or(0)};
+            if (it == r.active.end())
+                return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Operation, "unknown TP request", asked};
             const auto &req = it->second;
             if (p.generation && *p.generation != req.key.generation)
-                return ExecutorError{Code::GENERATION_MISMATCH, Scope::Operation, "stale TP query"};
+                return ExecutorError{Code::GENERATION_MISMATCH, Scope::Operation, "stale TP query", asked};
             state.request = RequestProgress{req.key, req.computed};
             state.usage = ResourceUsage{(req.computed + pageSize - 1) / pageSize, 1, 0};
         } else {

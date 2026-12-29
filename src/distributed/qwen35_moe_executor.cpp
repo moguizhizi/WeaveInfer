@@ -716,6 +716,8 @@ class Executor final : public IModelExecutor {
             if (it == r.active.end())
                 return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Request, "unknown MoE batch request", item.key};
             const auto &req = it->second;
+            if (!(req.key == item.key))
+                return ExecutorError{Code::GENERATION_MISMATCH, Scope::Request, "stale MoE batch request", item.key};
             const uint64_t end = uint64_t(item.start) + item.count;
             const auto length = req.prompt->size();
             const bool resume = item.start == req.restored &&
@@ -724,7 +726,7 @@ class Executor final : public IModelExecutor {
             // 公共 Worker 仅声明采样条件允许预测。本卡命中快照时不具备预测层历史，
             // 本代不回报下一轮预测额度，已下发的非法候选仍由下方检查拒绝。
             if (req.restored) item.prepareDraft = false;
-            if (!(req.key == item.key) || req.context != item.context || !owners.insert(item.context).second ||
+            if (req.context != item.context || !owners.insert(item.context).second ||
                 item.offset != offset || !item.count || item.count > UINT32_MAX - offset || !item.pageMap.empty() ||
                 (item.prepareDraft && !r.draft) || (item.start && item.prepareDraft != bool(req.draftLength)) ||
                 (req.draftLength && *req.draftLength + 1 != item.start) ||
@@ -905,8 +907,10 @@ public:
             (p.accepted && p.key.generation == 1) ||
             std::any_of(p.input->begin(), p.input->end(), [&](uint32_t id) { return id >= r.info.vocabSize; }))
             return reject(Code::INVALID_ARGUMENT, "invalid MoE request");
-        if (r.active.count(p.key.uuid) || released.AlreadyReleased(p.key))
-            return reject(Code::REQUEST_EXISTS, "duplicate MoE request");
+        if (const auto it = r.active.find(p.key.uuid); it != r.active.end())
+            return reject(BeginConflict(it->second.key, p.key), "active MoE request");
+        if (released.AlreadyReleased(p.key))
+            return reject(Code::GENERATION_MISMATCH, "already released MoE generation");
         if (r.active.size() >= r.info.capacity.slots) return reject(Code::BUSY, "no free MoE slot");
 
         // 分配槽只登记本卡身份，不提交设备访问。保存原始句柄，避免完成句柄构造失败后读取已移动的回执。

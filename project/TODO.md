@@ -747,7 +747,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L28a](#tp-04l28a) | [请求资格与 Decode 输入检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 稠密普通 TP 已接提前排队、本卡检查和执行行交集 | 待验证 | 未验收 | 提交前排除已知失效的请求并复核输入来源，Worker 在真实 Token 就绪前不得执行依赖它的 Decode |
 | [TP-04L28b](#tp-04l28b) | [下发前复核资源预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-scheduling-overlap) | 已接普通 TP 逐卡资源复核和副本预算试算 | 待验证 | 未验收 | 核对重排后的预算与实际计划一致，未确认归还的资源不能提前复用 |
 | [TP-04L28c](#tp-04l28c) | [Worker 故障时撤销受影响的候选安排](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已接单个 TP 组回执异常后清除候选，多副本待验证 | 待验证 | 未验收 | 下发前发现故障时不向受影响的进程组继续派发计算，健康的独立副本可继续 |
-| [TP-04L28d](#tp-04l28d) | [调度与 GPU 计算重叠的性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 待实现后测量 | 待测量 | 未验收 | 对照串行准备、仅提前准备和提前提交一轮的 GPU 空闲间隔、排队时间、首 Token 延迟、逐 Token 延迟和吞吐量 |
+| [TP-04L28d](#tp-04l28d) | [调度与 GPU 计算重叠的性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#scheduling-overlap) | 已接三种常规续算对照模式，待设备采集 | 待测量 | 未验收 | 对照串行准备、仅提前准备和提前提交一轮的 GPU 空闲间隔、排队时间、首 Token 延迟、逐 Token 延迟和吞吐量 |
+| [TP-04L28d1](#tp-04l28d1) | [续算对照模式的主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-benchmark) | 已接常驻入口和两项延迟回执用例 | 待编译及运行 0/2 | 未验收 | 核对三次异步提交、串行组无候选、准备组四次试排和复核，无提前发送，输出及归还一致 |
 | [TP-04M](#tp-04m) | 推理协调器与具体模型解耦 | 已确认共用 [C++ 推理协调器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#inference-coordinator)，复用[现有 GPU 工作进程管理机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#gpu-worker-lifecycle)，Qwen3 普通 TP 和 Qwen3.5 稠密 TP1 已共用计划及收尾，其他路径待迁移 | 待验证 | 未验收 | 对照 Qwen3 与 Qwen3.5 的正式入口，核对公共协调流程是否独立于具体模型 |
 | [TP-04M1](#tp-04m1) | [GPU Worker 启动时独立准备本卡权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-local-load) | Qwen3.5 稠密已接独立预读和 TP4 延迟启动入口 | 待编译及 TP4 实机验证 | 未验收 | 延迟一张卡的初始化，核对其他卡可提前读取本卡权重，跨卡传输遵守通信依赖，全组就绪后才接单 |
 | [TP-04M1a](#tp-04m1a) | [启动预读时序证据判定](../docs/tp/IMPLEMENTATION_PLAN.md#startup-weights) | Python 模拟 | 10/10 通过 | 验收成功 | 只验延迟放行条件和合成轨迹 |
@@ -4013,6 +4014,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l28d"></a>
 
 **TP-04L28d｜调度与 GPU 计算重叠的性能评估**　使用相同模型、设备、输入、并发量、采样参数和缓存条件，对照串行准备、仅提前准备和提前提交一轮。核对实际输出，保留 CPU 与 GPU 时间线、逐轮计划和原始测量数据。比较 GPU 空闲间隔、排队时间、首 Token 延迟、逐 Token 延迟和吞吐量，计入通信、复核及重排开销。实际重叠与端到端收益分别报告。
+
+<a id="tp-04l28d1"></a>
+
+**TP-04L28d1｜续算对照模式的主机检查**　[C++ 主机用例](../tools/src/tp_check.cpp)在两种受限模式都保留可用的提前发送入口，误用立即失败。检查每个请求三次输出及释放。[Python 结果核对](../test/distributed/run_generation_budget.py)同时要求三次异步收件。离线复查预算、组批与提前提交 76 项，预算 30 项重跑见 `20261229T070311Z_generation_budget_814a87c5`。模拟不含新增 C++ 分支。
 
 <a id="tp-04m"></a>
 

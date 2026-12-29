@@ -3205,3 +3205,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 采样能力判断](../../include/distributed/executor_command.h)根据本次模型的共同能力判断是否支持正温度请求。缺少 `random_sampling` 时明确返回 `unsupported model feature: random_sampling`，温度为零仍走贪心。公共执行器加载时已检查必需能力，旧适配器无报告时保留原参数校验。
 - [C++ 生成入口](../../src/distributed/process_generation.cpp)在排队前检查。[C++ 进程组](../../src/distributed/process_group.cpp)在通信线程保存相同判断，在 TP 初始化、EP 选卡及恢复与批次重叠下发前检查。拒绝发生在指令编号和设备事务之前，不触发整组故障恢复。成功卸载或重新启动时清空判定，后续加载重新取交集。该路径没有新增跨卡查询。
 - [C++ 主机检查](../../test/distributed/qwen35_moe_report_check.cpp)使用 EP4 权重回执，覆盖全组支持、均不支持、首卡或末卡缺少随机采样能力。[Python 驱动](../../test/distributed/run_qwen35_moe_ep_report.py)复核准入结果和各卡权重范围。Bash 后台入口 `--qwen35-moe-ep-report-only` 分开运行 21 项模拟及已有构建下 22 项主机检查。
+
+<a id="continuation-benchmark"></a>
+
+### 7.184 常规续算的三种调度对照模式
+
+- [C++ 协调服务](../../tools/src/tp_generate.cpp)在首次就绪前解析 `WEAVEINFER_BENCH_CONTINUATION`。显式指定时就绪消息回显 `continuation_mode`，非法模式拒绝启动。未指定沿用现有行为，不新增握手字段。
+- [C++ 事件配置](../../include/distributed/process_generation.h)与[正式组批路径](../../src/distributed/generation_round.cpp)仅对照常规续算。`serial` 等本轮回执后再组批，`prepare` 允许回执前试排、回执后复核采用，`submit` 为默认策略，条件满足时允许提前提交一轮。各组共用异步通信、停止检查、分配与归还流程，独立任务与资源回收之间的并发保持相同。
+- [C++ 调度检查](../../tools/src/tp_check.cpp)用可控回执验证前两种模式，默认提前提交仍由原窗口用例覆盖。[Python 验收驱动](../../test/distributed/run_generation_budget.py)从 `--round-budget-only` 分别运行 30 项离线判读和 20 项已有构建下的主机检查。收到配置回显仅证明模式选择，实际提前发送、设备时间线和端到端性能需独立取证。

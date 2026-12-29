@@ -152,6 +152,37 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
 }
 
 /**
+ * 记录常规单行采样的设备路径和编码后回执大小。诊断只消费已回读的结果，不读取设备或增加通信。
+ * @param parallel 本副本内的本卡编号和组大小。
+ * @param group 在启动时固定的本卡计算和广播角色。
+ * @param vocabulary 当前模型的一行 FP32 分片及实际 AllGather 宽度。
+ * @param active 借用活动表标明本卡是否持有请求级随机流，不消耗随机数。
+ * @param plan 该行的原始请求身份、资源代次和生成步。
+ * @param reply 本卡完成采样后的结果，非根卡的 ID 仅用于本地一致性取证。
+ * @param ahead 是否为一轮提前提交的单行计划。
+ * @param body 完整编码后的回执消息体字节数，外层控制头单独计量。
+ */
+static void TraceSamplingTraffic(ParallelConfig parallel, const SamplingGroup &group,
+                                 const VocabularyLogits &vocabulary, const sync_worker::ActiveRequests &active,
+                                 const ExecutorCommand &plan, const ExecutorReply &reply, bool ahead, size_t body) {
+    static const bool enabled = [] {
+        const char *value = std::getenv("WEAVEINFER_SAMPLING_TRAFFIC");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    if (!enabled || !plan.step || plan.draftCount || reply.failedSample || !reply.rejectedInput.empty()) return;
+
+    const auto id = RequestIdText(plan.key.uuid);
+    const auto &part = vocabulary.Local();
+    std::fprintf(stderr, "WEAVEINFER_SAMPLING_TRAFFIC %s %llu %llu %u %u %u %u %u %u %u %u %u %u %zu %zu %zu %u %u %u\n",
+                 id.data(), static_cast<unsigned long long>(plan.key.generation),
+                 static_cast<unsigned long long>(plan.step), parallel.rank, parallel.world, part.total, part.begin,
+                 part.count, vocabulary.GatherCount(), unsigned(group.Samples()), unsigned(group.Broadcasts()),
+                 reply.token, unsigned(ahead), reply.logits.size(), protocol::kHeaderBytes, body,
+                 unsigned(active.at(plan.key.uuid).random.has_value()), unsigned(reply.readyPages.has_value()),
+                 unsigned(reply.safePages.has_value()));
+}
+
+/**
  * 保存解码后的请求顺序及本卡提交映射，异步完成时禁止借用下一轮批次位置。
  * @param plans 实际执行的有序请求，普通批次保留原顺序，提前批次已移除执行前失效项。
  * @param prefetch 仅普通批次有资格接收一个后继计划，不执行后继计算。
@@ -200,8 +231,13 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
                 return protocol::EncodeExpertReplies(layout, plans, Finish(plans, submitted, bindings, std::move(report), logits));
             }
             auto replies = Finish(plans, submitted, bindings, std::move(report), logits);
-            if (!original.empty()) return protocol::EncodeAheadReplies(original, skipped, replies, parallel.rank);
-            return protocol::EncodePlanReplies(plans, replies, parallel.rank);
+            const bool ahead = !original.empty();
+            auto body = ahead ? protocol::EncodeAheadReplies(original, skipped, replies, parallel.rank)
+                              : protocol::EncodePlanReplies(plans, replies, parallel.rank);
+            if (plans.size() == 1 && !skipped)
+                TraceSamplingTraffic(parallel, group, *vocabulary, active, plans.front(), replies.front(),
+                                     ahead, body.size());
+            return body;
         }, eligible ? prefetch : nullptr);
 }
 

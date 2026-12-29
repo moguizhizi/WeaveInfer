@@ -47,7 +47,6 @@ namespace distributed {
 namespace protocol {
 namespace {
 constexpr uint32_t kMagic = 0x46545031;
-constexpr size_t kHeaderBytes = 32; ///< 四个 32 位字段及两个 64 位标识，按小端逐字段编码。
 
 /**
  * 报告实际退出的 worker，并尽力保留 socket 中已经完整到达的错误回复。

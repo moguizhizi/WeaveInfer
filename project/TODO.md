@@ -984,6 +984,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AD2a](#tp-04ad2a) | 本卡显存统计记录判定 | Python 合成数据与布局核对 | 18/18 通过 | 验收成功 | 仅验证统计记录检查，含重复计费、过早扣减和容量错误 |
 | [TP-04AD2b](#tp-04ad2b) | 本卡显存查询协议 | 已接 C++ 可选扩展与 11 项主机用例 | 待编译及验证 | 未验收 | 核对查询范围、原帧兼容、字段顺序、长度及容量边界 |
 | [TP-04AD2c](#tp-04ad2c) | Qwen3.5 稠密单卡实际显存统计 | 已接 C++ 读数、双请求用例与 Python 核对 | 待编译及 GPU 验证 | 未验收 | 分别核对设备、托管额度、各层 KV 池和活动线性状态的变化 |
+| [TP-04AD2d](#tp-04ad2d) | [MTP 快照统计判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-memory) | Python 合成证据 | 24/24 通过 | 验收成功 | 仅覆盖读数、槽位及路径的判读 |
+| [TP-04AD2e](#tp-04ad2e) | [工作区实际存储遍历](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-memory) | 已接 C++ 只读核对 | 待编译和运行 0/2 | 未验收 | 空闲和借出区各计一次，异常时停止遍历 |
+| [TP-04AD2f](#tp-04ad2f) | [单卡 MTP 验证槽显存统计](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-memory) | 已接执行器及检查器 | 待编译和 GPU 运行 0/2 | 未验收 | 逐次核对 Eager 按需增长、图共享、缩短候选与请求归还 |
 | [TP-04AD3](#tp-04ad3) | [本卡显存预算管理接口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#unified-gpu-memory-manager) | 已接[单卡托管申请双重检查](../docs/tp/IMPLEMENTATION_PLAN.md#worker-allocation-budget)，多卡实测待补 | 待编译及 GPU 验证 | 未验收 | 按本卡给定预算核对用量与余量，启动时自动计算资源上限见 [TP-04AE](#tp-04ae) |
 | [TP-04AD3a](#tp-04ad3a) | 本卡托管显存的预算与释放规则 | 已接 C++ 管理器和 11 项主机用例 | 待编译及验证 | 未验收 | 核对每卡独立预算、驱动余量变化、分配失败及释放结果不明时的处理 |
 | [TP-04AD4](#tp-04ad4) | [混合注意力统一缓存池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#hybrid-cache-pool) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 评估全注意力 KV 页与线性注意力状态动态共享容量的收益、隔离和回收安全性 |
@@ -4902,6 +4905,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ad2c"></a>
 
 **TP-04AD2c｜Qwen3.5 稠密单卡实际显存统计**　通过[双请求进程组](../test/distributed/qwen35_index_check.cpp)采集本卡七次快照，按配置核对 K、V 底层容量及卷积和递归存储，核对抢占前后和重新分配后的逻辑页、槽位、采样及托管预算。末次请求归还后页池仍可保留，显存统计不替代实际卸载验证。
+
+<a id="tp-04ad2d"></a>
+
+**TP-04AD2d｜MTP 快照统计判读**　后台执行 [Python 记录检查](../test/distributed/run_mtp_memory.py) `--mtp-memory-only --fixtures-only`，证据 `20261229T032554Z_mtp_memory_f788b612`。同轮普通显存与完成通知模拟回归分别为 21 项和 25 项，不代替原生检查。
+
+<a id="tp-04ad2e"></a>
+
+**TP-04AD2e｜工作区实际存储遍历**　[工作区主机检查](../test/distributed/forward_completion_check.cpp)保留租约别名，释放另一个租约，核对存储总数、遇错终止及后续复用。
+
+<a id="tp-04ad2f"></a>
+
+**TP-04AD2f｜单卡 MTP 验证槽显存统计**　[C++ 进程组检查](../test/distributed/qwen35_index_check.cpp)按 1、4、2 候选推进同一请求，按实际保留进度读取六组快照。核对槽号、复用次数、回放位置和模型卸载日志。
 
 <a id="tp-04ad3"></a>
 

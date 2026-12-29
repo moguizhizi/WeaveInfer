@@ -2945,3 +2945,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [C++ 进程组](../../src/distributed/process_group.cpp)允许提前续算和 MTP 随请求上下文向各参与卡传递同一份停止条件。沿用[二进制协议](../../src/distributed/executor_protocol.h)的初始化指令约束，各卡由 [C++ Worker](../../src/distributed/executor_worker.cpp)在分配前检查 EOS 范围。普通多卡查询仍须指定目标卡，专家组维持原有请求归属。
 - [Python 用例入口](../../test/distributed/run_tp_window.py)通过 `--tp-window-only` 调用 [C++ 进程组检查](../../test/distributed/begin_rejection_check.cpp)，分别在 TP2、TP4 验证合法初始化、非法停止条件的全组拒绝、原请求的逐卡状态与真实输出。
+
+<a id="mtp-verification-memory"></a>
+
+### 7.153 MTP 验证快照的实际显存统计
+
+- [C++ 批次工作区](../../src/distributed/batch_workspace.h)按底层存储逐个访问借出和空闲区域，共享租约不增加物理份数。[Qwen3.5 稠密执行器](../../src/distributed/qwen35_executor.cpp)在按需查询时核对每层卷积和递归快照的形状、容量和地址，沿用实际缓存分配的去重检查。验证结束后继续统计保留的区域，直到实际释放。此处只统计线性状态，验证投影等工作区沿用启动预算。
+- [C++ 工作区检查](../../test/distributed/forward_completion_check.cpp)覆盖只读访问和失败中断。[设备检查](../../test/distributed/qwen35_index_check.cpp)使用正式加载、预填充、变长验证、请求回收和卸载，核对实际保留的位置与生成结果范围。
+- [Python 后台入口](../../test/distributed/run_mtp_memory.py)用 `--mtp-memory-only` 分开模拟、主机及单卡执行，沿用[单卡读数核算](../../test/distributed/run_qwen35_memory.py)。首次短验证只占用一对快照，增到四对后缩短仍保留四对。双槽 Graph 捕获预分配八对，规格之间不重复累计。结束请求时清除逻辑占用，验证槽随模型保留。

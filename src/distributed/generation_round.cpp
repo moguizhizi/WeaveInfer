@@ -1339,18 +1339,21 @@ void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEven
     for (auto it = waiting.begin(); it != waiting.end();) {
         auto current = it++;
         auto &item = current->second;
-        if (shrunk) {
-            const auto required = limit.Required(item.prompt.size());
-            if (!pools.FitsInput(item.prompt.size(), backend.expertWorld != 0)) {
-                item.result.kvRejection = std::make_shared<KVCapacityExceeded>(
-                    uint32_t(item.prompt.size()), required, limit);
-                FinishWaiting(current->first, FinishReason::ERROR, &events);
-                continue;
-            }
-        }
-        // 取消可能已在原队列中被读走，仍以持久取消标记和原绝对时限为准。
-        if (events.cancelled && events.cancelled(item.sequence))
+        // 最后一次恢复轮询与新组接手之间仍可到达取消或超时。先结清原等待，再对有效请求做准入复查。
+        if (events.cancelled && events.cancelled(item.sequence)) {
             FinishWaiting(current->first, FinishReason::CANCELLED, &events);
+            continue;
+        }
+        if (item.ticket.deadline <= AdmissionTicket::Clock::now()) {
+            FinishWaiting(current->first, FinishReason::TIMEOUT, &events);
+            continue;
+        }
+
+        if (shrunk && !pools.FitsInput(item.prompt.size(), backend.expertWorld != 0)) {
+            item.result.kvRejection = std::make_shared<KVCapacityExceeded>(
+                uint32_t(item.prompt.size()), limit.Required(item.prompt.size()), limit);
+            FinishWaiting(current->first, FinishReason::ERROR, &events);
+        }
     }
     RefreshDeadlines(events);
 }

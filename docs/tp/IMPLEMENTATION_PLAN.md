@@ -3213,3 +3213,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 协调服务](../../tools/src/tp_generate.cpp)在首次就绪前解析 `WEAVEINFER_BENCH_CONTINUATION`。显式指定时就绪消息回显 `continuation_mode`，非法模式拒绝启动。未指定沿用现有行为，不新增握手字段。
 - [C++ 事件配置](../../include/distributed/process_generation.h)与[正式组批路径](../../src/distributed/generation_round.cpp)仅对照常规续算。`serial` 等本轮回执后再组批，`prepare` 允许回执前试排、回执后复核采用，`submit` 为默认策略，条件满足时允许提前提交一轮。各组共用异步通信、停止检查、分配与归还流程，独立任务与资源回收之间的并发保持相同。
 - [C++ 调度检查](../../tools/src/tp_check.cpp)用可控回执验证前两种模式，默认提前提交仍由原窗口用例覆盖。[Python 验收驱动](../../test/distributed/run_generation_budget.py)从 `--round-budget-only` 分别运行 30 项离线判读和 20 项已有构建下的主机检查。收到配置回显仅证明模式选择，实际提前发送、设备时间线和端到端性能需独立取证。
+
+<a id="continuation-latency"></a>
+
+### 7.185 常驻服务中的续算证据和时延对照
+
+- [C++ 请求记录](../../include/distributed/process_generation.h)由控制线程独占。[生成入口](../../src/distributed/process_generation.cpp)记录试排并在终态读取排队票据累计等待纳秒数。[调度轮次](../../src/distributed/generation_round.cpp)区分复核采用、提前批次实际执行、多人同批解码。提前指令被跳过时不计为完成，真实执行后被丢弃的行仍算一次执行。[服务响应](../../tools/src/tp_generate.cpp)仅在显式测量时按请求交付无符号十进制计数。
+- [Python 对照](../../test/distributed/run_continuation_perf.py)通过[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)调用 Qwen3.5 稠密 TP1 Eager。固定两条 16 Token 输入，各贪心生成 32 个 Token，空停止列表、关闭前缀缓存与 MTP。每种模式先独立启动诊断会话，核对逐轮计划、两行批次与实际回执，提前组还要有 Worker 提前收到多行指令的记录。
+- 新会话关闭逐轮诊断与请求落盘，预热一次后测五轮。每轮从最早发起至两个请求全部返回，含服务通信和调度复核。TTFT 和相邻 Token 间隔取公开流式回调，排队仅含已登记的等待时间。记录原始单调时钟纳秒值、Median、最近秩 P95、总体 CV 和每秒输出数。加速比为串行组耗时中位数除以本组耗时中位数。以串行诊断输出按请求逐轮比较，无候选证据的分歧保留 WARNING 并判整项证据不足。
+- [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选 `--continuation-perf-only`。离线仅加 `--fixtures-only`。实测须提供 `--model`、已有产物目录 `--build` 和编译架构 `--architecture`。[Python 报告](../../test/distributed/run_process_tp.py)保存 JSON、Markdown、CSV、XLSX。实际 GPU 空闲和 CPU/GPU 重叠需另采设备时间线。

@@ -631,6 +631,14 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     throw std::runtime_error("invalid TP prefix width");
                 prefixVote = PrefixParticipation(next.prefixPositions);
                 const auto ready = memory.ConfirmLoad(startup, missing);
+                // 显式性能对照只在加载时输出本卡实际采样角色，不在生成计时区内写逐步日志。
+                if (const auto *profile = std::getenv("WEAVEINFER_SAMPLING_PROFILE");
+                    profile && profile[0] == '1' && !profile[1]) {
+                    std::fprintf(stderr, "WORKER_SAMPLING_ROLE %u %u %u %u %u %u %u %u\n",
+                                 parallel.rank, parallel.world, next.vocabSize, unsigned(group.Samples()),
+                                 unsigned(group.Broadcasts()), unsigned(auditSampling),
+                                 unsigned(!sampleTraceDir.empty()), unsigned(!vocabularyTraceDir.empty()));
+                }
                 std::fprintf(stderr, "WORKER_MANAGED_READY rank=%u gpu=%d free=%zu result=%zu sampling=%zu "
                              "logits=%zu scratch=%zu reserved=%zu\n",
                              parallel.rank, device, ready.free, resultBytes, sampling.Bytes(),

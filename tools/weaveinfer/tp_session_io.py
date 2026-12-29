@@ -106,6 +106,7 @@ class SessionResponses:
         self._lock = threading.Lock()  # 仅保护提交表和连接失败状态。
         self._pending = {}  # 序号到尚未收到最终应答的提交，出错时统一清空。
         self._error = None  # 首次接收失败后拒绝新提交。
+        self._suspended = False  # 隔离帧与登记使用同一把锁。新组回执核验完成才重新允许生成。
         self._reader = threading.Thread(target=self._run, name="tp-session-reader", daemon=True)
         self._reader.start()  # ready 握手完成后接管全部响应，资源回收前必须退出。
 
@@ -114,6 +115,12 @@ class SessionResponses:
         """/** 只读连接故障状态，不从共享套接字读取数据或等待应答。 */"""
         with self._lock:
             return self._error is not None
+
+    @property
+    def suspended(self):
+        """/** 从收到隔离事件起阻止新的生成，覆盖记录和校验事件期间的窗口。 */"""
+        with self._lock:
+            return self._suspended
 
     def _send(self, frame):
         with self._writer:
@@ -124,12 +131,18 @@ class SessionResponses:
         frame = encode_session_frame(message)
         ticket = _Pending(message, self._timeout)
         with self._lock:
+            if message.get("op") == "generate" and (self._error is not None or self._suspended):
+                raise worker_recovery.SubmissionUnavailable(self._error or "worker group is recovering")
             if self._error is not None:
                 raise RuntimeError(self._error)
             if ticket.sequence in self._pending:
                 raise RuntimeError("duplicate session request id")
             self._pending[ticket.sequence] = ticket
-        self._send(frame)
+        try:
+            self._send(frame)
+        except worker_recovery.SubmissionUnavailable as error:
+            # 即使传输适配层报出同类错误，开始写入后也无法证明对端未收到指令。
+            raise RuntimeError("session write outcome unknown") from error
         return ticket
 
     def cancel(self, ticket):
@@ -189,9 +202,13 @@ class SessionResponses:
                         result.get("event") in ("worker_group_unavailable", "worker_group_ready", "worker_group_failed")):
                     if result["event"] == "worker_group_unavailable":
                         with self._lock:
+                            self._suspended = True
                             for ticket in self._pending.values():
                                 ticket.exposed = True
                     self._observe(result)
+                    if result["event"] == "worker_group_ready":
+                        with self._lock:
+                            self._suspended = False
                     continue
                 if type(result.get("id")) is not int:
                     raise RuntimeError("invalid session response id")

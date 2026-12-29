@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 
-from .worker_recovery import RequestRecoveryFailed
+from .worker_recovery import RequestRecoveryFailed, SubmissionUnavailable
 from .parallel_config import build_parallel_plan
 from .process_tp import ProcessTPModel, validate_options
 from .qwen3_process_chat import validate_request, visible_tokens
@@ -438,7 +438,7 @@ class ProcessDPModel:
                 self._condition.notify_all()
                 self._notify_monitor()
             elif "worker_epoch" in replica.ready:
-                if replica.session.worker_recovering:
+                if replica.session.generation_suspended:
                     if rank not in self._worker_down:
                         self._worker_down.add(rank)
                         self._condition.notify_all()
@@ -654,17 +654,24 @@ class ProcessDPModel:
             self._withdraw(ticket, error)
 
     @contextmanager
-    def _load_lease(self, cancel_event=None, reservation=None, request=None):
-        """/** 按固定FIFO获取执行位，异常或取消只释放一次；运行位保持到原生清理/流关闭。 */"""
-        ticket = reservation if reservation is not None else self._reserve(cancel_event, request=request)
+    def _lease(self, ticket, request, claimant, cancel_event=None):
+        """/**
+         * 按副本队列分派一次。仅在会话确认尚未发送时保留原预约并让调用方重新选卡。
+         * @param ticket 持有原 UUID、取消信号、时限和排队起点的唯一预约。
+         * @param request 已完成校验的请求，重新选择副本时用于前缀匹配。
+         * @param claimant 同一次调用的私有凭据，禁止另一调用者在改派间隙领取预约。
+         * @param cancel_event 生成调用的取消信号，与入口预约的取消信号同时检查。
+         * @return 借用副本至本次调用退出。正常完成或提交情况不明时只结算一次。
+         */"""
         if not isinstance(ticket, dict) or ticket.get('owner') is not self:
             raise ValueError('foreign DP reservation')
         rank, request_id = ticket['rank'], ticket['id']
         with self._condition:
-            if ticket.get('claimed') or (ticket['state'] == 'queued' and self._reservations.get(request_id) is not ticket):
+            if (ticket.get('claimed', claimant) is not claimant or
+                    (ticket['state'] == 'queued' and self._reservations.get(request_id) is not ticket)):
                 raise ValueError('duplicate or foreign DP reservation')
-            ticket['claimed'] = True  # 一张排队凭据只能由一个调用者消费，取消仍由原凭据定位。
-        acquired = False
+            ticket['claimed'] = claimant
+        acquired = requeue = False
         record = dict(dp_rank=rank, dp_request_id=request_id, status='PASS', dp_routing=ticket['decision'])
         try:
             with self._condition:
@@ -685,7 +692,7 @@ class ProcessDPModel:
                         self._condition.wait(min(0.05, remaining))
                         continue
                     if rank in self._isolated or rank in self._worker_down:
-                        # 仍在 Python 的预约队列里，未取得执行位，更未发送原生指令。
+                        # 仍由 Python 持有的未发送请求，包含已取得执行位但在登记前遇到隔离的预约。
                         # 只移动原凭据，保留请求标识、原始排队时间、取消信号和截止时间。
                         target, decision = self._select_replica(request)
                         decision['previous_ranks'] = [*ticket['decision'].get('previous_ranks', []), rank]
@@ -708,6 +715,11 @@ class ProcessDPModel:
                         break
                     self._condition.wait(min(0.05, remaining))
             yield rank, request_id, self.replicas[rank], ticket['decision'], ticket['uuid']
+        except SubmissionUnavailable:
+            if not acquired:
+                raise
+            # 仅登记之前的拒绝可以回到原队列。发送中断和已提交请求的错误仍走下方终态路径。
+            requeue = True
         except BaseException as error:
             record.update(status='FAIL', error=f'{type(error).__name__}: {error}')
             if hasattr(error, 'report'):
@@ -722,9 +734,13 @@ class ProcessDPModel:
                 try:
                     if acquired and self._status == 'ready':
                         self._detect_faults()
-                        if rank not in self._isolated and self.routing == 'prefix':
+                        if requeue:
+                            self._queues[rank].appendleft(ticket)
+                            ticket['state'] = 'queued'
+                        elif rank not in self._isolated and self.routing == 'prefix':
                             self._refresh_prefixes(rank)
-                    self._write_dispatch(ticket, record)
+                    if not requeue:
+                        self._write_dispatch(ticket, record)
                 except Exception as error:
                     self._failure = f'cannot finalize DP dispatch: {error}'
                     raise
@@ -737,20 +753,15 @@ class ProcessDPModel:
                                 del self._executing[rank]
                                 if rank in self._isolated:
                                     self._notify_monitor()
-                        self._reservations.pop(request_id, None)
-                        self._reserved_uuids.discard(ticket['uuid'])
-                        ticket['state'] = 'finished'
+                        if ticket['state'] != 'queued':
+                            self._reservations.pop(request_id, None)
+                            self._reserved_uuids.discard(ticket['uuid'])
+                            ticket['state'] = 'finished'
                     else:
                         self._withdraw(ticket)
                     if self.state == 'failed':
                         self._cancel_queued(ReplicaUnavailable('DP pool failed'))
                     self._condition.notify_all()
-
-    @contextmanager
-    def _lease(self, cancel_event=None, request=None, reservation=None):
-        """/** 三种策略统一预约健康副本并在其本地排队，忙碌不等于不可用。 */"""
-        with self._load_lease(cancel_event, reservation, request) as lease:
-            yield lease
 
     def generate(self, request, *, cancel_event=None, on_token=None, _uuid=None, priority=0):
         """/** 生成已编码请求；返回原生结果及全局 DP 请求编号、副本编号。 */"""
@@ -773,19 +784,18 @@ class ProcessDPModel:
             validate_request(request, self._text_config['vocab_size'], coordinator_length_check=self._uses_executor)
         except BaseException:
             if reservation is not None:
-                self._withdraw(reservation)
+                with self._condition:
+                    if 'claimed' not in reservation:
+                        self._withdraw(reservation)
             raise
         if reservation is None:
             reservation = self._reserve(cancel_event, request=request, _uuid=_uuid)
-        with self._lease(cancel_event, request, reservation) as (rank, request_id, replica, decision, key):
-            try:
+        claimant = object()
+        while True:
+            with self._lease(reservation, request, claimant, cancel_event) as (rank, request_id, replica, decision, key):
                 extra = dict(priority=priority, _deadline_ns=_deadline_ns) if self._uses_executor else {}
                 result = replica.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=key, **extra)
-            except Exception as error:
-                if hasattr(error, 'report'):
-                    error.report = dict(error.report, dp_rank=rank, dp_request_id=request_id, dp_routing=decision)
-                raise
-            return dict(result, dp_rank=rank, dp_request_id=request_id, dp_routing=decision)
+                return dict(result, dp_rank=rank, dp_request_id=request_id, dp_routing=decision)
 
     def _prepare_request(self, query, history=None, max_length=32, top_k=0, top_p=1.0,
                          temperature=0.0, repeat_penalty=1.0, seed=0, stop_token_ids=None):
@@ -802,12 +812,23 @@ class ProcessDPModel:
     def stream_response(self, query, *args, **kwargs):
         """/** 流结束或迭代器关闭后才归还副本，复用 TP 取消与 KV 回收语义。 */"""
         request = self._prepare_request(query, *args, **kwargs)
-        with self._lease(request=request) as (_, _, replica, _, key):
-            stream = replica._stream_request(request, _uuid=key)
-            try:
-                yield from stream
-            finally:
-                stream.close()
+        ticket = self._reserve(request=request)
+        claimant = object()
+        while True:
+            with self._lease(ticket, request, claimant) as (_, _, replica, _, key):
+                stream = replica._stream_request(request, _uuid=key)
+                delivered = False
+                try:
+                    for text in stream:
+                        delivered = True
+                        yield text
+                    return
+                except SubmissionUnavailable as error:
+                    if delivered:
+                        raise ReplicaUnavailable("cannot reroute a started stream") from error
+                    raise
+                finally:
+                    stream.close()
 
     def hierarchical_cache_stats(self):
         """独立 DP 副本的容量、计数与实际复用量均按本机合计。"""

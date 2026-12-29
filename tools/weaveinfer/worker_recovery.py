@@ -7,6 +7,10 @@ class WorkerUnavailable(RuntimeError):
     """/** 当前 TP 组正在隔离，尚未提交的新请求可由服务入口返回暂时不可用。 */"""
 
 
+class SubmissionUnavailable(WorkerUnavailable):
+    """/** 仅在生成指令尚未登记或尝试写入时抛出。服务可保留原预约，发送中断及在途失败不得使用。 */"""
+
+
 class RequestRecoveryFailed(WorkerUnavailable):
     """/** 故障组终止时交付给一个提交的错误。原记录用于审计，不能作为生成成功或资源已归还的证明。 */"""
 

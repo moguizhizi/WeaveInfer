@@ -581,6 +581,11 @@ class Qwen3ProcessSession:
                     raise RuntimeError("CUDA Graph decode count mismatch")
         self._graph_state = copy.deepcopy(states)
 
+    @property
+    def generation_suspended(self):
+        """/** 供入口在选择副本时读取。隔离帧已收到但尚未核验时也不得反复领取执行位。 */"""
+        return self.worker_recovering or (self._responses is not None and self._responses.suspended)
+
     def coordinator_fault(self):
         """/** 检查本地会话及组长状态，不提前回收组长，不发送探测指令。 */"""
         if self.state != "ready":
@@ -831,10 +836,12 @@ class Qwen3ProcessSession:
         try:
             if not self._idle.wait_for(lambda: not self._barriers, timeout=self.timeout):
                 raise TimeoutError("session busy: management operation in progress")
+            if self.state == "failed":
+                raise worker_recovery.SubmissionUnavailable("session is failed")
             if self.state != "ready":
                 raise RuntimeError(f"session is {self.state}")
             if self.worker_recovering:
-                raise worker_recovery.WorkerUnavailable("worker group is recovering")
+                raise worker_recovery.SubmissionUnavailable("worker group is recovering")
             can_cancel = self._responses is not None or self.ready.get("cancellation") == "request_id_datagram"
             if cancel_event is not None and not can_cancel:
                 raise RuntimeError("native session does not support cancellation; rebuild weaveinfer_tp_generate")
@@ -991,6 +998,12 @@ class Qwen3ProcessSession:
                     if (not isinstance(expected, list) or any(type(token) is not int for token in expected) or
                             tokens != expected):
                         raise RuntimeError("token events do not match final result")
+            except worker_recovery.SubmissionUnavailable as error:
+                # 登记前被隔离不影响其他在途请求。已经写入的调用绝不向上交付可改派信号。
+                if responses is not None and ticket is None:
+                    raise
+                self._dispose("failed")
+                raise RuntimeError("generation failed after submission") from error
             except worker_recovery.RequestRecoveryFailed as error:
                 # 组级故障已终止读者。只保存已交付的片段，不构造空闲负载或成功输出。
                 error.report["streamed_token_ids"] = tokens

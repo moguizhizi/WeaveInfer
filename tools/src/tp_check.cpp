@@ -1738,6 +1738,7 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
     json11::Json::array early, observed;
     const bool restart = !begin.restoreLimit;
     const bool retry = mode.rfind("tp_retry_", 0) == 0;
+    const bool zero = mode == "tp_retry_zero" || mode == "tp_retry_lost_room";
     const std::vector<int> order = restart ? std::vector<int>{0, 3, 1, 2} : std::vector<int>{2, 0, 1, 3};
     for (int rank : order) {
         const int fd = channels[rank]->fds[1];
@@ -1771,6 +1772,11 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
         }
         // 独立请求先写一页，恢复重试尚未领取另外两页。此时 15 页余量仍是合法证据。
         if (mode == "tp_retry_short") completed.back().readyPages = 15;
+        if (zero) {
+            // 独立请求占一页。除拒绝恢复的卡外，其余三卡仍各持有四页旧引用。
+            completed.back().readyPages = 11;
+            completed.back().safePages = rank == 1 ? 15 : 11;
+        }
         const uint64_t replySequence = rank == order.back() && stale ? 51 : 52;
         Send(fd, {Kind::ExecutorReply, watch.session, replySequence, EncodePlanReplies(plans, completed, rank)},
              deadline);
@@ -1797,10 +1803,11 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
     json11::Json::array limits;
     if (retry && !stale) {
         // 独立批次不能再次出现。每张卡仅接收带相同代次的缩短指令，第二次故障换一张卡。
-        const bool twice = mode == "tp_retry_cold";
+        const bool twice = mode == "tp_retry_cold" || zero;
+        const uint32_t second = zero ? 128 : 256;
         for (uint32_t i = 0; i < (twice ? 2u : 1u); ++i) {
             const uint64_t serial = 53 + i;
-            const uint32_t position = i ? 256 : 512;
+            const uint32_t position = i ? second : 512;
             for (int rank : order) {
                 const auto fd = channels[rank]->fds[1];
                 const auto frame = Receive(fd, deadline);
@@ -1815,10 +1822,14 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
                 }
 
                 ExecutorReply local{64};
-                local.computed = i ? 0 : 256;
+                local.computed = i ? 0 : second;
                 if (twice && !i && rank == 0) {
-                    local.declinedPrefix = 256;
+                    local.declinedPrefix = second;
                     local.computed = 0;
+                }
+                if (zero && !local.declinedPrefix) {
+                    local.readyPages = 11;
+                    if (!i || mode != "tp_retry_lost_room") local.safePages = i ? 15 : 14;
                 }
                 if (mode == "tp_retry_mismatch" && rank == order.back()) local.computed = 128;
                 if (mode == "tp_retry_short") local.readyPages = 13;
@@ -1852,6 +1863,16 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
     }
     drained();
     Require(result.retried == retry, "incorrect retry marker");
+    if (zero) {
+        Require(result.batch.size() == 1 && result.batch.back().safePages == 11 &&
+                result.initialization.readyPages == 11,
+                "incorrect independent or rollback page evidence");
+        if (mode == "tp_retry_zero") {
+            Require(result.initialization.safePages == 15, "missing final rollback page capacity");
+            report["retry_safe_pages"] = json11::Json::array{
+                int(*result.batch.back().safePages), int(*result.initialization.safePages)};
+        }
+    }
     return result;
 }
 
@@ -1868,11 +1889,13 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
     const bool split = mode == "tp_recompute_split" || mode == "tp_recompute_split_cancel";
     const bool retry = mode.rfind("tp_retry_", 0) == 0;
     const bool shared = mode == "tp_retry_shared";
+    const bool lostRoom = mode == "tp_retry_lost_room";
+    const bool zero = mode == "tp_retry_zero" || lostRoom;
     const bool failedRetry = mode == "tp_retry_mismatch" || mode == "tp_retry_stale";
     const bool paired = retry || mode.rfind("deadline_restore_peer_", 0) == 0 || mode == "tp_recompute_peer";
     const uint32_t boundary = restart ? 1024 : 512;
     const uint32_t firstCount = split ? boundary - 1 : boundary + 1;
-    const auto restored = retry ? (mode == "tp_retry_cold" ? 0u : 256u) : boundary;
+    const auto restored = retry ? (mode == "tp_retry_cold" || zero ? 0u : 256u) : boundary;
     const bool cancelPeer = mode == "deadline_restore_peer_discard" || mode == "tp_retry_discard";
     const bool stale = mode == "deadline_restore_peer_stale" || mode == "tp_recompute_stale" ||
                        mode == "tp_retry_batch_stale";
@@ -1884,7 +1907,7 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
     Require(mode == "deadline_restore_ok" || mode == "deadline_restore_peer_ok" || cancel || timeout ||
             missing || mismatch || stale || cancelPeer || split || mode == "tp_recompute_ok" ||
             mode == "tp_recompute_peer" || mode == "tp_retry_short" || mode == "tp_retry_cold" ||
-            shared || failedRetry, "unknown restore case");
+            shared || failedRetry || zero, "unknown restore case");
 
     std::map<uint32_t, uint64_t> allocations;
     std::map<uint32_t, GenerationResult> results;
@@ -1920,6 +1943,7 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
                 reply.sharedPages = 2;
             allocations.erase(id);
             if (mode == "tp_retry_short" && acknowledged) reply.readyPages = 9;
+            if (zero && acknowledged) reply.safePages = reply.readyPages = 9;
         }
         return ReplicaControl(cmd, reply, world);
     };
@@ -1973,6 +1997,7 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
         }
         // 恢复完成后，目标请求最多五页，两条独立请求各一页。保守保留其余九页的反馈。
         if (mode == "tp_retry_short" && acknowledged) replies.back().readyPages = 9;
+        if (zero && acknowledged) replies.back().safePages = replies.back().readyPages = 9;
         std::vector<protocol::Message> messages;
         for (size_t rank = 0; rank < world; ++rank)
             messages.push_back({protocol::Kind::ExecutorReply, 11, 9, protocol::EncodePlanReplies(plans, replies, rank)});
@@ -2090,17 +2115,20 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
     try {
         generation.Advance(events);
     } catch (const std::runtime_error &error) {
-        const std::string expected = stale && restart ? "rank 2: process TP session/sequence mismatch" :
+        const std::string expected = lostRoom ? "missing post-retry KV capacity" :
+                                     stale && restart ? "rank 2: process TP session/sequence mismatch" :
                                      (stale || mode == "tp_retry_stale") ? "rank 3: process TP session/sequence mismatch" :
                                      missing ? "incomplete TP control replies" :
                                                "rank=3 inconsistent TP control progress";
-        Require((missing || mismatch || stale || failedRetry) && error.what() == expected && interrupted && !acknowledged &&
+        Require((missing || mismatch || stale || failedRetry || lostRoom) && error.what() == expected &&
+                interrupted && acknowledged == lostRoom &&
                 !resumed && allocations.count(2) && !results.count(2) && !results.count(7), "unsafe partial recovery");
         report["failure"] = error.what();
         return;
     }
-    Require(!missing && !mismatch && !stale && !failedRetry && interrupted && acknowledged && budgetChecked && results.count(4) &&
-            generation.NextWaiting() == 5 && !results.count(5), "unexpected admission during restore");
+    Require(!missing && !mismatch && !stale && !failedRetry && !lostRoom && interrupted && acknowledged &&
+            budgetChecked && results.count(4) && generation.NextWaiting() == 5 && !results.count(5),
+            "unexpected admission during restore");
     if (paired) {
         const auto &peer = results.at(7);
         Require(cancelPeer ? (peer.tokenIds.empty() && peer.finishReason == "cancelled") :

@@ -1166,6 +1166,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ4f](#tp-04aq4f) | [设备端验证输入与位置准备](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-inputs) | 稠密前向已使用验证槽 | 待编译和 GPU 运行 0/6 | 未验收 | 单卡确认每轮首项、全部候选及实际位置 |
 | [TP-04AQ4g](#tp-04aq4g) | [验证投影与批次采样行判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-scores) | 覆盖多卡分片及单行覆盖 | 模拟 22/22 | 验收成功 | 仅验证输出记录与错误分类 |
 | [TP-04AQ4h](#tp-04aq4h) | [验证投影的固定存储与批次转换](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-scores) | 稠密验证已写入批次分数区 | 待编译和 GPU 运行 0/6 | 未验收 | TP1、TP2、TP4 各核对两种预算下的行排列和转换 |
+| [TP-04AQ4i](#tp-04aq4i) | [等长多请求预测顺序判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-phases) | 已覆盖逐卡阶段边界 | 模拟 15/15 | 验收成功 | 仅验证交错日志与异常识别 |
+| [TP-04AQ4j](#tp-04aq4j) | [等长批次先预测后验证](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-phases) | 稠密进程已接入 Eager 阶段划分 | 待编译和 GPU 运行 0/6 | 未验收 | TP1、TP2、TP4 分别核对等长批次和紧预算下的混合批次 |
 | [TP-04AQ5](#tp-04aq5) | [18.5 MTP 验证图的匹配与回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已接公共选图与计划，待模型捕获及回放 | 待验证 | 未验收 | 按请求数与等长验证输入匹配全组共同规格，核对实际回放路径 |
 | [TP-04AQ5a](#tp-04aq5a) | [验证图逐卡能力与共同规格判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 Python 正式入口 | 模拟 21/21 | 验收成功 | 仅检查启动报告、候选上限及交集 |
 | [TP-04AQ5b](#tp-04aq5b) | [验证图选图与进程组计划](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 C++ 选图、编解码和本卡复核 | 待编译，主机 0/27 | 未验收 | 等长精确匹配、Eager 回退、拒绝错误帧 |
@@ -5615,6 +5617,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aq4h"></a>
 
 **TP-04AQ4h｜验证投影的固定存储与批次转换**　[C++ 执行器](../src/distributed/qwen35_executor.cpp)每个验证槽复用独立的 FP16 词表投影，直接转换到当前批次连续的 FP32 采样行。三个并发请求使用 5 或 15 个 Token 预算。设备检查需要对照实际分片、每行结果及生成序列，未运行。
+
+<a id="tp-04aq4i"></a>
+
+**TP-04AQ4i｜等长多请求预测顺序判读**　[Python 判读](../test/distributed/run_mtp_scores.py)以实际提交顺序为准，每张卡独立检查等长多请求的预测与验证，允许不同卡交错。`20261229T021657Z_mtp_scores_6c118cee` 中新增 15 项覆盖两轮换序、提前验证、缺失、重复、混排误入及身份或宽度不符。
+
+<a id="tp-04aq4j"></a>
+
+**TP-04AQ4j｜等长批次先预测后验证**　[C++ 稠密进程执行器](../src/distributed/qwen35_executor.cpp)在等长多请求纯验证时先核对所有缓存，再依次生成候选并按原顺序执行主模型验证。逐卡核对预测顺序、生成结果、各自回退位置和分数行，单请求和混排保留原路径。此项不包含验证图捕获。
 
 <a id="tp-04aq5"></a>
 

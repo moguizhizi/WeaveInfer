@@ -2872,3 +2872,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 模型](../../src/models/qwen3_5.cpp)按行输出本卡 FP16 词表投影。[执行器](../../src/distributed/qwen35_executor.cpp)为每个验证槽按最大验证宽度核算和分配投影区，核对地址、布局、行范围与批次容量。普通输出仍沿用原有 FP32 路径。
 - 验证时复用 [CUDA C++ 转换算子](../../src/devices/cuda/fastllm-cuda.cu)，将本请求全部位置的分数直接转入本批次 FP32 矩阵的对应区间。采样视图持有整批矩阵，验证槽保留至该请求的接受或回退结束。该步骤没有启用验证图。
 - [Python 进程测试](../../test/distributed/run_mtp_scores.py)使用 `--mtp-scores-only`。显式诊断时只保存首个包含验证请求的三请求 Decode 批次，在整批写完后核对每卡投影、词表范围、请求顺序和行转换。数值差异按张量规则记录，行错位及证据缺失视为功能错误。生成继续独立执行三级比对。见 [TP-04AQ4g](../../project/TODO.md#tp-04aq4g)、[TP-04AQ4h](../../project/TODO.md#tp-04aq4h)。
+
+<a id="mtp-verification-phases"></a>
+
+### 7.144 Qwen3.5 稠密进程的等长批次预测与验证
+
+- [C++ 执行器](../../src/distributed/qwen35_executor.cpp)只对各行都含候选且验证宽度相同的多请求批次拆分阶段。在本卡按计划顺序完成全部 Eager 预测，再依次执行主模型前向，不引入额外跨卡屏障。其他批次沿用原来的逐项路径。
+- [C++ 缓存进度](../../src/distributed/qwen35_cache_state.h)在首个预测之前统一撤销旧进度的可用性。每行独立核对逐层写入，整批完成后各请求分别保留或回退。预测或验证失败时隔离本卡，不发布部分结果。CUDA Graph 验证前向仍待接入。
+- [Python 调度记录](../../test/distributed/run_mtp_rounds.py)从提交计划提取等长批次。[Python 专项](../../test/distributed/run_mtp_scores.py)沿用 `--mtp-scores-only`，预算 15 要求出现三请求等长验证，预算 5 按实际计划检查。按卡核对阶段、上下文、代次、采样步、宽度及请求数，并复用原有生成和缓存对照。

@@ -1257,6 +1257,8 @@ C++ Worker 为各请求分别维护历史，验证同轮后续位置时仅临时
 | [稠密 PD](../../tools/src/tp_generate.cpp)，C++ | 以交接上下文隔离各条随机流，在实际 Decode 返回后取数，结束时移除。原协议不传独立生成步号，按该上下文下一步取数。MoE 的 32 位兼容路径保持不变 |
 | [原生检查器](../../tools/src/tp_sampling_check.cpp)，C++ 和[逐项核对](../../test/distributed/run_process_sampling.py)，Python | 原无参数入口保留 24 个采样用例。按项运行时另有 10 个随机流用例，记录 53 位整数及步号。对照原 MT19937-64 顺序，覆盖种子边界、交错调用、分开取数、恢复及拒绝后继续取数 |
 
+[重复惩罚专项](../../test/distributed/run_sampling_penalty.py)使用独立的 `--sampling-penalty-only --build <已有构建目录>`。Python 逐项调用同一 C++ 主机检查器的 7 个用例，分别核对正负分数、Top-K、历史窗口、零系数和两种 FP32 溢出。主机计算与多卡广播分别验收，见 [TP-04S6e](../../project/TODO.md#tp-04s6e)。
+
 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--sampling-only`。合成检查仅核对样本报告，见 [TP-04Ob2a](../../project/TODO.md#tp-04ob2a)。主机模式直接使用已有产物，不加载模型，分别见 [TP-04Oa2](../../project/TODO.md#tp-04oa2) 和 [TP-04Ob2b](../../project/TODO.md#tp-04ob2b)。请求重入的随机流按已接受步数重建。单卡 Worker 接入见[第 6.23 节](#sampling-device-random)，多卡及 MTP 另行验收。
 
 <a id="sampling-begin-frame"></a>
@@ -2528,10 +2530,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 ### 7.75 普通多请求批次的采样故障隔离
 
 - [CUDA C++ 采样](../../src/distributed/executor_sampling.cu)沿用贪心及随机采样的非法分数标记。只有设备回读和流同步成功，且多卡已通过同一广播取得标记时，才允许在当前行停止后续采样。CUDA 或集合通信报错沿用进程组故障处理。
+- [C++ 参考采样](../../src/distributed/process_sampling.cpp)在应用重复惩罚后检查有效分数。原始分数有限时，负分乘以大于 1 的系数、正分除以小于 1 的系数仍可能溢出。根卡仅捕获分数非有限的专用异常，将 -1 写入设备槽并参加原广播。各卡同步并回读标记后，才能按同一行处理采样失败。参数、历史、显存和通信故障不转成分数错误。
 - [C++ Worker](../../src/distributed/executor_worker.cpp)与[批次完成逻辑](../../src/distributed/executor_batch.h)仅在独立多请求批次中保留真实前向占用，废弃所有行的输出。提前续算、共享缓存、诊断拆帧、归还窗口和未能确认的资源变化不适用。已写入的请求禁止重试和抢占，仍可按原代次归还。
 - [C++ 编解码](../../src/distributed/executor_protocol.h)仅在失败时发送 BSF1，保留失败行号、原计划和本卡占用，不传 Token。各卡必须报告相同的失败行和执行位置。[进程组](../../src/distributed/process_group.cpp)对缺卡、部分成功或错代次按原故障路径处理。[请求调度](../../src/distributed/generation_round.cpp)在整批确认后保留已有终止原因，其他批内请求按错误收尾，归还确认前继续计入页预算。批外请求可继续执行。
 - [Bash 启动器](../../test/distributed/launch_qwen35_process.sh)使用 --batch-isolation-only。[Python](../../test/distributed/run_batch_isolation.py)的 --fixtures-only 只检查独立构造的帧，[C++ 主机检查器](../../test/distributed/batch_isolation_check.cpp)使用正式完成入口、协议和调度器，模拟采样及进程通信。模型设备故障与实际复用仍需单独验收，见 [TP-04S6](../../project/TODO.md#tp-04s6)。
-- [采样器专项](../../test/distributed/run_sample_failure.py)由 Bash 的 --sample-failure-only 入口启动。Python 构造两行 FP32 分片，第一行末列分别覆盖 NaN、正无穷和负无穷。第二行对应独立请求，重新以种子 42 计算参考 ID。[C++ 检查器](../../test/distributed/vocabulary_logits_check.cpp)在原通信组复用工作区，调用正式 CUDA C++ 汇总和采样路径，仅将首行的专用异常写为检查文件中的无效 ID。设备模式使用已有产物和 --devices 指定可见卡，逐位核对有效词表、广播接收、抽样流和下一行结果。该专项不覆盖真实模型的批次调度与资源回收。
+- [Python 采样器专项](../../test/distributed/run_sample_failure.py)由 Bash 的 `--sample-failure-only` 入口启动。第一行末列覆盖 NaN、正负无穷和两个有限 FP32 极值。有限极值只在本请求的历史中出现一次，分别用 2 和 0.5 触发乘法与除法溢出。第二行属于另一个无历史的请求，使用独立随机流。[C++ 检查器](../../test/distributed/vocabulary_logits_check.cpp)复用通信组和工作区，经过正式分片汇总、采样和结果回读。TP1、TP2、TP4 均验证 GPU 贪心和随机采样，TP2、TP4 还验证 CPU 根卡广播。检查原始分数未被改写、首请求在所有卡上收到失败标记、第二个请求输出正确。合成记录只验证报告判定，设备结果及真实模型调度另验。
 
 <a id="batch-peer-failure"></a>
 

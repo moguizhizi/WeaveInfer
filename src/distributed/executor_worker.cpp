@@ -3,7 +3,7 @@
 #include "continuation_trace.h"
 #include "expert_batch.h"
 #include "distributed/process_sampling.h"
-#include "qwen3_executor.h"
+#include "compat_batch_executor.h"
 #include "qwen35_executor.h"
 #include "qwen35_moe_executor.h"
 #include "worker_collective.h"
@@ -19,18 +19,16 @@ using sync_worker::Require;
 
 /** 仅本卡 Worker 持有的执行器预读任务，通信层不解读模型布局。 */
 struct ExecutorWorker::Startup {
-    std::shared_ptr<const Qwen3ShardLoader> qwen3; ///< 稠密 Qwen3 本卡分片，普通 TP 组内各自预读。
-    std::string qwen3Directory; ///< 与分片绑定的原始路径，仅用于防止加载目标变化。
+    std::optional<BatchSource> full; ///< 由相应模型适配器核对的本卡全注意力 TP 资源，注册后移交。
     std::shared_ptr<qwen35_moe::Prepared> moe; ///< MoE 独立读取索引，仅交给同目录和相同并行身份的加载。
     qwen35::DenseReader dense; ///< Qwen3.5 稠密文本的单次读取器，其他架构不得借用。
 };
 
 std::shared_ptr<ExecutorWorker::Startup> ExecutorWorker::Prepare(const LoadParams &hint) {
     auto startup = std::make_shared<Startup>();
-    if (hint.modelType == "qwen3") {
-        startup->qwen3Directory = hint.modelDir;
-        startup->qwen3 = std::make_shared<Qwen3ShardLoader>(hint.modelDir, hint.parallel.rank, hint.parallel.world);
-    } else if (hint.modelType == "qwen3_5") startup->dense = qwen35::PrepareDense(hint);
+    if (hint.modelType == "qwen3") startup->full = PrepareQwen3Batch(hint);
+    else if (hint.modelType == "qwen2_moe") startup->full = PrepareQwen2MoeBatch(hint);
+    else if (hint.modelType == "qwen3_5") startup->dense = qwen35::PrepareDense(hint);
     else if (hint.modelType == "qwen3_5_moe") startup->moe = qwen35_moe::Prepare(hint);
     else throw std::invalid_argument("unsupported startup model type");
     return startup;
@@ -51,9 +49,9 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
             !WorkerCollective(parallel.device, parallel.rank, parallel.world, comm))
             throw std::invalid_argument("invalid expert worker configuration");
         qwen35_moe::Register(registry, std::move(startup->moe), comm);
-    } else if (startup && startup->qwen3) {
-        if (!reduce || host || graph || auditSampling) throw std::invalid_argument("unsupported scheduled Qwen3 features");
-        RegisterQwen3Batch(registry, comm, *reduce, startup->qwen3Directory, std::move(startup->qwen3));
+    } else if (startup && startup->full) {
+        if (!reduce || host || graph || auditSampling) throw std::invalid_argument("unsupported scheduled TP features");
+        RegisterFullAttentionBatch(registry, comm, *reduce, std::move(*startup->full));
     } else {
         RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
         if (!host && !graph && parallel.world == 1)

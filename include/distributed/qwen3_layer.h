@@ -25,8 +25,13 @@ public:
      * @param batchInvariant 固定 SM70 专家 GEMM；加载时验证支持条件，失败不回退。
      * @param cache 本进程的分层缓存配置，执行器不接管启动上下文。
      * @param pages 公共批次执行器核定的每层 K/V 池页数，负数沿用兼容路径配置。
+     * @param workspaceLimit 批次路径扣除权重、常驻分数及页池后的本卡临时额度，单位字节。
+     *                       旧入口传零，沿用原有的固定工作区限制。
      */
-    Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm, ProcessAllReduce &allReduce, bool cudaGraph = false, bool prefixCache = false, bool batchInvariant = false, const hicache::Runtime *cache = nullptr, int pages = -1);
+    Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm,
+                       ProcessAllReduce &allReduce, bool cudaGraph = false, bool prefixCache = false,
+                       bool batchInvariant = false, const hicache::Runtime *cache = nullptr,
+                       int pages = -1, size_t workspaceLimit = 0);
     /** 返回本 Rank 的分层缓存统计，未开启指标时为空。 */
     std::map<std::string, uint64_t> CacheStats() const;
     ~Qwen3LayerExecutor();

@@ -234,6 +234,7 @@ struct Qwen3LayerExecutor::Impl {
     uint64_t blockTraceRound = 0;
     std::vector<void*> buffers;
     size_t allocated = 0;
+    size_t batchWorkspaceLimit = 0; ///< 仅显式普通 TP 常驻路径设置。最大分块预热和在线分配均受本卡预算约束。
     // 执行器独占本 rank 所有层的物理页与目录。EP 结束请求后保留图和页池。
     std::unique_ptr<detail::ProcessPagedKV> paged;
     Qwen3RequestInfo request; ///< 只记录恢复或已完成计算的位置，收尾后清零。
@@ -268,9 +269,11 @@ struct Qwen3LayerExecutor::Impl {
     void *Allocate(size_t bytes, bool persistent = false) {
         auto &pool = persistent ? graphBuffers : buffers;
         auto &used = persistent ? graphAllocated : allocated;
-        const size_t budget = (weights.Plan().model == ShardModel::Qwen2Moe ? 512ULL : 256ULL) * 1024 * 1024;
+        const size_t budget = batchWorkspaceLimit ? batchWorkspaceLimit :
+                              (weights.Plan().model == ShardModel::Qwen2Moe ? 512ULL : 256ULL) * 1024 * 1024;
         const size_t total = weights.Plan().model == ShardModel::Qwen2Moe ? graphAllocated + allocated : used;
         if (total > budget || bytes > budget - total) {
+            if (batchWorkspaceLimit) throw std::runtime_error("scheduled TP layer exceeds worker memory budget");
             throw std::runtime_error(weights.Plan().model == ShardModel::Qwen2Moe ?
                 "MoE layer workspace exceeds 512 MiB" : "Qwen3 layer workspace exceeds 256 MiB");
         }
@@ -601,7 +604,7 @@ struct Qwen3LayerExecutor::Impl {
      *
      * 贡献布局为 [全组行数,Top-K,hidden]，每槽仅一个 owner 写入；本地接收
      * 同布局的 [capacity,Top-K,hidden]。routed 以 FP32 保存最终 FP16 累加值。
-     * 所有缓冲计入原 512 MiB 预算；Graph 使用固定地址且不在捕获中分配。
+     * 所有缓冲计入当前执行器的工作区预算，Graph 使用固定地址且不在捕获中分配。
      * @param capacity 全组最大行数，至少一；等于一时使用设备路由专家内核。
      * @param persistent true 使用 Graph 固定地址池，false 使用本轮临时池。
      * @return 缓冲视图，生命周期由对应池管理；超出预算或分配失败抛异常。
@@ -1020,8 +1023,15 @@ struct Qwen3LayerExecutor::Impl {
     }
 };
 
-Qwen3LayerExecutor::Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm, ProcessAllReduce &allReduce, bool cudaGraph, bool prefixCache, bool batchInvariant, const hicache::Runtime *cache, int pages)
+Qwen3LayerExecutor::Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm,
+                                         ProcessAllReduce &allReduce, bool cudaGraph, bool prefixCache,
+                                         bool batchInvariant, const hicache::Runtime *cache, int pages,
+                                         size_t workspaceLimit)
     : impl(new Impl{weights, stream, comm, allReduce}) {
+    if (workspaceLimit && (pages <= 0 || cudaGraph || prefixCache || batchInvariant || cache ||
+                           weights.Plan().model == ShardModel::Qwen2Moe || weights.Offloaded()))
+        throw std::invalid_argument("scheduled workspace requires resident Eager TP");
+    impl->batchWorkspaceLimit = workspaceLimit;
     if (!stream || !comm) {
         throw std::runtime_error("Qwen3 layer requires initialized stream/NCCL");
     }
@@ -1200,8 +1210,8 @@ std::vector<float> Qwen3LayerExecutor::Prefill(const std::vector<uint32_t> &toke
 void Qwen3LayerExecutor::AddContext(uint64_t context) {
     auto &r = *impl;
     if (r.request.active || r.graphInfo.enabled || r.prefixInfo.enabled || r.host || r.weights.Offloaded() ||
-        r.weights.Plan().model != ShardModel::DenseQwen3)
-        throw std::logic_error("unsupported scheduled Qwen3 context");
+        (r.weights.Plan().model != ShardModel::DenseQwen3 && r.weights.Plan().model != ShardModel::Qwen2MoeTP))
+        throw std::logic_error("unsupported scheduled TP context");
     r.paged->AddContext(context);
 }
 

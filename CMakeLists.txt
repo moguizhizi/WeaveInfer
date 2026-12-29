@@ -995,7 +995,8 @@ if (BUILD_PROCESS_TP)
             ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUDART})
         add_library(weaveinfer_tp_layer STATIC src/distributed/qwen3_layer.cu
             src/distributed/executor_worker.cpp src/distributed/executor_sampling.cu src/distributed/vocabulary_embedding.cu
-            src/distributed/qwen3_executor.cpp src/distributed/qwen3_batch_executor.cpp
+            src/distributed/qwen3_executor.cpp src/distributed/compat_batch_executor.cpp
+            src/distributed/qwen3_batch_executor.cpp src/distributed/qwen2_moe_batch_executor.cpp
             src/distributed/qwen35_executor.cpp src/distributed/qwen35_weights.cpp
             src/distributed/qwen35_paged_kv.cpp src/distributed/qwen35_conv_history.cpp
             src/distributed/qwen35_moe_model.cpp src/distributed/qwen35_moe_cache.cpp

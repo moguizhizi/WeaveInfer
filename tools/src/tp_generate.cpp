@@ -700,7 +700,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
  * 从 token ID 文件或常驻控制通道执行真实生成；文本和聊天模板由 Python 前端负责。
  * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，旧入口 --devices 默认 0,1。
  *                 多卡 MoE 必须显式给出相同的 --attention-dp 和 --ep，--dp-routing 默认 load。
- *                 --model-type qwen3、qwen3_5 或 qwen3_5_moe 显式指定 --devices，--chunked-prefill-size 指定分块上限。
+ *                 --model-type qwen3、qwen2_moe、qwen3_5 或 qwen3_5_moe 显式指定 --devices，--chunked-prefill-size 指定分块上限。
  *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
  *                 --schedule-mode 区分 online 服务与 offline 离线生成，省略时按离线处理。
  *                 --max-batch 和 --max-batched-tokens 限制并发数和每轮计算量，-1 为自动。
@@ -901,18 +901,19 @@ int main(int argc, char **argv) {
         }
         if (args.count("--model-type")) {
             const bool dense3 = args.at("--model-type") == "qwen3";
+            const bool moe2 = args.at("--model-type") == "qwen2_moe";
             const bool moe = args.at("--model-type") == "qwen3_5_moe";
-            if (dense3 && (options.cudaGraph || options.prefixCache || options.expertParallel || mtp ||
+            if ((dense3 || moe2) && (options.cudaGraph || options.prefixCache || options.expertParallel || mtp ||
                            std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD")))
-                throw std::invalid_argument("scheduled Qwen3 requires resident Eager TP without prefix cache or MTP");
+                throw std::invalid_argument("scheduled Qwen3 or Qwen2 MoE requires resident Eager TP without prefix cache or MTP");
             if (moe && ((!options.expertParallel && options.devices.size() != 1) ||
                         options.cudaGraph || options.prefixCache || mtp))
                 throw std::invalid_argument("Qwen3.5 MoE requires single GPU or explicit EP Eager without prefix cache or MTP");
-            if ((!dense3 && !moe && args.at("--model-type") != "qwen3_5") || !args.count("--devices") ||
+            if ((!dense3 && !moe2 && !moe && args.at("--model-type") != "qwen3_5") || !args.count("--devices") ||
                 options.customAllReduce || maxTensorBytes ||
                 (options.pageSize && options.pageSize != 128) || (options.cacheTokens && options.cacheTokens != 2048))
                 throw std::invalid_argument("expected a supported FP16 executor with explicit devices, page size 128 and capacity 2048");
-            const char *path = dense3 ? "qwen3_batch_process_tp" :
+            const char *path = dense3 ? "qwen3_batch_process_tp" : moe2 ? "qwen2_moe_batch_process_tp" :
                                options.expertParallel ? "qwen35_moe_process_ep" :
                                (moe ? "qwen35_moe_process_tp" : "qwen35_process_tp");
             report["backend"] = path +

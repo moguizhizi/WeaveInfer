@@ -848,7 +848,8 @@ def serve(args, report, children, stack):
                         reject_resize(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
                         continue
                     resident_events(channel, ready if resize or restarting == "resize_ep" else report, data, case)
-                if case.startswith(("resident_prefix_", "resident_load_dp_", "resident_moe_prefix")) and data["op"] == "clear_prefix_cache":
+                if data["op"] == "clear_prefix_cache" and case.startswith((
+                        "resident_prefix_", "resident_load_dp_", "resident_moe_prefix", "resident_load_moe_ep_")):
                     send(channel, dict(event="prefix_cache_cleared", id=data["id"], status="PASS",
                                        execution=report["execution"], cache=cache))
                     continue
@@ -1071,11 +1072,12 @@ def main():
                     for unit in ("tokens", "pages")}
                 if model.name != "resident_moe_missing_prefix":
                     names.append("prefix_cache")
-                if model.name.startswith("resident_moe_prefix_tier_"):
+                if model.name.startswith(("resident_moe_prefix_tier_", "resident_load_moe_ep_tier_",
+                                          "resident_load_moe_ep_supervise_tier_")):
                     cfg = json.loads(os.environ["WEAVEINFER_WORKER_HICACHE"])
                     disk = "_disk" in model.name
                     if (not cfg["enable_hierarchical_cache"] or cfg["enable_metrics"] or
-                            cfg["local_processes"] != 1 or cfg["prefix_cache_snapshot_interval_tokens"] != 128 or
+                            cfg["local_processes"] != len(devices) or cfg["prefix_cache_snapshot_interval_tokens"] != 128 or
                             cfg["hicache_write_policy"] != ("write_through_selective" if "selective" in model.name
                                                            else "write_through") or
                             ("hicache_disk_dir" in cfg) != disk or

@@ -22,12 +22,14 @@ from weaveinfer.tp_load import validate_load
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 VALID = {"run": (2, "load"), "chat": (4, "round_robin"), "serve": (2, "round_robin"), "server": (4, "load")}
+TIERS = {"tier_selective": (2, "load"), "tier_disk": (4, "round_robin")}
 BAD_FLAGS = {"graph": (("--cuda-graph",), "Eager EP"), "invariant": (("--batch-invariant",), "batch-invariant"),
              "mtp": (("--mtp", "1"), "GPU executor")}
 BAD_REPORT = {"policy": "topology or routing", "attention": "topology or routing", "count": "topology or routing",
               "members": "expert capabilities", "stats": "resident load telemetry"}
-BAD_REPORT.update({"partial_" + name: "invalid Qwen3.5 MoE capability report at rank 1"
-                   for name in ("prefix_cache", "host_prefix", "disk_prefix")})
+BAD_REPORT.update(partial_prefix_cache="invalid Qwen3.5 MoE capability report at rank 1",
+                  partial_host_prefix="invalid model features at rank 1",
+                  partial_disk_prefix="invalid model features at rank 1")
 RESTART = ("probe", "ep2", "ep4", "rank", "survivor", "old_result", "retry", "interrupt", "cleanup", "failed",
            "resize_ep", "not_moe", "legacy", "missing_interval")
 VALID_LOAD = ("idle_peer", "balanced", "limit", "multi_pool", "both_full", "rank_empty")
@@ -60,12 +62,16 @@ def load_check(name, row):
 def run_entry(directory, row, model, binary, worker, simulated):
     """/** 走正式 CLI、模型工厂、设备规划、进程会话和服务健康接口，保留每次原始命令与报告。 */"""
     name = row["case"]
-    world, policy = VALID.get(name, VALID["run"])
+    world, policy = TIERS.get(name, VALID.get(name, VALID["run"]))
     extra = ["--max-batch", "2", "--max-batched-tokens", "8", "--chunked_prefill_size", "3"]
     if policy == "round_robin":
         extra.extend(["--dp-routing", policy])
     if name == "prefix":
         extra.extend(["--prefix-cache", "true", "--prefix-cache-snapshot-interval-pages", "1"])
+    if name in TIERS:
+        from run_qwen35_moe_tier import flags
+        extra.extend(["--prefix-cache", "true", "--prefix-cache-snapshot-interval-tokens", "128",
+                      *flags(name, model)])
     if name in BAD_FLAGS:
         extra.extend(BAD_FLAGS[name][0])
     tokenizer = SimpleNamespace(chat_template="fixture", eos_token_id=15, decode=lambda ids, **k: f"token-{ids[0]}",
@@ -74,6 +80,7 @@ def run_entry(directory, row, model, binary, worker, simulated):
 
     with ExitStack() as stack:
         if simulated:
+            stack.enter_context(patch("weaveinfer.hicache.available_host_bytes", return_value=64 << 30))
             stack.enter_context(patch.object(parallel_config, "cuda_inventory", return_value=inventory()))
             stack.enter_context(patch.dict(os.environ, CUDA_VISIBLE_DEVICES="0,1,2,3"))
         stack.enter_context(patch.dict(sys.modules, transformers=transform))
@@ -89,7 +96,8 @@ def run_entry(directory, row, model, binary, worker, simulated):
                 raise
             row["rejected"] = str(exc)
             return
-    if (name not in VALID and name != "prefix") or result["ep"] != world or result["attention_dp"] != world or result["dp_routing"] != policy:
+    if (name not in (*VALID, *TIERS, "prefix") or result["ep"] != world or
+            result["attention_dp"] != world or result["dp_routing"] != policy):
         raise ValueError("incorrect resident topology")
     if "health" in result:
         health = result["health"]
@@ -203,6 +211,6 @@ def audit(directory, model, build, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("Qwen3.5 MoE EP 公开入口", (*VALID, "prefix", *BAD_FLAGS, *BAD_REPORT, *LOAD, *RESTART),
+    raise SystemExit(run_suite("Qwen3.5 MoE EP 公开入口", (*VALID, *TIERS, "prefix", *BAD_FLAGS, *BAD_REPORT, *LOAD, *RESTART),
                                (), (*VALID, "restart_ep2", "restart_ep4"), fixture, audit, probe=probe, model_free=True,
                                device_backend="Python CLI / C++ 协调器 / CUDA C++ EP2、EP4"))

@@ -22,7 +22,7 @@ from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 INVALID = {"legacy": "expert coordinator restart", "dense": "expert coordinator restart",
            "non_http": "coordinator restart", "missing": "set positive --dp-restart-limit"}
-FIXTURES = (*INVALID, "ep2", "ep4", "combined", "busy", "identity", "limit")
+FIXTURES = (*INVALID, "ep2", "ep4", "tier_disk", "combined", "busy", "identity", "limit")
 DEVICE = ("supervised_ep2", "supervised_ep4")
 
 
@@ -69,6 +69,10 @@ def check_group(pool, size, row, key):
     require([(w["rank"], w["device"]) for w in group["workers"]] == [(i, i) for i in range(size)] and
             all(os.getpgid(w["pid"]) == group["coordinator_pid"] for w in group["workers"]),
             "worker detached or moved")
+    if row["case"] == "tier_disk":
+        require(group["prefix_cache"] == dict(snapshot_tokens=128, snapshot_pages=0) and
+                all({"prefix_cache", "host_prefix", "disk_prefix"}.issubset(rank)
+                    for rank in group["model_features"]["ranks"]), "lost tier configuration")
     if row["case"] == "combined":
         require(group["worker_restart_limit"] == 2 and group["worker_epoch"] == int(key == "workers_rebuilt"),
                 "mixed restart counters")
@@ -124,6 +128,8 @@ def exercise(pool, size, row, *, simulated):
                 require(call(server, "new", payload())[0] == 503, "unverified group accepted traffic")
                 return
             fresh = replacement(pool, old, size, row, 8)
+            if name == "tier_disk":
+                row["cleared"] = pool.clear_prefix_cache()
             status, health = call(server, "health", method="GET")
             require(status == 200 and health["replicas"] == pool.ready["replicas"] and not health["replica_faults"],
                     "stale HTTP group")
@@ -170,12 +176,17 @@ def fixture(directory, name, row):
     root = directory / ("resident_load_moe_ep_" + suffix)
     root.mkdir()
     size = 4 if name == "ep4" else 2
-    args = factory(root, 1, *options(size, name), moe=name != "dense")
+    flags = options(size, name)
+    if name == "tier_disk":
+        flags.extend(["--prefix-cache", "true", "--prefix-cache-snapshot-interval-tokens", "128",
+                      "--enable-hierarchical-cache", "--hicache-disk-dir", str(root.resolve()),
+                      "--hicache-disk-bytes", "1048576"])
+    args = factory(root, 1, *flags, moe=name != "dense")
     if name == "legacy":
         (root / "config.json").write_text(json.dumps(dict(model_type="qwen2_moe")))
     if name == "non_http":
         args.command = "run"
-    with environment():
+    with environment(), patch("weaveinfer.hicache.available_host_bytes", side_effect=[64 << 30]):
         if name in INVALID:
             try:
                 with make_normal_llm_model(args):

@@ -3,6 +3,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import re
 import struct
 import sys
 import threading
@@ -17,6 +18,8 @@ from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 DEVICE = {"packed": (2, "load"), "split": (4, "round_robin"), "mixed": (2, "round_robin"), "single": (4, "load")}
 PREFIX = {"prefix_ep2": (2, "round_robin"), "prefix_ep4": (4, "round_robin")}
+TIERS = {"host_ep2": (2, "round_robin"), "disk_ep4": (4, "round_robin")}
+PREFIX.update(TIERS)
 RELAXED = ("top5", "top5_near_tie")
 BAD = ("missing_rank", "wrong_width", "duplicate_batch", "wrong_count", "wrong_owner", "extra_owner", "stale",
        "position", "pages", "step", "late_release", "leak", "lost_sample", "foreign_sample", "duplicate_sample",
@@ -32,13 +35,15 @@ def require(ok, message):
 def routes(log, world, row):
     """/** 重建各次已确认的归属、区间和通信宽度，空闲卡也要有回执。同时核对本卡暖命中与清空后的冷重算。 */"""
     prefix = row["case"] in PREFIX
-    outputs = row["series"] if prefix else row["batch"] + row["solo"]
+    outputs = row["series"] + row.get("pressure", []) if prefix else row["batch"] + row["solo"]
     chunk, budget = (256, 256) if prefix else (8, 16)
     requests = {result["uuid"]: result["request"] for result in outputs}
     restored = {result["uuid"]: result["restored_tokens"] if prefix else 0 for result in outputs}
     if prefix:
-        require(len(requests) == len(outputs) == world + 2 and
-                list(restored.values()) == [0] * world + [128, 0], "unexpected cross-rank hit or stale prefix")
+        pressure = 36 * world if row["case"] in TIERS else 0
+        require(len(row["series"]) == world + 2 and len(requests) == len(outputs) == world + 2 + pressure and
+                list(restored.values()) == [0] * world + [128, 0] + [0] * pressure,
+                "unexpected cross-rank hit or stale prefix")
     else:
         require(len(row["batch"]) == len(row["solo"]) == 2 and len(requests) == 4, "missing independent submissions")
     pair = {result["uuid"] for result in row.get("batch", [])}
@@ -100,7 +105,15 @@ def routes(log, world, row):
             together.append(seq)
     if prefix:
         ranks = [owners[out["uuid"]] for out in outputs]
-        require(len(set(ranks[:world])) == world and ranks[world] == ranks[0], "missing owner-local replay")
+        require(len(set(ranks[:world])) == world and ranks[world:world + 2] == ranks[:2],
+                "missing owner-local replay or cold restart")
+        if row["case"] in TIERS:
+            require(ranks[world + 2:] == ranks[:world] * 36, "pressure missed an owner")
+        pattern = r"^WEAVEINFER_MOE_RELOAD (\d+) (\d+) (\d+) (\d+)$"
+        loads = row["reloads"] = [list(map(int, match)) for match in re.findall(pattern, log, re.M)]
+        disk = int(row["case"] == "disk_ep4")
+        expected = [[1, 1, disk, disk]] if row["case"] in TIERS else []
+        require(loads == expected, "incorrect KV or state reload tier")
     else:
         require(together and len({owners[key] for key in pair}) == 2, "no cross-card batching")
     row.update(rounds=rounds, joint_sequences=together)
@@ -133,6 +146,10 @@ def audit(directory, world, log, row):
     if row["case"] in PREFIX:
         cold, *others = map(report, row["series"])
         comparisons.extend(compare_generation_all(actual, cold) for actual in others)
+        pressure = row.get("pressure", [])
+        for start in range(0, len(pressure), world):
+            first, *peers = map(report, pressure[start:start + world])
+            comparisons.extend(compare_generation_all(peer, first) for peer in peers)
     else:
         for batch, solo in zip(row["batch"], row["solo"], strict=True):
             comparisons.append(compare_generation_all(report(batch), report(solo)))
@@ -155,6 +172,16 @@ def probe(args, directory, row, *, peer=False):
     data = json.loads(path.read_text())
     data["eos_token_id"] = 15
     path.write_text(json.dumps(data))
+    if name in TIERS:
+        from weaveinfer.hicache import available_host_bytes
+        remaining = available_host_bytes() - (10 << 30)
+        require(remaining >= world * (1 << 20), "insufficient host budget for EP reload")
+        # 入口传的是整组预算。磁盘用例压缩每卡主机容量，要求首个完整页及快照均从磁盘回载。
+        per_rank = 8192 if name == "disk_ep4" else 1 << 20
+        flags.extend(["--enable-hierarchical-cache", "--hicache-host-memory-fraction",
+                      str(per_rank * world / remaining)])
+        if name == "disk_ep4":
+            flags.extend(["--hicache-disk-dir", str(model.resolve()), "--hicache-disk-bytes", str(world << 20)])
     build = args.build.resolve()
     config = make_normal_parser("process").parse_args([
         str(model), "--tp-backend", "process", "--tp", "1", "--ep", str(world), "--attention-dp", str(world),
@@ -196,7 +223,14 @@ def probe(args, directory, row, *, peer=False):
                 require(ready.get("prefix_cache") == dict(snapshot_tokens=128, snapshot_pages=0),
                         "missing EP device prefix")
                 # 同一输入依次覆盖所有归属卡，然后回到首卡。清空后下一卡也必须冷启动。
-                row["series"] = [generate(requests[0], False) for _ in range(world + 1)]
+                row["series"] = [generate(requests[0], False) for _ in range(world)]
+                if name in TIERS:
+                    # 每轮轮转一圈。36 个不同整页超出各卡的设备保留容量。
+                    pressure = row["pressure"] = []
+                    for n in range(36):
+                        req = dict(requests[0], token_ids=[n // 16, n % 16] + [5] * 126, max_new_tokens=1)
+                        pressure.extend(generate(req, False) for _ in range(world))
+                row["series"].append(generate(requests[0], False))
                 row["clear"] = pool.clear_prefix_cache()
                 row["series"].append(generate(requests[0], False))
             else:

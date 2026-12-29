@@ -120,16 +120,37 @@ def check_budget(report, root, expected, simulated, *, online=False, batch=-1, t
     if simulated:
         return
     lines = (root / "native.stderr.log").read_text(errors="replace").splitlines()
-    records = [{k: int(v) for k, v in (field.split("=") for field in line.split()[1:])}
-               for line in lines if line.startswith("WORKER_MEMORY ")]
-    if len(records) != len(workers) or sorted(d["gpu"] for d in records) != sorted(w["device"] for w in workers):
+    records = worker_budgets(lines, totals, expected)
+    report["worker_memory"] = records[0] if len(records) == 1 else records
+
+
+def worker_budgets(lines, totals, expected):
+    """/**
+     * 用各卡报告的独立总量复算预算，重复卡号或同一行重复字段均拒绝。
+     * @param lines 协调进程启动日志。
+     * @param totals 设备号到本卡物理总显存字节数的映射。
+     * @param expected 本次启动要求的显存使用比例。
+     * @return 按日志出现顺序保存的逐卡读数。
+     */"""
+    records = []
+    for line in lines:
+        if not line.startswith("WORKER_MEMORY "):
+            continue
+        fields = line.split()[1:]
+        if any(not re.fullmatch(r"[a-z_]+=[0-9]+", field) for field in fields):
+            raise ValueError("invalid worker memory field")
+        data = {k: int(v) for k, v in (field.split("=") for field in fields)}
+        if len(data) != len(fields) or not {"gpu", "total", "engine"} <= data.keys():
+            raise ValueError("invalid worker memory field")
+        records.append(data)
+    if not totals or sorted(d["gpu"] for d in records) != sorted(totals):
         raise ValueError("missing or duplicate worker memory record")
     numerator, denominator = (9, 10) if expected == 0.9 else expected.as_integer_ratio()
     for data in records:
         physical = totals[data["gpu"]]
         if physical <= 0 or data["total"] != physical or data["engine"] != physical * numerator // denominator:
             raise ValueError("wrong worker memory budget")
-    report["worker_memory"] = records[0] if len(records) == 1 else records
+    return records
 
 
 def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-1, tokens=-1, extra=(),

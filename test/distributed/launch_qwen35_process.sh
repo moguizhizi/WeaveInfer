@@ -505,6 +505,10 @@ elif [[ ${1:-} == --capacity-only ]]; then
     shift
     name=qwen35_capacity
     runner=run_qwen35_capacity.py
+elif [[ ${1:-} == --tp-utilization-only ]]; then
+    shift
+    name=qwen35_tp_utilization
+    runner=run_qwen35_tp_utilization.py
 elif [[ ${1:-} == --tp-budget-only ]]; then
     shift
     name=qwen35_tp_budget

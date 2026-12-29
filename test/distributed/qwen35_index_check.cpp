@@ -1427,6 +1427,7 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memo
     step(b, 1);
 
     open(a, {first});
+    if (memory) usage(2, 2);
     step(a, 128);
     ExpectQueryError(group, old.key, ExecutorCode::GENERATION_MISMATCH);
     Check(group.ExecuteModel({ExecutorOp::QueryState, a.Key()}).computed == 128, "stale query changed new request");
@@ -1443,6 +1444,19 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memo
         group.ExecuteModel(end);
     }
     usage(0, 0);
+    if (memory) {
+        // 在首次计算前取消，检查已归还的常驻槽既不携带逻辑进度，也不会被提前释放。
+        const RequestKey key{{3}, 1};
+        ExecutorCommand begin{ExecutorOp::BeginRequest, key};
+        begin.capacity = 3;
+        begin.prompt = {1000, 1001};
+        Check(!group.ExecuteModel(begin).computed, "new owner inherited progress");
+        usage(1, 0);
+        ExecutorCommand cancel{ExecutorOp::EndRequest, key};
+        cancel.reason = FinishReason::CANCELLED;
+        group.ExecuteModel(cancel);
+        usage(0, 0);
+    }
 }
 
 /**

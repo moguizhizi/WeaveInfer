@@ -19,9 +19,9 @@ from run_qwen35_progress import RANGE, cache_parts, tensor
 OWNERS = {1: (4, 1, 129), 2: (1, 1, 129), 3: (2, 1, 130), 4: (5, 1, 129), 5: (3, 1, 130)}
 BATCHES = (((1, 0, 128),), ((3, 128, 2), (2, 128, 1)), ((3, 130, 1),),
            ((3, 131, 1),)) + tuple(((5, *part),) for part in SEGMENTS)
-# 阶段名、活跃槽数、活动物理页数、线性状态份数（含只读快照）。
-STAGES = (("seed", 0, 0, 1), ("restored", 2, 1, 3), ("suffix", 2, 3, 3), ("retired", 1, 2, 2),
-          ("probe", 2, 2, 3), ("cleared", 1, 2, 1), ("released", 0, 0, 0))
+# 阶段名、活跃槽数、活动物理页数、线性状态份数（含空闲槽和只读快照）。
+STAGES = (("seed", 0, 0, 2), ("restored", 2, 1, 3), ("suffix", 2, 3, 3), ("retired", 1, 2, 3),
+          ("probe", 2, 2, 3), ("cleared", 1, 2, 2), ("released", 0, 0, 2))
 FIXTURES = {
     "length": "", "cancel": "", "error": "", "not_shared": "missing physical",
     "tail_alias": "shared writable", "remap": "changed live", "snapshot": "modified snapshot",
@@ -30,6 +30,8 @@ FIXTURES = {
     "bad_input": "retiring input", "missing": "missing or extra", "truncated": "snapshot",
     "sample": "wrong sample identity", "reject": "rejection evidence", "query": "query evidence",
     "late_release": "execution order", "extra_forward": "execution order",
+    "missing_reuse": "state reuse", "moved_buffer": "state reuse", "wrong_slot": "state reuse",
+    "duplicate_reuse": "state reuse", "lost_idle": "wrong usage", "counted_twice": "wrong usage",
 }
 
 
@@ -82,6 +84,14 @@ def check_usage(directory, layout, row):
     if [s for s in stdout if s.startswith("QWEN35_PEER_REJECTED")] != (
             ["QWEN35_PEER_REJECTED 1 1"] if mode == "error" else []):
         raise ValueError("wrong rejection evidence")
+
+    # 首次归还 1 后，2 复用槽 0。2 释放后 4 复用同一槽。3 最后释放，5 应复用槽 1。
+    row["state_reuse"] = observed = [
+        list(map(int, line.split()[1:])) for line in stderr
+        if line.startswith("QWEN35_STATE_REUSE ")]
+    count = 2 * layers.count("L")
+    if observed != [[0, ctx, slot, count, count] for ctx, slot in ((2, 0), (4, 0), (5, 1))]:
+        raise ValueError(f"invalid state reuse: {observed}")
 
     usage = [line.split()[1:] for line in stdout if line.startswith("QWEN35_SHARED ")]
     if len(usage) != len(STAGES):
@@ -183,6 +193,8 @@ def fixture(directory, name, row):
         pages += int(name == "extra_page" and stage == "suffix")
         copies -= int(name == "lost_state" and stage == "cleared")
         copies += int(name == "leak" and stage == "released")
+        copies -= int(name == "lost_idle" and stage == "retired")
+        copies += int(name == "counted_twice" and stage == "restored")
         lines.append(f"QWEN35_SHARED {stage} {slots} {pages} 65536 {copies * 24} {copies * 12}")
     releases = release_events("length" if name == "bad_reason" else mode)
     events = execution_events(LAYOUT[0], releases)
@@ -194,7 +206,17 @@ def fixture(directory, name, row):
     if name == "extra_forward":
         events.insert(i+1, events[i-1])
     (directory / f"{name}.stdout.log").write_text("\n".join(lines))
-    (directory / f"{name}.stderr.log").write_text("\n".join(events))
+    count = 2 * LAYOUT[0].count("L")
+    reuse = [f"QWEN35_STATE_REUSE 0 {ctx} {slot} {count} {count}" for ctx, slot in ((2, 0), (4, 0), (5, 1))]
+    if name == "missing_reuse":
+        reuse.pop()
+    if name == "moved_buffer":
+        reuse[1] = f"QWEN35_STATE_REUSE 0 4 0 {count - 1} {count}"
+    if name == "wrong_slot":
+        reuse[2] = f"QWEN35_STATE_REUSE 0 5 0 {count} {count}"
+    if name == "duplicate_reuse":
+        reuse.append(reuse[1])
+    (directory / f"{name}.stderr.log").write_text("\n".join(events + reuse))
     for ctx in (2, 3, 4):
         path = directory / f"restore_{ctx}_1.bin"
         data_file(path, ctx, 0, prompt(ctx)[:128], name)

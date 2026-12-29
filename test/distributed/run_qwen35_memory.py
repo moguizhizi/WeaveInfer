@@ -10,8 +10,9 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 from run_qwen35_index import audit_reentry, reentry_fixture
 
-# (活动槽位、逻辑页数、已经完成前向的上下文数)。物理页池只计算一次。
-POINTS = ((2, 0, 0), (2, 2, 1), (2, 4, 2), (1, 2, 1), (2, 3, 2), (2, 4, 2), (0, 0, 0))
+# (活动槽位、逻辑页数、常驻线性状态份数)。已归还的槽位在卸载前仍持有实际分配。
+POINTS = ((2, 0, 0), (2, 2, 1), (2, 4, 2), (1, 2, 2), (2, 2, 2),
+          (2, 3, 2), (2, 4, 2), (0, 0, 2), (1, 0, 2), (0, 0, 2))
 HOST = ("memory_roundtrip", "memory_legacy", "memory_request", "memory_marker", "memory_batch",
         "memory_truncated", "memory_missing", "memory_extra", "memory_overflow", "memory_budget", "memory_free",
         "memory_limit_exact", "memory_limit_driver", "memory_limit_cards", "memory_limit_resize",
@@ -211,7 +212,7 @@ def check_fixture(directory, name, row):
         "lazy_pool": (0, 6, 0), "negative": (3, 2, -1), "device": (3, 3, 32769),
         "managed": (4, 4, 4), "budget": (3, 5, 2048), "duplicate": (2, 6, 24576),
         "premature": (6, 6, 0), "slots": (3, 0, 2), "pages": (4, 1, 4),
-        "conv": (2, 7, 128), "matrix": (3, 8, 512), "retained": (6, 8, 256),
+        "conv": (2, 7, 128), "matrix": (3, 8, 256), "retained": (9, 8, 256),
         "overflow": (1, 6, 2**64 - 1), "small_pool": (0, 6, 1024),
     }
     if name == "missing":

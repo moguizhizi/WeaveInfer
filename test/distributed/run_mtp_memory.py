@@ -40,10 +40,10 @@ def audit(samples, logs, layout, graph, row):
             not 1 <= positions[i] - positions[i - 1] <= samples[i][0] + 1 for i in range(2, 5)):
         raise ValueError("retained position")
 
-    # 两个逻辑槽，Graph 在捕获前各留四份快照。Eager 只使用一个槽并保留达到过的最大宽度。
+    # 两个逻辑槽，Graph 各留四份快照，Eager 保留实际最大宽度。两者还保留一份已用的请求状态。
     points = [(0, 0, 8 if graph else 0), (1, 1, 9 if graph else 1)]
     points += [(1, 1, 9 if graph else width + 1) for width in (1, 4, 4)]
-    points.append((0, 0, 8 if graph else 4))
+    points.append((0, 0, 9 if graph else 5))
     audit_snapshots([s[2:] for s in samples], layout, points, row, minimum_managed=12)
 
     slots = row["slots"] = [list(map(int, line.split()[1:])) for line in logs
@@ -65,7 +65,7 @@ def audit(samples, logs, layout, graph, row):
 def fixture(directory, name, row):
     """/** 使用固定小布局验证报告判读。模拟数据不代表执行器已运行。 */"""
     graph = name in ("graph", "shared_twice", "bad_start", "no_graph", "bad_replay", "missing_unload")
-    states = [8, 9, 9, 9, 9, 8] if graph else [0, 1, 2, 5, 5, 4]
+    states = [8, 9, 9, 9, 9, 9] if graph else [0, 1, 2, 5, 5, 5]
     samples = [[k, pos, int(pos > 0), int(pos > 0), 65536, 24576, 32, 4096, 16384, n * 128, n * 256]
                for (k, pos), n in zip([(0, 0), (0, 2), (1, 3), (4, 6), (2, 7), (0, 0)], states)]
     errors = {"wrong_k": (3, 0, 3), "not_retained": (4, 1, 10), "stale": (2, 1, 2),

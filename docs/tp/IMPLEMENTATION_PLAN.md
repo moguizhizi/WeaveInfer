@@ -2896,3 +2896,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 模型](../../src/models/qwen3_5.cpp)在非融合验证时把已拆出门控的临时区复用为转置后的 Q。保留连续的 K、V 原始布局 `[1,T,H,D]`，融合路径仍提供 `[H,T,D]`。T 表示本次验证宽度，H 和 D 分别为本卡 KV 头数和头宽。普通 Prefill 和 Decode 保持原路径。
 - [CUDA C++ 写页](../../src/devices/cuda/attention/fastllm-attention.cu)先核对两份输入的形状、步长和目标池，按头和位置的元素步长读取 K、V，对照设备页表写入 FP16。保留现有跨页、接受和回退边界。
 - [C++ 写页诊断](../../src/distributed/qwen35_paged_kv.cpp)按位置读取整行或跨头收集独立参考值。[Python 进程测试](../../test/distributed/run_mtp_process.py)固定两侧相同的融合阈值。[Python 缓存专项](../../test/distributed/run_mtp_cache.py)沿用 `--mtp-cache-only`，按头排列的参考行记录为 -1，按位置排列记录为 -2。尾页恰好填满和从新页开始两例要求融合，其他四例要求按位置写入。核对实际源布局、全部位置的位模式和最终保留的状态。
+
+<a id="mtp-verification-recurrent-rows"></a>
+
+### 7.147 Qwen3.5 稠密进程的逐位置递归验证
+
+- [C++ 模型](../../src/models/qwen3_5.cpp)在序列融合关闭或不可用时，按实际验证宽度 T 借用连续的卷积与 BA 输入行。[CUDA C++ 原单步核](../../src/devices/cuda/fastllm-cuda.cu)按位置递增更新同一个活动状态，每步直接写到本卡 FP16 输出 `[1,T,H,D]` 的对应行。H 和 D 分别是本卡 V 头数与头宽。除最后一行外，更新后按原顺序保存可回退快照。
+- [C++ 执行器](../../src/distributed/qwen35_executor.cpp)在每次验证前清零本轮逐位置提交计数，沿用工作区的地址与容量检查。任一步失败后不重复提交，错误交给执行器隔离。视图不持有显存，不改变工作区预算。
+- [Python 正式入口测试](../../test/distributed/run_mtp_process.py)使用 `--mtp-process-only`。新增两例通过已有环境开关关闭融合，验证每段实际逐位置提交数等于本轮宽度乘线性层数，并与普通 Decode 做生成对照。脚本含 40 个模拟和 10 个单卡用例。

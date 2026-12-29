@@ -1172,6 +1172,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ4l](#tp-04aq4l) | [稠密验证前向工作区复用](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-work) | 已接入模型加载、逐层计算和卸载 | 待编译和 GPU 运行 0/8 | 未验收 | 单卡核对实际占用、跨轮地址约束和生成结果 |
 | [TP-04AQ4m](#tp-04aq4m) | [验证段两种 KV 布局的证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-kv-layout) | 已按源布局核对逐行位模式 | 17/17 页映射模拟 | 验收成功 | 仅覆盖记录检查器 |
 | [TP-04AQ4n](#tp-04aq4n) | [稠密验证按原始布局直接写页](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-kv-layout) | 已接入非融合和融合前向 | 待编译和 GPU 运行 0/6 | 未验收 | 单卡验证跨页、回退和实际布局 |
+| [TP-04AQ4o](#tp-04aq4o) | [逐位置递归证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-recurrent-rows) | 已按验证宽度与线性层数复核 | 模拟 3/3 | 验收成功 | 仅覆盖逐位置记录和缺失检测 |
+| [TP-04AQ4p](#tp-04aq4p) | [稠密验证逐位置递归复用](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-recurrent-rows) | 已接入备用路径与快照回退 | 待编译和 GPU 运行 0/2 | 未验收 | 单卡关闭融合后核对短段、跨页及生成结果 |
 | [TP-04AQ5](#tp-04aq5) | [18.5 MTP 验证图的匹配与回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已接公共选图与计划，待模型捕获及回放 | 待验证 | 未验收 | 按请求数与等长验证输入匹配全组共同规格，核对实际回放路径 |
 | [TP-04AQ5a](#tp-04aq5a) | [验证图逐卡能力与共同规格判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 Python 正式入口 | 模拟 21/21 | 验收成功 | 仅检查启动报告、候选上限及交集 |
 | [TP-04AQ5b](#tp-04aq5b) | [验证图选图与进程组计划](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 C++ 选图、编解码和本卡复核 | 待编译，主机 0/27 | 未验收 | 等长精确匹配、Eager 回退、拒绝错误帧 |
@@ -5645,6 +5647,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aq4n"></a>
 
 **TP-04AQ4n｜稠密验证按原始布局直接写页**　[稠密模型](../src/models/qwen3_5.cpp)的非融合验证保留按位置排列的 K、V，融合路径沿用按头排列。[CUDA 写页](../src/devices/cuda/attention/fastllm-attention.cu)只向已保留的页追加。单卡 6 例要求核对写页前后逐位一致及生成输出。
+
+<a id="tp-04aq4o"></a>
+
+**TP-04AQ4o｜逐位置递归证据判读**　[Python 进程专项](../test/distributed/run_mtp_process.py)的 `work_reuse`、`work_partial`、`work_fused` 分别模拟变长复用、部分缺行和路径未命中。`20261229T024019Z_mtp_process_9834231e` 中共 40 项模拟通过。
+
+<a id="tp-04aq4p"></a>
+
+**TP-04AQ4p｜稠密验证逐位置递归复用**　[C++ 模型](../src/models/qwen3_5.cpp)逐行借用固定缓冲区的卷积、BA 和递归结果，执行原单步 CUDA C++ 算子。[进程专项](../test/distributed/run_mtp_process.py)的 `row_short` 与 `row_cross` 需要真机核对实际路径、输出和保留范围。
 
 <a id="tp-04aq5"></a>
 

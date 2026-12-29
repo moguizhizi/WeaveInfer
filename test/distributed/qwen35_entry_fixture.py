@@ -356,7 +356,7 @@ def dp_pair(channel, reader, model, report, cache):
 
 def recovery_mode(case):
     """/** 让普通 TP 和专家组共用同一组故障与交接场景，过滤其他入口的相似名字。 */"""
-    for prefix in ("resident_load_dp_wr_", "resident_load_moe_ep_wr_"):
+    for prefix in ("resident_load_dp_wr_", "resident_load_dp_moe_wr_", "resident_load_moe_ep_wr_"):
         if case.startswith(prefix):
             return case.removeprefix(prefix)
     return None

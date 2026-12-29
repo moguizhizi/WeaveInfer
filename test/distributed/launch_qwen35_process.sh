@@ -477,6 +477,10 @@ elif [[ ${1:-} == --http-cancellation-only ]]; then
     shift
     name=http_cancellation
     runner=run_http_cancellation.py
+elif [[ ${1:-} == --dp-presubmit-only ]]; then
+    shift
+    name=dp_presubmit
+    runner=run_dp_presubmit.py
 elif [[ ${1:-} == --dp-identity-only ]]; then
     shift
     name=dp_identity

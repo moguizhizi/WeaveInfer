@@ -1464,6 +1464,54 @@ void SharedUsage(ProcessGroup &group, const char *stage, uint32_t slots, uint32_
 }
 
 /**
+ * 在相同请求上逐次改变 MTP 候选数，记录验证租约归还后的本卡存储。
+ * 按实际接受的前缀推进生成位置。缺少任何一步结果或统计时立即终止。
+ * @param group 已加载稠密模型及四候选预测层的单卡进程组。
+ * @param out 每行保存本轮候选数、已计算位置、逻辑占用及七项显存读数。
+ * @param vocab 加载确认的词表大小，用来检查实际生成结果。
+ */
+void ExerciseMtpMemory(ProcessGroup &group, std::ostream &out, uint32_t vocab) {
+    auto snapshot = [&](uint32_t count, uint32_t position) {
+        ExecutorCommand query{ExecutorOp::QueryState};
+        query.memoryStats = true;
+        const auto state = group.QueryWorker(0, query);
+        Check(state.computed == position, "inconsistent MTP cache position");
+        const auto &m = state.memory.value();
+        out << count << ' ' << position << ' ' << state.usage.slots << ' ' << state.usage.pages << ' '
+            << m.deviceTotal << ' ' << m.deviceFree << ' ' << m.managed << ' ' << m.remaining << ' '
+            << m.storage.kvPool << ' ' << m.storage.convolution << ' ' << m.storage.recurrent << std::endl;
+    };
+
+    snapshot(0, 0);
+    const RequestKey key{{1}, 1};
+    ExecutorCommand begin{ExecutorOp::BeginRequest, key};
+    begin.capacity = 32;
+    begin.prompt = {1000, 1001};
+    begin.guard.emplace();
+    group.ExecuteModel(begin);
+    const auto first = group.ExecuteModel(Item(key, Phase::Prefill, 0, 2, 1));
+    Check(first.computed == 2 && first.nextDraftLimit == 4 && first.token < vocab, "missing MTP prefill");
+    auto position = first.computed;
+    snapshot(0, position);
+
+    // 两个提示词完成后生成第一项。每次验证保留的输出数等于已计算位置增量。
+    for (uint32_t count : {1u, 4u, 2u}) {
+        auto step = Item(key, Phase::Decode, position, count + 1, position);
+        step.draftCount = count;
+        const auto results = group.ExecuteModelBatch({step});
+        Check(results.size() == 1 && results.front().ValidVerification(step) &&
+              results.front().nextDraftLimit == 4 && results.front().vocab == vocab, "invalid MTP verification");
+        position = results.front().computed;
+        snapshot(count, position);
+    }
+
+    ExecutorCommand end{ExecutorOp::EndRequest, key};
+    end.reason = FinishReason::LENGTH;
+    group.ExecuteModel(end);
+    snapshot(0, 0);
+}
+
+/**
  * 运行多请求交替序列。多卡直接使用各卡进度回执，逐项额外查询只用于单卡验收。
  * @param worker 已有正式 Worker 的路径。
  * @param model 稠密 FP16 模型目录。
@@ -1488,13 +1536,16 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     const bool four = exitMode == "padded_four" || exitMode == "exact_four";
     const uint32_t fallback = exitMode == "graph_three" || exitMode == "eager_three" ? 3u :
                               exitMode == "graph_five" || exitMode == "eager_five" ? 5u : 0u;
-    options.cudaGraph = four || exitMode == "graph_pair" || exitMode == "graph_three" || exitMode == "graph_five";
+    const bool mtpMemory = exitMode == "mtp_memory_graph" || exitMode == "mtp_memory_eager";
+    options.cudaGraph = four || exitMode == "mtp_memory_graph" || exitMode == "graph_pair" ||
+                        exitMode == "graph_three" || exitMode == "graph_five";
     options.graphPadding = exitMode != "exact_four" && fallback != 3;
     group.Start(options);
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelDir = model;
     load.modelType = "qwen3_5";
     load.requestSlots = fallback ? 5 : (four ? 4 : 2);
+    if (mtpMemory) load.mtp = 4;
     if (shared) load.prefix = PrefixOptions{128, 0};
     const auto loaded = group.ExecuteModel(load);
     const auto vocab = loaded.vocab;
@@ -1502,6 +1553,13 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out.open(path);
+    if (mtpMemory) {
+        ExerciseMtpMemory(group, out, vocab);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
     if (exitMode == "preempt" || exitMode == "memory" || exitMode == "random_reentry") {
         std::ofstream memory;
         if (exitMode == "memory") {
@@ -1891,6 +1949,13 @@ int main(int argc, char **argv) {
         if (argc == 3 && std::string(argv[1]) == "--startup-adjustment") {
             StartupAdjustment(argv[2]);
             std::cout << "QWEN35_ADJUST_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 6 && std::string(argv[1]) == "--mtp-memory") {
+            const std::string mode = argv[2];
+            Check(mode == "mtp_memory_graph" || mode == "mtp_memory_eager", "unknown MTP memory mode");
+            Exercise(argv[3], argv[4], argv[5], false, mode);
+            std::cout << "QWEN35_MEMORY_PASS " << mode << '\n';
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--warmup-memory") {

@@ -38,16 +38,28 @@ def audit(directory, layout, row):
      * @param row 保存原始数值，方便核对失败时点。
      */"""
     samples = [list(map(int, line.split())) for line in (directory / "results.txt.memory").read_text().splitlines()]
+    audit_snapshots(samples, layout, POINTS, row)
+
+
+def audit_snapshots(samples, layout, points, row, minimum_managed=8):
+    """/**
+     * 对照单卡各次查询的实际存储与期望槽数，活动请求和物理快照分别计数。
+     * @param samples 逐次读取的九项设备统计。
+     * @param layout 每页、每份卷积和递归状态的实际字节数。
+     * @param points 逐次预期的逻辑槽、逻辑页、物理线性状态份数。
+     * @param row 保存原始数值和字段顺序。
+     * @param minimum_managed 结果槽等必要的最低托管字节数。
+     */"""
     row["snapshot_columns"] = ["slots", "pages", "total_bytes", "free_bytes", "managed_bytes",
                                "remaining_bytes", "pool_bytes", "conv_bytes", "state_bytes"]
     row["snapshots"] = samples
-    if len(samples) != len(POINTS):
+    if len(samples) != len(points):
         raise ValueError("missing snapshot")
     page_bytes, conv_bytes, state_bytes = layout
     if min(layout) <= 0:
         raise ValueError("invalid model layout")
     pool = None
-    for i, (sample, point) in enumerate(zip(samples, POINTS)):
+    for i, (sample, point) in enumerate(zip(samples, points)):
         if len(sample) != 9 or min(sample) < 0:
             raise ValueError(f"invalid snapshot at {i}")
         slots, pages, total, free, managed, remaining, kv, conv, state = sample
@@ -55,7 +67,7 @@ def audit(directory, layout, row):
             raise ValueError(f"logical usage at {i}")
         if not total or total != samples[0][2] or free > total:
             raise ValueError(f"device readings at {i}")
-        if managed < 8 or managed != samples[0][4] or remaining != samples[0][5] or managed + remaining > total:
+        if managed < minimum_managed or managed != samples[0][4] or remaining != samples[0][5] or managed + remaining > total:
             raise ValueError(f"managed allocation at {i}")
         if managed + kv + conv + state > total:
             raise ValueError(f"storage exceeds device at {i}")

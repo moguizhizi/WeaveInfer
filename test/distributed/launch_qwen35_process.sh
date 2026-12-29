@@ -189,6 +189,10 @@ elif [[ ${1:-} == --mtp-batch-graph-only ]]; then
     shift
     name=mtp_batch_graph
     runner=run_mtp_batch_graph.py
+elif [[ ${1:-} == --mtp-memory-only ]]; then
+    shift
+    name=mtp_memory
+    runner=run_mtp_memory.py
 elif [[ ${1:-} == --mtp-graph-only ]]; then
     shift
     name=mtp_graph

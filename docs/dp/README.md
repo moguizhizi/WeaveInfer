@@ -41,7 +41,7 @@
 ## 路由与请求生命周期
 
 普通进程 DP 支持三种路由策略，默认使用 `load`，默认值见
-[parallel_config.py:50](../../tools/weaveinfer/parallel_config.py#L50)。
+[parallel_config.py:51](../../tools/weaveinfer/parallel_config.py#L51)。
 
 | 策略 | 副本选择方式 |
 | --- | --- |
@@ -49,18 +49,20 @@
 | `prefix` | 按 Token 前缀可复用长度选择副本；要求启用前缀缓存 |
 | `load` | 按等待数、运行数和原生 KV 使用率计算分数，选择分数最低的副本 |
 
-策略选择见 [process_dp.py:460](../../tools/weaveinfer/process_dp.py#L460)，
-前缀缓存配置约束见 [parallel_config.py:141](../../tools/weaveinfer/parallel_config.py#L141)。
+策略选择见 [process_dp.py:548](../../tools/weaveinfer/process_dp.py#L548)，
+前缀缓存配置约束见 [parallel_config.py:145](../../tools/weaveinfer/parallel_config.py#L145)。
 
 轮转和前缀策略优先在没有活动请求、也没有未执行预约的副本中选择。全部繁忙时按各自策略选定副本排队。负载策略始终比较全部可用副本的分数。
 
-[Python 副本池](../../tools/weaveinfer/process_dp.py#L445)在选卡前固定[本次提交的 UUID](../tp/IMPLEMENTATION_PLAN.md#dp-identity)。入口已有标识时沿用，直接调用时由副本池生成。调度日志保留该标识供比对，并发会话据此向 C++ 协调器传递同一提交的生成及取消指令。
+三种策略都跳过已隔离或工作进程组不可用的副本。Python 副本池每次从本轮首个可选副本的下一个编号开始下一轮扫描。负载或前缀分数决定胜出者，同分时取扫描顺序靠前的副本。例如普通 DP4 的副本 1 失联，其他三个副本空闲且同分，从 0 开始依次选中 0、2、3、0、2、3。
+
+[Python 副本池](../../tools/weaveinfer/process_dp.py#L575)在选卡前固定[本次提交的 UUID](../tp/IMPLEMENTATION_PLAN.md#dp-identity)。入口已有标识时沿用，直接调用时由副本池生成。调度日志保留该标识供比对，并发会话据此向 C++ 协调器传递同一提交的生成及取消指令。
 
 选定副本后在 Python 层登记预约。同一副本的预约按 FIFO 交接。兼容协议等待前一请求归还执行位。
 [稠密常驻副本](../tp/IMPLEMENTATION_PLAN.md#dense-dp-batch)允许多个请求同时在途，每个副本的 C++ 调度器负责实际准入、组批和每轮预算。
 负载中的运行数统计已交接且尚未收尾的请求，可能包含在原生侧等待调度的请求。副本清理或重建必须等该组所有执行记录归还。
-相关逻辑见 [process_dp.py:570](../../tools/weaveinfer/process_dp.py#L570)、
-[process_dp.py:673](../../tools/weaveinfer/process_dp.py#L673)。
+相关逻辑见 [process_dp.py:575](../../tools/weaveinfer/process_dp.py#L575)、
+[process_dp.py:660](../../tools/weaveinfer/process_dp.py#L660)。
 
 [协调器失联](../tp/IMPLEMENTATION_PLAN.md#dp-isolation)时，三种策略都剔除失联副本。仅对[确认未提交的预约](../tp/IMPLEMENTATION_PLAN.md#dp-presubmit)改派，包括已取得执行位、会话在登记生成帧前确认隔离的请求。改派时保留原 UUID、取消关系与时限，调度记录保存原副本编号。已交付执行且结果不明的请求报告中断。健康检查通过 `replica_faults` 区分失联、完成回收与回收失败。无健康副本时拒绝新请求。
 

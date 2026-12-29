@@ -1038,6 +1038,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S10](#tp-04s10) | [健康独立副本持续服务](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 普通 DP 已接失联隔离及重建后恢复，待实机验证 | [模拟通过](#tp-04s10a) | 未验收 | 故障组停止和恢复期间，独立副本无需停机或等待 |
 | [TP-04S10a](#tp-04s10a) | [普通 DP 故障隔离和请求去向](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | Python 监督及服务反馈已接入 | 22/22 后台模拟通过 | 验收成功 | 协调器与 Worker 均为 Python 模拟进程，含 JSON 和 SSE |
 | [TP-04S10b](#tp-04s10b) | [普通 DP 故障改造兼容性](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | 入口、路由和会话回归 | 148/148 后台模拟通过 | 验收成功 | 仅身份、取消、准入、时限和既有 DP 适配，不含 GPU |
+| [TP-04S10d](#tp-04s10d) | [普通 DP4 可选副本轮转](../docs/tp/IMPLEMENTATION_PLAN.md#dp-isolation) | Python 路由与模拟进程 | 新增 9/9 通过 | 验收成功 | 覆盖首位或中间副本失联、首位已有预约，限模拟范围 |
 | [TP-04S11](#tp-04s11) | [事件传递与中止协调](../docs/tp/QWEN35_PROCESS_MIGRATION.md#stop-coordination) | 稠密进程路径已接在途取消、时限、组故障及逐卡反馈 | 待编译及验证 | 未验收 | 核对取消、超时及故障事件从上报、裁决到停止调度和提交的路径，以及逐卡回收反馈的归属 |
 | [TP-04S11a](#tp-04s11a) | 在途事务同时收到组隔离与终止事件 | 已写 C++ 主机检查器 | 待编译运行 | 未验收 | 6 个用例核对首次裁决、独立等待项、旧代收尾和原事务异常 |
 | [TP-04S12](#tp-04s12) | [资源所有权与最终回收责任](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-ownership) | 已接公共 Worker 归属核对和稠密模型独立收尾 | 待编译及连续请求验证 | 未验收 | 逐项核对唯一回收主体、使用权和本卡管理边界，普通请求结束后保留模型常驻资源 |
@@ -5302,6 +5303,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s10b"></a>
 
 **TP-04S10b｜普通 DP 故障改造兼容性**　2026-12-28 的 `20261228T045749Z` 至 `20261228T045750Z` 后台报告覆盖身份、HTTP 取消、准入、时限和三组既有 DP 测试，核对副本选择、停止和队列记账。按模拟范围记录，原生验收单列。
+
+<a id="tp-04s10d"></a>
+
+**TP-04S10d｜普通 DP4 可选副本轮转**　2026-12-29，原实现的 [5 个故障与预约用例](../test/distributed/run_dp_isolation.py)均复现偏差，隔离副本 0 后六次分配为 1、1、2、3、1、1。修复后，同分的健康副本按 1、2、3 连续轮转两次。另在 Qwen3.5 [稠密](../test/distributed/run_qwen35_dp.py)和 [MoE](../test/distributed/run_qwen35_moe_dp.py)普通 DP 路径隔离副本 1，轮转及负载策略均按 0、2、3 循环，逐请求核对 UUID、输入和输出 Token。`20261229T172927Z` 三组后台模拟分别通过 27/27、19/19、15/15。仅验证 Python 服务和模拟进程，原生和 GPU 验收另列。
 
 <a id="tp-04s11"></a>
 

@@ -2071,6 +2071,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [Python 副本池](../../tools/weaveinfer/process_dp.py)使用一个服务线程观察各会话的连接事件，停服时主动唤醒退出。[会话适配](../../tools/weaveinfer/qwen3_process_session.py)检查组长退出、连接挂断和[唯一读者](../../tools/weaveinfer/tp_session_io.py)的失败状态，检测不消费应答，也不提前回收组长。失联后撤销本地前缀目录和路由资格，等调用者归还执行位后在调度锁外清理进程组。断连和清理完成分别记录。
 - [Python 服务](../../tools/weaveinfer/qwen3_process_server.py)向失联副本上结果不明的请求返回 503，已开始的 SSE 流只补中断事件。副本池仅[改派确认未发送的预约](#dp-presubmit)，保留 UUID、时限和取消关系。无独立健康副本时停止接单。故障检测与改派均在入口侧，原生 C++ 调度与 GPU 计算保持原路径。
+- 普通 DP 的[Python 副本池](../../tools/weaveinfer/process_dp.py)先排除失联与 Worker 组不可用的副本。轮转和前缀策略优先选空闲副本，负载策略比较所有健康副本。下一次扫描从本轮首个可选副本的下一编号开始，保留评分优先和同分轮转。该逻辑只选择请求归属，副本内的准入和组批仍由 C++ 调度器负责。见[四副本轮转](../../project/TODO.md#tp-04s10d)。
 - [Python 故障回归](../../test/distributed/run_dp_isolation.py)使用 `--dp-isolation-only --fixtures-only`，覆盖进程退出、套接字断连、清理、改派和实际客户端输出。见[故障模拟](../../project/TODO.md#tp-04s10a)与[兼容回归](../../project/TODO.md#tp-04s10b)。独立 Worker 故障、原生资源确认及重建验收另列。
 
 <a id="dp-presubmit"></a>

@@ -441,6 +441,9 @@ class DenseExecutor final : public IModelExecutor {
         bool waited{};                 ///< 曾观察到设备未就绪，仅供验收区分立即完成。
     };
     std::optional<BatchWorkspace<Data>> scoreWorkspace; ///< 本卡多行 FP32 结果按行计费，输出消费者和末段共同持有。
+    using Verification = Qwen3_5Model::ProcessVerification;
+    std::optional<BatchWorkspace<Verification>> verificationPool; ///< 每请求验证行独占一份，确认回调释放前不可覆盖。
+    uint32_t verificationSlots{}; ///< 当前加载已创建的验证槽数，空闲槽原地复用，卸载清零。
     std::optional<ForwardTail> tail;   ///< 一次只允许一个批次占用，确认完成后清空，故障时随实例隔离。
     ParallelConfig parallel{};          ///< 当前模型绑定的设备与进程组，用于校验局部拒绝权限和标记完成来源。
     bool traceCompletion{};            ///< 仅显式验收时按卡输出末段确认信息，卸载时清空。
@@ -1155,6 +1158,7 @@ public:
                 reserve(CacheBytes(CacheBytes(config.hidden, sizeof(uint16_t)),
                                    kServicePositions + info.capacity.slots + scoreRows));
                 reserve(CacheBytes(CacheBytes(info.vocabCount, sizeof(float)), 1 + draftLimit));
+                reserve(CacheBytes(scoreRows, sizeof(float)));  // 各验证槽的 FP32 真实输入和候选 ID。
             }
             const auto slotFailure = [&](uint32_t first) {
                 isolated = true;
@@ -1368,6 +1372,7 @@ public:
                 exclusivePools = std::move(pools);
             }
             scoreWorkspace.emplace(scoreRows > 1 ? scoreRows : 0);
+            if (draftLimit) verificationPool.emplace(info.capacity.slots);
             stateSlots = std::make_unique<qwen35::DenseStateSlots>(info.capacity.slots);
             graphReady = p.options.graph;
             graphReplays = batchGraphReplays = fourGraphReplays = paddedGraphReplays = 0;
@@ -1772,29 +1777,85 @@ private:
     }
 
     /**
+     * 按本卡核准的最大验证宽度固定输入和隐状态。每层在首次用到第 n 个回退位置时才分配该对张量。
+     * @param state 本次验证独占的槽。旧数据在本轮写入确认之前一律不可见。
+     * @param count 本轮预测数 K，主模型输入包含上一轮真实采样，实际宽度为 K+1。
+     */
+    void PrepareVerification(Verification &state, uint32_t count) const {
+        if (!count || count > draftLimit || draftLimit > Verification::maxDrafts)
+            throw std::logic_error("invalid Qwen3.5 verification width");
+
+        state.addresses.clear();
+        state.hiddenWritten = false;
+        auto bind = [&](Data &data, DataType type, const std::vector<int> &shape, bool linear) {
+            if (!data.cudaData) {
+                data.dataDevice = DataDevice::CUDA;
+                data.dataDeviceIds = {parallel.device};
+                data.dataType = type;
+                data.isLinearAttention = data.isKVCache = linear;
+                data.Resize(shape);
+                data.Allocate(false);
+            }
+            if (!data.cudaData || data.isFake || data.cudaDataBorrowed || data.dataType != type ||
+                data.dataDevice != DataDevice::CUDA || data.isPagedKVCache || data.isLinearAttention != linear)
+                throw std::runtime_error("invalid Qwen3.5 verification allocation");
+            state.addresses.push_back(data.cudaData);
+        };
+        bind(state.ids, DataType::FLOAT32, {1, int(draftLimit + 1)}, false);
+        bind(state.hidden, DataType::FLOAT16, {1, int(draftLimit + 1), model->embed_dim}, false);
+        state.ids.Resize({1, int(count + 1)});
+        state.hidden.Resize({1, int(count + 1), model->embed_dim});
+
+        const auto layers = plan.layerPlanId.size();
+        if (state.states.empty()) {
+            state.states.resize(layers);
+            state.written.resize(layers);
+        }
+        for (size_t i = 0; i < layers; ++i) {
+            if (plan.layerPlanId[i] != 'L') continue;
+            auto &pairs = state.states.at(i);
+            if (pairs.empty()) pairs.resize(draftLimit);
+            state.written.at(i).assign(count, 0);
+            for (size_t n = 0; n < count; ++n) {
+                auto &[window, matrix] = pairs.at(n);
+                bind(window, DataType::FLOAT16, {1, convLayout.channels, convLayout.window}, true);
+                bind(matrix, DataType::FLOAT16,
+                     {1, recurrentLayout.heads, recurrentLayout.keyDim, recurrentLayout.valueDim}, true);
+            }
+        }
+    }
+
+    /**
      * 校验验证行所有可回退位置。前向已完成，主模型活动状态仍是完整 K+1 行的结果。
      * @param req 当前请求，必须持有与验证结束位置对应的完整页表。
      * @param state 本请求在本批次独占的快照。
      * @param count 验证候选数，每个线性层须同时写入 count 个窗口和矩阵。
      */
-    void CheckVerification(const Request &req, const Qwen3_5Model::ProcessVerification &state, uint32_t count) const {
-        std::unordered_set<const void *> addresses;
+    void CheckVerification(const Request &req, const Verification &state, uint32_t count) const {
+        if (!state.hiddenWritten || state.addresses.at(0) != state.ids.cudaData ||
+            state.addresses.at(1) != state.hidden.cudaData || state.ids.cudaData == state.hidden.cudaData)
+            throw std::runtime_error("missing or moved Qwen3.5 verification data");
+
+        size_t cursor = 2;
+        std::unordered_set<const void *> addresses{state.ids.cudaData, state.hidden.cudaData};
         for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
             if (plan.layerPlanId[i] != 'L') continue;
             const auto &[window, matrix] = req.cache->layers.at(i);
-            addresses.insert(window.cudaData);
-            addresses.insert(matrix.cudaData);
+            if (!addresses.insert(window.cudaData).second || !addresses.insert(matrix.cudaData).second)
+                throw std::runtime_error("aliased Qwen3.5 verification input or live state");
         }
         for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
             if (plan.layerPlanId[i] != 'L') continue;
-            if (state.states.at(i).size() != count || state.written.at(i).size() != count)
+            if (state.states.at(i).size() != draftLimit || state.written.at(i).size() != count)
                 throw std::runtime_error("missing Qwen3.5 verification snapshots");
             for (size_t n = 0; n < count; ++n) {
                 const auto &[window, matrix] = state.states[i][n];
                 if (state.written[i][n] != 3 || !convLayout.Valid(window) || !recurrentLayout.Valid(matrix) ||
+                    state.addresses.at(cursor) != window.cudaData || state.addresses.at(cursor + 1) != matrix.cudaData ||
                     window.isFake || matrix.isFake || window.cudaDataBorrowed || matrix.cudaDataBorrowed ||
                     !addresses.insert(window.cudaData).second || !addresses.insert(matrix.cudaData).second)
                     throw std::runtime_error("invalid Qwen3.5 verification snapshot");
+                cursor += 2;
             }
         }
     }
@@ -1917,10 +1978,12 @@ private:
      * @param row 当前采样行号，非采样项不占行。
      * @param rows 本批总采样行数，可为零。
      * @param pending 仅最后一段可借用执行器保留的缓冲区。诊断和中间段须在本次调用内完成。
+     * @param verification 预测验证时独占的本卡存储，普通前向为空。
      * @return 已完成范围及新增页数，空表示交由原线程跟踪完成。提交后出错时隔离本卡。
      */
     std::optional<Result<ItemProgress>> RunItem(Request &req, const BatchItem &item, Data &scores,
-                                                uint32_t row, uint32_t rows, ForwardTail *pending) {
+                                                uint32_t row, uint32_t rows, ForwardTail *pending,
+                                                const std::shared_ptr<Verification> &verification) {
         const bool prefill = item.phase == Phase::Prefill;
         const uint32_t end = item.start + item.count;
         const bool sample = item.sampleStep.has_value();
@@ -1928,8 +1991,7 @@ private:
         const auto &prompt = *req.params.input;
         std::vector<uint32_t> ids;
         if (prefill) ids.assign(prompt.begin() + item.start, prompt.begin() + end);
-        std::shared_ptr<Qwen3_5Model::ProcessVerification> verification;
-        std::shared_ptr<Data> hidden;
+        std::optional<Data> ordinaryHidden;
 
         if (pending) {
             pending->segment = item;
@@ -1990,12 +2052,8 @@ private:
             if (item.prepareDraft && draftLimit && !item.start)
                 req.draft = std::make_unique<Qwen3_5Model::ProcessDraft>();
             if (req.draft) {
-                hidden = std::make_shared<Data>();
-                trace.hidden = hidden.get();
-                if (item.draftCount) {
-                    verification = std::make_shared<Qwen3_5Model::ProcessVerification>();
-                    trace.verification = verification.get();
-                }
+                trace.hidden = verification ? &verification->hidden : &ordinaryHidden.emplace();
+                trace.verification = verification.get();
             }
             req.position.Submit(item.start, item.count, plan.layerPlanId, [&](Qwen35CacheProgress &updates) {
                 if (req.draft && !prefill) {
@@ -2043,7 +2101,7 @@ private:
                 if (req.draft && !verification) {
                     std::vector<uint32_t> shifted;
                     if (prefill) shifted.assign(prompt.begin() + item.start + 1, prompt.begin() + end + !sample);
-                    model->AlignProcessDraft(*req.draft, item.start, *hidden, shifted, sample);
+                    model->AlignProcessDraft(*req.draft, item.start, *ordinaryHidden, shifted, sample);
                 }
                 RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "CUDA forward failure");
                 embedding->Check();
@@ -2104,9 +2162,16 @@ private:
                 progress.nextDraftLimit = draftLimit;
                 auto &result = progress.verification.emplace();
                 result.candidates = ids;
-                result.retain = [this, item, before, verification, hidden, ids = std::move(ids)](uint32_t keep) {
-                    return Retain(item, before, *verification, *hidden, ids, keep);
+                result.retain = [this, item, before, verification, ids = std::move(ids)](uint32_t keep) {
+                    return Retain(item, before, *verification, verification->hidden, ids, keep);
                 };
+                ++verification->uses;
+                if (std::getenv("WEAVEINFER_QWEN35_MTP_TRACE"))
+                    std::fprintf(stderr, "QWEN35_VERIFY_SLOT %u %llu %llu %llu %u %llu %u\n", parallel.rank,
+                                 static_cast<unsigned long long>(req.handle),
+                                 static_cast<unsigned long long>(item.key.generation),
+                                 static_cast<unsigned long long>(*item.sampleStep), verification->slot,
+                                 static_cast<unsigned long long>(verification->uses), item.draftCount);
                 return progress;
             }
             req.position.Confirm(end);
@@ -2142,12 +2207,14 @@ private:
      * @param row 当前采样行。
      * @param rows 本批总采样行数。
      * @param pending 整批末项的在途记录，跨快照边界时只传给最后一段。
+     * @param verification 仅验证行持有租约。分块 Prefill 不得占用临时验证槽。
      * @return 原区间的总进度。末段尚未确认时返回空，任一子段失败时不发布部分进度。
      */
     std::optional<Result<ItemProgress>> RunRange(Request &req, const BatchItem &item, Data &scores,
-                                                 uint32_t row, uint32_t rows, ForwardTail *pending) {
+                                                 uint32_t row, uint32_t rows, ForwardTail *pending,
+                                                 const std::shared_ptr<Verification> &verification) {
         if (!prefixes || item.phase != Phase::Prefill)
-            return RunItem(req, item, scores, row, rows, pending);
+            return RunItem(req, item, scores, row, rows, pending, verification);
 
         const auto before = req.pages.size();
         const auto end = item.start + item.count;
@@ -2156,7 +2223,7 @@ private:
             segment.count = hicache::ChunkLimit(int(segment.start), int(end - segment.start), int(policy.interval));
             const bool last = segment.start + segment.count == end;
             segment.sampleStep = last ? item.sampleStep : std::nullopt;
-            auto result = RunItem(req, segment, scores, row, rows, last ? pending : nullptr);
+            auto result = RunItem(req, segment, scores, row, rows, last ? pending : nullptr, {});
             if (!result || std::holds_alternative<ExecutorError>(*result)) return result;
             segment.start += segment.count;
             segment.offset += segment.count;
@@ -2425,6 +2492,28 @@ public:
         }) : std::make_shared<Data>(DataType::FLOAT32);
         if (!scores) return ExecutorError{Code::BUSY, Scope::Batch, "batch workspace still in use"};
 
+        // 先为整批取得独占租约，旧批次尚未确认时不得部分执行新批次或先淘汰前缀。
+        std::vector<std::shared_ptr<Verification>> leases;
+        if (draftLimit) {
+            leases.resize(requests.size());
+            for (size_t i = 0; i < requests.size(); ++i) {
+                const auto &item = input.items[i];
+                if (!item.draftCount) continue;
+                try {
+                    leases[i] = verificationPool->Acquire(1, [&](size_t) {
+                        auto state = std::make_shared<Verification>();
+                        state->slot = verificationSlots++;
+                        return state;
+                    });
+                    if (!leases[i])
+                        return ExecutorError{Code::BUSY, Scope::Batch, "verification workspace still in use"};
+                    PrepareVerification(*leases[i], item.draftCount);
+                } catch (const std::exception &e) {
+                    return Isolate(*requests[i], item, {Code::RESOURCE_UNKNOWN, Scope::Worker, e.what()});
+                }
+            }
+        }
+
         if (pages > heldPages) {
             try {
                 const auto additional = size_t(pages - heldPages);
@@ -2466,7 +2555,8 @@ public:
                     tail->row = row;
                     tail->scores = scores;
                 }
-                auto result = RunRange(*requests[i], item, *scores, row, uint32_t(rows.size()), tail ? &*tail : nullptr);
+                auto result = RunRange(*requests[i], item, *scores, row, uint32_t(rows.size()),
+                                       tail ? &*tail : nullptr, item.draftCount ? leases[i] : nullptr);
                 if (!result) break;
                 if (auto *error = std::get_if<ExecutorError>(&*result))
                     return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
@@ -2619,7 +2709,7 @@ public:
     /** 模型卸载只在 Worker 独占设备池且没有活跃请求时进行。 */
     Result<Done> UnloadModel() override {
         if (!active.empty() || isolated || tail || (stateSlots && stateSlots->Used()) ||
-            (scoreWorkspace && scoreWorkspace->Busy()))
+            (scoreWorkspace && scoreWorkspace->Busy()) || (verificationPool && verificationPool->Busy()))
             return ExecutorError{Code::BUSY, Scope::Worker, "model still in use"};
         if (!model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model not loaded"};
         const auto status = cudaDeviceSynchronize();
@@ -2673,6 +2763,8 @@ public:
         prefixes.reset();
         stateSlots.reset();
         scoreWorkspace.reset();
+        verificationPool.reset();
+        verificationSlots = 0;
         draftLimit = 0;
         exclusivePools.clear();
         intersectPrefixes = {};

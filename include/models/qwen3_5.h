@@ -161,13 +161,21 @@ namespace weaveinfer {
                                const std::vector<uint32_t> &shifted, bool pending);
 
         /**
-         * 稠密进程一次验证的请求私有暂存区。每个可能回退的位置独立保留两类线性状态。
-         * 本卡在主模型提交前分配，采样确认并完成恢复后销毁，不进入共享前缀索引。
+         * 稠密进程单个验证行的设备存储。Worker 在前向前独占领取，确认及回退完成、
+         * 最后一个使用者解除引用后才能再次领取。按首次使用的位置分配，卸载前地址不变。
+         * 本卡按并发槽数限制总量，槽号和写入掩码不参与跨卡协商或前缀复用。
          */
         struct ProcessVerification {
             static constexpr int maxDrafts = 5; ///< 现有序列算子最多处理六行，首行留给上次真实采样结果。
+            uint32_t slot{}; ///< 当前模型实例、本卡内从零分配的存储编号，不用作请求或代次标识。
+            uint64_t uses{}; ///< 通过本轮完整性检查的次数，仅供核对跨轮复用。
+            Data ids; ///< FP32 [1,K+1] 输入，首项取自设备采样槽，容量为加载时核准的最大宽度。
+            Data hidden; ///< FP16 [1,K+1,H] 归一化结果，保留至预测层按真实前缀校准完毕。
+            bool hiddenWritten{}; ///< 领取时清除，当前前向提交全部隐状态复制后设置，流完成后才能消费。
+            std::array<float, maxDrafts> candidates{}; ///< 本轮 K 个候选的上传源，设备复制完成前不得覆盖。
             std::vector<std::vector<std::pair<Data, Data>>> states; ///< [层][有效输入长度减一] 的卷积历史与递归矩阵。
-            std::vector<std::vector<int>> written; ///< 对应位置的提交掩码，位 0 为卷积，位 1 为递归，初始均为零。
+            std::vector<std::vector<int>> written; ///< 每次领取清零，仅本次 K 项有效。位 0 为卷积，位 1 为递归。
+            std::vector<const void *> addresses; ///< 只记录本次实际借用的地址，按输入、隐状态、逐层各对快照顺序核验。
         };
 
         /** 本卡执行器为单次前向提供的写入记录和可选诊断。模型不持有记录或跨轮保存张量。 */

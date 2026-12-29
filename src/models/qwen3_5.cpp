@@ -9855,6 +9855,28 @@ namespace weaveinfer {
 #endif
     }
 
+#ifdef USE_CUDA
+    /**
+     * 在当前计算流上把完整 FP16 结果写入进程验证槽，避免通用深拷贝重新分配 GPU 地址。
+     * @param to 已按本轮形状设置的独占张量，物理容量可以大于本轮长度。
+     * @param from 单请求连续的归一化隐状态或递归矩阵，首维为 1，内部各维步长必须与目标一致。
+     */
+    static void Qwen35WriteVerificationState(Data &to, const Data &from) {
+        if (!to.cudaData || !from.cudaData || to.cudaData == from.cudaData ||
+            to.dataDevice != DataDevice::CUDA || from.dataDevice != DataDevice::CUDA ||
+            to.dataType != DataType::FLOAT16 || from.dataType != DataType::FLOAT16 ||
+            to.dims.empty() || to.dims.front() != 1 || to.dims != from.dims || to.strides.size() != to.dims.size() ||
+            from.strides.size() != to.strides.size() || to.GetBytes() > to.expansionBytes ||
+            !std::equal(to.strides.begin() + 1, to.strides.end(), from.strides.begin() + 1))
+            throw std::runtime_error("invalid Qwen3.5 fixed verification copy");
+
+        distributed::RequireWorkerCuda(cudaMemcpyAsync(to.cudaData, from.cudaData, to.GetBytes(),
+            cudaMemcpyDeviceToDevice, cudaStreamPerThread), "store Qwen3.5 verification state");
+        to.isLinearAttentionTransposed = from.isLinearAttentionTransposed;
+        to.cacheUid = from.cacheUid;
+    }
+#endif
+
     void Qwen3_5Model::ForwardSingleGPU(
             int gpuId,
             std::map <int, int> ratios,
@@ -11562,7 +11584,8 @@ namespace weaveinfer {
                                 Data *tokenValueState =
                                     getLinearCaptureSlot(row, false);
                                 if (tokenValueState != nullptr) {
-                                    tokenValueState->CopyFrom(pastValue);
+                                    if (verify) Qwen35WriteVerificationState(*tokenValueState, pastValue);
+                                    else tokenValueState->CopyFrom(pastValue);
                                     markLinearCaptured(row, 2);
                                 }
                                 SwapSingleTokenSeqHeadByReshape(rowOut);
@@ -12132,7 +12155,10 @@ namespace weaveinfer {
         Qwen3CudaRMSNorm(cudaRunner, *headInput, headWeight, rms_norm_eps, *headInput);
         if (trace && trace->normalization) trace->normalization(block_cnt, "final_out", *headInput);
         if (keepAllRowsForSpeculative && (!tensorParallel || firstTensorParallelRank)) {
-            if (trace && trace->hidden) trace->hidden->CopyFrom(*headInput);
+            if (verify) {
+                Qwen35WriteVerificationState(verify->hidden, *headInput);
+                verify->hiddenWritten = true;
+            } else if (trace && trace->hidden) trace->hidden->CopyFrom(*headInput);
             else speculativeHiddenStates.CopyFrom(*headInput);
         }
         if (!all1 && captureHidden &&
@@ -12252,9 +12278,9 @@ namespace weaveinfer {
             throw std::logic_error("missing or inconsistent Qwen3.5 process layer plan");
         if (trace) trace->visited.clear();
         auto *verify = trace ? trace->verification : nullptr;
-        if (verify && (!deviceToken || !trace->hidden || tokens.empty() ||
-                       tokens.size() > QWEN35_MTP_PREFIX_SNAPSHOT_MAX || !verify->states.empty() ||
-                       !verify->written.empty()))
+        if (verify && (!deviceToken || trace->hidden != &verify->hidden || tokens.empty() ||
+                       tokens.size() > QWEN35_MTP_PREFIX_SNAPSHOT_MAX || verify->states.size() != size_t(block_cnt) ||
+                       verify->written.size() != size_t(block_cnt)))
             throw std::invalid_argument("invalid Qwen3.5 verification input");
         const size_t length = tokens.size() + size_t(deviceToken != nullptr);
         if (!CanUseGPUForward() || !length || length > 2048 || start > 2048 - length ||
@@ -12266,23 +12292,20 @@ namespace weaveinfer {
         const int count = int(length);
         std::vector<float> positions(count);
         for (int i = 0; i < count; ++i) positions[i] = float(start + i);
-        Data ids = deviceToken ? Data(DataType::FLOAT32) :
+        Data localIds = deviceToken ? Data(DataType::FLOAT32) :
             Data(DataType::FLOAT32, {1, count}, std::vector<float>(tokens.begin(), tokens.end()));
+        Data &ids = verify ? verify->ids : localIds;
         if (verify) {
 #ifdef USE_CUDA
-            verify->states.resize(block_cnt);
-            verify->written.resize(block_cnt);
-            for (int i = 0; i < block_cnt; ++i) {
-                if (!IsLinearAttentionLayer(i)) continue;
-                verify->states[i].resize(tokens.size());
-                verify->written[i].resize(tokens.size());
-            }
+            if (ids.dims != std::vector<int>{1, count} || ids.dataType != DataType::FLOAT32 ||
+                ids.dataDevice != DataDevice::CUDA || !ids.cudaData || ids.expansionBytes < count * sizeof(float))
+                throw std::invalid_argument("invalid Qwen3.5 verification storage");
 
-            // 第零行直接引用本卡上轮采样值，不依赖协调器回传 ID。
-            std::vector<float> values(count);
-            std::copy(tokens.begin(), tokens.end(), values.begin() + 1);
-            ids.CopyFrom(Data(DataType::FLOAT32, {1, count}, values));
-            ids.ToDevice(DataDevice::CUDA, std::vector<int>{FastllmCudaGetDevice()});
+            // 第零行直接取本卡采样值。候选上传源和目标均由本次租约保留到流完成。
+            std::copy(tokens.begin(), tokens.end(), verify->candidates.begin());
+            distributed::RequireWorkerCuda(cudaMemcpyAsync(static_cast<float *>(ids.cudaData) + 1,
+                verify->candidates.data(), tokens.size() * sizeof(float), cudaMemcpyHostToDevice,
+                cudaStreamPerThread), "upload Qwen3.5 verification candidates");
             distributed::RequireWorkerCuda(cudaMemcpyAsync(ids.cudaData, deviceToken, sizeof(float),
                 cudaMemcpyDeviceToDevice, cudaStreamPerThread), "gather Qwen3.5 verification input");
 #else

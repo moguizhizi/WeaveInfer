@@ -585,6 +585,10 @@ elif [[ ${1:-} == --kv-budget-only ]]; then
     shift
     name=qwen35_kv_budget
     runner=run_qwen35_kv_budget.py
+elif [[ ${1:-} == --tp-startup-capacity-only ]]; then
+    shift
+    name=tp_startup_capacity
+    runner=run_tp_startup_capacity.py
 elif [[ ${1:-} == --capacity-only ]]; then
     shift
     name=qwen35_capacity

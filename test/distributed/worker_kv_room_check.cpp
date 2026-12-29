@@ -28,9 +28,10 @@ std::vector<int> Seed(PagedCacheManager &pool, int count, int token = 7) {
 /**
  * 以实际主机目录和两个物理池验证回载分配，不发送设备传输。
  * @param mode 初始有 6 个缓存页和 2 个空闲页，按场景保护不同的驻留段或传输页。
+ * @param direct 为真时验证 MoE 的页号表，其他情况验证张量描述符。
  * @return 选中长度、保留长度、回载页、最小输入长度、准入结果、各池实际淘汰数及持有页数。
  */
-std::vector<size_t> ReloadRoom(const std::string &mode) {
+std::vector<size_t> ReloadRoom(const std::string &mode, bool direct = false) {
     constexpr int page = 128;
     PagedCacheManager k, v;
     std::vector<int> ids;
@@ -96,26 +97,36 @@ std::vector<size_t> ReloadRoom(const std::string &mode) {
     Cache index({&k, &v}, page, 4, 4);
     Data key, value;
     size_t calls = 0;
-    const bool ok = host.Claim(plan, count, {&key, &value}, [&](size_t reload) {
+    std::vector<std::vector<int>> maps(2);
+    const auto prepare = [&](size_t reload) {
         if (++calls != 1 || reload != count - kept) throw std::runtime_error("incorrect reload demand");
         for (size_t i = 0; i < kept; ++i)
             if (k.pageRefCount.at(ids[i]) != 1 || v.pageRefCount.at(ids[i]) != 1)
                 throw std::runtime_error("unprotected prefix");
         return index.PrepareReload(reload, minimum, capacity);
-    });
-    if (!calls || key.pageIndex != value.pageIndex || key.pageIndex.size() != (ok ? count : 0) ||
-        (ok && !std::equal(plan.resident.begin(), plan.resident.end(), key.pageIndex.begin())))
+    };
+    const bool ok = direct ? host.ClaimPages(plan, count, maps, prepare)
+                           : host.Claim(plan, count, {&key, &value}, prepare);
+    const auto &claimed = direct ? maps.front() : key.pageIndex;
+    const auto &other = direct ? maps.back() : value.pageIndex;
+    if (!calls || claimed != other || claimed.size() != (ok ? count : 0) ||
+        (ok && !std::equal(plan.resident.begin(), plan.resident.end(), claimed.begin())))
         throw std::runtime_error("inconsistent host reload ownership");
-    const auto held = key.pageIndex.size();
+    const auto held = claimed.size();
     for (auto *pool : {&k, &v}) {
         std::vector<int> owners(8);
-        for (int id : key.pageIndex)
+        for (int id : claimed)
             if (++owners.at(id) != 1) throw std::runtime_error("duplicate reload page");
         if (pool->pageRefCount != owners) throw std::runtime_error("wrong reload page ownership");
     }
-    for (int id : key.pageIndex)
+    for (int id : claimed)
         if (k.transfers.count(id) || v.transfers.count(id)) throw std::runtime_error("claimed protected page");
-    for (auto *target : {&key, &value}) ReleasePagedCacheReferences(*target, true);
+    if (direct) {
+        k.ReleasePageIndices(maps.front());
+        v.ReleasePageIndices(maps.back());
+    } else {
+        for (auto *target : {&key, &value}) ReleasePagedCacheReferences(*target, true);
+    }
     for (auto *pool : {&k, &v}) {
         if (std::any_of(pool->pageRefCount.begin(), pool->pageRefCount.end(), [](int refs) { return refs != 0; }))
             throw std::runtime_error("leaked host reload reference");
@@ -418,6 +429,7 @@ int main(int argc, char **argv) {
     try {
         const std::string name(argv[1]);
         const auto counts = name.rfind("independent_", 0) == 0 ? Independent(name.substr(12)) :
+                            name.rfind("moe_reload_", 0) == 0 ? ReloadRoom(name.substr(11), true) :
                             name.rfind("reload_", 0) == 0 ? ReloadRoom(name.substr(7)) :
                             name.rfind("demand_", 0) == 0 ? Demand(name.substr(7)) : Observe(name);
         std::cout << R"({"backend":"worker/host","status":"PASS","scenario":")" << argv[1] << R"(","pages":[)";

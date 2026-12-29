@@ -149,7 +149,7 @@ def check_prediction_prefix(directory, name, row):
         raise ValueError("MoE recovered generation differs from recomputation")
 
 
-def prefix_entry(directory, name, row, path, binary, worker, simulated):
+def prefix_entry(directory, name, row, path, binary, worker, simulated, *, extra_flags=(), pressure=None):
     """/** 用同一常驻会话核实 MoE 模型身份、暖命中、清空及冷重算。设备模式比对完整生成结果。 */"""
     from generation_alignment import compare_generation_top5
     from run_qwen35_prefix import options, request
@@ -160,10 +160,12 @@ def prefix_entry(directory, name, row, path, binary, worker, simulated):
              else "--prefix-cache-snapshot-interval-tokens", "1" if pages else "128"]
     if name in MTP_PREFIX:
         flags.extend(["--mtp", "7"])
-    args = options(directory / "logs", path, binary, worker, flags)
+    args = options(directory / "logs", path, binary, worker, [*flags, *extra_flags])
     tokenizer = SimpleNamespace(decode=lambda ids, **kw: " ".join(map(str, ids)))
     mock = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer))
     env = {"CUDA_VISIBLE_DEVICES": "0"} if simulated else {}
+    if pressure is not None:
+        env["WEAVEINFER_GENERATION_PROGRESS_TRACE"] = "1"
     if name in MTP_PREFIX and not simulated:
         env.update(WEAVEINFER_QWEN35_MTP_TRACE="1", WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(directory))
     with (patch.dict(sys.modules, transformers=mock),
@@ -173,7 +175,8 @@ def prefix_entry(directory, name, row, path, binary, worker, simulated):
             with make_normal_llm_model(args) as model:
                 row["ready"] = model.ready
                 interval = dict(snapshot_tokens=0 if pages else 128, snapshot_pages=int(pages))
-                if model.backend != QWEN35_MOE_BACKEND or model.ready.get("prefix_cache") != interval:
+                backend = "qwen35_moe_process_tp1_decode_graph" if args.cuda_graph else QWEN35_MOE_BACKEND
+                if model.backend != backend or model.ready.get("prefix_cache") != interval:
                     raise ValueError("incorrect MoE prefix execution path")
                 if name in MTP_PREFIX and model.ready.get("mtp_limit") != 4:
                     raise ValueError("missing prediction capability")
@@ -194,6 +197,8 @@ def prefix_entry(directory, name, row, path, binary, worker, simulated):
                     elif name == "shorter_match":
                         base[177] = 15
                     expected = {"changed_prefix": 0, "cross_intervals": 256}.get(name, 128)
+                    if pressure is not None:
+                        pressure(model, base)
                     job = request(base + [7, 8, 9], 1 if simulated else 5)
                     if not simulated:
                         job["trace_top5"] = True

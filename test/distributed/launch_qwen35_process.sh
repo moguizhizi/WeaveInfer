@@ -749,6 +749,10 @@ elif [[ ${1:-} == --qwen35-moe-dp-only ]]; then
     shift
     name=qwen35_moe_dp
     runner=run_qwen35_moe_dp.py
+elif [[ ${1:-} == --qwen35-moe-tier-only ]]; then
+    shift
+    name=qwen35_moe_tier
+    runner=run_qwen35_moe_tier.py
 elif [[ ${1:-} == --qwen35-moe-entry-only ]]; then
     shift
     name=qwen35_moe_entry

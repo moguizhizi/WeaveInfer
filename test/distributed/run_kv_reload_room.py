@@ -34,10 +34,11 @@ BAD = {
 
 def verify(name, result):
     """/** 核对实际执行路径和两池的独立计数，禁止布尔值冒充整数。 */"""
+    expected = EXPECTED[name.removeprefix("moe_")]
     values = result.get("pages")
     if (result.get("backend") != "worker/host" or result.get("scenario") != name or
-            result.get("status") != "PASS" or values != EXPECTED[name] or any(type(v) is not int for v in values)):
-        raise AssertionError(f"{name} 应为 {EXPECTED[name]}，实际 {result}")
+            result.get("status") != "PASS" or values != expected or any(type(v) is not int for v in values)):
+        raise AssertionError(f"{name} 应为 {expected}，实际 {result}")
 
 
 def fixture(directory, name, row):
@@ -78,4 +79,4 @@ def host(args, directory, row, *, peer=False):
 
 if __name__ == "__main__":
     raise SystemExit(run_suite("分层回载与后续最小输入的页池预检", (*EXPECTED, *BAD),
-                               tuple(EXPECTED), (), fixture, None, probe=host))
+                               (*EXPECTED, *("moe_" + case for case in EXPECTED)), (), fixture, None, probe=host))

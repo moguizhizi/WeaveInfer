@@ -850,7 +850,7 @@ def serve(args, report, children, stack):
                     resident_events(channel, ready if resize or restarting == "resize_ep" else report, data, case)
                 if case.startswith(("resident_prefix_", "resident_load_dp_", "resident_moe_prefix")) and data["op"] == "clear_prefix_cache":
                     send(channel, dict(event="prefix_cache_cleared", id=data["id"], status="PASS",
-                                       execution="eager", cache=cache))
+                                       execution=report["execution"], cache=cache))
                     continue
                 if data["op"] != "generate" or data["request"]["max_new_tokens"] != 1:
                     raise ValueError("unexpected test operation")
@@ -1069,6 +1069,21 @@ def main():
                     for unit in ("tokens", "pages")}
                 if model.name != "resident_moe_missing_prefix":
                     names.append("prefix_cache")
+                if model.name.startswith("resident_moe_prefix_tier_"):
+                    cfg = json.loads(os.environ["WEAVEINFER_WORKER_HICACHE"])
+                    disk = "_disk" in model.name
+                    if (not cfg["enable_hierarchical_cache"] or cfg["enable_metrics"] or
+                            cfg["local_processes"] != 1 or cfg["prefix_cache_snapshot_interval_tokens"] != 128 or
+                            cfg["hicache_write_policy"] != ("write_through_selective" if "selective" in model.name
+                                                           else "write_through") or
+                            ("hicache_disk_dir" in cfg) != disk or
+                            (disk and (cfg["hicache_disk_dir"] != str(model.resolve()) or
+                                       cfg["hicache_disk_bytes"] != "1048576"))):
+                        raise ValueError("wrong MoE worker cache configuration")
+                    if not model.name.endswith("missing_host"):
+                        names.append("host_prefix")
+                    if disk and not model.name.endswith("missing_disk"):
+                        names.append("disk_prefix")
             if "--mtp" in args:
                 if expert or args["--mtp"] != "7":
                     raise ValueError("unexpected MoE prediction configuration")

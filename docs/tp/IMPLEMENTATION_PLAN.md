@@ -3132,3 +3132,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [加载校验](../../src/distributed/weight_validation.cpp)在构造共同能力前检查 Qwen3.5 稠密与 MoE 的专家并行标记。首卡容量不足时，以首个成功加载的成员为参照核对主机和磁盘前缀配置。配置冲突使本次加载失败，保持原有整组回收边界。
 - Python [进程入口](../../tools/weaveinfer/qwen3_process_chat.py)根据本地选定的执行器、并行方式和已确认槽数复核逐卡能力。多槽要求支持抢占释放，当前 MoE 路径拒绝任一成员报告的前缀缓存能力。稠密模型要求磁盘、主机和 GPU 缓存依赖完整。允许各卡保留不进入交集的可选扩展。
 - Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--family-features-only` 使用 [Python 稠密入口用例](../../test/distributed/run_family_features.py)，`--expert-entry-only` 使用 [Python 专家入口用例](../../test/distributed/run_expert_entry.py)。`--fixtures-only` 检查模拟异常回执。前一组指定 `--build` 后通过 [主机驱动](../../test/distributed/run_model_features.py)调用已有的 [C++ 校验程序](../../test/distributed/qwen35_validation.cpp)，核对 TP2 误报和 TP4 降档冲突。
+
+<a id="expert-input-capacity"></a>
+
+### 7.175 EP 输入容量与实际归属卡
+
+- C++ [请求准备](../../src/distributed/process_generation.cpp)和[重建复查](../../src/distributed/generation_round.cpp)按完整输入判断可行性。普通 TP 仍逐卡逐池核对。Attention DP 配合 EP 时，一张卡能独立保存全部输入即可通过静态检查。每张卡以本地必需池的最小容量为准。没有放宽模型长度、槽数或启动保障。
+- C++ [等待队列](../../include/distributed/admission_queue.h)逐候选查询[本轮预算](../../include/distributed/generation_budget.h)。仅在静态容量足够的卡中筛选能放入最小首块的卡，交给原有路由。实际只扣本轮计划的页。重算包含已接受的历史，原始入队检查不预扣未来生成量。
+- 已绑定请求按当代归属卡诊断增长失败。C++ [服务协调器](../../tools/src/tp_generate.cpp)随 EP 增长超限错误返回逻辑编号 `kv_growth_rank`。[Python 会话](../../tools/weaveinfer/qwen3_process_session.py)从已核实的逐卡总量独立复算。换组时整体替换快照，迟到的消费回调仍使用收到帧时的证据。共同容量与负载统计口径保持不变。
+- Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--expert-capacity-only` 调用 [Python 专项](../../test/distributed/run_expert_capacity.py)。`--fixtures-only` 验证服务判读，指定 `--build` 时驱动 [C++ 调度检查](../../test/distributed/expert_group_check.cpp)。小容量测试使用模拟 Worker，不代表 GPU 实测。

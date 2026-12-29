@@ -706,6 +706,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L23o](#tp-04l23o) | [EP 归属卡容量与推进边界](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | C++ 使用加载快照核对归属卡 | 待编译与主机运行 0/5 | 未验收 | 核对可写、暂时满、自身超限、正确选卡及错误归属阻断 |
 | [TP-04L23p](#tp-04l23p) | [MoE 预热扩池后的容量明细](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | C++ 检查器已接单卡与 EP 执行器 | 待编译与 GPU 验证 0/8 | 未验收 | 检查 16 页扩展到 32 页后两池实际容量，覆盖单卡和 EP2、EP4 |
 | [TP-04L23q](#tp-04l23q) | [EP 进程组加载容量与归属](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | C++ GPU 进程组检查器已接 | 待编译与 GPU 验证 0/4 | 未验收 | 正式加载后核对每卡回执、路由和生成结果 |
+| [TP-04L23r](#tp-04l23r) | [EP 容量拒绝与增长故障的入口判读](../docs/tp/IMPLEMENTATION_PLAN.md#expert-input-capacity) | Python 会话校验及合成证据 | 17/17 后台通过 | 验收成功 | 输入按单卡最大值、增长按归属卡，对照 TP 与换组快照 |
+| [TP-04L23s](#tp-04l23s) | [EP 完整输入准入与错误选卡保护](../docs/tp/IMPLEMENTATION_PLAN.md#expert-input-capacity) | 已接 C++ 单次及常驻调度 | 待编译与主机运行 0/4 | 未验收 | 单次、分块、错误归属、全组无可用归属卡时拒绝且不消耗入队号 |
+| [TP-04L23t](#tp-04l23t) | [EP 暂时缺页与短请求绕过](../docs/tp/IMPLEMENTATION_PLAN.md#expert-input-capacity) | 已接 C++ 候选逐项预算 | 待编译与主机运行 0/1 | 未验收 | 长请求需要的大卡暂满，小卡仍接受短请求，归还后长请求继续 |
+| [TP-04L23u](#tp-04l23u) | [EP 归属卡生成增长上限](../docs/tp/IMPLEMENTATION_PLAN.md#expert-input-capacity) | 已接 C++ 增长诊断与响应 | 待编译与主机运行 0/1 | 未验收 | 保留已交付输出、归属卡和错误原因，结束后归还一次 |
 | [TP-04L24](#tp-04l24) | [8.7.3 拒绝检查时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 已接首次入队和重建后复查，同组在线变化待接 | 待验证 | 未验收 | 由目标副本的 C++ 公共调度器使用已上报的有效上限检查，主状态仍由生命周期管理模块更新 |
 | [TP-04L24a](#tp-04l24a) | [8.7.3 入队前超限处理](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-rejection-timing) | 单卡超限时由生命周期模块按错误收尾，待验证 | 待验证 | 未验收 | 确认超限时直接从 CREATED 进入 FINISHING，不入队、不占用运行名额 |
 | [TP-04L24b](#tp-04l24b) | [8.7.3 正常排队期间的检查次数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡入队时检查，取出队首不重复检查 | 待验证 | 未验收 | 上限不变时仅在首次入队前检查一次 |
@@ -3819,6 +3823,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l23q"></a>
 
 **TP-04L23q｜EP 进程组加载容量与归属**　[进程组检查器](../test/distributed/expert_group_check.cpp)通过 `--expert-group-only` 的设备模式核对各卡独立明细，并在相同组上生成。未运行 GPU。
+
+<a id="tp-04l23r"></a>
+
+**TP-04L23r｜EP 容量拒绝与增长故障的入口判读**　[判读脚本](../test/distributed/run_expert_capacity.py)运行 `20261229T061411Z_expert_capacity_20701aac`，6 项入队拒绝与 11 项增长证据检查。覆盖不等容量、换组、错误卡号与普通 TP。仅采用合成回执。
+
+<a id="tp-04l23s"></a>
+
+**TP-04L23s｜EP 完整输入准入与错误选卡保护**　[主机调度检查](../test/distributed/expert_group_check.cpp)的 `budget_input_single`、`chunk`、`wrong`、`reject` 后缀用例固定两卡 2、3 页。257 个输入可由第二张卡执行，385 个输入超过最大容量。
+
+<a id="tp-04l23t"></a>
+
+**TP-04L23t｜EP 暂时缺页与短请求绕过**　同组 `budget_input_busy` 先在三页卡安排 384 个位置。第二个请求需要三页，第三个请求只需一页。检查后者当轮执行、前者原序保留。
+
+<a id="tp-04l23u"></a>
+
+**TP-04L23u｜EP 归属卡生成增长上限**　同组 `budget_input_growth` 在三页卡上完成 384 个输入并生成一个输出，下一步无法追加时返回归属编号。未扩大正式模型支持的上下文上限。
 
 <a id="tp-04l24"></a>
 

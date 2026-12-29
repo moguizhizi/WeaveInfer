@@ -534,11 +534,23 @@ struct SessionPair {
         close(fds[1]);
     }
 
-    /** 用正式会话的网络序长度头封装测试命令。 */
-    static std::string Frame(const json11::Json &message) {
-        std::string data = message.dump();
+    /**
+     * 仅封装长度，保留嵌套重复字段与不合法编码的原始字节。
+     * @param data 未经过重新序列化的测试正文。
+     * @return 可直接发送的完整测试帧。
+     */
+    static std::string RawFrame(const std::string &data) {
         const auto n = htonl(static_cast<uint32_t>(data.size()));
         return std::string(reinterpret_cast<const char *>(&n), sizeof(n)) + data;
+    }
+
+    /**
+     * 用正式会话的网络序长度头封装测试命令。
+     * @param message 待发送的合法命令。
+     * @return 对照用的完整测试帧。
+     */
+    static std::string Frame(const json11::Json &message) {
+        return RawFrame(message.dump());
     }
 
     /** 发送测试命令或半帧，测试数据不超过本地发送缓冲区。 */
@@ -1124,7 +1136,36 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
         stream.Put(SessionPair::Frame(a));
         Require(service.Read(command) && command == a, "missing first session command");
         std::string expected;
-        if (mode == "session_duplicate") {
+        if (mode.rfind("session_json_", 0) == 0) {
+            // 所有负例都在首个合法请求仍然活动时发送，不能误取消、登记或推进提交。
+            const std::map<std::string, std::string> malformed{
+                {"id", R"({"op":"generate","id":1,"id":2,"uuid":"B"})"},
+                {"alias", R"({"op":"generate","id":1,"\u0069d":2,"uuid":"B"})"},
+                {"op", R"({"op":"cancel","id":2,"op":"generate","uuid":"B"})"},
+                {"uuid", R"({"op":"generate","id":2,"uuid":"A","uuid":"B"})"},
+                {"cancel", R"({"op":"cancel","id":1,"uuid":"B","uuid":"A"})"},
+                {"child", R"({"op":"generate","id":2,"request":{"n":1,"n":2}})"},
+                {"array", R"({"op":"generate","id":2,"request":[{"k":[],"k":{}}]})"},
+                {"overflow", R"({"op":"generate","id":2,"value":1e999})"},
+                {"surrogate", R"({"op":"generate","id":2,"value":"\ud800"})"},
+                {"badkey", R"({"op":"generate","id":2,"\udc00":"k"})"},
+                {"utf8", "{\"op\":\"generate\",\"id\":2,\"uuid\":\"\xc0\x80\"}"},
+            };
+            const auto name = mode.substr(std::string("session_json_").size());
+            if (name == "valid") {
+                const auto text = R"({"op":"generate","id":2,"uuid":"B","items":[{"k":"中:\"\\:"},{"k":"\ud83d\ude80"}]})";
+                stream.Put(SessionPair::RawFrame(text));
+                Require(service.Read(command) && command["uuid"].string_value() == "B" &&
+                        command["items"][0]["k"].string_value() == "中:\"\\:" &&
+                        command["items"][1]["k"].string_value() == "\xf0\x9f\x9a\x80", "lost escaped text");
+            } else {
+                stream.Put(SessionPair::RawFrame(malformed.at(name)));
+                if (name == "cancel") Require(shutdown(stream.fds[1], SHUT_WR) == 0, "end cancellation stream");
+                expected = name == "overflow" || name == "surrogate" || name == "utf8" ?
+                    "invalid session JSON value" : name == "badkey" ? "invalid session JSON key" :
+                    "duplicate session JSON key";
+            }
+        } else if (mode == "session_duplicate") {
             stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", 2}, {"uuid", "A"}}));
             expected = "duplicate active session UUID";
         } else if (mode == "session_bad_uuid") {

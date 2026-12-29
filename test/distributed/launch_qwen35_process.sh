@@ -513,6 +513,10 @@ elif [[ ${1:-} == --deadline-only ]]; then
     shift
     name=request_deadline
     runner=run_request_deadline.py
+elif [[ ${1:-} == --session-json-only ]]; then
+    shift
+    name=session_json
+    runner=run_session_json.py
 elif [[ ${1:-} == --session-io-only ]]; then
     shift
     name=session_io

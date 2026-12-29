@@ -1059,6 +1059,11 @@ def main():
                     args.get("--prefix-cache") == "1"):
                 raise ValueError("unexpected MoE options")
             names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "preempt_release"]
+            if "--mtp" in args:
+                if expert or args["--mtp"] != "7":
+                    raise ValueError("unexpected MoE prediction configuration")
+                names.extend(["mtp", "mtp_max_4"])
+                report.update(mtp=7, mtp_limit=3 if model.name == "resident_moe_bad_mtp" else 4)
             backend = "qwen35_moe_process_tp1_eager"
             if expert:
                 size = len(devices)

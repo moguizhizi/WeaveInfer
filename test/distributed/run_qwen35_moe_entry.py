@@ -14,12 +14,13 @@ from run_qwen35_entry import exercise
 from weaveinfer.qwen3_process_chat import model_backend, text_config, QWEN35_MOE_BACKEND
 from weaveinfer.qwen3_process_session import Qwen3ProcessSession
 
-VALID = ("single", "run", "chat", "serve", "server", "flat", "bare", "budget")
+VALID = ("single", "run", "chat", "serve", "server", "flat", "bare", "budget", "mtp")
 BAD_CONFIG = ("dense_text", "quant", "topk", "zero", "bool", "conflict", "vocab")
 BAD_OPTIONS = {"graph": ({"cuda_graph": True}, "single GPU Eager"), "tp": ({}, "single GPU Eager"),
-               "prefix": ({"prefix_cache": True}, "prefix cache"), "mtp": ({"mtp": 1}, "MTP"),
+               "prefix": ({"prefix_cache": True}, "prefix cache"), "negative_mtp": ({"mtp": -1}, "--mtp"),
+               "ep_mtp": ({"expert_routing": "load", "mtp": 1}, "MTP requires a single GPU"),
                "snapshot": ({"snapshot_pages": 1}, "snapshot interval")}
-BAD_REPORT = {"identity": "executor or execution mode", "features": "MoE startup report"}
+BAD_REPORT = {"bad_mtp": "inconsistent mtp limit", "identity": "executor or execution mode", "features": "MoE startup report"}
 
 
 def config(name):
@@ -58,7 +59,7 @@ def fixture(directory, name, row):
     if name in BAD_CONFIG or name in BAD_OPTIONS:
         options, reason = BAD_OPTIONS.get(name, ({}, "MoE text config"))
         try:
-            Qwen3ProcessSession(binary, binary, model, "0,1" if name == "tp" else "0", directory, **options)
+            Qwen3ProcessSession(binary, binary, model, "0,1" if name in ("tp", "ep_mtp") else "0", directory, **options)
         except ValueError as error:
             if reason not in str(error) or (model / "started.json").exists():
                 raise
@@ -78,6 +79,9 @@ def run_entry(directory, name, row, model, binary, worker, simulated):
     transform = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **k: tokenizer))
     command = name if name in ("run", "chat", "serve", "server") else "single"
     options = {}
+    if name in ("mtp", "bad_mtp"):
+        command = "run"
+        options = dict(extra=("--mtp", "7"))
     if name == "budget":
         command = "run"
         options = dict(batch=2, tokens=8, extra=("--max-batch", "2", "--max-batched-tokens", "8",
@@ -100,6 +104,8 @@ def run_entry(directory, name, row, model, binary, worker, simulated):
     args = shlex.split((root / "command.txt").read_text())
     if args.count("--model-type") != 1 or args[args.index("--model-type") + 1] != "qwen3_5_moe":
         raise ValueError("incorrect model argument")
+    if name == "mtp" and (args.count("--mtp") != 1 or args[args.index("--mtp") + 1] != "7"):
+        raise ValueError("missing MoE prediction limit")
     if name == "budget" and args[args.index("--chunked-prefill-size") + 1] != "3":
         raise ValueError("missing chunk size")
     if command not in ("serve", "server") and any(type(i) is not int or not 0 <= i < 16 for i in result["token_ids"]):

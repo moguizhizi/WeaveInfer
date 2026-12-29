@@ -105,7 +105,7 @@ def work_fixture(directory, name, row):
         require(not WORK[name], "missed verification work fault")
 
 
-def history(logs, request, tokens, limit, vocab, row):
+def history(logs, request, tokens, limit, vocab, row, *, expected_context=1):
     """/** 依据设备实际候选和采样输出，独立还原每次验证保留的前缀及下一次输入位置。 */"""
     step = 2
     # 预测数量只受事先知道的预算限制，不能从提前结束后的输出长度倒推候选数量。
@@ -116,7 +116,7 @@ def history(logs, request, tokens, limit, vocab, row):
         if not line.startswith("QWEN35_MTP "):
             continue
         context, generation, actual, start, end, pages, draft_kv, x, *drafts = map(int, line.split()[1:])
-        require((context, generation, actual) == (1, 1, step) and step <= len(tokens) and step < maximum, "identity")
+        require((context, generation, actual) == (expected_context, 1, step) and step <= len(tokens) and step < maximum, "identity")
         require(start == len(request["token_ids"]) + step - 2 and 1 <= end - start <= len(drafts) + 1, "range")
         require(len(drafts) == min(limit, maximum - step) and drafts and
                 all(0 <= i < vocab for i in drafts), "draft")

@@ -19,7 +19,7 @@ RECORD = struct.Struct("<5I32f")
 
 def weights(directory, name):
     """/** 直接改写源张量并保留同值标量参考，全部数值在三种源精度上精确可表示。 */"""
-    setup(directory, {"split": "split_ep4_rank0", "mixed": "mixed", "single": "single"}.get(name, "packed_ep4_rank0"))
+    setup(directory, name if "mtp" in name else {"split": "split_ep4_rank0", "mixed": "mixed", "single": "single"}.get(name, "packed_ep4_rank0"))
     result = {}
     for path in sorted((directory / "model").glob("*.safetensors")):
         blob = bytearray(path.read_bytes())
@@ -31,6 +31,10 @@ def weights(directory, name):
             rng = random.Random(short)
             shape = item["shape"]
             raw = [rng.randint(-16, 16) / 64 for _ in range(math.prod(shape))]
+            if ((name in ("mtp_accept", "mtp_page") and key == "mtp.norm.weight") or
+                    (name == "mtp_accept" and short == "norm.weight")):
+                # 增量 -1 使对应输出严格全零。平局取词表首项，覆盖全接受及跨页首候选拒绝。
+                raw = [-1.] * len(raw)
             size = shape[-1]
             rows = [raw[i:i + size] for i in range(0, len(raw), size)]
             if ".experts." in key and len(shape) == 3:

@@ -3046,3 +3046,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ Worker](../../src/distributed/executor_worker.cpp)在加载时转交[模型信息](../../include/distributed/model_executor.h)中的[逐池明细](../../include/distributed/kv_page_demand.h)。[二进制协议](../../src/distributed/executor_protocol.h)在原容量字段之后可附加 `KPL1`、层数和按模型层号递增的记录，每条包括 32 位层号、64 位 K 页数和 64 位 V 页数。单卡帧只含本卡，整组按连接顺序保存在[加载结果](../../include/distributed/executor_command.h)。
 - [C++ 加载校验](../../src/distributed/weight_validation.cpp)拒绝同组部分卡缺失明细，整组旧帧可按原上限处理。[模型层校验](../../src/distributed/qwen35_checkpoint.cpp)独立核对全注意力层集合。[常驻调度器](../../src/distributed/process_generation.cpp)在入队和重建复查时通过[页池快照](../../include/distributed/generation_budget.h)逐卡比较同页长的各个 K、V 上限。各池页数允许不同，动态组批仍按同等需求折算，不增加逐请求查询。
 - [Python 模拟与主机入口](../../test/distributed/run_kv_pool_report.py)通过 `--kv-pool-report-only` 分开核对模拟帧与 [C++ 加载检查器](../../test/distributed/qwen35_validation.cpp)。[设备重载检查器](../../test/distributed/model_lifetime_check.cpp)使用正式 Worker。范围见 [TP-04L23j](../../project/TODO.md#tp-04l23j)、[TP-04L23k](../../project/TODO.md#tp-04l23k)、[TP-04L23l](../../project/TODO.md#tp-04l23l)。
+
+<a id="moe-pool-report"></a>
+
+### 7.165 MoE 预热扩池与 EP 归属卡容量
+
+- [MoE 缓存](../../src/distributed/qwen35_moe_cache.cpp)使用 C++ 读取本卡各全注意力层的 K、V 物理上限并核对页长和张量布局。[独立执行器](../../src/distributed/qwen35_moe_executor.cpp)在预热及可选扩池结束后才取得快照。沿用已有 CUDA 页池和流，不修改设备算子。
+- [C++ 权重回执校验](../../src/distributed/weight_validation.cpp)按 MoE 层计划核对覆盖范围。两池分别受每槽 16 页的上限约束。预热不足时仍检查其他卡的回执，缺卡时不发全组卸载。
+- [C++ 常驻调度器](../../src/distributed/process_generation.cpp)按物理卡保存整组加载结果。当前每卡至少保障 2048 个位置，首次静态检查沿用共同保障值。[组批预算](../../include/distributed/process_generation.h)按卡核算。[续算判断](../../src/distributed/generation_round.cpp)直接向[原容量快照](../../include/distributed/generation_budget.h)指定归属卡，只比较该卡的各个池和实际占用。普通 TP 仍核对所有参与卡。
+- [Python 逐卡模拟](../../test/distributed/run_qwen35_moe_ep_report.py)只判读模拟帧。[C++ 加载检查器](../../test/distributed/qwen35_moe_report_check.cpp)、[调度及组内生成](../../test/distributed/expert_group_check.cpp)和[设备扩池检查](../../test/distributed/qwen35_moe_executor_check.cpp)分别验证正式路径。详情见 [TP-04L23m](../../project/TODO.md#tp-04l23m) 至 [TP-04L23q](../../project/TODO.md#tp-04l23q)。

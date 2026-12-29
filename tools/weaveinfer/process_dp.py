@@ -29,7 +29,7 @@ class ReplicaUnavailable(RuntimeError):
 class ProcessDPModel:
     """/**
      * 管理互斥 GPU 上的完整模型副本；每个副本有独立协调器、TP worker 和 KV。
-     * 单副本 HTTP 显式配置重建时也复用本池，只有一个路由目标。
+     * 单副本 HTTP 显式配置重建时也复用本池。EP 组整体是一个路由目标，归属卡由 C++ 协调器选择。
      * 全部副本就绪后才接受请求；三种策略都固定请求归属并在健康副本上排队。
      * 启动失败回收已启动副本。运行中隔离失联副本，已交付执行的请求不自动重试。
      * 调用者须使用上下文管理器或 close；Token 回调不得重入生成或关闭模型。
@@ -49,8 +49,10 @@ class ProcessDPModel:
             raise ValueError('ProcessDPModel requires DP>1; use the model factory for DP=1')
         self.plan = build_parallel_plan(args, single_devices=_single_devices)
         self.dp_size = self.concurrency = self.plan['dp_size']
-        self.tp_size = self.plan['tp_size']
-        self.routing = self.plan['dp_routing']
+        self.tp_size = self.plan['tp_size']  # 专家组的 Attention TP 始终为 1，不能用它推算组内进程数。
+        self.attention_dp_size = self.plan['attention_dp_size']  # 本次服务固定的 Attention 副本数。
+        self.ep_size = self.plan['ep_size']  # 每个协调器负责的专家组规模，普通 TP 为 1。
+        self.routing = self.plan['dp_routing']  # EP 时由本组原生协调器在准入阶段执行此策略。
         self.timeout = getattr(args, 'tp_timeout', 180)
         self.request_log = getattr(args, 'tp_request_log', 'on') == 'on'
         self.output = Path(getattr(args, 'tp_output', 'process-tp-results')).resolve() / (
@@ -86,7 +88,7 @@ class ProcessDPModel:
         self._loads = [None for _ in range(self.dp_size)]
         self._replica_args = copy.deepcopy(args)  # 首次启动时冻结单副本配置，重建时不读取调用者的后续改动。
         self._replica_args.dp, self._replica_args.tp = 1, str(self.tp_size)
-        self._replica_args.dp_routing = 'round_robin'
+        self._replica_args.dp_routing = self.routing if self.ep_size > 1 else 'round_robin'
         self._replica_args.dp_restart_limit = self._replica_args.dp_restart_interval_ms = None
         self._environment = dict(os.environ)  # 保持原 CUDA 可见设备及编号顺序。
         self._environment.setdefault('USE_TORCH', '0')
@@ -153,15 +155,16 @@ class ProcessDPModel:
         devices = [device['logical_id'] for device in assignment['devices']]
         options = copy.deepcopy(self._replica_args)
         options.tp_output = str(self.output / f"replica-{rank}")
+        expert = dict(_expert_plan=copy.deepcopy(self.plan)) if self.ep_size > 1 else {}
         return ProcessTPModel(options, _device_ids=devices, _environment=self._environment,
-                              _defer_startup=True, _cache_config=self._cache_config)
+                              _defer_startup=True, _cache_config=self._cache_config, **expert)
 
     def _ready_snapshot(self, replicas):
         """/** 在完整核验后整体替换健康接口展示的副本和 Worker 身份，保留旧记录供诊断。 */"""
         reports = [replica.ready for replica in replicas]
         workers = [dict(worker, dp_rank=rank) for rank, report in enumerate(reports)
                    for worker in report['workers']]
-        if len({worker['pid'] for worker in workers}) != self.dp_size * self.tp_size:
+        if len(workers) != self.plan['total_gpus'] or len({worker['pid'] for worker in workers}) != len(workers):
             raise RuntimeError('DP replicas share worker PIDs')
         ready = dict(event='ready', status='PASS', backend=self.backend, dp_size=self.dp_size,
                      tp_size=self.tp_size, model_load_count=self.dp_size, dp_routing=self.routing,
@@ -169,6 +172,8 @@ class ProcessDPModel:
                      replicas=[dict(dp_rank=rank, devices=replica.session.devices,
                                     output=str(replica.output), ready=reports[rank])
                                for rank, replica in enumerate(replicas)])
+        if self.ep_size > 1:
+            ready.update(attention_dp_size=self.attention_dp_size, ep_size=self.ep_size)
         if self._uses_executor:
             # 各副本单独进行容量判断。只对外公布所有副本都能处理的控制能力。
             ready['session_multiplex'] = 1

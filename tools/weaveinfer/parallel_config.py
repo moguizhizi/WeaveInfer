@@ -149,21 +149,21 @@ def validate_parallel_options(args, *, planning=False):
         if backend != 'process':
             raise ValueError('worker restart requires process backend')
         worker_options(args)
-        if attention_ep:
-            # 只有常驻执行器能按原代次交接请求。旧联合轮次协议不能接受此配置。
-            from .qwen3_process_chat import QWEN35_MOE_BACKEND, model_backend
-            path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
-            if getattr(args, 'ep', 1) not in (2, 4) or model_backend(path) != QWEN35_MOE_BACKEND:
-                raise ValueError('expert worker restart requires Qwen3.5 MoE EP2 or EP4')
     attempts = getattr(args, 'dp_restart_limit', None)
     interval = getattr(args, 'dp_restart_interval_ms', None)
     if attempts is not None or interval is not None:
-        if (backend != 'process' or attention_ep or
-                (dp == 1 and getattr(args, 'command', None) not in ('serve', 'server'))):
+        if (backend != 'process' or (dp == 1 and getattr(args, 'command', None) not in ('serve', 'server'))):
             raise ValueError('coordinator restart requires ordinary process DP or a single-replica HTTP service')
         if (type(attempts) is not int or attempts <= 0 or type(interval) is not int or
                 not 0 <= interval <= 2147483647):
             raise ValueError('set positive --dp-restart-limit and nonnegative int32 --dp-restart-interval-ms together')
+    if attention_ep and (attempts is not None or getattr(args, 'worker_restart_limit', None) is not None):
+        # 两级重建都要求常驻执行器和完整的组握手。旧联合轮次协议不接受任一重建参数。
+        from .qwen3_process_chat import QWEN35_MOE_BACKEND, model_backend
+        path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
+        if getattr(args, 'ep', 1) not in (2, 4) or model_backend(path) != QWEN35_MOE_BACKEND:
+            level = 'coordinator' if attempts is not None else 'worker'
+            raise ValueError(f'expert {level} restart requires Qwen3.5 MoE EP2 or EP4')
     request_log = getattr(args, 'tp_request_log', 'on')
     if request_log not in ('on', 'off'):
         raise ValueError('--tp-request-log must be on or off')

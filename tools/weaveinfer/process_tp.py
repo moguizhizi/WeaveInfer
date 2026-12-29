@@ -224,15 +224,17 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
 
 
 class ProcessTPModel:
-    """进程推理会话。独立启动时采样本机容量，普通 DP 副本使用父进程传入的共享读数。
-
-    各 worker 持有自己的权重和缓存分片，模型对象负责启动、关闭及异常清理。
-    """
+    """/**
+     * 进程推理会话。独立启动时采样本机容量，受监督副本使用父进程首次规划的设备。
+     * 各 Worker 持有自己的权重和缓存分片，模型对象负责启动、关闭及异常清理。
+     * 延迟启动时由副本池统一发起加载，握手通过后才发布会话。
+     */"""
 
     tp_backend = 'process'
     backend = BACKEND
 
-    def __init__(self, args, *, _device_ids=None, _environment=None, _defer_startup=False, _cache_config=None):
+    def __init__(self, args, *, _device_ids=None, _environment=None, _defer_startup=False, _cache_config=None,
+                 _expert_plan=None):
         from .util import load_model_args
         from .parallel_config import build_parallel_plan, is_attention_ep
 
@@ -241,17 +243,25 @@ class ProcessTPModel:
         compat = validate_options(args)
         moe = self.backend == 'qwen_moe_attention_dp_ep'
         expert = is_attention_ep(args) and not moe
+        if _expert_plan is not None and (not expert or not _defer_startup):
+            raise ValueError("supervised expert plan requires deferred expert startup")
         if expert:
             path = Path(getattr(args, "path", "") or getattr(args, "model", "") or "").expanduser()
             if model_backend(path) != QWEN35_MOE_BACKEND:
                 raise ValueError('Attention DP/EP requires ProcessMoeModel through the model factory')
-            if (_device_ids is not None or _defer_startup or getattr(args, "batch_invariant", False)
-                    or getattr(args, "ep", 1) not in (2, 4)):
+            if (getattr(args, "batch_invariant", False) or getattr(args, "ep", 1) not in (2, 4)
+                    or _defer_startup != (_expert_plan is not None)):
                 raise ValueError("Qwen3.5 MoE requires EP2/EP4 without batch-invariant or replica assignment")
-            self.plan = build_parallel_plan(args)  # 仅提供逻辑设备布局。请求归属在 C++ 准入时决定。
+            # 首次启动和重建共用监督方给出的计划，禁止按变化后的环境重新选卡。
+            self.plan = build_parallel_plan(args) if _expert_plan is None else _expert_plan
             self.attention_dp_size = self.ep_size = self.plan["ep_size"]  # TP=1，每张卡各自维护 Attention 状态。
             self.routing = self.plan["dp_routing"]  # 传给原生协调器并校验握手，服务端不另设按卡等待队列。
-            _device_ids = [rank["device"]["logical_id"] for rank in self.plan["ranks"]]
+            planned = [rank["device"]["logical_id"] for rank in self.plan["ranks"]]
+            if (_defer_startup and (_device_ids != planned or self.ep_size != args.ep or
+                                    len(planned) != args.ep or self.routing != args.dp_routing)
+                    or not _defer_startup and _device_ids is not None):
+                raise ValueError("invalid expert replica assignment")
+            _device_ids = planned
         elif moe and not is_attention_ep(args):
             raise ValueError('Attention DP/EP requires ProcessMoeModel through the model factory')
         if _defer_startup and moe:
@@ -285,7 +295,7 @@ class ProcessTPModel:
                 if (getattr(args, 'prefix_cache', '') == 'true' or getattr(args, 'enable_hierarchical_cache', False)
                         or _cache_config or self.enable_metrics):
                     raise ValueError('selected executor does not support prefix cache or HiCache')
-            # 仅由普通 DP 工厂同时交付逻辑设备和延迟启动标志。单副本仍按公开 TP 参数选卡。
+            # 受监督组由副本池同时交付逻辑设备和延迟启动标志。独立启动沿用本组公开参数。
             if (_device_ids is not None) != (_defer_startup or expert) or getattr(args, 'dp', 1) != 1:
                 raise ValueError('invalid Qwen3.5 replica assignment')
             if getattr(args, 'enable_cpu_weight_offload', False) or configuration(args):

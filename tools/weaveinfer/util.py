@@ -692,6 +692,9 @@ def make_normal_llm_model(args, startup_progress = None):
         raise ValueError("tp_backend must be thread or process")
     if tp_backend == "process":
         from .parallel_config import is_attention_ep
+        if getattr(args, 'dp', 1) > 1 or getattr(args, 'dp_restart_limit', None) is not None:
+            from .process_dp import ProcessDPModel
+            return ProcessDPModel(args)
         if is_attention_ep(args):
             from .qwen3_process_chat import QWEN35_MOE_BACKEND, model_backend
             model_dir = os.path.expanduser(getattr(args, "path", "") or getattr(args, "model", "") or "")
@@ -700,9 +703,6 @@ def make_normal_llm_model(args, startup_progress = None):
                 return ProcessTPModel(args)
             from .process_moe import ProcessMoeModel
             return ProcessMoeModel(args)
-        if getattr(args, 'dp', 1) > 1 or getattr(args, 'dp_restart_limit', None) is not None:
-            from .process_dp import ProcessDPModel
-            return ProcessDPModel(args)
         from .process_tp import ProcessTPModel
         return ProcessTPModel(args)
 

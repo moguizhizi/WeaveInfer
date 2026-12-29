@@ -459,24 +459,6 @@ struct PendingFrame {
     std::vector<uint8_t> header = std::vector<uint8_t>(kHeaderBytes); ///< 定长控制头，解析后清空。
     size_t received{}; ///< 当前段累计已读字节数，切换到消息体时归零。
 
-    /**
-     * 由原通信线程收齐定向查询的只读回执。批次先完成时沿用此前保留的偏移。
-     * @param fd 已核对的同一连接。
-     * @param result 保留已收到的正文和信封，完成后交付原查询。
-     * @param deadline 本次查询发出时确定的时限。
-     * @param watch 仅监听组内退出，禁止递归读写其他事务。
-     */
-    void Finish(int fd, Message &result, Deadline deadline, const WaitContext &watch) {
-        if (!header.empty()) {
-            Transfer(fd, header.data() + received, header.size() - received, false, deadline, &watch);
-            result = ParseHeader(header);
-            received = 0;
-            header.clear();
-        }
-        if (received < result.payload.size())
-            Transfer(fd, result.payload.data() + received, result.payload.size() - received, false, deadline, &watch);
-    }
-
     /** 已消费帧头或进入正文时必须用本对象续读，不可重新从帧头开始。 */
     bool Started() const { return received != 0 || header.empty(); }
 
@@ -505,6 +487,12 @@ struct PendingFrame {
     }
 };
 
+/** 定向查询独占的一帧。外层批次先结束时将半帧交还原查询，不重置读偏移。 */
+struct QueryFrame {
+    PendingFrame reader; ///< 已收的帧头和正文偏移，迟到副本逐帧核销后重置。
+    Message response{};  ///< 当前连接的应答，只有完整帧通过验证后才能交付。
+};
+
 /**
  * 单次控制操作的跟踪记录，仅由连接所属的通信线程读写。
  * 每次补发都覆盖当时仍未确认的连接，已确认卡只保留其确认时已发出的序号。
@@ -524,6 +512,7 @@ struct ControlAttempts {
     std::function<void(size_t)> onDraining{}; ///< 仅普通归还设置，在首发身份核实后通知所属事务。
     const std::vector<uint8_t> *owners{}; ///< 部分初始化回滚期间借用已核实的持有卡位图，首发和重发使用同一范围。
     uint64_t lookup{}; ///< 仅最后一次重试改为只读核实时设置。序号仍来自原事务的预算。
+    QueryFrame *partial{}; ///< 仅交错查询转回独立收包时临时借用，接收循环接管后立即清空。
 
     /** 接受本卡对首发归还的一次进度通知。后续继续监视这张卡的最终回执。 */
     void Progress(size_t rank, const Message &reply, uint64_t session) {
@@ -571,12 +560,22 @@ struct ControlAttempts {
         return vocab;
     }
 
-    /** 补发只针对未确认且未报告进行中的卡，绝不重置总时限。 */
-    void SendPending(WaitContext &watch, Deadline end, const std::vector<pollfd> &fds) {
+    /**
+     * 首发或补发未确认的操作。查询仅使用指定连接，归还按本轮未确认位图选择。
+     * @param watch 当前会话及原连接，查询期间仍监听整组进程退出。
+     * @param end 本操作固定截止时刻。
+     * @param fds 外层监听位。查询借用已空闲的卡，其外层监听位已经关闭。
+     * @param writeBy 交错发送还须遵守外层事务时限，不能借此重置查询计时。
+     */
+    void SendPending(WaitContext &watch, Deadline end, const std::vector<pollfd> &fds,
+                     Deadline writeBy = Deadline::max()) {
         const auto now = Clock::now();
         if (now < next || now >= end) return;
+        const auto eligible = [&](size_t i) {
+            return release ? fds[i].fd >= 0 && !frozen[i] : target == i;
+        };
         size_t rank = 0;
-        while (rank < frozen.size() && (fds[rank].fd < 0 || frozen[rank])) ++rank;
+        while (rank < frozen.size() && !eligible(rank)) ++rank;
         if (rank == frozen.size()) {
             next = end;
             return;
@@ -591,9 +590,9 @@ struct ControlAttempts {
         next = sent.size() > policy.retries ? end : std::min(end, now + std::chrono::milliseconds(policy.intervalMs));
         const Message message{Kind::ExecutorCommand, watch.session, sequence, query ? ReleaseQuery(body) : body};
         for (size_t i = 0; i < watch.workers.size(); ++i) {
-            if (fds[i].fd < 0 || frozen[i]) continue;
+            if (!eligible(i)) continue;
             if (sent.size() == 2 && onRecheck) onRecheck(i);
-            Send(fds[i].fd, message, end, &watch);
+            Send(watch.workers[i].fd, message, std::min(end, writeBy), &watch);
         }
     }
 };
@@ -690,6 +689,10 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
         }
     }
     if (attempts && attempts->target) {
+        if (auto *partial = std::exchange(attempts->partial, nullptr)) {
+            pending.at(*attempts->target) = std::move(partial->reader);
+            messages.at(*attempts->target) = std::move(partial->response);
+        }
         remaining = 1;
         for (size_t i = 0; i < size; ++i)
             if (i != *attempts->target) fds[i].fd = -1;
@@ -719,10 +722,11 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
             if (!remaining) break;
         }
         const auto wake = heartbeat ? heartbeat(fds, false, deadline) : deadline;
-        if (query) fds.back().fd = query(fds, 0, deadline);
+        auto queryWake = deadline;
+        if (query) fds.back().fd = query(fds, 0, queryWake);
         const auto now = Clock::now();
         if (now >= deadline) throw std::runtime_error("process TP control timeout");
-        auto until = attempts ? attempts->next : wake;
+        auto until = std::min(queryWake, attempts ? attempts->next : wake);
         if (probe && probe->rank < size && now < probe->resume) {
             // 仍计入 remaining，下一轮由 waiting 恢复监听。只缩短本次 poll，不改变原始超时。
             fds[probe->rank].fd = -1;
@@ -735,7 +739,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
         if (Clock::now() >= deadline) throw std::runtime_error("process TP control timeout");
         if (heartbeat) heartbeat(fds, true, deadline);
         if (query && fds.back().revents) {
-            query(fds, fds.back().revents, deadline);
+            query(fds, fds.back().revents, queryWake);
         } else if (fds.back().revents) {
             if (fds.back().revents & (POLLERR | POLLHUP | POLLNVAL))
                 throw std::runtime_error("process TP cancellation channel failed");
@@ -906,7 +910,7 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
     };
 
     // 同一监听位只交接一种事件。已有诊断正在收帧时保留其读者，不重开该连接。
-    auto listen = [&](const std::vector<pollfd> &fds, short events, Deadline endTime) {
+    auto listen = [&](const std::vector<pollfd> &fds, short events, Deadline &endTime) {
         if (offered) {
             if (!events) return offered->SignalFd();
             takeNext();
@@ -1294,10 +1298,9 @@ struct ProcessGroup::Impl {
     struct WorkerQuery {
         size_t rank{};                  ///< 当前副本的连接下标，初始化以后不变。
         std::vector<uint8_t> payload;   ///< 原查询编码，只有实际下发时才分配指令号。
-        uint64_t sequence{};            ///< 首次发送时登记，非零时禁止通过普通路径再发送。
         Deadline deadline{};            ///< 发送时固定，无论批次先后均不得重置。
-        PendingFrame reader;            ///< 已收的帧头和当前段位置，直到完整回执或组隔离。
-        Message response{};             ///< 当前连接的唯一查询应答，不作为批次回执。
+        std::optional<ControlAttempts> attempts; ///< 首发前建立。借用通信线程的序号计数器，交接后沿用已发送序号。
+        QueryFrame frame;               ///< 独占本卡收包位置，批次和查询分别推进。
         bool complete{};                ///< 收齐一帧时置位，仍须核对会话、序号和查询目标。
     };
 
@@ -1588,15 +1591,30 @@ struct ProcessGroup::Impl {
     }
 
     /**
+     * 在通信线程中建立定向查询事务。交错和独立收包共用同一首发身份与重试预算。
+     * @param q 已核对目标卡的只读查询，任何重试均不可重建此事务。
+     */
+    void StartQuery(WorkerQuery &q) {
+        const auto policy = options.queryRetry;
+        if (q.attempts || sequence >= UINT64_MAX - policy.retries)
+            throw std::overflow_error("worker query sequence exhausted");
+        const auto start = Clock::now();
+        q.deadline = start + std::chrono::milliseconds(options.operationTimeoutMs);
+        q.attempts.emplace(ControlAttempts{sequence, policy, q.rank,
+            policy.retries ? WrapControl(sequence + 1, q.payload) : std::move(q.payload),
+            {}, start, std::vector<size_t>(children.size()), false});
+    }
+
+    /**
      * 只在队首查询的目标已交付本轮回执时借用该连接，不越过其他控制操作。
      * 批次和查询各用自己的指令号及截止时间，任一半帧仅由原读者继续读取。
      * @param fds 前段为原批次的逐卡监听位，负值代表该卡已完成校验。
      * @param events 零表示选择监听目标，非零表示上次指定的描述符已就绪。
-     * @param batchDeadline 提前发送不得延长原批次的操作时限。
+     * @param wake 传入本轮原操作时限，仅为下一次补发提前唤醒本次监听。
      * @param inspect 信箱为空时只监听唤醒事件，避免逐段收包时反复获取交接锁。
      * @return 下次应监听的描述符，负值表示本次不监听。通信故障交给原批次隔离。
      */
-    int MonitorQuery(const std::vector<pollfd> &fds, short events, Deadline batchDeadline, bool &inspect) {
+    int MonitorQuery(const std::vector<pollfd> &fds, short events, Deadline &wake, bool &inspect) {
         if (events) {
             if (!activeQuery.run) {
                 DrainWake();
@@ -1607,9 +1625,9 @@ struct ProcessGroup::Impl {
             auto &child = children[q.rank];
             try {
                 if (Clock::now() >= q.deadline) throw std::runtime_error("worker query timeout");
-                if (!q.reader.Read(child.fd, q.response)) return -1;
-                if (child.tail.Consume(q.response)) {
-                    q.reader = PendingFrame{};
+                if (!q.frame.reader.Read(child.fd, q.frame.response)) return -1;
+                if (child.tail.Consume(q.frame.response)) {
+                    q.frame = QueryFrame{};
                     return -1;
                 }
             } catch (const std::exception &err) {
@@ -1623,9 +1641,8 @@ struct ProcessGroup::Impl {
             return -1;
         }
 
-        if (activeQuery.run) return children[activeQuery.query->rank].fd;
-        if (!inspect) return wakeFd;
-        {
+        if (!activeQuery.run) {
+            if (!inspect) return wakeFd;
             std::lock_guard<std::mutex> lock(mailbox);
             if (closing) return -1;
             if (pending.empty()) {
@@ -1634,7 +1651,6 @@ struct ProcessGroup::Impl {
             }
             // 心跳可能恰好在本轮探测检查之后入队，保留这次信箱通知。
             if (pending.front().ping) return wakeFd;
-            if (options.queryRetry.retries) return -1;
             const auto &candidate = pending.front().query;
             if (!candidate || candidate->rank >= children.size() || fds[candidate->rank].fd >= 0) return -1;
             activeQuery = std::move(pending.front());
@@ -1642,14 +1658,15 @@ struct ProcessGroup::Impl {
         }
 
         auto &q = *activeQuery.query;
-        if (sequence == UINT64_MAX) throw std::overflow_error("worker query sequence exhausted");
-        q.sequence = ++sequence;
-        q.deadline = Clock::now() + std::chrono::milliseconds(options.operationTimeoutMs);
-        auto watch = WatchWorkers();
-        const auto fd = children[q.rank].fd;
-        Send(fd, {Kind::ExecutorCommand, session, q.sequence, q.payload},
-             std::min(batchDeadline, q.deadline), &watch);
-        return fd;
+        if (!q.attempts) StartQuery(q);
+        if (fds.at(q.rank).fd >= 0) throw std::logic_error("worker query lost exclusive reader");
+        if (Clock::now() >= q.attempts->next) {
+            if (Clock::now() >= q.deadline) throw std::runtime_error("worker query timeout");
+            auto watch = WatchWorkers();
+            q.attempts->SendPending(watch, q.deadline, fds, wake);
+        }
+        wake = std::min(wake, q.attempts->next);
+        return children[q.rank].fd;
     }
 
     /**
@@ -1710,9 +1727,9 @@ struct ProcessGroup::Impl {
     }
 
     /** 普通多卡复用信箱唤醒。已开始全组探测时不插入更高序号的查询。 */
-    QueryMonitor Queries(bool allowPing = false) {
-        if (children.size() < 2 || options.expertParallel || (!allowPing && options.queryRetry.retries)) return {};
-        return [this, inspect = true](const auto &fds, short events, Deadline deadline) mutable {
+    QueryMonitor Queries() {
+        if (children.size() < 2 || options.expertParallel) return {};
+        return [this, inspect = true](const auto &fds, short events, Deadline &deadline) mutable {
             if (probe) return -1;
             return MonitorQuery(fds, events, deadline, inspect);
         };
@@ -1799,7 +1816,7 @@ struct ProcessGroup::Impl {
             return ReceiveGroup(context, deadline, [&](size_t i, const Message &message) {
                 validate(uint32_t(context.workers[i].rank), message);
                 if (onValidated) onValidated(i, message);
-            }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown, nullptr, allowQuery ? Queries(true) : QueryMonitor{}, monitor);
+            }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown, nullptr, allowQuery ? Queries() : QueryMonitor{}, monitor);
         }
 
         // 单连接仍须先核对重试尾帧。
@@ -2824,32 +2841,24 @@ std::future<ExecutorReply> ProcessGroup::QueryWorkerAsync(
     return impl->Submit([this, rank, query = std::move(query), ticket]() -> ExecutorReply {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || rank >= impl->children.size())
             throw std::invalid_argument("invalid query worker or group state");
-        auto &child = impl->children[rank];
         try {
-            if (impl->options.queryRetry.retries) {
-                auto replies = protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence,
-                    impl->options.operationTimeoutMs, impl->options.queryRetry, ticket->payload, rank);
-                return protocol::DecodeReply(query, replies.front().payload, rank);
-            }
-            if (!ticket->sequence) {
-                if (impl->sequence == UINT64_MAX) throw std::overflow_error("worker query sequence exhausted");
-                ticket->sequence = ++impl->sequence;
-                ticket->deadline = Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs);
-                auto watch = impl->WatchWorkers();
-                Send(child.fd, {Kind::ExecutorCommand, impl->session, ticket->sequence, ticket->payload},
-                     ticket->deadline, &watch);
+            if (!ticket->attempts) impl->StartQuery(*ticket);
+            auto &attempts = *ticket->attempts;
+            auto watch = impl->WatchWorkers();
+            const auto confirm = [&](size_t source, const Message &message) {
+                if (attempts.policy.retries) attempts.Confirm(watch, source, query, message);
+                else ValidateExecution(message, watch.session, attempts.sent.at(0), uint32_t(source), query);
+            };
+            if (ticket->complete) {
+                confirm(rank, ticket->frame.response);
+                CheckWorkerExits(watch);
+                return protocol::DecodeReply(query, ticket->frame.response.payload, rank);
             }
 
-            auto watch = impl->WatchWorkers();
-            watch.sequence = ticket->sequence;
-            if (!ticket->complete) {
-                ticket->reader.Finish(child.fd, ticket->response, ticket->deadline, watch);
-                if (child.tail.Consume(ticket->response))
-                    ticket->response = Receive(child.fd, ticket->deadline, &watch);
-            }
-            ValidateExecution(ticket->response, impl->session, ticket->sequence, uint32_t(rank), query);
-            CheckWorkerExits(watch);
-            return protocol::DecodeReply(query, ticket->response.payload, rank);
+            // 可能已读到首帧的一部分。沿用原读者及剩余补发次数，不重发首个指令。
+            attempts.partial = &ticket->frame;
+            auto messages = ReceiveGroup(watch, ticket->deadline, confirm, &attempts);
+            return protocol::DecodeReply(query, messages[rank].payload, rank);
         } catch (const RequestQueryError &) {
             throw;
         } catch (const ExecutorFailure &error) {

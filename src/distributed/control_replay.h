@@ -209,9 +209,10 @@ struct ControlTail {
 
 /**
  * 通信线程的定向诊断入口，只借用当前事务的逐卡监听位、就绪事件和截止时间。
- * 传入零事件时返回需要附加监听的描述符，未启用时留空。
+ * 传入零事件时返回附加监听的描述符，允许将本次唤醒时刻提前到查询补发时刻。
+ * 不改变外层事务的截止时间。未启用时留空。
  */
-using QueryMonitor = std::function<int(const std::vector<pollfd> &, short, Deadline)>;
+using QueryMonitor = std::function<int(const std::vector<pollfd> &, short, Deadline &)>;
 
 /**
  * 接收归还进度和最终回执，可选用独立序号重取尚未确认的查询或归还结果。

@@ -9888,9 +9888,38 @@ namespace weaveinfer {
 
 #ifdef USE_CUDA
     /**
+     * 借用单请求验证工作区中的一行，供逐位置递归核读取或直接写入。视图不拥有显存，
+     * 当前流完成前原存储必须有效。禁止用张量的最大预留长度推算本轮行距。
+     * @param row 尚未分配的临时视图，按 [1,1,C] 绑定，输出核可重排为 [1,H,1,D]。
+     * @param buffer 连续 FP16 [1,T,C] 或 [1,T,H,D]，由当前 Worker 独占。
+     * @param index 本轮从零开始的逻辑位置。
+     * @param length 验证宽度 T，包含上一轮真实输入。
+     * @param channels 单行元素数 C，递归输出为 H 乘 D。
+     */
+    static void Qwen35BindVerificationRow(Data &row, const Data &buffer, int index, int length, int channels) {
+        if (index < 0 || index >= length || channels <= 0 || row.cudaData || row.cpuData ||
+            !buffer.cudaData || buffer.dataDevice != DataDevice::CUDA || buffer.dataType != DataType::FLOAT16 ||
+            (buffer.dims.size() != 3 && buffer.dims.size() != 4) || buffer.dims[0] != 1 ||
+            buffer.dims[1] != length || buffer.strides.size() != buffer.dims.size() ||
+            buffer.strides.back() != 1 || buffer.strides[1] != uint64_t(channels) ||
+            buffer.dims[2] <= 0 || buffer.dims.back() <= 0 ||
+            (buffer.dims.size() == 3 && buffer.dims[2] != channels) ||
+            (buffer.dims.size() == 4 && (buffer.strides[2] != uint64_t(buffer.dims[3]) ||
+                uint64_t(buffer.dims[2]) * buffer.dims[3] != uint64_t(channels))) ||
+            uint64_t(length) * channels > buffer.expansionBytes / sizeof(uint16_t))
+            throw std::runtime_error("invalid Qwen3.5 recurrent verification row");
+
+        row.FakeFrom(buffer, size_t(index) * channels * sizeof(uint16_t));
+        row.dataDeviceIds = buffer.dataDeviceIds;
+        row.Resize({1, 1, channels});
+        row.expansionSize = channels;
+        row.expansionBytes = size_t(channels) * sizeof(uint16_t);
+    }
+
+    /**
      * 在当前计算流上把完整 FP16 结果写入进程验证槽，避免通用深拷贝重新分配 GPU 地址。
      * @param to 已按本轮形状设置的独占张量，物理容量可以大于本轮长度。
-     * @param from 单请求连续的递归输出或状态矩阵，首维为 1，内部各维步长必须与目标一致。
+     * @param from 单请求连续的递归状态矩阵，首维为 1，内部各维步长必须与目标一致。
      */
     static void Qwen35WriteVerificationState(Data &to, const Data &from) {
         if (!to.cudaData || !from.cudaData || to.cudaData == from.cudaData ||
@@ -11602,12 +11631,19 @@ namespace weaveinfer {
                         }
                         if (!fusedSmallDecode) {
                             Data fusedRows;
+                            if (verify) coreAttnOut.Resize({1, seqlen, localValueHeads, head_v_dim});
                             fusedSmallDecode = true;
                             for (int row = 0; row < seqlen; row++) {
                                 Data convRow, baRow, rowOut;
-                                Qwen3CudaSplit(cudaRunner, *convOutputForRecurrent,
-                                               1, row, row + 1, convRow);
-                                Qwen3CudaSplit(cudaRunner, baMerged, 1, row, row + 1, baRow);
+                                if (verify) {
+                                    Qwen35BindVerificationRow(convRow, *convOutputForRecurrent, row, seqlen, localQkvDim);
+                                    Qwen35BindVerificationRow(baRow, baMerged, row, seqlen, localValueHeads * 2);
+                                    Qwen35BindVerificationRow(rowOut, coreAttnOut, row, seqlen, localVd);
+                                } else {
+                                    Qwen3CudaSplit(cudaRunner, *convOutputForRecurrent,
+                                                   1, row, row + 1, convRow);
+                                    Qwen3CudaSplit(cudaRunner, baMerged, 1, row, row + 1, baRow);
+                                }
                                 bool rowOk =
                                     FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16(
                                         convRow, baRow,
@@ -11618,6 +11654,7 @@ namespace weaveinfer {
                                         localKeyHeads, localValueHeads, head_k_dim, head_v_dim,
                                         rms_norm_eps, 1.0f / std::sqrt((float)head_k_dim));
                                 if (!rowOk) {
+                                    if (verify) throw std::runtime_error("Qwen3.5 verification recurrence failed");
                                     if (row == 0) {
                                         fusedSmallDecode = false;
                                         Qwen35EnsureCudaLinearAttnStateKVLayout(pastValue);
@@ -11633,6 +11670,11 @@ namespace weaveinfer {
                                     else tokenValueState->CopyFrom(pastValue);
                                     markLinearCaptured(row, 2);
                                 }
+                                if (verify) {
+                                    // 每个单步核已将 [1,H,1,D] 写到对应的 [1,T,H,D] 切片。
+                                    ++verify->recurrentRows;
+                                    continue;
+                                }
                                 SwapSingleTokenSeqHeadByReshape(rowOut);
                                 if (row == 0) {
                                     fusedRows.CopyFrom(rowOut);
@@ -11642,12 +11684,7 @@ namespace weaveinfer {
                                     fusedRows.CopyFrom(catRows);
                                 }
                             }
-                            if (fusedSmallDecode) {
-                                if (verify) {
-                                    coreAttnOut.Resize(fusedRows.dims);
-                                    Qwen35WriteVerificationState(coreAttnOut, fusedRows);
-                                } else coreAttnOut.CopyFrom(fusedRows);
-                            }
+                            if (fusedSmallDecode && !verify) coreAttnOut.CopyFrom(fusedRows);
                         }
                     }
                     if (verify) {

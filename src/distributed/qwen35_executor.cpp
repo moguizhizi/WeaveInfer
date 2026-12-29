@@ -1977,6 +1977,7 @@ private:
             throw std::logic_error("invalid Qwen3.5 verification width");
 
         state.addresses.clear();
+        state.recurrentRows = 0;
         state.hiddenWritten = false;
         auto bind = [&](Data &data, DataType type, const std::vector<int> &shape, bool linear) {
             if (!data.cudaData) {
@@ -2467,12 +2468,12 @@ private:
                 ++verification->uses;
                 ++verificationWork->uses;
                 if (std::getenv("WEAVEINFER_QWEN35_MTP_TRACE")) {
-                    std::fprintf(stderr, "QWEN35_VERIFY_WORK %u %llu %llu %llu %u %u %llu %llu\n", parallel.rank,
+                    std::fprintf(stderr, "QWEN35_VERIFY_WORK %u %llu %llu %llu %u %u %llu %llu %u\n", parallel.rank,
                                  static_cast<unsigned long long>(req.handle),
                                  static_cast<unsigned long long>(item.key.generation),
                                  static_cast<unsigned long long>(*item.sampleStep), item.count, draftLimit + 1,
                                  static_cast<unsigned long long>(verificationWork->bytes),
-                                 static_cast<unsigned long long>(verificationWork->uses));
+                                 static_cast<unsigned long long>(verificationWork->uses), verification->recurrentRows);
                     std::fprintf(stderr, "QWEN35_VERIFY_SLOT %u %llu %llu %llu %u %llu %u\n", parallel.rank,
                                  static_cast<unsigned long long>(req.handle),
                                  static_cast<unsigned long long>(item.key.generation),

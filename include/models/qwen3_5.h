@@ -185,7 +185,7 @@ namespace weaveinfer {
             Data z; ///< 线性注意力输出门控。
             Data convOutput; ///< 逐通道卷积和激活结果。
             Data convOutputPermuted; ///< 按位置排列的递归输入。
-            Data coreAttnOut; ///< 递归层验证段输出。
+            Data coreAttnOut; ///< FP16 [1,T,H,D] 递归结果，逐位置路径借用各行直接写入。
         };
 
         /**
@@ -205,6 +205,7 @@ namespace weaveinfer {
             Data pageSizes; ///< INT32 [0,N]，N 含暂时保留、尚未确认的后缀页。
             Data pages; ///< INT32 [N]，本卡全部全注意力层共用的物理页号。只借用页，实际引用归请求。
             Data tail; ///< INT32 [1]，本次追加后的最后一页有效长度，整页为页长。
+            uint32_t recurrentRows{}; ///< 本次逐位置递归成功提交的层与位置对数，领取时清零，融合序列不计入。
             bool hiddenWritten{}; ///< 领取时清除，当前前向提交最终归一化后设置，流完成后才能消费。
             std::vector<std::vector<std::pair<Data, Data>>> states; ///< [层][有效输入长度减一] 的卷积历史与递归矩阵。
             std::vector<std::vector<int>> written; ///< 每次领取清零，仅本次 K 项有效。位 0 为卷积，位 1 为递归。

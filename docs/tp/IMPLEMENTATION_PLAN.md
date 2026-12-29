@@ -3089,3 +3089,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [稠密执行器](../../src/distributed/qwen35_executor.cpp)通过 [C++ 加载信息](../../include/distributed/model_executor.h)声明本卡固定的候选位置数。[公共 Worker](../../src/distributed/executor_worker.cpp)在加载时备好[空候选数组](../../src/distributed/prefix_participation.h)。本卡在前缀求交前明确拒绝初次申请时，仍以全零数组参加同一次 NCCL 求交。其他卡得到空交集，不领取快照。单卡和无恢复上限路径不增加通信，求交失败不重发。
 - [C++ 进程组](../../src/distributed/process_group.cpp)仅接受首次申请中资源不足且有零占用证据的拒绝。其余卡必须确认未领取任何页，未报告快照失效或额外字节占用。只向已分配的卡发归还，每张卡的最终直接可用页及安全可用页必须与它自己初始化时相同。证据缺失或矛盾时隔离，重算及前缀缩短重试不适用此处理。
 - [Python 入口](../../test/distributed/run_prefix_participation.py)通过 `--prefix-participation-only` 分开运行双卡协议模拟、[C++ 主机检查及设备检查](../../test/distributed/begin_rejection_check.cpp)。TP2 和 TP4 设备检查在第三次申请前保留快照与另一个存活请求，核对第四次申请恢复位置及存活请求后续输出。沿用正式 CUDA C++ 前向与采样，未修改算子。见 [TP-04S4u](../../project/TODO.md#tp-04s4u) 至 [TP-04S4x](../../project/TODO.md#tp-04s4x)。
+
+<a id="kv-reload-room"></a>
+
+### 7.170 回载前同时复核目标页和首个追加分块
+
+- [稠密 C++ 执行器](../../src/distributed/qwen35_executor.cpp)根据协商后的完整页边界和本代输入总长求出最小合法追加量。[主机及磁盘回载](../../src/distributed/worker_host_prefix.h)先保护已驻留的页，再把缺失的目标页数交给本卡[公共前缀索引](../../src/distributed/worker_prefix.h)。
+- C++ 索引核对本卡所有必需页池的安全可用量。若回载 5 页后还须追加 129 个 Token，每页 128 个位置时须至少有 7 页可用。只有 6 页时保留原缓存、退回刚领取的引用，沿用缩短恢复位置的流程。满足条件时只为 5 页回载补缺，追加页等前向时按实际计划领取。各卡独立检查，不新增集合通信。
+- [Python 判读](../../test/distributed/run_kv_reload_room.py)使用 `--kv-reload-room-only`。模拟数据和 [C++ 主机页池检查器](../../test/distributed/worker_kv_room_check.cpp)分开运行。见 [TP-04L20e](../../project/TODO.md#tp-04l20e)、[TP-04L20f](../../project/TODO.md#tp-04l20f)。本项不修改 CUDA C++ 搬运与模型计算。

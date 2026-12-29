@@ -2014,6 +2014,7 @@ struct ProcessGroup::Impl {
             "--custom-allreduce", options.customAllReduce ? "1" : "0",
             "--prefix-cache", options.prefixCache ? "1" : "0"};
         if (options.expertParallel) args.insert(args.end(), {"--executor-ep", "1"});
+        if (options.auditSampling) args.insert(args.end(), {"--audit-tp-sampling", "1"});
         if (!options.startupModelType.empty()) {
             args.insert(args.end(), {"--startup-model-type", options.startupModelType,
                                      "--startup-model-dir", options.startupModelDir});
@@ -2188,6 +2189,9 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
         options.shutdownTimeoutMs <= 0 || options.heartbeatIntervalMs <= 0 ||
         !options.releaseRetry.Valid(options.operationTimeoutMs) || !options.queryRetry.Valid(options.operationTimeoutMs) ||
         (options.expertRoundRobin && !options.expertParallel) ||
+        (options.auditSampling && (options.devices.size() < 2 || options.controlOnly || options.cudaGraph ||
+            options.expertParallel || options.customAllReduce || options.batchInvariant || options.prefixCache ||
+            options.startupModelType != "qwen3_5")) ||
         (options.expertParallel && (options.controlOnly || options.cudaGraph || options.prefixCache ||
             options.customAllReduce || options.batchInvariant || options.devices.size() < 2 ||
             options.startupModelType != "qwen3_5_moe" || (options.pageSize && options.pageSize != 128) ||

@@ -46,6 +46,7 @@ struct ProcessGroupOptions {
     bool graphPadding = true; ///< 普通执行器仅可向上补齐到所有卡都确认隔离的规格。关闭后只精确选图。
     bool expertParallel = false; ///< 显式创建 Attention TP=1 的专家组，普通 TP 和独立 DP 副本保持关闭。
     bool expertRoundRobin = false; ///< EP 默认按已分配请求数选择归属卡，同分轮转。显式轮转时忽略负载。
+    bool auditSampling = false; ///< 仅显式多卡诊断时由协调器固定。各卡独立采样并在提交结果前核对一致性。
 };
 
 /** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */

@@ -923,6 +923,14 @@ int main(int argc, char **argv) {
             options.startupModelType = args.at("--model-type");
             options.startupModelDir = model;
         }
+        if (const auto *audit = std::getenv("WEAVEINFER_TEST_VERIFY_TP_SAMPLING")) {
+            const auto *traffic = std::getenv("WEAVEINFER_SAMPLING_TRAFFIC");
+            if (std::string(audit) != "1" || !traffic || std::string(traffic) != "1" || !session ||
+                options.startupModelType != "qwen3_5" || options.devices.size() < 2 || options.cudaGraph || prefix || mtp)
+                throw std::invalid_argument("sampling verification requires dense TP Eager diagnostic session");
+            options.auditSampling = true;
+            report["sampling_audit"] = "independent_checked";
+        }
         group.Start(options);
         auto describeWorkers = [&] {
             auto hardware = group.Workers();

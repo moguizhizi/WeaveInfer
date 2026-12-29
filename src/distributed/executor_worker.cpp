@@ -7,6 +7,7 @@
 #include "qwen35_moe_executor.h"
 #include "worker_collective.h"
 #include "worker_cuda.h"
+#include "sampling_agreement.h"
 #include <cuda_runtime_api.h>
 #include <cstdio>
 #include <cstdlib>
@@ -30,11 +31,15 @@ std::shared_ptr<ExecutorWorker::Startup> ExecutorWorker::Prepare(const LoadParam
 }
 
 ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host,
-                               std::shared_ptr<Startup> startup, bool graph, bool padding, bool expertParallel)
+                               std::shared_ptr<Startup> startup, bool graph, bool padding, bool expertParallel,
+                               bool auditSampling)
     : parallel(parallel), comm(comm), expertParallel(expertParallel),
       vocabularyGroup(expertParallel ? ParallelConfig{parallel.device, 0, 1} : parallel),
-      graphRequested(graph), graphPadding(padding), group(vocabularyGroup, expertParallel ? nullptr : comm),
+      graphRequested(graph), graphPadding(padding), auditSampling(auditSampling),
+      group(vocabularyGroup, expertParallel ? nullptr : comm, auditSampling),
       memory(CudaMemoryDriver(parallel.device)) {
+    if (auditSampling && (parallel.world < 2 || graph || expertParallel))
+        throw std::invalid_argument("invalid independent sampling audit");
     if (expertParallel) {
         if (host || graph || parallel.world < 2 || !startup || !startup->moe ||
             !WorkerCollective(parallel.device, parallel.rank, parallel.world, comm))
@@ -149,6 +154,49 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
         std::fwrite(&reference, sizeof(reference), 1, file.get()) != 1 || std::fclose(file.release()) != 0)
         throw std::runtime_error("cannot record CPU reference sample");
     if (token != reference) throw std::runtime_error("GPU sample differs from CPU reference");
+}
+
+/**
+ * 仅在验证会话中核对全组已经独立计算出的结果，不用任一卡的结果覆盖其他卡。
+ * @param comm 本次验证专用的普通 TP 进程组通信句柄。
+ * @param parallel 组内固定身份及参与卡数。
+ * @param workspace 当前采样行已消费完毕的词表汇总区，临时存放 uint64[world, 6]。
+ * @param bytes 该区可用字节数，下一行分数汇总前必须结束访问。
+ * @param key 经过批次映射校验的本代请求身份。
+ * @param step 正在核对的生成步。
+ * @param draw 本步抽样整数，贪心时为 UINT64_MAX。
+ * @param token 本卡真实采样结果。全组回读确认后才允许继续推进。
+ */
+static void CheckSamplingAgreement(ncclComm_t comm, ParallelConfig parallel, void *workspace, size_t bytes,
+                                   const RequestKey &key, uint64_t step, uint64_t draw, uint32_t token) {
+    if (!comm || !workspace || parallel.rank >= parallel.world || parallel.world < 2 ||
+        bytes / sizeof(SamplingProof) < parallel.world)
+        throw std::logic_error("invalid sampling audit workspace");
+
+    const auto proof = MakeSamplingProof(key, step, draw, token);
+    std::vector<SamplingProof> observed(parallel.world);
+    const auto stream = cudaStreamPerThread;
+    auto *send = static_cast<uint64_t *>(workspace) + size_t(parallel.rank) * proof.size();
+    const auto copy = cudaMemcpyAsync(send, proof.data(), sizeof(proof), cudaMemcpyHostToDevice, stream);
+    const auto gather = copy == cudaSuccess
+        ? ncclAllGather(send, workspace, proof.size(), ncclUint64, comm, stream) : ncclSuccess;
+    const auto read = copy == cudaSuccess && gather == ncclSuccess
+        ? cudaMemcpyAsync(observed.data(), workspace, sizeof(proof) * parallel.world, cudaMemcpyDeviceToHost, stream)
+        : cudaSuccess;
+    // 即使提交中途失败，也必须等已借用的主机记录结束访问后才能离开当前作用域。
+    const auto done = cudaStreamSynchronize(stream);
+    RequireWorkerCuda(copy, "sampling audit upload");
+    RequireNccl(gather, "sampling audit allgather");
+    RequireWorkerCuda(read, "sampling audit readback");
+    RequireWorkerCuda(done, "sampling audit completion");
+    ConfirmWorkerCollective(comm);
+    if (!MatchingSamples(proof, observed, parallel.world))
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Group, "independent sampling mismatch", key});
+
+    const auto id = RequestIdText(key.uuid);
+    std::fprintf(stderr, "WEAVEINFER_SAMPLE_AGREEMENT %s %llu %llu %u %u %llu %u %zu\n", id.data(),
+                 static_cast<unsigned long long>(key.generation), static_cast<unsigned long long>(step),
+                 parallel.rank, parallel.world, static_cast<unsigned long long>(draw), token, sizeof(proof));
 }
 
 /**
@@ -285,6 +333,12 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
             const double uniform = request.random ? request.random->Draw(*item.sampleStep) : 0.0;
             const auto token = SampleDeviceRow(group, single, results + slot, request.sampling, uniform,
                                                sampling, request.random ? memory.Address(scratch) : nullptr, trace);
+            if (auditSampling) {
+                // 采样已同步读取本行所有分数。仅诊断组可在下一行汇总前短时复用该工作区。
+                const uint64_t draw = request.random ? uint64_t(uniform * 9007199254740992.0) : UINT64_MAX;
+                CheckSamplingAgreement(comm, parallel, memory.Address(gathered), vocabulary->Bytes(),
+                                       item.key, *item.sampleStep, draw, token);
+            }
             if (!vocabularyTraceDir.empty())
                 TraceVocabulary(vocabularyTraceDir, parallel.rank, item, view, shard, view.rows[row].step, token);
             if (!sampleTraceDir.empty()) {
@@ -471,6 +525,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "orphaned worker requests"});
             if (expertParallel && (cmd.mtp || cmd.prefix))
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Group, "unsupported expert features"});
+            if (auditSampling && (cmd.modelType != "qwen3_5" || cmd.mtp || cmd.prefix))
+                throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Group, "unsupported sampling audit"});
             auto candidate = Require(registry.Create(cmd.modelType));
             const auto device = parallel.device;
             LoadParams params{cmd.modelDir, cmd.modelType, parallel, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};

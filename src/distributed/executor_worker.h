@@ -34,10 +34,11 @@ public:
      * @param graph 本进程组的图选项，决定是否要求执行器在启动时捕获。
      * @param padding 是否允许为非精确规格预留本地隔离资源。
      * @param expertParallel 显式选择 Attention TP=1 的专家组，采样仅使用本地词表。
+     * @param auditSampling 普通 TP 诊断组逐卡计算、逐步核对，不能用该模式测量部署性能。
      */
     ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host = nullptr,
                    std::shared_ptr<Startup> startup = nullptr, bool graph = false, bool padding = true,
-                   bool expertParallel = false);
+                   bool expertParallel = false, bool auditSampling = false);
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 
@@ -63,6 +64,7 @@ private:
     const ParallelConfig vocabularyGroup;       ///< EP 每卡为独立词表和采样源，普通 TP 沿用组内身份。
     const bool graphRequested;                   ///< 进程组创建后保持不变，重载时需再次确认图规格。
     const bool graphPadding;                     ///< 创建时确定，关闭后拒绝所有含补齐行的批次。
+    const bool auditSampling;                   ///< 仅协调器为整个诊断组指定。确认所有卡结果一致前不得提交或续算。
     const SamplingGroup group;                  ///< 本组固定的计算和广播职责，不随批次更换。
     std::optional<VocabularyLogits> vocabulary;   ///< 预热时建立，加载后核对本卡词表，卸载时清空。
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。

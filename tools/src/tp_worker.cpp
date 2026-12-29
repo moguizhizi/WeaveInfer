@@ -786,7 +786,7 @@ int main(int argc, char **argv) {
         }
         if (args.size() != 10 + args.count("--page-size") + args.count("--tokens") + args.count("--batch-invariant") +
                            args.count("--report-device-memory") + args.count("--cuda-graph-padding") +
-                           args.count("--executor-ep") ||
+                           args.count("--executor-ep") + args.count("--audit-tp-sampling") ||
             args.at("--control-fd") != uint64_t(kWorkerFd) ||
             (args.count("--cuda-graph-padding") && (!args.at("--cuda-graph") || args.at("--cuda-graph-padding") > 1)) ||
             (args.count("--report-device-memory") && (args.at("--report-device-memory") != 1 || args.at("--control-only"))) ||
@@ -809,6 +809,11 @@ int main(int argc, char **argv) {
             args.at("--control-only") || args.at("--cuda-graph") || args.at("--custom-allreduce") ||
             args.at("--prefix-cache") || args.count("--batch-invariant") || modelType != "qwen3_5_moe"))
             throw std::runtime_error("invalid expert executor configuration");
+        if (args.count("--audit-tp-sampling") && (args.at("--audit-tp-sampling") != 1 ||
+            args.at("--world-size") < 2 || args.at("--control-only") || args.at("--cuda-graph") ||
+            args.at("--custom-allreduce") || args.at("--prefix-cache") || args.count("--batch-invariant") ||
+            args.count("--executor-ep") || modelType != "qwen3_5"))
+            throw std::runtime_error("invalid sampling diagnostic configuration");
         session = args.at("--session");
         rank = static_cast<int>(args.at("--rank"));
         pid_t parentPid = static_cast<pid_t>(args.at("--parent-pid"));
@@ -1024,7 +1029,7 @@ int main(int argc, char **argv) {
                                          runtime.comm, runtime.hierarchicalCache.get(), std::move(startup),
                                          runtime.cudaGraph, !args.count("--cuda-graph-padding") ||
                                                             args.at("--cuda-graph-padding") != 0,
-                                         args.count("--executor-ep") != 0);
+                                         args.count("--executor-ep") != 0, args.count("--audit-tp-sampling") != 0);
                     if (retryControl) {
                         payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
                         response = Kind::ExecutorReply;

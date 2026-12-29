@@ -15,12 +15,12 @@ public:
     /**
      * @param parallel 本组规模、绑定设备及组内编号。
      * @param comm 借用当前 Worker 通信组，单卡允许为空。
-     * @param verified 所有卡是否已通过相同配置的一致性验证，必须全组相同。
-     *                 默认未通过，正式部署不允许通过本卡选项自行开启。
+     * @param independent 是否逐卡计算候选。仅一致性检查器和逐步核对的诊断组显式指定。
+     *                    正式部署在相同配置完成验证之前保持关闭，禁止按本卡切换。
      */
-    SamplingGroup(ParallelConfig parallel, ncclComm_t comm, bool verified = false) {
+    SamplingGroup(ParallelConfig parallel, ncclComm_t comm, bool independent = false) {
         const auto group = WorkerCollective(parallel.device, parallel.rank, parallel.world, comm);
-        if (group && !verified) broadcast = group;
+        if (group && !independent) broadcast = group;
         local = !broadcast || parallel.rank == 0;
     }
 
@@ -45,7 +45,7 @@ public:
     }
 
 private:
-    ncclComm_t broadcast{}; ///< 未验证的多卡组借用此句柄。空值表示本卡独立确定结果。
+    ncclComm_t broadcast{}; ///< 未验证的多卡组借用此句柄。空值表示本卡独立计算结果，诊断时仍需核对。
     bool local{};           ///< 创建时确定，接收广播的非根卡不执行采样。
 };
 } // namespace weaveinfer::distributed

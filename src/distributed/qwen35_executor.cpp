@@ -528,6 +528,7 @@ class DenseExecutor final : public IModelExecutor {
         bool saved{};              ///< 本代是否已经成功发布过快照，用于按页间隔的首次保存。
         // 仅诊断时把本请求稳定的描述符映射为局部编号，随请求销毁，不导出主机或设备地址。
         std::map<const Data *, size_t> traceSlots;
+        std::vector<const void *> residentAddresses; ///< 仅诊断时按线性层顺序记录本次新借用的保留地址，归还时核对，不导出。
         qwen35::DenseStateSlots::Lease cache; ///< 持有成对的卷积与递归状态和对应的 KV 页描述符。
         std::unique_ptr<Qwen3_5Model::ProcessDraft> draft; ///< 本代从零开始建立的预测历史，恢复缺失预测状态的前缀时保持为空。
         qwen35::CachePosition position; ///< 三类缓存的共同进度及本次分配是否仍可续算。
@@ -695,6 +696,39 @@ class DenseExecutor final : public IModelExecutor {
     }
 
     /**
+     * 核对空闲或刚借出的常驻槽。没有逻辑形状时只按本卡布局检查物理容量与独占性。
+     * @param slot 本次加载中已完整核实过的状态槽。
+     * @param seen 本轮检查中已登记的私有地址，跨所有槽和所有层排除重叠。
+     * @return 任一旧页、有效形状、借用地址或错误容量仍在时返回假。
+     */
+    bool EmptyResident(const qwen35::DenseStateSlots::Slot &slot,
+                       std::unordered_set<const void *> &seen) const {
+        if (!slot.resident || slot.layers.size() != plan.layerPlanId.size()) return false;
+        const uint64_t window = uint64_t(convLayout.channels) * convLayout.window;
+        const uint64_t matrix = uint64_t(recurrentLayout.heads) * recurrentLayout.keyDim * recurrentLayout.valueDim;
+        for (size_t i = 0; i < slot.layers.size(); ++i) {
+            const auto &[key, value] = slot.layers[i];
+            for (auto *part : {&key, &value}) {
+                if (!part->dims.empty() || !part->strides.empty() || !part->expansionDims.empty() ||
+                    !part->pageIndex.empty() || part->isPagedKVCache || part->pagedKVCacheData ||
+                    part->isLinearAttentionTransposed || part->lastPageLen) return false;
+                if (plan.layerPlanId[i] != 'L') {
+                    if (part->cudaData) return false;
+                    continue;
+                }
+
+                const uint64_t elements = part == &key ? window : matrix;
+                if (!part->isLinearAttention || part->dataType != DataType::FLOAT16 ||
+                    part->dataDevice != DataDevice::CUDA || !part->cudaData || part->cpuData ||
+                    part->isFake || part->cudaDataBorrowed || part->expansionSize != elements ||
+                    part->expansionBytes != elements * sizeof(uint16_t) ||
+                    !seen.insert(part->cudaData).second) return false;
+            }
+        }
+        return true;
+    }
+
+    /**
      * 收尾时核对本卡活动请求的页引用和独占状态，避免先析构错误描述符再检查引用数。
      * 设备访问已结束，执行器串行处理本卡指令。逐池持锁，不跨层持锁。
      * @param checkEmpty 销毁有页请求后仍需检查空池。未执行过前向的请求没有持有页。
@@ -705,6 +739,9 @@ class DenseExecutor final : public IModelExecutor {
         if (kvLayout.pageLen <= 0 || !stateSlots) return false;
         std::vector<int> owned;
         std::unordered_set<const void *> privateBuffers;
+        if (!stateSlots->InspectIdle([&](const auto &slot) {
+                return !slot.handle && EmptyResident(slot, privateBuffers);
+            })) return false;
         if (pending) {
             if (!stateSlots->Owns(pending->cache, pending->params.key, pending->handle)) return false;
             if (!prefixes || !pending->selectedPrefix || pending->position.Confirmed() ||
@@ -746,6 +783,10 @@ class DenseExecutor final : public IModelExecutor {
                 }
             }
 
+            if (!end && request.cache->resident) {
+                if (!EmptyResident(*request.cache, privateBuffers)) return false;
+                continue;
+            }
             owned.insert(owned.end(), request.pages.begin(), request.pages.end());
             for (size_t i = 0; i < layers.size(); ++i) {
                 const auto &[key, value] = layers[i];
@@ -754,7 +795,8 @@ class DenseExecutor final : public IModelExecutor {
                     if (!key.pageIndex.empty() || !value.pageIndex.empty() || key.cudaData || value.cudaData)
                         return false;
                 } else if (model->IsLinearAttentionLayer(int(i))) {
-                    if (!convLayout.Valid(key) || !recurrentLayout.Valid(value) ||
+                    if (!convLayout.Valid(key) || !recurrentLayout.Valid(value) || key.isFake || value.isFake ||
+                        key.cudaDataBorrowed || value.cudaDataBorrowed || key.cpuData || value.cpuData ||
                         !privateBuffers.insert(key.cudaData).second || !privateBuffers.insert(value.cudaData).second)
                         return false;
                 } else if (!key.isPagedKVCache || !value.isPagedKVCache ||
@@ -832,18 +874,28 @@ class DenseExecutor final : public IModelExecutor {
                 }
                 continue;
             }
-            for (const auto &entry : active) {
-                const auto &request = *entry.second;
-                if (!request.position.Confirmed()) continue;
-                const auto &[history, state] = request.cache->layers[i];
-                if (!add(history, storage.convolution) || !add(state, storage.recurrent)) return std::nullopt;
-            }
             if (prefixes) {
                 for (const auto &entry : prefixes->Entries()) {
                     const auto &[history, state] = entry.state->at(i);
                     if (!add(history, storage.convolution) || !add(state, storage.recurrent)) return std::nullopt;
                 }
             }
+        }
+
+        // 空闲和已借出两部分互斥。复用槽收到新请求但尚未提交首轮时，物理容量仍然存在。
+        auto addSlot = [&](const qwen35::DenseStateSlots::Slot &slot) {
+            for (size_t i = 0; i < slot.layers.size(); ++i) {
+                if (plan.layerPlanId[i] != 'L') continue;
+                const auto &[window, matrix] = slot.layers[i];
+                if (!add(window, storage.convolution) || !add(matrix, storage.recurrent)) return false;
+            }
+            return true;
+        };
+        if (!stateSlots->InspectIdle(addSlot)) return std::nullopt;
+        for (const auto &entry : active) {
+            const auto &request = *entry.second;
+            if ((request.position.Confirmed() || request.cache->resident) && !addSlot(*request.cache))
+                return std::nullopt;
         }
 
         // Eager 也会持有已经归还的验证槽；缩短 K 不释放先前的快照。图间共用槽只计一次。
@@ -884,14 +936,21 @@ class DenseExecutor final : public IModelExecutor {
     }
 
     /**
-     * 只为尚未发布的恢复上下文分配线性状态。故障注入位于真实卷积历史分配之后。
+     * 为尚未发布的恢复上下文取得线性状态。故障注入位于卷积历史绑定之后。
      * @param part 本卡新建的 FP16 状态描述符，四维时为递归矩阵。
      * @param position 选定的前缀长度，单位 Token。
      * @return 明确的容量不足返回 false，其他异常不能当作可撤销的缺额。
      */
     bool AllocateRestorePart(Data &part, uint32_t position) const {
-        if (failRestoreState && failRestoreState == position && part.dims.size() == 4) return false;
-        return TryAllocateRestoreState(part);
+        if (failRestoreState && failRestoreState == position && part.dims.size() == 4) {
+            // 本次未取得矩阵使用权，原有常驻容量不随撤销释放。
+            qwen35::DenseStateSlots::Slot::Reset(part);
+            return false;
+        }
+        if (!part.cudaData) return TryAllocateRestoreState(part);
+        if (part.dims.size() == 4 ? !recurrentLayout.Valid(part) : !convLayout.Valid(part))
+            throw std::logic_error("invalid resident prefix destination");
+        return true;
     }
 
     /**
@@ -906,7 +965,7 @@ class DenseExecutor final : public IModelExecutor {
             throw std::runtime_error("incomplete Qwen3.5 snapshot");
         std::vector<std::pair<const Data *, Data *>> copies;
         auto prepare = [&](const Data &from, Data &to) {
-            if (to.cudaData || to.cpuData || to.isPagedKVCache)
+            if ((!restoreAt && to.cudaData) || !to.dims.empty() || to.cpuData || to.isPagedKVCache)
                 throw std::logic_error("nonempty snapshot buffer");
             to.dataDevice = DataDevice::CUDA;
             if (restoreAt) to.dataDeviceIds = {parallel.device};
@@ -979,7 +1038,7 @@ class DenseExecutor final : public IModelExecutor {
     /**
      * 为 CPU 回载建立独立可写的 FP16 状态，卷积 [1,C,4]、递归 [1,H,K,V]。
      * @param hit 本次加载中已通过尺寸检查的只读状态快照。
-     * @param layers 新请求上下文，各线性层此前未分配，异常时由初始化失败路径统一回收。
+     * @param layers 新请求上下文，线性层的逻辑形状为空，已有独占分配时直接覆盖。
      * @param position 已协商的回载位置，单位 Token。
      * @return 容量不足返回 false，禁止在分配不全时发起传输。
      */
@@ -987,7 +1046,7 @@ class DenseExecutor final : public IModelExecutor {
         const auto flags = std::static_pointer_cast<Transposes>(hit.layout);
         size_t index = 0;
         auto allocate = [&](Data &to, const std::vector<int> &dims) {
-            if (to.cudaData || to.cpuData || to.isPagedKVCache)
+            if (!to.dims.empty() || to.cpuData || to.isPagedKVCache)
                 throw std::logic_error("nonempty Qwen3.5 host reload target");
             to.dataDevice = DataDevice::CUDA;
             to.dataDeviceIds = {device};
@@ -1022,6 +1081,12 @@ class DenseExecutor final : public IModelExecutor {
             for (auto *part : {&layers[i].first, &layers[i].second}) {
                 if (!model->IsLinearAttentionLayer(int(i))) {
                     ReleasePagedCacheReferences(*part, true);
+                    qwen35::DenseStateSlots::Slot::Reset(*part);
+                } else if (req.cache->resident) {
+                    // 只撤销本次已绑定的目标。未触及的层也保留原分配，不能按释放字节数上报。
+                    if (!part->dims.empty()) ++parts;
+                    qwen35::DenseStateSlots::Slot::Reset(*part);
+                    continue;
                 } else if (part->cudaData) {
                     part->FreeSpace();
                     ++parts;
@@ -1030,7 +1095,9 @@ class DenseExecutor final : public IModelExecutor {
                     throw std::runtime_error("incomplete restore resource rollback");
             }
         }
-        if (!RestoreDeviceIdle() || !CheckOwnership(true))
+        std::unordered_set<const void *> seen;
+        if (!RestoreDeviceIdle() || !CheckOwnership(true) ||
+            (req.cache->resident && !EmptyResident(*req.cache, seen)))
             throw std::runtime_error("unconfirmed restore resource rollback");
         isolated = false;
         if (failRestoreState == req.selectedPrefix) failRestoreState = 0;
@@ -1652,6 +1719,7 @@ public:
                     "unconfirmed prefix ownership before rollback", p.key}, int(status));
             }
             const auto retired = old.handle;
+            if (end) old.cache->resident = true;
             active.erase(it);
             if (stateSlots->Used() != active.size() || !CheckOwnership(true)) {
                 isolated = true;
@@ -1694,6 +1762,10 @@ public:
         if (!indexTraceDir.empty()) {
             for (size_t i = 0; i < next->cache->layers.size(); ++i) {
                 const auto &kv = next->cache->layers[i];
+                if (next->cache->resident && plan.layerPlanId[i] == 'L') {
+                    next->residentAddresses.push_back(kv.first.cudaData);
+                    next->residentAddresses.push_back(kv.second.cudaData);
+                }
                 next->traceSlots.emplace(&kv.first, 2 * i);
                 next->traceSlots.emplace(&kv.second, 2 * i + 1);
             }
@@ -3180,6 +3252,18 @@ private:
             list.push_back({kPagePool, uint64_t(current->pages[i])});
         }
         const auto slot = current->cache->index;
+        if (!current->residentAddresses.empty()) {
+            size_t n = 0, unchanged = 0;
+            for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
+                if (plan.layerPlanId[i] != 'L') continue;
+                const auto &[window, matrix] = current->cache->layers[i];
+                unchanged += window.cudaData == current->residentAddresses.at(n++);
+                unchanged += matrix.cudaData == current->residentAddresses.at(n++);
+            }
+            std::fprintf(stderr, "QWEN35_STATE_REUSE %u %llu %zu %zu %zu\n", parallel.rank,
+                         static_cast<unsigned long long>(handle), slot, unchanged, n);
+        }
+        if (confirmed) current->cache->resident = true;
         active.erase(request.uuid);
         if (stateSlots->Used() != active.size() || (pages && !CheckOwnership(true))) {
             isolated = true;

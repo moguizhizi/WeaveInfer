@@ -1124,7 +1124,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04X1a](#tp-04x1a) | [抢占时整请求换出换入（Swap）](../docs/tp/QWEN35_PROCESS_MIGRATION.md#preemption-swap) | 后续独立扩展，待讨论 | 待确定验证方案 | 未验收 | 评估完整推理状态的备份与回载成本、适用场景和失败回退，首版重算不依赖此能力 |
 | [TP-04X1b](#tp-04x1b) | [抢占重入的历史和恢复边界](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry) | 已接两种初始化路径、TP2 合成回执和 Worker 恢复输入检查 | 待编译及主机运行 0/4 | 未验收 | 恢复 0、128、896、1024，核对缩短恢复、直接解码、重算区间和第二个输出 |
 | [TP-04X1c](#tp-04x1c) | [稠密 TP2 抢占后逐卡回载](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry) | 已补双卡正式检查入口 | 待设备验证 0/3 | 未验收 | 无备份、双卡或单卡回载时分别核对归还、首步阶段、各卡实际输入及交付 |
-| [TP-04X1d](#tp-04x1d) | [抢占重入报告判定器](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry) | 已补完整与部分恢复的阶段和解码输入核对 | Python 模拟 34/34 | 验收成功 | 仅覆盖报告校验，拒绝阶段错误、跨请求取错 ID、错误代次、回载来源和重复交付 |
+| [TP-04X1d](#tp-04x1d) | [抢占重入报告判定器](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry) | 已核对重算、回载及首个解码输入 | Python 模拟 39/39 | 验收成功 | 仅覆盖报告校验，含忽略末卡缺页、回载卡错误和跨请求取错 ID |
+| [TP-04X1e](#tp-04x1e) | [稠密 TP4 抢占后逐卡回载与重算](../docs/tp/IMPLEMENTATION_PLAN.md#tier-reentry) | 已接正式调度及四卡设备检查入口 | 待编译及设备验证 0/2 | 未验收 | 末卡缺页时共同从零重算，或两卡各回载一页，检查重入后输出及最终占用 |
 | [TP-04X2](#tp-04x2) | [8.6.4 正式抢占的触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-preemption-trigger) | 已接同一保留请求逐卡需求复核 | 待编译及主机与设备验证 | 未验收 | 各副本独立判断，全部运行中请求缺页且常规手段无效时，抢占必须能让至少一个其他运行中请求继续执行 |
 | [TP-04X2a](#tp-04x2a) | [8.6.4 抢占前的安全暂停与恢复条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-preemption-trigger) | 已接各卡在用、在途计划、代次与历史校验 | 待编译及主机与设备验证 | 未验收 | 不抢占无法安全暂停或恢复的请求，预计回收量不能提前用于分配 |
 | [TP-04X2b](#tp-04x2b) | [8.2.3 新请求到达时的抢占限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-priority) | 已接运行集合优先，等待请求不触发抢占 | 待编译及主机与设备验证 | 未验收 | FCFS 和优先级模式下，新请求到达均不触发抢占，包括高优先级请求 |
@@ -1158,7 +1159,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AB1d](#tp-04ab1d) | [归还重试参数与握手](../docs/tp/IMPLEMENTATION_PLAN.md#release-recovery-query) | Python 服务入口与模拟协调器 | 7/7 后台通过 | 验收成功 | 仅覆盖参数成对传递、时限边界与回显校验 |
 | [TP-04AB1e](#tp-04ab1e) | 本代归还记录只读查询 | C++ 执行器回收历史 | 待编译及主机运行 0/6 | 未验收 | 正常记录、缺失、代次错误、未指定代次、抢占及卸载 |
 | [TP-04AB1f](#tp-04ab1f) | 原会话归还核实协议 | C++ 通信线程和 Worker | 待编译及主机运行 0/3 | 未验收 | 核实与进行中交错、原记录冲突、错代查询。四卡重试另见 [TP-04Q9c](#tp-04q9c) |
-| [TP-04AB2](#tp-04ab2) | [抢占后重新分配与资源代次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-generation) | 已接[原代保留及整代重分配](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)及[单卡抢占释放](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-preempt-release)，已接[多卡控制回执](../docs/tp/IMPLEMENTATION_PLAN.md#tp-group-control)，多卡实机接入待完成 | 待编译及验证 | 未验收 | 核对保留原资源时代次不变，归还后重新分配时代次递增。旧代次的迟到确认不得改变当前代次的资源状态或触发重复归还 |
+| [TP-04AB2](#tp-04ab2) | [抢占后重新分配与资源代次](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-generation) | 已接[原代保留及整代重分配](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-reentry)、[单卡抢占释放](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-preempt-release)、[多卡控制回执](../docs/tp/IMPLEMENTATION_PLAN.md#tp-group-control)及 [TP2](#tp-04x1c)、[TP4](#tp-04x1e) 设备检查入口 | 待编译及验证 | 未验收 | 核对保留原资源时代次不变，归还后重新分配时代次递增。旧代次的迟到确认不得改变当前代次的资源状态或触发重复归还 |
 | [TP-04AB2a](#tp-04ab2a) | 单卡抢占重入记录判定 | Python 合成记录 | 5/5 通过 | 验收成功 | 仅覆盖记录判定，含重算步骤、漏行及错误采样注入 |
 | [TP-04AB2b](#tp-04ab2b) | 抢占释放指令与应答关联 | 已接 C++ 协议和 12 项主机用例 | 待编译及验证 | 未验收 | 核对释放前置条件、帧边界、归还进度、零占用与代次 |
 | [TP-04AB2c](#tp-04ab2c) | Qwen3.5 稠密单卡抢占释放及重入 | 已接 C++ 执行器与双请求进程组用例 | 待编译及 GPU 验证 | 未验收 | 核对释放单次分配、同卡另一请求推进、重算采样步及重复旧代释放 |
@@ -5681,6 +5682,12 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04x1d"></a>
 
 **TP-04X1d｜抢占重入报告判定器**　2026-12-29 本地后台记录 `20261229T143549Z_tier_reentry_04c41cc0` 退出码 0，34/34。新增误走 Prefill、提前 Decode 和单卡读入其他请求 ID 三个反例。仅验证 Python 报告判定。此前版本的本地后台记录 `20261229T054922Z_tier_reentry_c77f7bd6` 的退出码为 0。四组主机、三组设备模拟证据和 24 个破坏记录的反例通过。未执行 C++ 检查器或 GPU 推理。
+
+2026-12-29 [Python 重入记录检查](../test/distributed/run_tier_reentry.py)后台运行 `20261229T193017Z_tier_reentry_297e8bc7` 退出码 0，39/39。增加两种四卡页池分布，分别注入漏掉末卡否决、回载卡错误和末卡使用错误 Token，均按对应原因拒绝。
+
+<a id="tp-04x1e"></a>
+
+**TP-04X1e｜稠密 TP4 抢占后逐卡回载与重算**　[原生入口](../test/distributed/prefix_budget_check.cpp)调用常驻调度器。两个请求各用 8 页，先交付一个 Token，再让后到者归还并按原 UUID 新代重入。四卡分别验证末卡缺少备份和仅 Rank 1、3 需要主机回载。检查六类证据，包括旧代归还、共同恢复位置、本卡回载页、实际输入、输出与参考分数及结束后活动占用。
 
 <a id="tp-04x2"></a>
 

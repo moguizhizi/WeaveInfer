@@ -3498,7 +3498,8 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [请求生命周期](../../include/distributed/request_lifecycle.h)在收到共同恢复结果且各卡确认分配后确定首步。新代次已接受至少一个输出，且覆盖了最后一次前向的全部位置时，从 `NONE` 直接进入 `DECODE`。最后一个已交付 ID 仍占一个输入位置、扣一个 Token 的预算，只采样下一步。首次准入、抢占前尚无输出或仍缺历史时保留 `PREFILL`，即使重算到最后仅剩一个位置也不提前切换。
 - C++ [Worker](../../src/distributed/executor_worker.cpp)从重新准入的输入末尾取已接受 ID，经 CUDA Runtime 写入本代独占的 FP32 采样槽，确认本地拷贝完成再回执。该输入不重放采样，不推进随机流和惩罚历史。[批次映射](../../src/distributed/executor_batch.h)在缩短恢复范围或首步前向完成后清除恢复标记。[稠密](../../src/distributed/qwen35_executor.cpp)与 [MoE](../../src/distributed/qwen35_moe_executor.cpp) 的 C++ 执行器各自核对实际恢复位置和 ID，沿用 CUDA C++ 普通解码，不用旧代的候选预测。
 - C++ [主机与设备检查入口](../../test/distributed/prefix_budget_check.cpp)复用正式会话、调度、归还和交付流程。主机通过逐卡协议回执验证四个恢复起点，检查本卡先恢复 1024 再协商至 896 时撤销解码输入。设备通过稠密 [Qwen3.5 执行器](../../src/distributed/qwen35_executor.cpp)及原有 CUDA 计算路径验证两卡均为 16 页时的无备份与主机写穿，以及第二张卡有 17 页时的局部回载。
-- Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)增加 `--tier-reentry-only`。Python [报告端](../../test/distributed/run_tier_reentry.py)独立核对每代提交、前向、采样、归还与回载凭据，并对照上一代的最后一次交付检查每卡实际解码输入。`--fixtures-only` 只验证判定器。主机使用 `--build` 指向已编译产物，双卡另需 `--model` 和 `--architecture`。磁盘层与更长历史的验证另计。
+- 四卡设备检查沿用同一 C++ 调度与 CUDA C++ 前向。页数为 `17,17,17,16` 且关闭主机备份时，前三卡可恢复，末卡缺页，全组从零重算。页数为 `17,16,17,16` 且开启主机写穿时，仅 Rank 1 和 3 各回载一页，全组恢复至 1024。两种规模均在请求全部结束后由检查器逐卡核对活动占用归零，允许缓存保留可复用前缀。正式推理流程不增加查询。
+- Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--tier-reentry-only`。Python [报告端](../../test/distributed/run_tier_reentry.py)独立核对每代提交、前向、采样、归还、各卡本地及共同命中位置与回载凭据，并对照上一代的最后一次交付检查每卡实际解码输入。`--fixtures-only` 只验证判定器。主机使用 `--build` 指向已编译产物。设备另需 `--model` 和 `--architecture`，[用例选择](../../test/distributed/run_qwen35_batch.py)默认仅运行 TP2，明确指定 `--world 4` 时仅运行 TP4。磁盘层与更长历史的验证另计。
 
 <a id="prefix-reentry-failure"></a>
 

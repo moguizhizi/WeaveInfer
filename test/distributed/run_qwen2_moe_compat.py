@@ -120,6 +120,10 @@ def generate(build, directory, model, devices, mode, inputs, vocab):
         hardware = machine(session.ready["workers"], devices)
         for index, request in enumerate(inputs):
             report = session.generate(request)
+            if not ep and directory.name == "candidate" and vocab <= 250000:
+                require("gpu_sampling" in session.ready["model_features"]["common"] and
+                        report["gpu_sampling_steps"] == len(report["token_ids"]),
+                        "候选版普通 TP 未使用完整的设备采样路径")
             reused = check_generation(report, request, EP_BACKEND if ep else TP_BACKEND,
                                       world, graph, prefix, index, vocab)
             # 夹具无文本分词器，使用可逆的十进制 Token 串，原始响应不改写。

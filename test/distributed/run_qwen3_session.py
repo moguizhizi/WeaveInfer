@@ -146,6 +146,11 @@ def main():
                             streamed = []
                             report = session.generate(request, on_token=streamed.append if task_name.startswith("stream_") else None)
                             verify_output(report, request, vocab)
+                            if vocab <= 250000:
+                                require("gpu_sampling" in session.ready["model_features"]["common"] and
+                                        report["gpu_sampling_steps"] == len(report["token_ids"]),
+                                        "missing confirmed GPU sampling steps")
+                                row["gpu_sampling_steps"] = report["gpu_sampling_steps"]
                             row.update(execution=report.get("execution"), graph=report.get("graph"))
                             if args.custom_allreduce:
                                 ar = report['graph'][0]['allreduce']

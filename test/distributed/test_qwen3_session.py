@@ -100,15 +100,21 @@ def fixture():
         nonlocal saved_prompt
         if mode.startswith("compat_caps_") and value["event"] in ("ready", "shutdown"):
             names = ["text", "single_request", "host_logits"]
-            if mode == "compat_caps_moe":
+            if mode in ("compat_caps_moe", "compat_caps_gpu_moe"):
                 names.append("moe")
-            elif mode != "compat_caps_previous":
+            if mode not in ("compat_caps_previous", "compat_caps_moe"):
                 names.append("request_identity")
+            if mode.startswith("compat_caps_gpu"):
+                names.extend(("gpu_sampling", "random_sampling"))
             if graph_enabled:
                 names.append("legacy_decode_graph")
             if prefix_enabled:
                 names.append("prefix_cache")
             ranks = [names[:], names[::-1]]
+            if mode == "compat_caps_gpu_no_random":
+                ranks[0].remove("random_sampling")
+            if mode == "compat_caps_gpu_partial":
+                ranks[1].remove("gpu_sampling")
             if mode == "compat_caps_wrong_rank":
                 ranks[1][-1] = "gpu_sampling"
             if mode == "compat_caps_partial_identity":
@@ -422,6 +428,25 @@ class SessionTests(unittest.TestCase):
     def test_compat_moe(self):
         with self.compat_session("moe", "qwen2_moe") as session:
             self.assertIn("moe", session.ready["model_features"]["common"])
+
+    def test_compat_gpu_dense(self):
+        with self.compat_session("gpu", cuda_graph=True, prefix_cache=True) as session:
+            info = session.ready["model_features"]
+            self.assertTrue({"gpu_sampling", "request_identity", "random_sampling"} <= set(info["common"]))
+            self.assertEqual(session.generate(self.request)["token_ids"], [1])
+        self.assertEqual(session.shutdown["model_features"], info)
+
+    def test_compat_gpu_moe(self):
+        with self.compat_session("gpu_moe", "qwen2_moe") as session:
+            self.assertTrue({"gpu_sampling", "moe", "request_identity"} <= set(session.ready["model_features"]["common"]))
+
+    def test_compat_gpu_missing_random(self):
+        with self.assertRaisesRegex(RuntimeError, "compatibility features at rank 0"):
+            self.compat_session("gpu_no_random").start().wait_ready()
+
+    def test_compat_gpu_partial(self):
+        with self.assertRaisesRegex(RuntimeError, "compatibility features at rank 1"):
+            self.compat_session("gpu_partial").start().wait_ready()
 
     def test_compat_wrong_family(self):
         with self.assertRaisesRegex(RuntimeError, "compatibility features at rank 0"):

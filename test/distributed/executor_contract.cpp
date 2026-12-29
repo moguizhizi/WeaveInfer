@@ -194,7 +194,8 @@ public:
     }
 
     Completion<BeginInfo> BeginRequest(BeginParams p) override {
-        Require(!live && p.positionBegin == (test == "qwen3_lifecycle" ? 0u : 7u) && p.capacityTokens == 8 && p.input && p.input->size() == 5 &&
+        const bool identified = test == "qwen3_lifecycle" || (test == "qwen3_cancel_reuse" && !p.cancelled);
+        Require(!live && p.positionBegin == (identified ? 0u : 7u) && p.capacityTokens == 8 && p.input && p.input->size() == 5 &&
                 p.restore && p.restore->tokens == 4 && p.restore->sources.empty());
         key = p.key;
         live = true;
@@ -223,7 +224,10 @@ public:
         Require(item.key == key && item.context == 42 && item.offset == 0 && item.start == progress &&
                 item.count == 1 && item.sampleStep == (prefill ? 1u : 2u) &&
                 item.phase == (prefill ? Phase::Prefill : Phase::Decode));
-        if (prefill) Require(!input.localTokens);
+        Require(input.deviceScoresOnly == (test == "qwen3_cancel_reuse"));
+        if (prefill) Require(!input.localTokens && !item.decodeToken && !item.decodeId);
+        else if (input.deviceScoresOnly)
+            Require(!input.localTokens && item.decodeToken && *item.decodeToken == 0.0f && item.decodeId == 0u);
         else Require(input.localTokens && *input.localTokens == std::vector<uint32_t>{6});
         calls.push_back(prefill ? "prefill" : "decode");
         if (test == "qwen3_failed_batch") {
@@ -236,6 +240,7 @@ public:
         if (test == "qwen3_stale_batch") ++result.items.front().first.generation;
         DeviceBuffer sentinel{std::make_shared<RequestKey>(key), 4 * sizeof(float), {}};
         LogitsView view{std::move(sentinel), 4, 4, 4, {{key, *item.sampleStep}}, {1, 2, 3, 4}};
+        if (input.deviceScoresOnly) view.hostCopy.clear();
         if (test == "qwen3_wrong_shard") view.vocabBegin = 0;
         if (test == "qwen3_stale_sample") ++view.rows.front().step;
         return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(result))};
@@ -368,11 +373,46 @@ void CheckQwen3(const std::string &name) {
         } catch (const Qwen3GenerationCancelled &) {}
         Reject([&] { worker.Decode(6); });
         worker.End();
-        begin(2, false);
-        Require(worker.Query().value().key == Qwen3Compat::Key(12, 2));
+        // 取消旧主机请求后，在相同执行器上用新代次验证设备计划。主机标量模拟本卡地址，不执行 CUDA。
+        const auto key = Qwen3Compat::Key(12, 2);
+        ExecutorCommand first{ExecutorOp::ExecuteBatch, key};
+        first.prompt = {1, 2, 3, 4, 5};
+        first.capacity = 8;
+        first.count = 5;
+        first.step = 1;
+        SamplingParameters sampling{0.5, 3, 0.75, 99, 1.25};
+        std::optional<uint32_t> host = 6;
+        auto wire = EncodeQwen3Plan(first, std::nullopt, 300000, &sampling);
+        auto plan = DecodeQwen3Plan(wire, true, host, true);
+        Require(!host && plan.sampling.temperature == 0.5 && plan.sampling.topK == 3 &&
+                plan.sampling.topP == 0.75 && plan.sampling.seed == 99 && plan.sampling.repeatPenalty == 1.25);
+        Require(worker.ExecuteDevice(plan, nullptr, std::nullopt, {}).hostCopy.empty());
+        Require(worker.Query().value().key == key);
+
+        ExecutorReply row{8, 5, 0, {2, 0, 0}};
+        std::vector<Message> replies{{Kind::PrefillLogits, 12, 2, EncodeReply(first, row)},
+                                     {Kind::PrefillLogits, 12, 2, EncodeReply(first, row, 1)}};
+        auto result = DecodeCompatSamples(first, replies, 2, 4);
+        Require(result.token == 0 && result.logits.empty() && result.rankUsage.size() == 2);
+        Reject([&] { DecodeCompatSamples(first, replies, 2, 128); });
+        ExecutorCommand next{ExecutorOp::ExecuteBatch, key};
+        next.phase = Phase::Decode;
+        next.start = 5;
+        next.step = 2;
+        next.count = 1;
+        Reject([&] { EncodeQwen3Plan(next, 0, 300000, &sampling); });
+        auto bytes = EncodeQwen3Plan(next, std::nullopt, 300000, &sampling);
+        auto decode = DecodeQwen3Plan(bytes, false, host, true);
+        Require(!host && decode.sampling.IsDefault());
+        float slot = float(result.token);
+        Require(worker.ExecuteDevice(decode, &slot, result.token, {}).hostCopy.empty());
+        Reject([&] { worker.ExecuteDevice(decode, &slot, result.token, {}); });
+        ExecutorCommand finish{ExecutorOp::EndRequest, key};
+        finish.reason = FinishReason::STOP;
+        worker.End(EncodeCommand(finish));
         worker.Unload();
         Require(calls == std::vector<std::string>({"load", "begin", "cancel", "begin", "prefill", "query",
-                                                   "end", "unload"}));
+                                                   "decode", "end", "unload"}));
         return;
     }
 

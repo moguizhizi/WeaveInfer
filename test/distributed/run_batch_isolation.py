@@ -7,7 +7,7 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 
 HOST = ("first", "middle", "last", "device_error", "bad_id", "disabled", "prefix", "guard", "worker_pages",
-        "changed", "wire_valid", "wire_generation", "wire_disagree", "wire_position", "wire_pages",
+        "changed", "worker_bytes", "wire_valid", "wire_generation", "wire_disagree", "wire_position", "wire_pages",
         "wire_success", "wire_mixed", "wire_rank", "wire_short", "wire_suffix", "wire_window", "wire_missing",
         "round", "round_missing")
 FIXTURES = ("single", "tp2", "tp4", "tag", "rank", "count", "zero", "over", "no_sample", "disagree", "vocab",

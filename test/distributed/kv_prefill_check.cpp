@@ -229,10 +229,16 @@ Counts Drive(const std::string &mode) {
             // 首次计算占满 16 页。仅最后一张卡多报余量，整组最小值仍为零。
             if (seed && mode == "direct_over" && rank == 3) row.readyPages = 1;
             if (seed && mode == "direct_safe_over") row.safePages = rank == 3 ? 1 : 0;
-            if (seed && mode == "direct_usage") --row.usage.pages;
             messages[rank].payload = protocol::EncodePlanReplies(commands, {row}, rank);
         }
-        return protocol::DecodeGroupPlanReplies(commands, messages, world);
+        auto results = protocol::DecodeGroupPlanReplies(commands, messages, world);
+        // 在传输校验后注入错误，独立验证单请求生成入口对后端回执的复核。
+        if (seed && mode == "direct_usage") {
+            auto &row = results.front();
+            --row.usage.pages;
+            for (auto &usage : row.rankUsage) --usage.pages;
+        }
+        return results;
     };
 
     GenerationBackend backend;

@@ -40,12 +40,14 @@ void Worker(const std::string &mode) {
         }
         if (mode == "changed" && id == 4) progress.released.slots = 1;
         if (mode == "worker_pages" && id == 1) progress.allocated.pages = 0;
+        if (mode == "worker_bytes" && id == 4) progress.allocated.bytes = 1;
         report.items.emplace_back(key, progress);
         plans.push_back(cmd);
     }
     if (mode == "guard") active.begin()->second.guard.emplace();
     if (mode == "prefix") report.readyPages = 0;
     const bool safe = mode == "first" || mode == "middle" || mode == "last";
+    const bool badAllocation = mode == "changed" || mode == "worker_pages" || mode == "worker_bytes";
     const size_t fault = mode == "first" ? 1 : mode == "last" ? 3 : 2;
     float slots[4]{};
     const auto submitted = PrepareBatch(plans, active, slots, 4);
@@ -61,11 +63,15 @@ void Worker(const std::string &mode) {
                 if (mode == "bad_id") return 8;
                 throw NonfiniteLogits();
             }, mode != "disabled");
-    } catch (const std::runtime_error &) {
-        Check(!safe && calls == fault, "unexpected failure path");
+    } catch (const std::runtime_error &error) {
+        if (badAllocation)
+            Check(!calls && std::string(error.what()) == "invalid batch KV allocation", "sampled unconfirmed allocation");
+        else
+            Check(!safe && calls == fault, "unexpected failure path");
         for (const auto &entry : active)
             Check(!entry.second.outputInvalid && !entry.second.computed && !entry.second.accepted &&
-                  !entry.second.sample, "unexpected partial result");
+                  !entry.second.sample && !entry.second.begin.usage.pages && entry.second.begin.usage.slots == 1 &&
+                  !entry.second.begin.usage.bytes, "unexpected partial result");
         return;
     }
 

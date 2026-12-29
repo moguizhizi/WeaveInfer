@@ -12,7 +12,7 @@ HOST = {**dict.fromkeys(("pair", "initial", "cancel", "all", "skew", "agree", "l
         "stale": "session/sequence mismatch", "empty": "invalid local continuation mask",
         "resurrect": "invalid collective continuation mask", "bad_flag": "invalid collective continuation mask",
         "mask": "inconsistent TP continuation mask", "owner": "skipped continuation identity mismatch",
-        "pages": "inconsistent TP batch progress", "vocab": "inconsistent TP batch progress",
+        "pages": "invalid executor progress or usage", "vocab": "inconsistent TP batch progress",
         "room": "incomplete TP available KV pages", "missing": "incomplete TP continuation replies"}
 DEVICE = {f"tp{world}_{kind}": (world, kind == "stop") for world in (2, 4) for kind in ("regular", "stop")}
 GUARDS = {"guarded_tp2": 2, "guarded_tp4": 4}

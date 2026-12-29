@@ -25,7 +25,8 @@ CASES = {
     "missing_scores": (2, "trace", PROGRESS), "zero_step_id": (4, "mixed", PROGRESS),
     "bad_uuid": (4, "single", IDENTITY), "bad_generation": (2, "single", IDENTITY),
     "bad_step": (2, "single", IDENTITY), "bad_computed": (2, "single", PROGRESS),
-    "bad_slots": (2, "single", PROGRESS), "bad_pages": (2, "single", MISMATCH),
+    "bad_slots": (2, "single", PROGRESS), "bad_pages": (2, "single", PROGRESS),
+    "all_short_page": (4, "mixed", PROGRESS),
     "bad_vocab": (2, "single", MISMATCH), "wrong_order": (4, "mixed", IDENTITY),
     "bad_count": (4, "mixed", "batch reply count mismatch"), "short_peer": (2, "single", SHORT),
 }
@@ -54,6 +55,9 @@ def wire(name, directory):
                 vocab += int(name == "bad_vocab")
                 slots -= int(name == "bad_slots")
                 pages += int(name == "bad_pages")
+            if name == "all_short_page" and i == 1:
+                # 第 129 个位置已跨页，即便四卡一致报告一页也必须在解码时拒绝。
+                pages -= 1
             if name == "bad_token":
                 token = vocab
             if i == 2 and name == "zero_step_id":

@@ -15,7 +15,8 @@ FIXTURES = (*HOST, *DEVICE, "wrong_generation", "wrong_history", "double_reentry
             "over_budget", "wrong_suffix", "missing_reentry", "extra_forward", "repeat_sample",
             "wrong_delivery", "lost_output", "missing_shutdown", "lost_rank", "wrong_vote", "no_reload",
             "extra_reload", "wrong_source", "wrong_components", "stale_release", "still_active",
-            "duplicate_page", "missing_page", "wrong_count", "extra_index")
+            "duplicate_page", "missing_page", "wrong_count", "extra_index",
+            "unexpected_prefill", "premature_decode", "wrong_decode_input")
 PROGRESS = "WEAVEINFER_GENERATION_PROGRESS"
 REENTRY = "WEAVEINFER_GENERATION_REENTRY"
 
@@ -24,7 +25,8 @@ def expected_ranges(restored):
     """/** 每个新代的执行起点来自实际共同恢复位置。原代两个请求各执行八个整页。 */"""
     first = [(start, 128, "prefill", int(start == 896)) for start in range(0, 1024, 128)]
     tail = [(start, 128, "prefill", 0) for start in range(restored, 1024, 128)]
-    return {(A, 1): first + [(1024, 1, "decode", 2)], (B, 1): first, (B, 2): tail + [(1024, 1, "prefill", 2)]}
+    last = "prefill" if tail else "decode"
+    return {(A, 1): first + [(1024, 1, "decode", 2)], (B, 1): first, (B, 2): tail + [(1024, 1, last, 2)]}
 
 
 def audit(directory, name, output, row):
@@ -77,7 +79,8 @@ def audit(directory, name, output, row):
                 history = step
         if observed[key, generation] != expected:
             raise ValueError(f"wrong execution history for {key} generation {generation}")
-    row.update(restored=restored, recomputed=1025 - restored, delivered=delivered)
+    row.update(restored=restored, recomputed=1024 - restored, delivered=delivered,
+               resume_phase=ranges[B, 2][0][2])
     if name in DEVICE:
         audit_workers(directory / "trace", name, ranges[B, 2], row)
 
@@ -112,9 +115,10 @@ def audit_workers(root, name, intervals, row):
         row["reload_pages"].append(int(reload))
         if {p.name for p in folder.glob("index_3_*")} != {f"index_3_{start}.txt" for start, *_ in intervals}:
             raise ValueError("unexpected recomputation")
-        for start, count, *_ in intervals:
+        for start, count, phase, _ in intervals:
             first = (folder / f"index_3_{start}.txt").read_text().splitlines()[0]
-            if first.split() != [B, "2", "3", "0", str(start), str(count), "0"]:
+            token = row["delivered"][B][0] if phase == "decode" else 0
+            if first.split() != [B, "2", "3", "0", str(start), str(count), str(token)]:
                 raise ValueError("wrong forward range")
 
 
@@ -158,6 +162,8 @@ def probe(args, directory, row, *, peer=False):
 def fixture(directory, name, row):
     """/** 手工构造交付顺序与逐卡证据，单独破坏回执、计数、来源和归还记录。 */"""
     target = name if name in HOST or name in DEVICE else "one_rank"
+    if name == "premature_decode":
+        target = "host_partial"
     restored = (HOST | DEVICE)[target]
     log = []
 
@@ -186,7 +192,8 @@ def fixture(directory, name, row):
         log.extend([" ".join(receipt)] * (2 if name == "double_reentry" else 1))
     for page in range(restored // 128, 8):
         block(B, 2, page * 128, 128)
-    block(B, 2, 1024, 1, 18)
+    decode = (restored == 1024 and name != "unexpected_prefill") or name == "premature_decode"
+    block(B, 2, 1024, 1, 18, "decode" if decode else "prefill")
     if name in ("extra_forward", "repeat_sample"):
         log.append(log[-2 if name == "extra_forward" else -1])
     (directory / f"{target}.stderr.log").write_text("\n".join(log) + "\n")
@@ -216,7 +223,10 @@ def fixture(directory, name, row):
                 (path / "host_3.txt").write_text(f"{B} 2 3 1024 {pages} {parts}")
             for start in range(0 if name == "extra_index" else restored, 1025, 128):
                 count = 128 if start != 1024 or name == "wrong_count" else 1
-                (path / f"index_3_{start}.txt").write_text(f"{B} 2 3 0 {start} {count} 0")
+                token = 17 if decode else 0
+                if name == "wrong_decode_input" and rank == 1:
+                    token = 9
+                (path / f"index_3_{start}.txt").write_text(f"{B} 2 3 0 {start} {count} {token}")
 
     try:
         audit(directory, target, output, row)

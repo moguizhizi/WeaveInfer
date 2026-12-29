@@ -1,3 +1,4 @@
+#include "distributed/executor_batch.h"
 #include "distributed/executor_protocol.h"
 #include "distributed/process_generation.h"
 
@@ -138,7 +139,9 @@ GenerationBackend ReentryHost(uint32_t restored, bool &released) {
     backend.ranks = 2;
     backend.residentPageTokens = 128;
     backend.validate = [](const auto &, const auto &, uint32_t) {};
-    backend.submit = [restored, &released](const ExecutorCommand &cmd, const GenerationInput &) {
+    // 只镜像第二代的首次绑定。设备结果值由 TP2 设备用例另外核对。
+    auto active = std::make_shared<sync_worker::ActiveRequests>();
+    backend.submit = [restored, &released, active](const ExecutorCommand &cmd, const GenerationInput &) {
         ExecutorReply row{32};
         if (cmd.op == ExecutorOp::LoadModel) {
             row.kvPages = 16;
@@ -159,8 +162,25 @@ GenerationBackend ReentryHost(uint32_t restored, bool &released) {
                     cmd.restorePages != 8 || !std::all_of(cmd.prompt.begin(), cmd.prompt.end() - 1,
                                                          [](uint32_t token) { return token == 6; }))
                     throw std::runtime_error("wrong generation history or restore budget");
-                row.computed = restored;
-                row.usage.pages = restored / 128;
+                ModelInfo model{};
+                model.vocabSize = 32;
+                model.capacity.slots = 1;
+                auto begin = cmd;
+                auto input = std::make_shared<const std::vector<uint32_t>>(std::move(begin.prompt));
+                BeginInfo info{cmd.key, 3, restored, {restored / 128, 1, 0}, false, "reentry"};
+                if (restored == 896) {
+                    // 本卡先命中全部历史，另一张卡拒绝该快照。共同恢复缩短一页后不能沿用旧槽输入。
+                    BeginInfo full{cmd.key, 2, 1024, {8, 1, 0}, false, "reentry"};
+                    sync_worker::FinishBegin(*active, model, begin, 0, full, false, {}, input);
+                    if (active->at(cmd.key.uuid).restoredToken != 17)
+                        throw std::runtime_error("missing initial restored input");
+                    row.declinedPrefix = 1024;
+                    row = protocol::CompletePrefixRestore(cmd, row, [&](ExecutorCommand retry) {
+                        return sync_worker::FinishBegin(*active, model, retry, 0, info, false);
+                    });
+                } else {
+                    row = sync_worker::FinishBegin(*active, model, begin, 0, info, false, {}, input);
+                }
             }
         } else if (cmd.op != ExecutorOp::EndRequest && cmd.op != ExecutorOp::UnloadModel) {
             throw std::runtime_error("unexpected reentry control");
@@ -171,9 +191,22 @@ GenerationBackend ReentryHost(uint32_t restored, bool &released) {
             frames[rank].payload = protocol::EncodeReply(cmd, row, rank);
         return protocol::DecodeGroupControlReply(cmd, frames, frames.size());
     };
-    backend.batch = [](const std::vector<ExecutorCommand> &plans) {
+    backend.batch = [active, restored](const std::vector<ExecutorCommand> &plans) {
         std::vector<ExecutorReply> rows;
         for (const auto &cmd : plans) {
+            if (cmd.key.generation == 2 && cmd.start == restored) {
+                float slot = -1;
+                sync_worker::SampleBindings bindings;
+                const auto batch = sync_worker::PrepareBatch({cmd}, *active, &slot, 1, 0, &bindings);
+                bindings.Check(batch, *active, &slot, 1);
+                const auto &item = batch.items.at(0);
+                const auto &owner = active->at(cmd.key.uuid);
+                if (owner.accepted != 1 || owner.sample || (restored == 1024
+                        ? item.phase != Phase::Decode || item.decodeId != 17 || item.decodeToken != &slot ||
+                          item.sampleStep != 2 || item.count != 1
+                        : item.phase != Phase::Prefill || item.decodeId || item.decodeToken || owner.restoredToken))
+                    throw std::runtime_error("wrong reentry input binding");
+            }
             ExecutorReply row{32};
             row.computed = cmd.start + cmd.count;
             row.usage = {(row.computed + 127) / 128, 1, 0};

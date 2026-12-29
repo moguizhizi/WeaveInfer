@@ -868,9 +868,23 @@ def serve(args, report, children, stack):
                     replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
 
 
+def check_device(args):
+    """/** 按模拟设备清单核对原逻辑编号、父进程及 CUDA UUID 的两个小端片段。 */"""
+    index = int(args["--device"])
+    identity = (4 - index).to_bytes(16, "big")
+    if (len(args) != 4 or int(args["--parent-pid"]) != os.getppid() or
+            int(args["--check-device-low"]) != int.from_bytes(identity[:8], "little") or
+            int(args["--check-device-high"]) != int.from_bytes(identity[8:], "little")):
+        raise SystemExit(1)
+    print("WEAVEINFER_DEVICE_READY", flush=True)
+    raise SystemExit(0)
+
+
 def main():
     """/** 核对入口下发的真实参数，使用继承进程组的子进程模拟 Worker。 */"""
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+    if "--check-device-low" in args:
+        check_device(args)
     devices = [int(d) for d in args["--devices"].split(",")]
     moe = Path(args["--model"]).name.startswith(
         ("resident_moe_", "resident_load_dp_moe_", "resident_load_dp_pair_moe_", "resident_load_moe_ep_"))

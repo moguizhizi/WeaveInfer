@@ -28,6 +28,9 @@ from qwen3_layer_reference import prefill
 
 def fixture():
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+    if "--check-device-low" in args:
+        from qwen35_entry_fixture import check_device
+        check_device(args)
     mode = Path(args["--model"]).name
     channel = socket.socket(fileno=int(args["--session-fd"]))
     cancellation = socket.socket(fileno=int(args["--cancel-fd"]))

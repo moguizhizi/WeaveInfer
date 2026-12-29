@@ -25,7 +25,7 @@ INVALID = {
 CASES = tuple(INVALID) + tuple(f"{kind}_{policy}" for policy in POLICIES
                                for kind in ("replace", "waiting", "cancel")) + (
     "http_waiting", "http_cancel", "http_timeout", "http_both_exhausted", "http_busy", "http_completed",
-    "http_partial", "http_standalone",
+    "http_partial", "http_standalone", "http_bad_device", "http_probe_timeout", "http_probe_close",
     "replace_tp2", "startup_failure", "startup_retry", "changed_model", "limit", "both_exhausted",
     "lost_cleanup", "stop_handshake", "stop_interval", "creation_error", "bad_capability", "timeout", "completed", "independent", "busy", "empty_pool")
 
@@ -341,7 +341,33 @@ def fixture(directory, name, row):
         row["old_workers"] = model.ready["workers"]
         args.tp_binary = "must-not-be-read-again"
         try:
-            if name == "partial":
+            if name in ("probe_timeout", "probe_close"):
+                marker = template.root / "probe.pid"
+                slow = template.root / "slow-probe"
+                slow.write_text(f"#!{sys.executable}\nimport os,time,pathlib\n"
+                                f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n")
+                slow.chmod(0o700)
+                model.replicas[0].session.worker = slow
+                model.timeout = 1 if name == "probe_timeout" else 30
+                terminate(model)
+                wait_for(lambda: marker.exists() and marker.read_text(), "device check not started")
+                if name == "probe_close":
+                    model.close()
+                else:
+                    wait_for(lambda: 0 in model._recovery_errors and not model._recovering, "timeout ignored")
+                    require("timed out" in model._recovery_errors[0], "wrong isolation reason")
+                row["probe_pid"] = int(marker.read_text())
+                require(not Path(f"/proc/{row['probe_pid']}").exists() and not model._attempts[0],
+                        "probe survived or replacement was started")
+            elif name == "bad_device":
+                old = model.replicas[0]
+                model.plan["replicas"][0]["devices"][0]["uuid"] = "00000000-0000-0000-0000-000000000099"
+                terminate(model)
+                wait_for(lambda: 0 in model._recovery_errors and not model._recovering, "unsafe rebuild")
+                require("device check failed" in model._recovery_errors[0] and model.state == "failed" and
+                        old.session.process_group_reaped and model.replicas[0] is old and not model._attempts[0],
+                        "device identity mismatch did not isolate the replica")
+            elif name == "partial":
                 interrupted_stream(model, template, row)
             elif name == "standalone":
                 old = model.replicas[0]
@@ -365,8 +391,9 @@ def fixture(directory, name, row):
         row["attempt_log"] = records(model.output, "recovery-*.json")
         require(len(row["attempt_log"]) == sum(model._attempts), "missing attempt evidence")
         for entry in row["attempt_log"]:
-            require(entry["old_group_reaped"] and (entry["installed"] or "pid" not in entry or
-                    entry.get("candidate_group_reaped")), "missing failed group cleanup")
+            require(entry["old_group_reaped"] and entry["devices_checked"] and
+                    (entry["installed"] or "pid" not in entry or entry.get("candidate_group_reaped")),
+                    "missing device check or failed group cleanup")
         require(not model._monitor.is_alive() and not model._reservations and not model._busy, "pool still active")
         require(all(not Path(f"/proc/{w['pid']}").exists() for w in row["old_workers"] + row["new_workers"]),
                 "process survived shutdown")

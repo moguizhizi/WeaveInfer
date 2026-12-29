@@ -726,7 +726,8 @@ void RunRebuildCase(ProcessGroupOptions options, const std::string &name, json11
     Require(options.controlOnly && options.devices.size() == 2, "rebuild cases require control-only TP2");
     const bool abort = name == "rebuild_abort", exhaust = name == "rebuild_exhaust";
     const bool repeat = name == "rebuild_repeat", retry = name == "rebuild_retry";
-    Require(abort || exhaust || repeat || retry || name == "rebuild_ok" || name == "rebuild_healthy",
+    const bool unknown = name == "rebuild_missing_exit";
+    Require(unknown || abort || exhaust || repeat || retry || name == "rebuild_ok" || name == "rebuild_healthy",
             "unknown rebuild case");
     const auto fds = OpenFdCount();
     options.heartbeatIntervalMs = 60000;
@@ -757,7 +758,26 @@ void RunRebuildCase(ProcessGroupOptions options, const std::string &name, json11
         ++ready;
     };
 
-    if (name == "rebuild_healthy") {
+    if (unknown) {
+        // 仅在本用例的检查进程内模拟外部回收。pidfd 仍能证明退出，协调器拿不到 waitpid 终态。
+        const auto saved = signal(SIGCHLD, SIG_IGN);
+        Require(saved != SIG_ERR, "cannot configure automatic child reaping");
+        std::string error;
+        try {
+            CheckIdleFailure(group, members.at(1), SIGKILL, report);
+            try { attempt(); } catch (const std::runtime_error &failure) { error = failure.what(); }
+        } catch (...) {
+            signal(SIGCHLD, saved);
+            throw;
+        }
+        Require(signal(SIGCHLD, saved) != SIG_ERR, "cannot restore child signal disposition");
+        const auto stops = group.ForcedStops();
+        Require(error.find("missing worker exit status") != std::string::npos && stops.size() == members.size() &&
+                std::all_of(stops.begin(), stops.end(), [](const WorkerStopInfo &stop) {
+                    return stop.reaped && !stop.waitStatus && !stop.timedOut;
+                }) && !recovery.Attempts() && group.Workers().empty(), "rebuilt without worker exit evidence");
+        report["recovery_error"] = error;
+    } else if (name == "rebuild_healthy") {
         bool rejected = false;
         try { attempt(); } catch (const std::logic_error &) { rejected = true; }
         Require(rejected && group.State() == ProcessGroupState::Ready, "healthy group replaced");

@@ -328,6 +328,15 @@ def exercise(config, tp, dp, row, *, fixture_root=None):
 
     row["forced_stops"] = [verify_stops(s.output, before[i]["workers"], row["victim"] if not i else None)
                            for i, s in enumerate(sessions)]
+    if not fixture_root:
+        # 将旧组退出与设备检查按故障会话关联，排除预热降档期间的其他组。
+        tag = "WEAVEINFER_REBUILD_DEVICES "
+        expected = row["forced_stops"][0][0]["session"]
+        checks = row["device_checks"] = [line[len(tag):].split() for line in
+                                           (target.output / "native.stderr.log").read_text(errors="replace").splitlines()
+                                           if line.startswith(tag)]
+        require([entry for entry in checks if entry and entry[0] == expected] == [[expected, str(tp)]],
+                "missing or incomplete pre-rebuild CUDA device checks")
     row["shutdown"] = [s.shutdown for s in sessions]
     require(all(r["shutdown_complete"] and r["workers"] == s.ready["workers"]
                 for s, r in zip(sessions, row["shutdown"], strict=True)), "missing shutdown evidence")

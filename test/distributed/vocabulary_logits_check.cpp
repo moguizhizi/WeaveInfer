@@ -87,6 +87,7 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
         // 两种有限输入在重复惩罚后才变为无穷。第二个请求沿用系数但没有首个请求的历史。
         const bool overflow = failure && (vocab == 21 || vocab == 23);
         if (overflow) params.repeatPenalty = vocab == 21 ? 2.0 : 0.5;
+        if (mode == "penalty") params.repeatPenalty = 2.0;
         const uint32_t accepted = mode == "independent_resume" || mode == "broadcast_resume" ? 7 : 0;
         std::optional<RequestSamplingStream> stream;
         if (recordGroup && !failure && group.NeedsDraw(params)) stream.emplace(params.seed, accepted);
@@ -107,7 +108,8 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
             std::vector<float> trace;
             const auto uniform = stream ? stream->Draw(step) : (greedy || recordGroup ? 0.0 : 0.78);
             RepeatHistory history;
-            if (overflow && !row) history.Push(vocab - 1);
+            // 固定历史使每行都走排序键还原分数的正式路径，原始行仍要逐位不变。
+            if (mode == "penalty" || (overflow && !row)) history.Push(vocab - 1);
             const bool workspace = group.Samples() && (group.NeedsDraw(params) || history.count);
             uint32_t id{};
             bool rejected = false;
@@ -152,7 +154,7 @@ int Run(int argc, char **argv) {
     const bool groupMode = mode == "broadcast_greedy" || mode == "broadcast_initial" ||
                            mode == "broadcast_resume" || mode == "independent_resume";
     if (vocab < world || vocab > 250000 || rows < 1 || rows > 16 || pad < 0 || pad > 256 ||
-        (mode != "greedy" && mode != "top_p" && mode != "short_stride" &&
+        (mode != "greedy" && mode != "top_p" && mode != "penalty" && mode != "short_stride" &&
          !(mode == "short_workspace" && world > 1) && !(groupMode && world > 1) &&
          !(FailureMode(mode) && rows == 2)))
         throw std::invalid_argument("invalid vocabulary test input");

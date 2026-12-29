@@ -36,6 +36,11 @@ def prepare(directory, world, vocab, pad, rows):
             scores[-1] = 1.0
         if row == 2:
             scores[vocab // 2] = 2.0
+        # 负分乘以系数、正分除以系数，两行都会改变末列的排名。
+        if row == 3:
+            scores[0], scores[vocab // 2], scores[-1] = -3.0, -0.5, -0.375
+        if row == 4:
+            scores[0], scores[vocab // 2], scores[-1] = 3.0, 1.0, 4.0
         expected.append(scores)
     (directory / "reference.bin").write_bytes(b"".join(map(pack, expected)))
     width, extra = divmod(vocab, world)
@@ -50,6 +55,9 @@ def prepare(directory, world, vocab, pad, rows):
 
 def choose(scores, mode):
     """用完整分数计算独立的贪心或固定 Top-K、Top-P 抽样参考。"""
+    if mode == "penalty":
+        scores = scores.copy()
+        scores[-1] *= 2.0 if scores[-1] < 0 else 0.5
     order = sorted(range(len(scores)), key=lambda i: (-scores[i], i))
     if mode == "greedy":
         return order[0]
@@ -108,6 +116,9 @@ def verify(directory, world, reference, mode, row, expected=None):
     errors, ids = [], []
     if expected is None:
         expected = [choose(values, mode) for values in reference]
+    # 固定 17 列的人工对照，避免模拟结果和参考同时遗漏重复惩罚时仍判通过。
+    if mode == "penalty" and expected != [8, 0, 8, 16, 0]:
+        raise ValueError(f"unexpected penalty reference IDs: {expected}")
     for rank in range(world):
         data = (directory / f"result_{rank}.bin").read_bytes()
         if len(data) != record.size * len(reference):
@@ -134,6 +145,8 @@ def verify(directory, world, reference, mode, row, expected=None):
 
 def matrix(devices):
     cases = [(s, m, None) for s in SHAPES if not devices or s[0] <= len(devices) for m in ("greedy", "top_p")]
+    cases.extend(((world, 17, 3, 5), "penalty", None) for world in (1, 2, 4)
+                 if not devices or world <= len(devices))
     if not devices:
         cases.extend((SHAPES[3], "top_p", fault) for fault in FAULTS)
     else:

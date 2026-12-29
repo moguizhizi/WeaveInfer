@@ -1195,8 +1195,11 @@ class DenseExecutor final : public IModelExecutor {
             if (!prefixes->Claim(*hit, targets)) return;
             if (!CopyLinear(*hit->state, layers, end)) return RollbackRestore(req, std::nullopt);
         } else {
-            if (!host->Claim(reload, count, targets, [&](size_t pages) { return prefixes->PrepareAppend(pages); }))
-                return;
+            const auto minimum = plan.prefill.Next(end, uint32_t(req.params.input->size()));
+            const auto capacity = plan.capacity.pages + uint64_t(paddingPage >= 0);
+            if (!host->Claim(reload, count, targets, [&](size_t pages) {
+                    return prefixes->PrepareReload(pages, minimum, capacity);
+                })) return;
             if (!AllocateHostLinear(reload.snapshots.at(count - 1), layers, end))
                 return RollbackRestore(req, reload.ReloadPages(count));
             if (!indexTraceDir.empty()) {

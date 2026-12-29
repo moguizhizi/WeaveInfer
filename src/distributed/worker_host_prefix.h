@@ -178,7 +178,7 @@ public:
      * @param plan 本次协商期间保持不变的本卡计划。
      * @param count 协商选中的完整页数。
      * @param targets 请求持有的全新 K/V 描述符，顺序与页池一致。
-     * @param prepare 各池统一检查并按需淘汰可回收页，失败时不改动页池。
+     * @param prepare 已保护驻留段后复核每个池的回载与后续最小输入需求。仅为回载补缺，返回 false 时不淘汰。
      * @return 容量不足返回 false，领取中途出现不一致则抛出异常，交给 Worker 隔离。
      */
     template<class Prepare>

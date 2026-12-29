@@ -414,9 +414,16 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 if (!state.loaded || !state.storage) throw std::runtime_error("missing startup cache storage");
                 const auto pools = StatePoolPlan::Plan(next);
                 const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage, pools);
-                output = memory.Allocate(resultBytes);
-                if (sampling.Bytes()) scratch = memory.Allocate(sampling.Bytes());
-                if (vocabulary->Bytes()) gathered = memory.Allocate(vocabulary->Bytes());
+
+                const auto missing = pools.Additional(*state.storage);
+                output = memory.AllocateForLoad(startup, missing, resultBytes);
+                if (sampling.Bytes()) scratch = memory.AllocateForLoad(startup, missing, sampling.Bytes());
+                if (vocabulary->Bytes()) gathered = memory.AllocateForLoad(startup, missing, vocabulary->Bytes());
+                const auto ready = memory.ConfirmLoad(startup, missing);
+                std::fprintf(stderr, "WORKER_MANAGED_READY rank=%u gpu=%d free=%zu result=%zu sampling=%zu "
+                             "logits=%zu scratch=%zu reserved=%zu\n",
+                             parallel.rank, device, ready.free, resultBytes, sampling.Bytes(),
+                             vocabulary->Bytes(), startup.batchScratch, size_t(missing));
                 std::fprintf(stderr, "WORKER_MEMORY gpu=%d total=%zu before=%zu after=%zu engine=%zu "
                              "weights=%zu kv=%zu conv=%zu recurrent=%zu managed=%zu remaining=%zu "
                              "slots=%zu conv_slot=%zu recurrent_slot=%zu conv_temp=%zu recurrent_temp=%zu "
@@ -426,7 +433,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                              size_t(state.storage->recurrent), memory.AllocatedBytes(), memory.RemainingBytes(),
                              size_t(next.capacity.slots), size_t(next.convolution.perSlot), size_t(next.recurrent.perSlot),
                              size_t(next.convolution.temporary), size_t(next.recurrent.temporary),
-                             size_t(pools.Additional(*state.storage)));
+                             size_t(missing));
             } catch (const std::exception &error) {
                 std::string reason = "LOAD_FAILED scope=Worker gpu=" + std::to_string(device) +
                                      " rank=" + std::to_string(parallel.rank) + " " + error.what();

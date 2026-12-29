@@ -230,22 +230,35 @@ public:
      * @return 仅本实例有效的编号。失败时不计入已登记用量。
      */
     uint64_t Allocate(size_t bytes) {
-        const size_t available = std::min(RemainingBytes(), DeviceInfo().free);
-        if (!bytes || bytes > available || serial == UINT64_MAX)
-            throw std::runtime_error("worker allocation exceeds budget: required_bytes=" +
-                                     std::to_string(bytes) + " available_bytes=" + std::to_string(available));
-        const auto id = ++serial;
-        auto &block = allocations[id];
-        try {
-            block.address = driver.Allocate(bytes);
-            if (!block.address) throw std::runtime_error("worker allocation returned null");
-        } catch (...) {
-            allocations.erase(id);
-            throw;
-        }
-        block.bytes = bytes;
-        used += bytes;
-        return id;
+        return AllocateChecked(bytes, DeviceInfo().free);
+    }
+
+    /**
+     * 启动时按本卡实时余量逐笔申请。每次都保护其余待申请量、专用池缺口与批次工作区，
+     * 避免其他进程占用显存后仅检查当前小块而提前耗尽整份预留。
+     * @param plan 本次加载的预热计划，待申请量已经包含批次工作区。
+     * @param missing 尚未建立的模型状态池字节数。
+     * @param bytes 本次托管申请的字节数，不能跨越计划中的托管总量。
+     * @return 本卡分配编号。读数变化造成容量不足时，在调用分配器前拒绝。
+     */
+    uint64_t AllocateForLoad(const WorkerStartupMemory &plan, uint64_t missing, size_t bytes) {
+        const auto current = CheckLoadRoom(plan, missing);
+        const auto pending = plan.pending - plan.batchScratch - used;
+        if (bytes > pending) throw std::runtime_error("unplanned worker startup allocation");
+        return AllocateChecked(bytes, current.free);
+    }
+
+    /**
+     * 所有托管分配成功后复查本卡，覆盖最后一次分配产生的额外占用。
+     * @param plan 与申请时相同的启动计划。
+     * @param missing 尚未建立的模型状态池字节数。
+     * @return 当前设备读数。托管存储不齐或预留不足时抛出异常，禁止发布就绪。
+     */
+    DeviceMemoryInfo ConfirmLoad(const WorkerStartupMemory &plan, uint64_t missing) const {
+        const auto current = CheckLoadRoom(plan, missing);
+        if (plan.pending - plan.batchScratch != used)
+            throw std::runtime_error("incomplete worker startup allocation");
+        return current;
     }
 
     /** 借用至对应编号释放之前；禁止用地址本身作为归还凭证。 */
@@ -281,6 +294,50 @@ private:
     uint64_t serial{};                       ///< 本进程实例单调递增的分配编号。
     bool isolated{};                         ///< 释放结果异常时停止复用整个实例。
     std::map<uint64_t, Block> allocations;    ///< 未归还的底层分配，独占写入。
+
+    /**
+     * 比较同一块卡在规划和申请阶段的容量。实际占用已从驱动空闲量扣除，只保留未分配部分。
+     * @param plan 在本卡完成预热并提交托管额度的计划。
+     * @param missing 当前两种专用池尚需的物理字节，外部传入的无符号数不得导致累加溢出。
+     * @return 满足预留要求的设备读数，否则抛出异常。
+     */
+    DeviceMemoryInfo CheckLoadRoom(const WorkerStartupMemory &plan, uint64_t missing) const {
+        const auto current = DeviceInfo();
+        if (!limit || current.total != plan.before.total || plan.pending < plan.batchScratch ||
+            used > plan.pending - plan.batchScratch || plan.pending - plan.batchScratch > limit)
+            throw std::runtime_error("inconsistent worker startup allocation");
+        const auto pending = plan.pending - used;
+        if (pending > current.free || missing > current.free - pending)
+            throw std::runtime_error("worker startup reserve exhausted: free_bytes=" + std::to_string(current.free) +
+                                     " pending_bytes=" + std::to_string(pending) +
+                                     " state_bytes=" + std::to_string(missing));
+        return current;
+    }
+
+    /**
+     * 在同一次设备查询的结果上核对托管余额并登记实际分配。
+     * @param bytes 本次申请字节数。
+     * @param free 同一次预算核对取得的可用字节数。
+     * @return 成功后返回本卡唯一编号。失败时保持原已用额度。
+     */
+    uint64_t AllocateChecked(size_t bytes, size_t free) {
+        const size_t available = std::min(RemainingBytes(), free);
+        if (!bytes || bytes > available || serial == UINT64_MAX)
+            throw std::runtime_error("worker allocation exceeds budget: required_bytes=" +
+                                     std::to_string(bytes) + " available_bytes=" + std::to_string(available));
+        const auto id = ++serial;
+        auto &block = allocations[id];
+        try {
+            block.address = driver.Allocate(bytes);
+            if (!block.address) throw std::runtime_error("worker allocation returned null");
+        } catch (...) {
+            allocations.erase(id);
+            throw;
+        }
+        block.bytes = bytes;
+        used += bytes;
+        return id;
+    }
 
     void CheckDevice() const {
         if (isolated) throw std::runtime_error("worker GPU is isolated");

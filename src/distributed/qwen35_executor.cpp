@@ -832,14 +832,6 @@ class DenseExecutor final : public IModelExecutor {
                 }
                 continue;
             }
-            // 捕获前已分配的临时快照来自计划内的验证槽，不能再按缺口重复预留。
-            if (!verificationGraphs.empty()) {
-                const auto &largest = verificationGraphs.rbegin()->second;
-                for (const auto &row : largest.rows) {
-                    for (const auto &[window, matrix] : row->slot->states.at(i))
-                        if (!add(window, storage.convolution) || !add(matrix, storage.recurrent)) return std::nullopt;
-                }
-            }
             for (const auto &entry : active) {
                 const auto &request = *entry.second;
                 if (!request.position.Confirmed()) continue;
@@ -853,6 +845,28 @@ class DenseExecutor final : public IModelExecutor {
                 }
             }
         }
+
+        // Eager 也会持有已经归还的验证槽；缩短 K 不释放先前的快照。图间共用槽只计一次。
+        auto snapshots = [&](const Verification &slot) {
+            if (slot.states.size() != plan.layerPlanId.size() || slot.written.size() != slot.states.size())
+                return false;
+            for (size_t i = 0; i < slot.states.size(); ++i) {
+                const auto &layer = slot.states[i];
+                const auto used = slot.written[i].size();
+                if (layer.size() != (plan.layerPlanId[i] == 'L' ? draftLimit : 0) || used > layer.size())
+                    return false;
+                for (size_t n = 0; n < layer.size(); ++n) {
+                    const auto &[window, matrix] = layer[n];
+                    // 只有本次 K 之后未分配的默认描述符才可忽略，不能跳过本轮必要的快照。
+                    if (n >= used && !window.cudaData && !matrix.cudaData && !window.expansionBytes &&
+                        !matrix.expansionBytes && window.dims.empty() && matrix.dims.empty()) continue;
+                    if (!convLayout.Valid(window) || !recurrentLayout.Valid(matrix) ||
+                        !add(window, storage.convolution) || !add(matrix, storage.recurrent)) return false;
+                }
+            }
+            return true;
+        };
+        if (verificationPool && !verificationPool->InspectStorage(snapshots)) return std::nullopt;
         return storage;
     }
 

@@ -27,9 +27,12 @@ template<class F> void Refused(F call) {
 
 /**
  * 用两份不等大的主机容量回执驱动正式调度器。首项用尽卡 0，次项只能分配到卡 1。
- * @param misroute 为真时模拟错误的归属回执，必须在向设备提交批次前终止。
+ * @param mode 选择准入归属错误，或在收尾交接时注入错误的物理卡、代次、阶段或重复进度。
  */
-void CheckAdmission(bool misroute) {
+void CheckAdmission(const std::string &mode) {
+    const bool misroute = mode == "budget_misroute";
+    const bool release = mode.rfind("budget_release_", 0) == 0;
+    size_t draining = 0;
     GenerationBackend backend;
     backend.ranks = 1;
     backend.expertWorld = 2;
@@ -75,11 +78,47 @@ void CheckAdmission(bool misroute) {
         return rows;
     };
 
+    if (release) {
+        backend.releaseAsync = [&](const ExecutorCommand &cmd, std::shared_ptr<WorkerReceipt> receipt) {
+            Check(cmd.op == ExecutorOp::EndRequest && cmd.reason == FinishReason::LENGTH, "wrong EP release");
+            const size_t owner = (cmd.key.uuid[0] >> 4) - 1;
+            auto key = cmd.key;
+            if (mode == "budget_release_stale") ++key.generation;
+            const size_t rank = mode == "budget_release_other" ? 1 - owner : owner;
+            receipt->PublishRelease({key, rank, 0, RankRelease::Stage::Rechecking});
+            if (mode == "budget_release_early") receipt->PublishRelease({key, rank, 16});
+            receipt->PublishRelease({key, rank, 0, RankRelease::Stage::Draining});
+            if (mode == "budget_release_twice")
+                receipt->PublishRelease({key, rank, 0, RankRelease::Stage::Draining});
+
+            // 模拟进度与最终回执同时可取，调度器仍须逐条核实排在完成标记前的事件。
+            ++closed;
+            std::promise<ExecutorReply> result;
+            result.set_value(ExecutorReply{16});
+            receipt->Publish();
+            return result.get_future();
+        };
+    }
+
     ProcessGeneration generation(std::move(backend), "host", "qwen3_5_moe", 512, 0.9, {2, 1024});
     Check(generation.ResidentCapacity(0) == 2 && generation.ResidentCapacity(1) == 3,
           "collapsed EP owner capacities");
     GenerationEvents events;
+    if (release) {
+        events.wake = std::make_shared<SchedulerWake>();
+        events.wait = [&](const WorkerReceipt &receipt, auto) {
+            std::unique_lock<std::mutex> guard(events.wake->mutex);
+            Check(receipt.Ready(guard) && receipt.HasReleases(guard), "lost release events");
+            return true;
+        };
+        events.rankDraining = [&](const RequestKey &key, size_t rank) {
+            Check(rank + 1 == size_t(key.uuid[0] >> 4) && generation.WorkerPages(rank) == 2 &&
+                  closed == delivered + 1 && draining == delivered, "premature EP release");
+            ++draining;
+        };
+    }
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        if (release) Check(draining == delivered + 1, "missing physical EP progress");
         Check(error.empty() && result.tokenIds == std::vector<uint32_t>{id, id} && result.finishReason == "length",
               "wrong expert output");
         ++delivered;
@@ -98,6 +137,18 @@ void CheckAdmission(bool misroute) {
     generation.Advance(events);
     Check(batches == 1 && generation.WorkerPages(0) == 2 && generation.WorkerPages(1) == 2,
           "incorrect activity per rank");
+    if (release && mode != "budget_release_ok") {
+        Refused([&] { generation.Advance(events); });
+        const auto failure = generation.CleanupFailure();
+        const auto expected = mode == "budget_release_other" ? "incorrect expert release owner" :
+                              mode == "budget_release_stale" ? "stale request acknowledgement" :
+                              mode == "budget_release_twice" ? "invalid independent release progress" :
+                              "invalid independent release receipt";
+        Check(failure && failure->error == expected && closed == 1 && !delivered &&
+              draining == (mode == "budget_release_twice" ? 1u : 0u), "unsafe EP release confirmation");
+        Refused([&] { generation.RequireIdle(); });
+        return;
+    }
     generation.Advance(events);
     Check(batches == 2 && delivered == 2 && !generation.WorkerPages(0) && !generation.WorkerPages(1),
           "unreleased expert pages");
@@ -460,8 +511,9 @@ void BudgetCase(const std::string &mode) {
         const auto expected = !owner ? KVStepAvailability::Exceeded :
             occupied == 3 ? KVStepAvailability::Busy : KVStepAvailability::Writable;
         Check(limits.CheckNext(256, occupied, 1, owner) == expected, "wrong owner KV status");
-    } else if (mode == "budget_generation" || mode == "budget_misroute") {
-        CheckAdmission(mode == "budget_misroute");
+    } else if (mode == "budget_generation" || mode == "budget_misroute" ||
+               mode.rfind("budget_release_", 0) == 0) {
+        CheckAdmission(mode);
     } else {
         throw std::invalid_argument("unknown budget case");
     }

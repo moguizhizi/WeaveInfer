@@ -584,7 +584,10 @@ test/distributed/launch_qwen35_process.sh --entry-only --build "$BUILD" --model 
 | 模块 | 实现与边界 |
 | --- | --- |
 | [请求生命周期](../../include/distributed/request_lifecycle.h) | C++ 调度控制线程统一处理本次已知候选，忽略空值，先校验再更新主状态与原因。没有候选时继续执行，不为等待更高优先级事件增加同步 |
-| [生成协调](../../src/distributed/process_generation.cpp) | C++ 在设备采样回调后一起判断取消、EOS 和长度。兼容主机采样保留下一次提交前探测取消的时机。归还失败隔离会话，保留生成异常并另存清理异常。稠密单卡常驻 HTTP 服务已传递[原始请求时限](#request-deadline-tp1)，其他入口和停止条件待补 |
+| [生成协调](../../src/distributed/process_generation.cpp) | C++ 在设备采样回调后一起判断取消、EOS、请求指定停止 ID 和长度。兼容主机采样保留下一次提交前探测取消的时机。归还失败隔离会话，保留生成异常并另存清理异常。稠密单卡常驻 HTTP 服务已传递[原始请求时限](#request-deadline-tp1)，其他入口的时限按各自能力检查 |
+| [连续批处理](../../src/distributed/generation_round.cpp)与[本卡续算](../../src/distributed/executor_batch.h) | C++ 协调器在准入及重入时将 EOS 和指定停止 ID 的并集写入已有的续算保护字段。各 Worker 在执行提前提交的行和接受 MTP 候选时检查该集合。协调器逐个核对有效输出，命中两类 ID 时优先记 EOS，拒绝越过边界的验证回执 |
+| [服务](../../tools/weaveinfer/qwen3_process_server.py)、[文本接口](../../tools/weaveinfer/process_tp.py)与[单次入口](../../tools/weaveinfer/qwen3_process_chat.py) | Python 接受可选的 `stop_token_ids` 列表，CLI 可重复指定 `--stop-token-id`。每个 ID 独立触发，关闭 EOS 不影响指定 ID。原始序列和用量保留命中步，文本与流式解码排除指定停止符。原生回执区分 `stop` 和 `eos`，HTTP 均返回 `stop`。不解析多 Token 停止字符串 |
+| [Qwen2 MoE 专用会话](../../tools/weaveinfer/qwen_moe_process_session.py) | 保持专用入口已有 Python 逐步交付循环，按相同顺序检查单个 ID，禁止强制输入诊断与指定停止条件并用。普通 TP 与 Qwen3.5 的生成裁决在 C++ 端执行 |
 | [进程报告](../../tools/src/tp_generate.cpp) | C++ 在单次及常驻失败报告中附加 `request_cleanup`，携带内部 UUID、十进制字符串形式的资源代次、首次结束原因和归还错误。正常响应格式不变 |
 | [常驻会话](../../tools/weaveinfer/qwen3_process_session.py) | Python 校验报告身份、故障与不可复用标记。归还失败时关闭进程组，异常保留完整报告，关闭请求日志时也可取得。旧协议只在协调器生成内部 UUID |
 | [检查入口](../../test/distributed/run_request_lifecycle.py) | Bash 后台启动，Python 分开汇总模拟应答和已有 C++ [主机契约](../../test/distributed/executor_contract.cpp)。模拟模式只检查接收、隔离和错误证据，不代替原生裁决及 GPU 回收验收 |

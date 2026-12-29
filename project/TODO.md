@@ -1070,7 +1070,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AA1](#tp-04aa1) | [结束原因一经确定不可修改](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-update) | 已接只写一次、清理异常保留与隔离，服务判定见 [TP-04AA1a](#tp-04aa1a) | 待编译及验证 | 未验收 | 核对迟到事件及清理故障均无法覆盖或重置原结束原因，清理故障单独记录并上报 |
 | [TP-04AA1a](#tp-04aa1a) | 常驻会话归还故障应答判定 | Python 进程模拟及错误注入 | 11/11 通过 | 验收成功 | 仅验证服务端保留主错误与清理故障、拒绝非法报告及禁止复用故障会话 |
 | [TP-04AA2](#tp-04aa2) | [首次写入前的结束事件优先级](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-priority) | 已接候选排序、实际时限和 EOS 等事件，指定停止条件见 [TP-04AA3](#tp-04aa3) | 待编译及验证 | 未验收 | 核对同一请求同一次裁决的候选排序、单一候选无需等待、取消引起的正常中止及迟到故障处理 |
-| [TP-04AA3](#tp-04aa3) | 请求指定的停止条件 | 已定义 STOP，常驻逐轮生成目前只按 EOS 和长度判断正常结束 | 待验证 | 未验收 | 逐步核对指定条件、EOS、长度和取消的裁决，停止后不再提交输出 |
+| [TP-04AA3](#tp-04aa3) | 请求指定的停止条件 | 已接指定停止 ID、提前续算保护、MTP 验证截断和文本输出 | 会话及文本模拟通过，待编译和设备验证 | 未验收 | 逐步核对指定条件、EOS、长度和取消的裁决，停止后不再提交输出 |
 | [TP-04AB](#tp-04ab) | [正常情况下的资源回收状态转换](../docs/tp/QWEN35_PROCESS_MIGRATION.md#resource-state-transitions) | 已接[逐卡回收记录](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-resources)及[在途状态异步交接](../docs/tp/IMPLEMENTATION_PLAN.md#tp-rank-draining) | 待编译及验证 | 未验收 | 按卡核对有无在途访问的两条路径。可跳过 `DRAINING`，归还前必须确认 `QUIESCENT`，同一次分配结束后不能重新进入 `IN_USE` |
 | [TP-04ABa](#tp-04aba) | [在途回收与最终归还的交接](../docs/tp/IMPLEMENTATION_PLAN.md#tp-rank-draining) | C++ 主机用例已接正式协议与控制线程 | 待编译及验证 | 未验收 | 普通与交错回收、补发、故障和预算隔离 |
 | [TP-04ABb](#tp-04abb) | 单卡在途通知与独立归还报告判读 | Python 模拟 | 54/54 通过 | 验收成功 | 仅验证回收进度和交错批次合成报告 |
@@ -5358,7 +5358,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04aa3"></a>
 
-**TP-04AA3｜请求指定的停止条件**　核对[结束原因与真实事件](../docs/tp/IMPLEMENTATION_CHECKLIST.md#migration-audit)。用户指定条件与模型 EOS 分别触发。普通 Decode、提前提交和 MTP 要按已接受 Token 的顺序停止，后续无效结果不得流出。具体外部字段沿用既有语义，新增格式另行确认。
+**TP-04AA3｜请求指定的停止条件**　核对[结束原因与真实事件](../docs/tp/IMPLEMENTATION_CHECKLIST.md#migration-audit)。用户指定条件与模型 EOS 分别触发。普通 Decode、提前提交和 MTP 要按已接受 Token 的顺序停止，后续无效结果不得流出。复用既有 [停止 ID 列表](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-finish)。[会话](../test/distributed/test_qwen3_session.py)、[HTTP](../test/distributed/test_qwen3_http.py)与[模型工厂](../test/distributed/test_process_tp_entrypoint.py)模拟覆盖 EOS 优先、越过停止点、非法 ID、文本和流式输出。原生检查见[提前续算](../tools/src/tp_ahead_check.h)和 [MTP 单请求及连续批处理](../test/distributed/mtp_budget_check.cpp)。
 
 <a id="tp-04ab"></a>
 

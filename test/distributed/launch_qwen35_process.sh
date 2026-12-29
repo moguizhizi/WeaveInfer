@@ -93,6 +93,10 @@ elif [[ ${1:-} == --request-references-only ]]; then
     shift
     name=request_references
     runner=run_request_references.py
+elif [[ ${1:-} == --tier-reentry-only ]]; then
+    shift
+    name=tier_reentry
+    runner=run_tier_reentry.py
 elif [[ ${1:-} == --prefix-budget-only ]]; then
     shift
     name=prefix_budget

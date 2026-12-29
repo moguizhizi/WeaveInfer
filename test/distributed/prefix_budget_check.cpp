@@ -127,6 +127,105 @@ void Request(ProcessGeneration &session, bool warm, bool device, bool cancel) {
     session.Advance(events);
     if (!completed || session.ActivePages()) throw std::runtime_error("incomplete round or active references");
 }
+/**
+ * 两个请求各占 8 个整页，在下一次追加时由调度器选择一个请求抢占。
+ * @param restored 第二代实际可恢复的前缀长度，单位 Token。
+ * @param released 记录旧代归还，生命周期覆盖整个会话。
+ * @return 逐卡编解码正式回执的主机适配层，不模拟 GPU 缓存内容。
+ */
+GenerationBackend ReentryHost(uint32_t restored, bool &released) {
+    GenerationBackend backend;
+    backend.ranks = 2;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [restored, &released](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply row{32};
+        if (cmd.op == ExecutorOp::LoadModel) {
+            row.kvPages = 16;
+            row.rankKVPages = {16, 16};
+            return row;
+        }
+
+        if (cmd.release) {
+            if (released || cmd.key.uuid[0] != 0x20 || cmd.key.generation != 1 ||
+                cmd.release->computed != 1024 || cmd.release->accepted != 1)
+                throw std::runtime_error("unexpected preemption");
+            released = true;
+        } else if (cmd.op == ExecutorOp::BeginRequest) {
+            row.usage.slots = 1;
+            if (cmd.key.generation > 1) {
+                if (!released || cmd.key.uuid[0] != 0x20 || cmd.key.generation != 2 || cmd.step != 1 ||
+                    cmd.prompt.size() != 1025 || cmd.prompt.back() != 17 || cmd.restoreLimit != 1024 ||
+                    cmd.restorePages != 8 || !std::all_of(cmd.prompt.begin(), cmd.prompt.end() - 1,
+                                                         [](uint32_t token) { return token == 6; }))
+                    throw std::runtime_error("wrong generation history or restore budget");
+                row.computed = restored;
+                row.usage.pages = restored / 128;
+            }
+        } else if (cmd.op != ExecutorOp::EndRequest && cmd.op != ExecutorOp::UnloadModel) {
+            throw std::runtime_error("unexpected reentry control");
+        }
+
+        std::vector<protocol::Message> frames(2);
+        for (size_t rank = 0; rank < frames.size(); ++rank)
+            frames[rank].payload = protocol::EncodeReply(cmd, row, rank);
+        return protocol::DecodeGroupControlReply(cmd, frames, frames.size());
+    };
+    backend.batch = [](const std::vector<ExecutorCommand> &plans) {
+        std::vector<ExecutorReply> rows;
+        for (const auto &cmd : plans) {
+            ExecutorReply row{32};
+            row.computed = cmd.start + cmd.count;
+            row.usage = {(row.computed + 127) / 128, 1, 0};
+            if (cmd.step) row.token = uint32_t((cmd.key.uuid[0] >> 4) * 8 + cmd.step);
+            rows.push_back(row);
+        }
+        std::vector<protocol::Message> frames(2);
+        for (size_t rank = 0; rank < frames.size(); ++rank)
+            frames[rank].payload = protocol::EncodePlanReplies(plans, rows, rank);
+        return protocol::DecodeGroupPlanReplies(plans, frames, frames.size());
+    };
+    return backend;
+}
+
+/**
+ * 使用正式调度和交付回调，验证抢占不重复输出，重入时仅推进缺失区间。
+ * @param session 容量为 16 个公共逻辑页的 TP2 会话。
+ * @param device 设备模式用每一步实际返回的完整词表复核贪心采样。
+ * @param expected 第二个请求重新准入时应恢复的位置。
+ */
+void Reentry(ProcessGeneration &session, bool device, uint32_t expected) {
+    GenerationOptions options;
+    options.maxNewTokens = 2;
+    std::vector<std::vector<uint32_t>> delivered(3);
+    bool done[3]{};
+    GenerationEvents events;
+    events.trace = [device](uint32_t) { return device; };
+    events.token = [&](uint32_t id, uint32_t token, const std::vector<float> &logits) {
+        if (!id || id > 2 || done[id] || delivered[id].size() >= 2 ||
+            (device ? logits.empty() || token != SampleCpuRow(logits, SamplingParameters{}, 0.0)
+                    : token != id * 8 + delivered[id].size() + 1))
+            throw std::runtime_error("invalid reentry output");
+        delivered[id].push_back(token);
+    };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        if (!id || id > 2 || done[id] || !error.empty() || result.finishReason != "length" ||
+            delivered[id].size() != 2 || result.tokenIds != delivered[id] ||
+            result.restoredTokens != (id == 2 ? expected : 0))
+            throw std::runtime_error("invalid reentry result: " + error);
+        done[id] = true;
+        std::cout << "REENTER " << id << ' ' << result.restoredTokens << ' ' << delivered[id][0]
+                  << ' ' << delivered[id][1] << '\n';
+    };
+
+    if (session.ResidentLimit().pages != 16) throw std::runtime_error("wrong reentry pool size");
+    for (uint32_t id = 1; id <= 2; ++id)
+        session.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                        std::vector<uint32_t>(1024, 4 + id), options);
+    for (int i = 0; i < 30 && !(done[1] && done[2]); ++i) session.Advance(events);
+    if (!done[1] || !done[2] || session.ActivePages()) throw std::runtime_error("incomplete reentry");
+    session.RequireIdle();
+}
 } // namespace
 
 /** 主机验证可控的恢复位置，设备模式由两个不同请求真实发布并命中同一页。 */
@@ -140,6 +239,9 @@ int main(int argc, char **argv) {
         const size_t world = std::stoul(argv[2]);
         const uint32_t restored = std::stoul(argv[3]);
         const bool cancel = std::string(argv[4]) == "1";
+        const bool reenter = std::string(argv[1]).rfind("reenter_", 0) == 0;
+        if (reenter && (world != 2 || cancel || restored % 128 || restored > 1024))
+            throw std::invalid_argument("invalid reentry arguments");
         if (argc == 7) {
             ProcessGroupOptions options;
             options.workerPath = argv[5];
@@ -149,14 +251,26 @@ int main(int argc, char **argv) {
             options.cacheTokens = 2048;
             ProcessGroup group;
             group.Start(options);
-            ProcessGeneration session(group, argv[6], "qwen3_5", 2048, 0.9, {2, 2048}, {}, PrefixOptions{128, 0});
-            std::cout << "POOL " << session.ResidentLimit().pages << '\n';
-            Request(session, true, true, false);
-            Request(session, false, true, false);
+            ProcessGeneration session(group, argv[6], "qwen3_5", reenter ? 128 : 2048, 0.9,
+                                      {2, reenter ? 256u : 2048u}, {}, PrefixOptions{reenter ? 1024u : 128u, 0});
+            if (reenter) {
+                Reentry(session, true, restored);
+            } else {
+                std::cout << "POOL " << session.ResidentLimit().pages << '\n';
+                Request(session, true, true, false);
+                Request(session, false, true, false);
+            }
             session.Unload();
             group.Stop();
             if (group.State() != ProcessGroupState::Stopped || !group.LastError().empty())
                 throw std::runtime_error("unclean shutdown");
+        } else if (reenter) {
+            bool released = false;
+            ProcessGeneration session(ReentryHost(restored, released), "host", "text", 128, 0.9,
+                                      {2, 256}, {}, PrefixOptions{1024, 0});
+            Reentry(session, false, restored);
+            if (!released) throw std::runtime_error("missing preemption");
+            session.Unload();
         } else {
             ProcessGeneration session(Host(world, restored), "host", "text", 2048, 0.9, {2, 2048}, {},
                                       PrefixOptions{128, 0});

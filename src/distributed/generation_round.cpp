@@ -623,7 +623,6 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
 
         // 抢占确认后的这一轮先让保留请求取得进展，避免立即把刚释放的页还给被抢占者。
         if (attempt || slotsBlocked || waiting.empty() || running.size() == budget.maxBatch) return selected;
-        const auto now = AdmissionTicket::Clock::now();
         bool attempted = false;
         auto history = [&](uint64_t order) {
             // 抢占后的输入边界在 Admit 时才更新，此时按已接受的历史试算。
@@ -638,13 +637,15 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             if (events.budget) events.budget(BudgetPoint::Candidate, waiting.at(order).sequence, remaining(order));
             return room.Minimum(history(order));
         };
-        queue.Scan(now, remaining, minimum, [&](uint64_t order, AdmissionRoom available) {
+        queue.Scan(AdmissionTicket::Clock::now(), remaining, minimum, [&](uint64_t order, AdmissionRoom available) {
             attempted = true;
             if (lastAdmission == UINT64_MAX) throw std::overflow_error("admission order exhausted");
             auto it = waiting.find(order);
-            if (it->second.ticket.deadline <= AdmissionTicket::Clock::now() ||
+            // 前一项初始化可能等待多个 Worker。后继项在此期间仍在排队，抢占后也须累计这段等待。
+            const auto removedAt = AdmissionTicket::Clock::now();
+            if (it->second.ticket.deadline <= removedAt ||
                 (events.cancelled && events.cancelled(it->second.sequence))) return false;
-            const bool protectedBefore = queue.Remove(it->second.ticket, now);
+            const bool protectedBefore = queue.Remove(it->second.ticket, removedAt);
             auto &item = running.insert(waiting.extract(it)).position->second;
             positions.erase(item.sequence);
             auto &request = item.request;
@@ -706,7 +707,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                         return false;
                     }
 
-                    queue.Restore(item.ticket, now, protectedBefore);
+                    queue.Restore(item.ticket, removedAt, protectedBefore);
                     if (!positions.emplace(item.sequence, order).second ||
                         !waiting.insert(running.extract(order)).inserted)
                         throw std::logic_error("duplicate deferred admission");

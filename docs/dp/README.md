@@ -3,7 +3,7 @@
 普通进程 DP 通过多个完整模型副本并行处理请求。下图以 **DP=4、TP=1** 为例：
 四个副本共享请求入口与 Python 路由，每个副本使用一张 GPU，独立持有原生协调器、
 完整模型权重和 KV。副本创建见
-[process_dp.py:148](../../tools/weaveinfer/process_dp.py#L148)。
+[process_dp.py:156](../../tools/weaveinfer/process_dp.py#L156)。
 
 ## 框架图
 
@@ -20,12 +20,13 @@
 | 层级 | 职责 | 实现语言及调用边界 | 代码依据 |
 | --- | --- | --- | --- |
 | 入口与配置 | 选择进程后端、规划副本与 GPU 分配 | Python；模型工厂创建副本池 | [util.py:691](../../tools/weaveinfer/util.py#L691)、[parallel_config.py:264](../../tools/weaveinfer/parallel_config.py#L264) |
-| 路由与队列 | 选择副本、固定请求归属、维护副本 FIFO 与执行位 | Python；在同一调度锁内登记预约 | [process_dp.py:460](../../tools/weaveinfer/process_dp.py#L460)、[process_dp.py:570](../../tools/weaveinfer/process_dp.py#L570) |
-| 副本监督 | 监视协调器退出和连接挂断，隔离故障并核实进程组回收 | Python 服务线程只观察连接事件，正式应答仍由会话读取 | [process_dp.py:368](../../tools/weaveinfer/process_dp.py#L368) |
-| 会话适配 | 启动独立原生协调器，传递请求及取消信号 | Python；通过 Unix socket 与 C++ 协调器通信 | [qwen3_process_session.py:187](../../tools/weaveinfer/qwen3_process_session.py#L187) |
+| 文本准备与解码 | 按分词器实例保护模板、增量和最终解码 | Python 在首次启动与副本重建时为相同实例复用锁。HTTP 共用模型分词器时沿用该锁，独立分词器可并行工作。等待生成和消费流时释放锁 | [process_dp.py:166](../../tools/weaveinfer/process_dp.py#L166)、[process_tp.py:474](../../tools/weaveinfer/process_tp.py#L474)、[qwen3_process_server.py:253](../../tools/weaveinfer/qwen3_process_server.py#L253) |
+| 路由与队列 | 选择副本、固定请求归属、维护副本 FIFO 与执行位 | Python；在同一调度锁内登记预约 | [process_dp.py:562](../../tools/weaveinfer/process_dp.py#L562)、[process_dp.py:669](../../tools/weaveinfer/process_dp.py#L669) |
+| 副本监督 | 监视协调器退出和连接挂断，隔离故障并核实进程组回收 | Python 服务线程只观察连接事件，正式应答仍由会话读取 | [process_dp.py:470](../../tools/weaveinfer/process_dp.py#L470) |
+| 会话适配 | 启动独立原生协调器，传递请求及取消信号 | Python；通过 Unix socket 与 C++ 协调器通信 | [qwen3_process_session.py:236](../../tools/weaveinfer/qwen3_process_session.py#L236) |
 | 原生控制 | 管理 worker 进程组，执行 Prefill、采样、Decode 和请求结束 | C++；将前向工作提交给 GPU worker | [process_group.cpp:829](../../src/distributed/process_group.cpp#L829)、[qwen3_generation.cpp:80](../../src/distributed/qwen3_generation.cpp#L80) |
 | GPU 计算 | 执行模型层计算并使用本副本 KV | CUDA C++；由原生执行器管理计算与同步 | [qwen3_layer.h:85](../../include/distributed/qwen3_layer.h#L85)、[qwen3_layer.h:89](../../include/distributed/qwen3_layer.h#L89) |
-| 负载反馈 | 校验原生 worker 的 KV 页统计，更新路由负载快照 | Python；使用原生统计，不以请求长度代替页占用 | [tp_load.py:8](../../tools/weaveinfer/tp_load.py#L8)、[process_dp.py:447](../../tools/weaveinfer/process_dp.py#L447) |
+| 负载反馈 | 校验原生 worker 的 KV 页统计，更新路由负载快照 | Python；使用原生统计，不以请求长度代替页占用 | [tp_load.py:8](../../tools/weaveinfer/tp_load.py#L8)、[process_dp.py:537](../../tools/weaveinfer/process_dp.py#L537) |
 
 当前 Python 层承担服务侧副本管理、预约和会话适配，便于复用正式文本、HTTP 与流式入口；
 模型前向、采样及生成循环由原生执行链完成。两层通过会话协议衔接。
@@ -49,20 +50,20 @@
 | `prefix` | 按 Token 前缀可复用长度选择副本；要求启用前缀缓存 |
 | `load` | 按等待数、运行数和原生 KV 使用率计算分数，选择分数最低的副本 |
 
-策略选择见 [process_dp.py:548](../../tools/weaveinfer/process_dp.py#L548)，
+策略选择见 [process_dp.py:562](../../tools/weaveinfer/process_dp.py#L562)，
 前缀缓存配置约束见 [parallel_config.py:145](../../tools/weaveinfer/parallel_config.py#L145)。
 
 轮转和前缀策略优先在没有活动请求、也没有未执行预约的副本中选择。全部繁忙时按各自策略选定副本排队。负载策略始终比较全部可用副本的分数。
 
 三种策略都跳过已隔离或工作进程组不可用的副本。Python 副本池每次从本轮首个可选副本的下一个编号开始下一轮扫描。负载或前缀分数决定胜出者，同分时取扫描顺序靠前的副本。例如普通 DP4 的副本 1 失联，其他三个副本空闲且同分，从 0 开始依次选中 0、2、3、0、2、3。
 
-[Python 副本池](../../tools/weaveinfer/process_dp.py#L575)在选卡前固定[本次提交的 UUID](../tp/IMPLEMENTATION_PLAN.md#dp-identity)。入口已有标识时沿用，直接调用时由副本池生成。调度日志保留该标识供比对，并发会话据此向 C++ 协调器传递同一提交的生成及取消指令。
+[Python 副本池](../../tools/weaveinfer/process_dp.py#L589)在选卡前固定[本次提交的 UUID](../tp/IMPLEMENTATION_PLAN.md#dp-identity)。入口已有标识时沿用，直接调用时由副本池生成。调度日志保留该标识供比对，并发会话据此向 C++ 协调器传递同一提交的生成及取消指令。
 
 选定副本后在 Python 层登记预约。同一副本的预约按 FIFO 交接。兼容协议等待前一请求归还执行位。
 [稠密常驻副本](../tp/IMPLEMENTATION_PLAN.md#dense-dp-batch)允许多个请求同时在途，每个副本的 C++ 调度器负责实际准入、组批和每轮预算。
 负载中的运行数统计已交接且尚未收尾的请求，可能包含在原生侧等待调度的请求。副本清理或重建必须等该组所有执行记录归还。
-相关逻辑见 [process_dp.py:575](../../tools/weaveinfer/process_dp.py#L575)、
-[process_dp.py:660](../../tools/weaveinfer/process_dp.py#L660)。
+相关逻辑见 [process_dp.py:589](../../tools/weaveinfer/process_dp.py#L589)、
+[process_dp.py:669](../../tools/weaveinfer/process_dp.py#L669)。
 
 [协调器失联](../tp/IMPLEMENTATION_PLAN.md#dp-isolation)时，三种策略都剔除失联副本。仅对[确认未提交的预约](../tp/IMPLEMENTATION_PLAN.md#dp-presubmit)改派，包括已取得执行位、会话在登记生成帧前确认隔离的请求。改派时保留原 UUID、取消关系与时限，调度记录保存原副本编号。已交付执行且结果不明的请求报告中断。健康检查通过 `replica_faults` 区分失联、完成回收与回收失败。无健康副本时拒绝新请求。
 
@@ -82,7 +83,7 @@
 
 KV 使用率取副本内各 Worker 的最大占用比例。兼容协议读取原生页池统计。
 图示 TP=1 时，每副本对应一个 GPU worker。计算与校验见
-[process_dp.py:447](../../tools/weaveinfer/process_dp.py#L447)、
+[process_dp.py:537](../../tools/weaveinfer/process_dp.py#L537)、
 [tp_load.py:8](../../tools/weaveinfer/tp_load.py#L8)。
 
 Qwen3.5 稠密常驻会话的[负载反馈](../tp/IMPLEMENTATION_PLAN.md#resident-load)使用版本 2。C++ 协调器按已确认的各请求进度逐个向上取整，去掉重复引用的共享页。Python 会话按接收时刻更新负载。一个请求结束时仍可能有其他请求占页。这里的剩余页包括未引用的可回收页，只参与路由评分，不能直接用于准入。

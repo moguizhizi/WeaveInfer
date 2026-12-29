@@ -1253,6 +1253,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AHb1](#tp-04ahb1) | [预检拒绝行的运行负载隔离](../docs/tp/IMPLEMENTATION_PLAN.md#resident-load) | 已接 C++ 连续调度与主机用例 | 待编译和主机运行 | 未验收 | 首批全拒绝无运行通知，混合批仅执行行上报，原占用归还后再结束 |
 | [TP-04AHc](#tp-04ahc) | [Qwen3.5 稠密普通 DP 入口与分组](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp) | Python 工厂、会话和路由接入 | 15/15 后台模拟通过 | 验收成功 | 含启动失败清理和独立副本重建，不含 GPU 加载 |
 | [TP-04AHd](#tp-04ahd) | [稠密 DP 同副本并发转交](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-batch) | Python 入口与副本池已接入 | 13/13 后台模拟通过 | 验收成功 | 核对在途数、逆序应答、取消、故障和权限 |
+| [TP-04AHd1](#tp-04ahd1) | [普通 DP 共享分词器并发访问](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-batch) | Python 文本和 HTTP 入口按实例加锁 | 5/5 后台模拟通过 | 验收成功 | 限同步、流式、HTTP、重建及独立分词器对照，不含真实模型吞吐 |
 | [TP-04AHe](#tp-04ahe) | [稠密 DP 实机批次执行](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-batch) | 已补正式模型入口的组批检查 | 待实机验证 | 未验收 | 分别检查每个副本实际收到多请求批次和逐请求输出 |
 | [TP-04AHf](#tp-04ahf) | [稠密副本分片与组批证据校验](../docs/tp/IMPLEMENTATION_PLAN.md#dense-dp-native) | 已补正反例和副本目录隔离 | 26/26 后台模拟通过 | 验收成功 | 限 Python 检查器及模拟会话，加载与生成分别见 TP-04AH、TP-04AHe |
 | [TP-04AHg](#tp-04ahg) | [MoE 普通 DP 副本工厂与分发](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-dp) | Python 服务接入单卡副本 | 13/13 模拟通过 | 验收成功 | 按负载或轮询路由，核验本卡前缀配置、进程身份、重建和拒绝路径 |
@@ -6206,6 +6207,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ahd"></a>
 
 **TP-04AHd｜稠密 DP 同副本并发转交**　2026-12-28 的 `20261228T052931Z_qwen35_dp_batch_6c3e811d` 使用两个独立模拟进程组。每组收到两个提交后才逆序答复，逐次核对 UUID、绝对时限、授权优先级、输出、活动页、在途数及服务总上限。另覆盖单项取消、同组失联后两个请求中断而另一组继续执行、转发线程创建失败回收预约等。同期 17 组 364 项兼容回归通过。
+
+<a id="tp-04ahd1"></a>
+
+**TP-04AHd1｜共享分词器并发访问**　2026-12-29 [普通 DP 模拟](../test/distributed/run_qwen35_dp.py)在 `20261229T190042Z_qwen35_dp_15e499b9` 复现了增量解码与同步、流式、HTTP 请求同时进入同一分词器。修复后 `20261229T190230Z_qwen35_dp_2eb26aa4` 退出码 0，三种组合及首副本重建后均无重叠，两请求都返回预期文本。分词器实例独立时，另一请求在首个流解码暂停期间完成。核验使用模拟协调器与固定分词器。
 
 <a id="tp-04ahe"></a>
 

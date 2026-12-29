@@ -2140,6 +2140,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.37 稠密普通 DP 的同副本并发转交
 
+- [Python 文本入口](../../tools/weaveinfer/process_dp.py)按分词器实例复用 [TP 适配器](../../tools/weaveinfer/process_tp.py)的锁。首次启动和重建发布副本时只绑定锁引用。输入分词与增量、最终解码使用相应实例的锁，[HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)共用分词器时也沿用同一把锁。独立分词器可并行工作，等待原生生成和流消费者时不占锁。见 [TP-04AHd1](../../project/TODO.md#tp-04ahd1)。
 - [Python HTTP 入口](../../tools/weaveinfer/qwen3_process_server.py)在全组支持并发时使用已有的直接转发路径。所有副本共用未结束请求上限，透明传递服务 UUID、经过授权的优先级和共同支持的原始截止时间。线程创建失败或提交前拒绝时撤销预约。
 - [Python 副本池](../../tools/weaveinfer/process_dp.py)对每张预约分别记账。等待数是入口尚未交接的预约数，运行数是已取得执行资格并等待收尾的调用数。按预约号归还，同一副本最后一项收尾后才允许维护或重建。已移交的调用在失联时中断，不向其他副本重放。
 - [Python TP 适配器](../../tools/weaveinfer/process_tp.py)复用本组并发会话和取消协议。请求的最低驻留量、准入顺序、每轮资源与混合批次仍由各组 [C++ 调度器](../../src/distributed/generation_round.cpp)决定。兼容副本保留单请求串行交接。

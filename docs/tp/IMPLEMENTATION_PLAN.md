@@ -3181,3 +3181,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 协议](../../src/distributed/process_protocol.h)与[进程组收发](../../src/distributed/process_group.cpp)沿用第 7 版的 32 字节小端消息头。标识、版本、类型和正文长度各占 4 字节，会话和指令序号各占 8 字节。来源 Rank 由连接确定，请求信息随消息体传递。
 - 普通发送与延后写回应答在发出首字节前校验。接收、分段读取和 Worker 提前查看在收齐头部后立即检查，非法帧无需等待正文。有效半帧继续留给同一读者。握手采用更小的正文限制，卸载帧保持空正文。会话必须非零，Hello 的序号为零，启动失败允许用零序号报告错误。正常应答仍由事务检查会话、序号和来源。
 - [C++ 主机检查](../../tools/src/tp_check.cpp)使用本地流式套接字对照独立列出的字节，覆盖半帧、握手、非法类型、超长正文及归还期间收帧。[Python 报告入口](../../test/distributed/run_worker_io.py)在 `--worker-io-only --build` 下逐例核对结果和错误原因。新增 15 项待运行，已有三项 Python 模拟仅覆盖连接交接。
+
+<a id="batch-plan-fields"></a>
+
+### 7.181 批次下发前的字段归属与计算范围
+
+- [C++ 公共协议](../../src/distributed/executor_protocol.h)核对单项和多项计算。提示词与容量只在初始化交付，模型路径、模型类型、加载槽数、结束原因和协调器候选卡不能混进执行行。保持原有二进制格式。
+- 末块 Prefill 允许首次采样。普通 Decode 从非零位置引用前一步结果，生成步至少为 2，只计算一个位置。MTP 在读取候选数后核对验证宽度 K+1。全批身份明确、仅一条计算范围错误时，下发前由协调器按请求代次报告。在线上收到非法计算行时拒绝执行整批。
+- [Python 样本与判读](../../test/distributed/run_batch_plan.py)从独立布局生成消息。[C++ 主机检查](../../test/distributed/group_replies_check.cpp)按字段回显原始 UUID 等数据并核对重编码字节。[Bash 启动](../../test/distributed/launch_qwen35_process.sh)使用 `--batch-plan-only`，模拟 4 项和已有构建下 26 项分别记录。[C++ 图选择检查](../../test/distributed/decode_graph_plan_check.cpp)对无效 Decode 继续核对不选图，同时验证在提交前定位错误行。

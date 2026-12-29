@@ -3,6 +3,7 @@
 #include "executor_batch.h"
 #include "executor_pending.h"
 #include "executor_sampling.h"
+#include "prefix_participation.h"
 #include "worker_memory.h"
 #include "vocabulary_logits.h"
 #include <functional>
@@ -69,6 +70,7 @@ private:
     uint32_t mtpLimit{};                         ///< 本卡加载时确认的预测上限，卸载时清零。
     DecodeGraphs graphs;                         ///< 当前实例实际预热的本卡图，卸载后清空。
     ModelInfo model;                             ///< 实际词表和容量。
+    PrefixParticipation prefixVote;             ///< 当前加载实例的前缀求交记录和预留的拒绝标记，卸载时释放。
     sync_worker::ActiveRequests active;          ///< 本卡请求索引，不依赖本轮批次的位置。
     std::optional<sync_worker::ReleaseWatch> releasing; ///< 仅控制线程检查，模型卸载前必须完成。
     std::string sampleTraceDir;                  ///< 会话诊断目录，普通 TP 仅根卡记录，EP 按物理卡区分文件。空时不额外拷贝。
@@ -80,6 +82,8 @@ private:
     uint64_t scratch{};                          ///< 逐行复用的排序区登记编号，仅接收的卡为零，卸载时归还。
     sync_worker::PendingExecution pending;       ///< 仅控制线程持有，回执编码结束后才释放映射和分数引用。
 
+    std::vector<uint8_t> Begin(ExecutorCommand cmd);
+    void IntersectPrefix(uint8_t *flags, size_t count);
     std::vector<uint8_t> Execute(std::vector<ExecutorCommand> plans, const std::function<void()> &prefetch,
                                  std::vector<ExecutorCommand> original, uint32_t skipped, uint32_t graphRows,
                                  uint32_t expertRows = 0);

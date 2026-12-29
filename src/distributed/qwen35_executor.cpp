@@ -56,6 +56,7 @@ using qwen35::DenseLayout;
 constexpr char kContextPool[] = "qwen35.context";
 constexpr char kPagePool[] = "qwen35.kv"; ///< 本卡各全注意力层 K、V 池同号页构成一项使用权，仅在本代内解释。
 constexpr int kServicePositions = 2048;
+constexpr uint32_t kPrefixPositions = kServicePositions / 128; // 每个完整页边界对应一个协商标记。
 
 /**
  * 为本卡独占的诊断文件选择目录。单卡沿用原目录，多卡按组内编号隔离同名请求。
@@ -1144,7 +1145,7 @@ class DenseExecutor final : public IModelExecutor {
             return pages.size() - SharedPages(pages) <= req.params.restore->pageBudget;
         };
         // 使用固定的逻辑页上限。各卡页池容量、快照集合或活动引用数可能不同。
-        const auto positions = prefixes->Candidates<kServicePositions / 128>(
+        const auto positions = prefixes->Candidates<kPrefixPositions>(
             *req.params.input, maximum, fits, [&](const Layers &layers) { return ValidLinear(layers); });
         WorkerHostPrefix::Plan reload;
         if (host) {
@@ -1355,6 +1356,7 @@ public:
                 policy = qwen35::SnapshotPolicy::Plan(p.options.pageSize, p.options.snapshotTokens,
                                                       p.options.snapshotPages);
                 info.enabled.push_back("prefix_cache");
+                if (p.parallel.world > 1) info.prefixPositions = kPrefixPositions;
             }
             for (const auto &feature : p.required)
                 if (std::find(info.enabled.begin(), info.enabled.end(), feature) == info.enabled.end())

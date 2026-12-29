@@ -509,9 +509,11 @@ struct ControlAttempts {
      * @param rank 由本次可读连接确定的卡号。
      * @param cmd 归还或只读查询的原始指令。
      * @param reply 当前连接收到的完整应答。
+     * @param expectedRoom 空前缀回滚时，本卡初始化确认的空闲及安全可用页数。其他控制操作传空。
      * @return 归还成功时返回本卡词表大小，查询返回零。归还身份或占用不符时抛出异常。
      */
-    uint32_t Confirm(WaitContext &watch, size_t rank, const ExecutorCommand &cmd, const Message &reply) const {
+    uint32_t Confirm(WaitContext &watch, size_t rank, const ExecutorCommand &cmd, const Message &reply,
+                     const std::pair<uint32_t, uint32_t> *expectedRoom = nullptr) const {
         const auto count = frozen[rank] ? frozen[rank] : sent.size();
         const auto limit = sent.begin() + count;
         const auto accepted = std::find(sent.begin(), limit, reply.sequence);
@@ -522,6 +524,8 @@ struct ControlAttempts {
         if (release) {
             const auto ack = DecodeReply(cmd, reply.payload, rank);
             if (owners && ack.sharedPages) throw std::runtime_error("unexpected shared pages on rollback");
+            if (expectedRoom && (ack.readyPages != expectedRoom->first || ack.safePages != expectedRoom->second))
+                throw std::runtime_error("changed partial prefix capacity");
             vocab = ack.vocab;
         }
         if (count == 1) return vocab;
@@ -961,7 +965,7 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
  * @param sequence 入口为原初始化指令号，归还首发及补发各自递增。
  * @param timeoutMs 本次归还事务的总时限，单位毫秒，收到进行中回执不会延长。
  * @param policy 已配置的归还重试策略，不重发初始化。
- * @param begin 首次不恢复前缀的申请，不能含已提交的计算。
+ * @param begin 首次申请。发生部分拒绝时，求交结果必须为空，且不能含已提交的计算。
  * @param replies 原始初始化最终回执，按连接编号排列。
  * @return 只有所有持有卡确认本代零占用才返回请求级拒绝，其他异常由调用方隔离进程组。
  */
@@ -970,12 +974,13 @@ static BeginRejected RollbackPartialBegin(WaitContext watch, uint64_t &sequence,
                                            const std::vector<Message> &replies) {
     const auto world = watch.workers.size();
     if (begin.op != ExecutorOp::BeginRequest || begin.key.generation != 1 || begin.retryPrefix ||
-        begin.restoreLimit || world < 2 || world > INT_MAX || replies.size() != world ||
+        world < 2 || world > INT_MAX || replies.size() != world ||
         !watch.session || watch.sequence != sequence || !policy.Valid(timeoutMs) ||
         sequence >= UINT64_MAX - policy.retries)
         throw std::runtime_error("invalid partial begin");
 
     std::vector<uint8_t> owners(world);
+    std::vector<std::pair<uint32_t, uint32_t>> rooms(begin.restoreLimit ? world : 0);
     std::string reason;
     uint32_t vocab = 0;
     for (size_t rank = 0; rank < world; ++rank) {
@@ -992,6 +997,13 @@ static BeginRejected RollbackPartialBegin(WaitContext watch, uint64_t &sequence,
         ValidateExecution(reply, watch.session, sequence, uint32_t(rank), begin);
         const auto ack = DecodeReply(begin, reply.payload, rank);
         if (vocab && vocab != ack.vocab) throw std::runtime_error("inconsistent rollback vocabulary");
+        // 拒绝卡提交全零候选。若任一卡领取了快照或容量证据不全，不能只按空槽撤回。
+        if (begin.restoreLimit) {
+            if (ack.computed || ack.declinedPrefix || ack.sharedPages || ack.usage.pages || ack.usage.bytes ||
+                !ack.readyPages || !ack.safePages)
+                throw std::runtime_error("inconsistent partial prefix allocation");
+            rooms[rank] = {*ack.readyPages, *ack.safePages};
+        }
         vocab = ack.vocab;
         owners[rank] = 1;
     }
@@ -1005,7 +1017,8 @@ static BeginRejected RollbackPartialBegin(WaitContext watch, uint64_t &sequence,
     attempts.owners = &owners;
     const auto deadline = attempts.next + std::chrono::milliseconds(timeoutMs);
     ReceiveGroup(watch, deadline, [&](size_t rank, const Message &reply) {
-        if (!owners[rank] || attempts.Confirm(watch, rank, end, reply) != vocab)
+        const auto *room = begin.restoreLimit ? &rooms.at(rank) : nullptr;
+        if (!owners[rank] || attempts.Confirm(watch, rank, end, reply, room) != vocab)
             throw std::runtime_error("inconsistent rollback receipt");
     }, &attempts);
     return BeginRejected(begin.key, ExecutorCode::RESOURCE_EXHAUSTED, reason, world, ResourceUsage{},
@@ -1635,7 +1648,7 @@ struct ProcessGroup::Impl {
      * @param forwarded 本次是否已转发取消，仅可取消 Begin 提供。
      * @param onValidated 多卡应答通过信封校验后在通信线程内同步调用，回调自行校验消息体。
      * @param allowQuery 普通多卡执行批次或抢占归还允许已回复的连接交错处理只读查询和心跳。
-     * @param partialBegin 仅首次无前缀申请允许收齐不同类型的应答，随后必须逐卡核实和回滚。
+     * @param partialBegin 仅首次申请允许收齐不同类型的应答，随后必须逐卡核实和回滚。
      * @return 按 rank 排列的响应；失败包含 rank 信息并抛异常。
      */
     std::vector<Message> Exchange(Kind kind, Kind reply, const std::vector<uint8_t> &payload,
@@ -2349,7 +2362,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             if (!impl->graphs.Empty() && DecodeGraphs::Eligible(command))
                 payload = protocol::EncodeScheduledPlans({command}, impl->graphs);
             const bool partialBegin = command.op == ExecutorOp::BeginRequest && command.key.generation == 1 &&
-                                      !command.retryPrefix && !command.restoreLimit && impl->children.size() > 1;
+                                      !command.retryPrefix && impl->children.size() > 1;
             auto messages = (command.op == ExecutorOp::EndRequest || policy.retries) ?
                 protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload,
                                                target, progress.get(), impl->Queries()) :

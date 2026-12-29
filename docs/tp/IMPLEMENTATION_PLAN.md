@@ -1837,11 +1837,27 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 
 | 模块及实现 | 运行约束 |
 | --- | --- |
-| [Worker](../../src/distributed/executor_worker.cpp)和[稠密执行器](../../src/distributed/qwen3_batch_executor.cpp)，C++ | 各卡预读本地分片，借用本卡归约器。以最大分块预热，按本卡预算扩展页池。请求按 UUID、代次和上下文绑定，整批先核对区间、步号和增量页。抢占按提交点归还，新代次重算已接受历史。解除引用后验证页数，重复回收返回原回执 |
+| [Worker](../../src/distributed/executor_worker.cpp)和[稠密适配器](../../src/distributed/qwen3_batch_executor.cpp)、[公共批次执行器](../../src/distributed/compat_batch_executor.cpp)，C++ | 各卡预读本地分片，借用本卡归约器。以最大分块预热，按本卡预算扩展页池。请求按 UUID、代次和上下文绑定，整批先核对区间、步号和增量页。抢占按提交点归还，新代次重算已接受历史。解除引用后验证页数，重复回收返回原回执 |
 | [页表](../../src/distributed/qwen3_paged_cache.cuh)与[层执行](../../src/distributed/qwen3_layer.cu)，C++、CUDA C++ | 每请求各层独立持有 K/V 页引用。允许分块 Prefill 与 Decode 混排，当前按行调用 Eager 前向，逐行同步后复用工作区。中间块只追加 KV。需要采样的行紧凑写入设备端 FP32 分片，交公共 Worker 汇总和采样，下一步从本卡结果槽读取 Token |
 | [后台入口](../../test/distributed/launch_qwen35_process.sh)与[回归](../../test/distributed/run_qwen3_batch.py)，Bash、Python | `--qwen3-batch-only --fixtures-only` 只检查会话和模拟协调器。实机用同一套件指定构建目录、模型目录和架构，分别核对 TP1 三请求生成及 TP2 跨页混排，逐请求比较单独与并发运行的输出和调度证据 |
 
 当前显式路径限普通 TP、常驻 FP16、Eager、每页 128 个 Token、单请求最多 2048 个位置、词表不超过 250000、并发上限 16。实际额度取决于启动规划。未开放前缀复用、权重卸载、PD、MTP 或图回放。调度器可同时持有多个请求，尚未融合多行 GPU 前向，吞吐收益待测。验收范围见 [TP-04B18b～d](../../project/TODO.md#tp-04b18b)。
+
+<a id="compat-resident-tp"></a>
+
+#### Qwen2 MoE 常驻普通 TP 与两种兼容模型的加载核对
+
+[协调进程](../../tools/src/tp_generate.cpp)通过 `--model-type qwen2_moe` 和显式设备列表选择普通 TP 批次模式。[Python 会话](../../tools/weaveinfer/qwen3_process_session.py)对应 `qwen2_moe_batch=True`，启动前须匹配本地模型配置。两个批次开关均默认关闭。既有 Qwen2 MoE 专家并行、前缀和图回放仍使用原入口。此处沿用[稠密常驻路径](#qwen3-resident-batch)的 FP16、Eager、并发、页长和上下文限制。
+
+| 模块及技术 | 职责和边界 |
+| --- | --- |
+| [Qwen2 MoE 适配器](../../src/distributed/qwen2_moe_batch_executor.cpp)、[Qwen3 稠密适配器](../../src/distributed/qwen3_batch_executor.cpp)，C++ | 两套模型分别核对架构和本卡切片，各自声明执行能力及回执池。专家路径要求路由专家和共享专家均有本卡通道，拒绝 EP 分片。稠密路径拒绝读取器自动识别的专家模型 |
+| [公共执行和回收](../../src/distributed/compat_batch_executor.cpp)，C++ | 共享调度行核对、页表、工作区预算、设备结果交付与代次回收。保留原普通 TP 的权重文件读取器和层接口。每卡常驻临时额度由启动预算扣除权重、K/V 池和常驻分数区后确定，按实际预热峰值限制扩容 |
+| [层执行](../../src/distributed/qwen3_layer.cu)，CUDA C++、NCCL | 普通 TP 使用既有模型各自的前向分支。Qwen2 MoE 使用专家路由、共享专家和中间通道归约。跨请求按计划行序复用工作区，各行拥有独立的 KV 历史。旧入口的工作区上限不变 |
+| [全组加载确认](../../src/distributed/weight_validation.cpp)，C++ | 两类模型均由协调器按原始 TP 规模和 Rank 重读权重索引，检查源名、行列范围和顺序，核对词表、逐层 K/V 容量及必要能力。完整组校验失败时发起卸载。部分卡容量不足仍须先检查其他卡的回执 |
+| [后台入口](../../test/distributed/launch_qwen35_process.sh)，Bash、[Python 组批回归](../../test/distributed/run_qwen2_moe_batch.py)、[C++ 加载契约](../../test/distributed/compat_batch_check.cpp) | 选择 `--qwen3-batch-only` 或 `--qwen2-moe-batch-only`。追加 `--fixtures-only` 仅验证 Python 会话。只给 `--build` 时使用预先构建的 `weaveinfer_compat_batch_check` 核对 TP2 分片与卸载。追加 `--model` 和 `--architecture` 后用真实模型检查 TP1 三请求 Decode 与 TP2 跨页混排 |
+
+验收拆为 [Qwen3 加载](../../project/TODO.md#tp-04b18e)、[Qwen2 MoE 会话](../../project/TODO.md#tp-04b19d)、[专家分片加载](../../project/TODO.md#tp-04b19e)、[TP1](../../project/TODO.md#tp-04b19f) 和 [TP2](../../project/TODO.md#tp-04b19g)。两套模拟会话均不读取 C++ 权重索引，也不证明真实生成和回收。
 
 <a id="tp-control-retry"></a>
 

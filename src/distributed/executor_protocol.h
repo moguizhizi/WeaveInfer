@@ -65,6 +65,33 @@ inline void PutKey(std::vector<uint8_t> &out, const RequestKey &key) {
     Put64(out, key.generation);
 }
 
+/**
+ * 禁止把不属于计算行的参数附在批次上，避免本地计划与实际下发内容不一致。
+ * @param cmd 单个计算项。归还指令、初始化数据和协调器选卡条件均不能写入计算行。
+ * @param multi 多请求批次不能回传单请求诊断分数。
+ * @return 仅检查字段归属和必需身份。调用方确认全批身份无歧义后再定位范围错误。
+ */
+inline bool ValidPlanFields(const ExecutorCommand &cmd, bool multi) {
+    return cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.guard && cmd.sampling.IsDefault() &&
+           !cmd.memoryStats && !cmd.mtp && !cmd.prefillLimit && !cmd.prefix && !cmd.restoreLimit &&
+           !cmd.restorePages && !cmd.retryPrefix && cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization &&
+           cmd.modelDir.empty() && cmd.modelType.empty() && cmd.prompt.empty() && !cmd.capacity &&
+           cmd.requestSlots == 1 && cmd.reason == FinishReason::NONE && cmd.expertEligible.empty() &&
+           cmd.key.uuid != RequestId{} && cmd.key.generation && (!cmd.trace || (!multi && cmd.step));
+}
+
+/**
+ * 核对真实计算范围。首个采样结果由末块 Prefill 产生，Decode 必须引用上一生成步。
+ * @param cmd 已恢复可选 MTP 候选数的执行行，普通解码的候选数为零。
+ * @return 可在本代执行的静态范围。当前进度、已接受步数与设备槽另由 Worker 校验。
+ */
+inline bool ValidPlanRange(const ExecutorCommand &cmd) {
+    if (!cmd.count || uint64_t(cmd.start) + cmd.count > 2048) return false;
+    if (cmd.phase == Phase::Prefill) return !cmd.draftCount;
+    return cmd.phase == Phase::Decode && cmd.start && cmd.step >= 2 &&
+           uint64_t(cmd.draftCount) + 1 == cmd.count;
+}
+
 /** 单项和多项批次复用同一字段顺序，不传入 Worker 的本地槽位编号。 */
 inline void PutPlan(std::vector<uint8_t> &out, const ExecutorCommand &cmd) {
     PutKey(out, cmd.key);
@@ -318,6 +345,8 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             }
             break;
         case ExecutorOp::ExecuteBatch:
+            if (!ValidPlanFields(cmd, false)) throw std::invalid_argument("invalid or duplicate batch item");
+            if (!ValidPlanRange(cmd)) throw RequestPlanError(cmd.key);
             Put32(out, 1);
             PutPlan(out, cmd);
             break;
@@ -458,6 +487,7 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
             } else {
                 if (count != 1) throw std::runtime_error("unsupported batch size");
                 cmd = ReadPlan(in);
+                if (!ValidPlanRange(cmd)) throw std::runtime_error("invalid executor plan");
             }
             break;
         }
@@ -997,24 +1027,27 @@ ExecutorReply CompletePrefixRestore(const ExecutorCommand &begin, ExecutorReply 
  * 先检查整批身份、指令及诊断模式，再定位请求自身的非法计算参数。
  * 身份有歧义时拒绝整批，不能因首项参数错误而误报可隔离的单请求故障。
  * @param plans 按本轮执行顺序排列的计算指令。多项应答仅回传采样 ID，避免整行词表超过帧上限。
+ * @param received 已经从控制连接收到的计划只能报告协议错误，不得尝试隔离后继续执行。
  */
-inline void ValidatePlans(const std::vector<ExecutorCommand> &plans) {
+inline void ValidatePlans(const std::vector<ExecutorCommand> &plans, bool received = false) {
     if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     for (auto it = plans.begin(); it != plans.end(); ++it) {
         if (it->draftCount && (it->phase != Phase::Decode || it->trace || !it->start || it->step < 2 ||
                                uint64_t(it->draftCount) + 1 != it->count))
             throw std::invalid_argument("invalid mtp verification plan");
-        if (it->op != ExecutorOp::ExecuteBatch || it->release || it->guard || !it->sampling.IsDefault() ||
-            it->memoryStats || it->mtp || it->prefillLimit || it->prefix || it->restoreLimit || it->restorePages || it->retryPrefix ||
-            it->gpuMemoryUtilization != kDefaultGpuMemoryUtilization ||
-            it->key.uuid == RequestId{} || !it->key.generation ||
-            (it->trace && (plans.size() != 1 || !it->step)) ||
+        if (!ValidPlanFields(*it, plans.size() > 1) ||
             std::any_of(plans.begin(), it, [&](const auto &p) { return p.key.uuid == it->key.uuid; }))
             throw std::invalid_argument("invalid or duplicate batch item");
     }
     const ExecutorCommand *invalid = nullptr;
     for (const auto &item : plans) {
-        if (item.phase > Phase::Decode || !item.count || uint64_t(item.start) + item.count > 2048) {
+        if (!ValidPlanRange(item)) {
+            if (received) {
+                // 缺少 MTP 扩展时不能把多位置验证段当成普通 Decode。
+                if (item.phase == Phase::Decode && uint64_t(item.draftCount) + 1 != item.count)
+                    throw std::runtime_error("inconsistent decode verification count");
+                throw std::runtime_error("invalid executor plan");
+            }
             if (invalid) throw std::invalid_argument("multiple invalid request plans");
             invalid = &item;
         }
@@ -1140,7 +1173,7 @@ inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payl
             throw std::runtime_error("invalid decode graph plan");
     }
     in.Finish();
-    ValidatePlans(plans);
+    ValidatePlans(plans, true);
     if (ahead) ValidateAhead(plans, revoked);
     if (graphRows) *graphRows = rows;
     return plans;

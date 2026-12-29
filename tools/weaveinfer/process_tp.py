@@ -124,7 +124,8 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     recovery = worker_recovery.options(args)
     if recovery:
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
-        if allow_pd or is_attention_ep(args) or (compat or model_backend(path)) not in SESSION_EXECUTORS:
+        family = compat or model_backend(path)
+        if allow_pd or family not in SESSION_EXECUTORS or (is_attention_ep(args) and family != QWEN35_MOE_BACKEND):
             raise ValueError("worker restart requires a resident process executor")
         allowed.update(recovery)
     admission = process_admission.options(args)

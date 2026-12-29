@@ -506,6 +506,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         auto cmd = reuse ? std::move(candidate->cmd) : PlanGenerationStep(item.request, size, trace);
         if (reuse) cmd.trace = cmd.step && trace;
         room.Debit(start, cmd.count, capacity, available != nullptr, end, item.expertOwner);
+        if (reuse && events.measureContinuation) ++item.result.continuation.adopted;
         if (reuse && events.continuation) events.continuation(item.sequence, cmd, true);
         if (available && events.budget) events.budget(BudgetPoint::Admitted, item.sequence, room.Available());
         selected.push_back(order);
@@ -883,6 +884,7 @@ bool ProcessGeneration::SubmitNext(const GenerationEvents &events, BatchWindow &
         auto &item = running.at(row.order);
         item.request.Submitted(row.cmd);
         TraceCounts("submit", item.request, row.cmd);
+        if (events.measureContinuation) ++item.result.continuation.adopted;
         if (events.continuation) events.continuation(item.sequence, row.cmd, true);
         if (events.budget) events.budget(BudgetPoint::Planned, item.sequence, snapshots[i]);
     }
@@ -994,6 +996,11 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
             if (request.Reason() == FinishReason::ERROR) item.error = reply.rejectedInput;
             TraceCounts("reject", request, cmd);
             continue;
+        }
+        if (events.measureContinuation) {
+            if (ahead) ++item.result.continuation.ahead;
+            if (!split && plans.size() > 1 && cmd.phase == Phase::Decode)
+                ++item.result.continuation.sharedDecode;
         }
         if (prefix) prefixRefs.Advance(cmd.key, reply.computed / ResidentLimit().pageTokens);
         // 多卡共用的执行帧不能按请求撤销。保留各卡已执行区间和实际占页，丢弃这一行的输出。

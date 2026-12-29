@@ -451,6 +451,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     if (!legacy && executor.ResidentLimit().pages) {
         GenerationEvents events;
         events.continuationMode = continuationMode;
+        events.measureContinuation = comparison != nullptr;
         events.groupFailed = [&] { return group.State() == ProcessGroupState::Failed && socket.Connected(); };
         if (report.count("worker_restart_limit")) {
             events.noOutput = [&](uint32_t id) {
@@ -526,6 +527,13 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 {"execution", report.at("execution")}, {"request", frame["request"]}, {"trace_logits", trace},
                 {"steps", std::move(outputs[id].steps)}, {"reusable", true}, {"admitted", generated.admitted}};
             if (generated.kvRejection) response["kv_rejection"] = KVRejectionEvidence(*generated.kvRejection);
+            if (comparison) {
+                const auto &data = generated.continuation;
+                response["continuation"] = Json::object{
+                    {"queued_ns", std::to_string(data.queuedNs)}, {"drafted", std::to_string(data.drafted)},
+                    {"adopted", std::to_string(data.adopted)}, {"ahead", std::to_string(data.ahead)},
+                    {"shared_decode", std::to_string(data.sharedDecode)}};
+            }
             if (generated.growthOwner) response["kv_growth_rank"] = static_cast<long long>(*generated.growthOwner);
             if (generated.rejectedGeneration) {
                 response["worker_recovery"] = Json::object{{"worker_epoch", report.at("worker_epoch")},

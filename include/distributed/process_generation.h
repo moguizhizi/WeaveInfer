@@ -16,6 +16,18 @@ namespace weaveinfer::distributed {
 
 struct KVCapacityExceeded;
 
+/**
+ * 正式续算路径的可选测量证据。控制线程按请求累计，随最终结果交付，不写入 GPU 指令。
+ * 次数按逻辑请求行统计。试排可能被放弃，只有实际收到有效前向回执的提前行才计入完成数。
+ */
+struct ContinuationEvidence {
+    uint64_t queuedNs{};      ///< 交付时读取累计等待时间，单位纳秒，含抢占后重新排队，不含运行和释放时间。
+    uint64_t drafted{};       ///< 试排出非空后续计算范围的次数。
+    uint64_t adopted{};       ///< 通过复核并复用候选或成功交给提前提交窗口的次数。
+    uint64_t ahead{};         ///< 提前批次已确认执行的行数，跳过的行不计，后续撤销不影响已执行的事实。
+    uint64_t sharedDecode{};  ///< 在多行非拆分批次中确认执行的本请求 Decode 行数。
+};
+
 /** 请求结束且资源归还确认后输出的结果。 */
 struct GenerationResult {
     std::vector<uint32_t> tokenIds; ///< 最后一个 Token 不再送入 Decode。
@@ -27,6 +39,7 @@ struct GenerationResult {
     std::shared_ptr<const KVCapacityExceeded> kvRejection; ///< 仅排队复查超限时保留本次裁决快照，随结果移交。
     uint64_t rejectedGeneration{}; ///< 非零表示曾准入但无输出的请求在重建后被拒绝，记录被终止的等待代次。
     std::optional<size_t> growthOwner{}; ///< 仅 EP 生成增长超限时保留本代逻辑 Rank，供归还后核实页池上限。
+    ContinuationEvidence continuation{}; ///< 仅显式开启续算测量时有效，普通响应不传递。
 };
 
 /** 调度性能对照只限制常规续算计划的最早准备与提交时间。会话内固定，均保留异步收件和撤销。 */
@@ -75,6 +88,7 @@ struct GenerationEvents {
     std::function<void(const RequestKey &, size_t)> rankDraining;
     /** 仅在控制线程核对早到的逐卡进度时调用，回调不拥有事件，不得提交公共结果。 */
     std::function<void(const RankBatchProgress &)> rankProgress;
+    bool measureContinuation{}; ///< 显式对照会话在所有轮次保持开启，普通生成不收集续算计数。
     ContinuationMode continuationMode{ContinuationMode::Submit}; ///< 由控制线程在建立会话时设置，不能放宽后端的执行限制。
 };
 

@@ -342,7 +342,7 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
 
     nextRound.reserve(running.size());
     for (auto order : ContinuationOrder(true)) {
-        const auto &item = running.at(order);
+        auto &item = running.at(order);
         const auto &request = item.request;
         const auto progress = request.Counts();
         const auto start = progress.planned;
@@ -355,6 +355,7 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
         trial.Debit(start, cmd.count, uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1,
                     false, request.PrefillEnd(), item.expertOwner);
         nextRound.push_back({order, generated, size, std::move(cmd)});
+        if (size && events.measureContinuation) ++item.result.continuation.drafted;
         if (size && events.continuation) events.continuation(item.sequence, nextRound.back().cmd, false);
     }
 }
@@ -735,6 +736,8 @@ void ProcessGeneration::Deliver(Requests &source, uint64_t order, const Generati
     delivery.emplace(source.extract(it));
     auto &item = delivery->mapped();
     item.result.finishReason = ReasonText(item.request.Reason());
+    if (events && events->measureContinuation)
+        item.result.continuation.queuedNs = std::chrono::duration_cast<std::chrono::nanoseconds>(item.ticket.elapsed).count();
     if (events && events->done) events->done(item.sequence, item.result, item.error);
     delivery.reset();
 }

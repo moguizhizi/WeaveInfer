@@ -1133,6 +1133,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AN9a](#tp-04an9a) | [单卡预测与回退证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-dense-process) | Python 模拟 | 24/24 通过 | 验收成功 | 限模拟证据规则，未运行模型 |
 | [TP-04AN9b](#tp-04an9b) | [稠密单卡 MTP 生成对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-dense-process) | 正式入口成对检查已编码 | 待运行 0/8 | 未验收 | 对照普通 Decode 的输出、执行轨迹、缓存长度及资源收尾 |
 | [TP-04AO1](#tp-04ao1) | [18.3 MTP 有效输入前缀](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 单卡按实收输入截断，补充输出留到下一步 | 待验证 | 未验收 | 首个或中途拒绝时，缓存止于最后一个有效输入 |
+| [TP-04AO1a](#tp-04ao1a) | [MTP 验证区间与普通缓存确认隔离](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-position-confirm) | 已区分两种确认并补齐等长批次核对 | 待编译运行 0/11 | 未验收 | 核对同批不同保留长度、跨页和错误确认 |
 | [TP-04AO2](#tp-04ao2) | [18.3 全部接受时保留缓存](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 全接受时保留主模型状态，预测 KV 对齐真实隐状态 | 待验证 | 未验收 | 无需回退或重算，额外输出留作下一轮输入 |
 | [TP-04AO3](#tp-04ao3) | [18.3 MTP 的 KV 页回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 单卡校验独占后缀并归还整页，重设尾页长度 | 待验证 | 未验收 | 保留含有效输入的尾页，安全归还多余页 |
 | [TP-04AO4](#tp-04ao4) | [18.3 MTP 卷积历史恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 按有效输入长度恢复本请求的窗口 | 待验证 | 未验收 | 逐层对照普通 Decode 在相同位置的卷积历史 |
@@ -5474,6 +5475,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ao1"></a>
 
 **TP-04AO1｜MTP 有效输入前缀**　2026-12-26 用户在[第 18.3 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback)确认公共 MTP 框架逐请求确定保留位置。在同一批次安排接受长度不同的请求。按[图 115](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-cache-rollback)核对首个候选被拒绝时保留 X，拒绝 C 时保留 X、A、B。替换输出 F 在下一轮完成前向后才计入缓存进度。
+
+<a id="tp-04ao1a"></a>
+
+**TP-04AO1a｜MTP 验证区间与普通缓存确认隔离**　[C++ 主机用例](../test/distributed/mtp_output_check.cpp)从不同起始位置提交等长验证输入，各请求独立保留已接受前缀。覆盖整段误确认、重复消费、错用普通输入、重复请求、位置溢出与写入不完整。与 TP-04AN6a 共用同一脚本，分别计数。
 
 <a id="tp-04ao2"></a>
 

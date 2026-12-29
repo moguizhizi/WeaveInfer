@@ -2832,3 +2832,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [规格解析与选择](../../src/distributed/decode_graph_plan.h)从已加载的各卡能力中识别 `mtp_graph_B_L`。B 为真实请求数，L 为每请求的 K+1 个主模型验证位置。单卡报告先按本卡槽数和候选上限检查，[进程组](../../src/distributed/process_group.cpp)按已确认的能力交集和最小上限选择。仅精确匹配，混排、变长、无共同规格时仍用原候选按 Eager 验证。
 - C++ [批次协议](../../src/distributed/executor_protocol.h)只在含验证候选数的 MVR1 后附加 MVG1 和 L，请求数沿用原批次头。普通图仍用 DGR1。[Worker](../../src/distributed/executor_worker.cpp)在提交前核对本卡规格和全部真实行。已下发的验证图指令与本卡能力不符时报告异常，禁止各卡单独回退。
 - Python [服务适配](../../tools/weaveinfer/qwen3_process_chat.py)复核逐卡规格与交集。后台入口 `--mtp-graph-plan-only` 的 Python 模拟与 C++ 主机检查分别见 [TP-04AQ5a](../../project/TODO.md#tp-04aq5a)、[TP-04AQ5b](../../project/TODO.md#tp-04aq5b)。此项只接入计划层，模型未成功捕获并上报验证图时不选择回放。
+
+<a id="mtp-position-confirm"></a>
+
+### 7.139 MTP 缓存确认与等长批次位置
+
+- [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)在提交主模型前向时显式标明有无候选。[C++ 缓存位置](../../src/distributed/qwen35_cache_state.h)只允许普通前向按整段确认。含候选的前向必须先确定有效输入前缀，再核对 KV 页、卷积历史和递归状态，即使全部接受也要走相同的保留流程。
+- 等长批次先检查全部请求及位置，再撤销旧进度的可用性。只有所有层写入完整，单步 Decode 才能立即确认。多位置验证只登记各请求待确认的结束位置，随后按请求独立提交。设备执行失败、状态回退失败时不得沿用已被覆盖的旧状态。
+- [Python 后台入口](../../test/distributed/run_mtp_output.py)通过 `--mtp-output-only` 执行 [C++ 主机检查](../../test/distributed/mtp_output_check.cpp)。原有 [39 项回执检查](../../project/TODO.md#tp-04an6a)和新增 [11 项缓存确认检查](../../project/TODO.md#tp-04ao1a)共 50 项。此处只验证位置与逐层写入记录，CUDA Graph 捕获与回放另行验收。

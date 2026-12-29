@@ -17,6 +17,7 @@ from run_qwen35_batch import run_suite
 from run_resident_load import factory, tokenizer_module
 from test_parallel_config import inventory
 from weaveinfer import parallel_config
+from weaveinfer.process_admission import PRIORITY_KEY
 from weaveinfer.qwen3_process_server import ChatService
 from weaveinfer.util import make_normal_llm_model
 
@@ -218,7 +219,7 @@ def fixture(directory, name, row):
     if restart:
         flags += ["--dp-restart-limit", "1", "--dp-restart-interval-ms", "0"]
     args = factory(directory, tp, "--dp", str(dp), *flags, moe=moe)
-    with environment():
+    with environment(), patch.dict(os.environ, {PRIORITY_KEY: "fixture-only"} if restart else {}):
         if kind == "separate_text":
             sys.modules["transformers"].AutoTokenizer.from_pretrained = (
                 lambda *a, **kw: tokenizer_module().AutoTokenizer.from_pretrained(*a, **kw))
@@ -227,6 +228,9 @@ def fixture(directory, name, row):
                 require(kind not in errors, "invalid group accepted")
                 check_pool(model, dp, tp, policy, row, moe=moe)
                 exercise(directory, model, kind, dp, tp, policy, row, moe=moe)
+                if restart:
+                    require(os.getenv(PRIORITY_KEY) == "fixture-only", "service lost priority authorization")
+                    row["priority_key_isolated"] = True
         except (ValueError, RuntimeError) as error:
             row["error"] = str(error)
             if kind not in errors or errors[kind] not in str(error):

@@ -989,6 +989,8 @@ def serve(args, report, children, stack):
 
 def check_device(args):
     """/** 按模拟设备清单核对原逻辑编号、父进程及 CUDA UUID 的两个小端片段。 */"""
+    if "WEAVEINFER_PRIORITY_API_KEY" in os.environ:
+        raise ValueError("unexpected service credential in device probe")
     index = int(args["--device"])
     identity = (4 - index).to_bytes(16, "big")
     if (len(args) != 4 or int(args["--parent-pid"]) != os.getppid() or
@@ -1004,6 +1006,8 @@ def main():
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
     if "--check-device-low" in args:
         check_device(args)
+    if "WEAVEINFER_PRIORITY_API_KEY" in os.environ:
+        raise ValueError("unexpected service credential in coordinator")
     devices = [int(d) for d in args["--devices"].split(",")]
     moe = Path(args["--model"]).name.startswith(
         ("resident_moe_", "resident_load_dp_moe_", "resident_load_dp_pair_moe_", "resident_load_moe_ep_"))
@@ -1117,8 +1121,6 @@ def main():
             if model.name.endswith("_identity"):
                 report["model_type"] = "qwen3_5"
         if model.name.startswith("mux_round_policy"):
-            if "WEAVEINFER_PRIORITY_API_KEY" in os.environ:
-                raise ValueError("unexpected service credential in child")
             if model.name != "mux_round_policy_missing":
                 report["admission_policy"] = dict(policy=args["--scheduling-policy"],
                     lookahead=int(args["--admission-lookahead"]), protection_ms=int(args["--waiting-protection-ms"]))

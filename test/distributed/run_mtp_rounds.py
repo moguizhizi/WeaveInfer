@@ -60,7 +60,7 @@ def inspect(log, world, limits, outputs, contexts, vocab, row):
             index = contexts[ctx], step
             require(index not in slots[rank], "duplicate slot")
             slots[rank][index] = slot, use, count
-        elif line.startswith("QWEN35_MTP"):
+        elif line.startswith("QWEN35_MTP") and not line.startswith("QWEN35_MTP_DECODE "):
             tag, *fields = line.split()
             values = list(map(int, fields))
             rank, result = 0, None
@@ -152,6 +152,9 @@ def inspect(log, world, limits, outputs, contexts, vocab, row):
     require(not any(evidence), "extra verification")
     require(all(done[key] == len(req["token_ids"]) + len(ids) - 1 for key, (req, ids) in outputs.items()), "progress")
     require(not any(slots), "extra slot")
+    if row.get("verification_batch"):
+        require(any(len(batch) == limits[0] for batch in staged), "missing full verification batch")
+        return
     if limits[1] == 15:
         require(parallel and all(max(values) > 1 for values in uses), "missing parallel slots or reuse")
         return
@@ -299,7 +302,8 @@ def device(directory, vocab, tokenizer, row):
     check_mtp_report(ready, 4)
     require(ready["mtp_limit"] == 4, "capability")
     last = ready["startup_attempts"][-1]
-    require((last["max_batch"], last["max_batched_tokens"]) == (3, row["budget"]), "limits")
+    slots = row.get("verification_batch", 3)
+    require((last["max_batch"], last["max_batched_tokens"]) == (slots, row["budget"]), "limits")
     contexts = {}
     for path in directory.glob("sample_*.bin"):
         _, ctx, generation, step = path.stem.split("_")
@@ -307,9 +311,10 @@ def device(directory, vocab, tokenizer, row):
             key = SAMPLE.unpack(stream.read(SAMPLE.size))[0].hex()
         require(generation == "1" and int(step) > 0 and contexts.setdefault(int(ctx), key) == key, "context")
     outputs = {r["uuid"]: (r["request"], r["token_ids"]) for r in row["solo"] + row["batch"]}
-    require(len(outputs) == len(contexts) == 6 and set(outputs) == set(contexts.values()), "request identity")
+    expected = slots * (4 if row.get("verification_batch") else 2)
+    require(len(outputs) == len(contexts) == expected and set(outputs) == set(contexts.values()), "request identity")
     log = (directory / "session" / "native.stderr.log").read_text()
-    inspect(log, row["world"], (3, row["budget"], ready["kv_capacity"]["max_available_pages"], 3),
+    inspect(log, row["world"], (slots, row["budget"], ready["kv_capacity"]["max_available_pages"], slots),
             outputs, contexts, vocab, row)
     audit_samples(directory, vocab, tokenizer, row)
     return contexts

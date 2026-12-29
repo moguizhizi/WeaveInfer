@@ -1,4 +1,5 @@
 #include "distributed/mtp.h"
+#include "distributed/qwen3_shard_loader.h"
 #include "distributed/qwen35_moe_shard_loader.h"
 #include "weight_validation.h"
 #include "executor_protocol.h"
@@ -10,6 +11,54 @@
 namespace weaveinfer::distributed {
 
 namespace {
+/**
+ * 核对普通 TP 常驻路径的加载回执。每卡按原始索引独立重建分片，既检查稠密权重，
+ * 也检查路由专家与共享专家的实际区间。仅重读元数据，不在协调进程读取权重数据。
+ * @param cmd 显式批次入口的加载指令，禁用前缀和预测。
+ * @param devices 按逻辑 Rank 排列的设备，包含容量不足的成员。
+ * @param replies 按连接归属排列的已解码回执，只跳过明确报告容量不足的卡。
+ * @param model 要求的分片类型，防止兼容加载器自动识别的其他架构被接受。
+ */
+void ValidateFullAttentionTP(const ExecutorCommand &cmd, const std::vector<int> &devices,
+                             const std::vector<std::optional<ExecutorReply>> &replies, ShardModel model) {
+    if (cmd.prefix || cmd.mtp || devices.size() > size_t(std::numeric_limits<int>::max()))
+        throw std::runtime_error("unsupported scheduled TP load configuration");
+    const int world = static_cast<int>(devices.size());
+    for (int rank = 0; rank < world; ++rank) {
+        if (!replies[rank]) continue;
+        const auto &reply = *replies[rank];
+        const auto where = "rank=" + std::to_string(rank) + " gpu=" + std::to_string(devices[rank]) + " ";
+        const Qwen3ShardLoader source(cmd.modelDir, rank, world, model);
+        const auto &plan = source.Plan();
+        if (plan.model != model || !plan.forwardUnsupportedReason.empty() || reply.vocab != plan.vocabSize)
+            throw std::runtime_error(where + "scheduled TP model mismatch");
+        if (!reply.prefill || reply.kvPages < 16 || reply.kvPages > 16ull * cmd.requestSlots ||
+            reply.rankKVPools.size() != 1 || reply.rankKVPools.front().size() != plan.layerCount)
+            throw std::runtime_error(where + "invalid scheduled TP capacity");
+        const auto &pools = reply.rankKVPools.front();
+        for (size_t i = 0; i < pools.size(); ++i) {
+            const auto &pool = pools[i];
+            if (pool.layer != i || pool.keys != reply.kvPages || pool.values != reply.kvPages ||
+                pool.keyPageTokens != 128 || pool.valuePageTokens != 128)
+                throw std::runtime_error(where + "scheduled TP pool mismatch at layer " + std::to_string(i));
+        }
+
+        size_t index = 0;
+        for (const auto &tensor : plan.tensors) {
+            for (const auto &expected : tensor.slices) {
+                if (index == reply.weights.size())
+                    throw std::runtime_error(where + "missing TP weight " + expected.source);
+                const auto &actual = reply.weights[index++];
+                if (expected.source != actual.source || expected.rowBegin != actual.rowBegin ||
+                    expected.rowEnd != actual.rowEnd || expected.columnBegin != actual.columnBegin ||
+                    expected.columnEnd != actual.columnEnd)
+                    throw std::runtime_error(where + "TP weight mismatch " + expected.source);
+            }
+        }
+        if (index != reply.weights.size()) throw std::runtime_error(where + "unexpected TP weight");
+    }
+}
+
 /**
  * 按连接绑定的逻辑 Rank 复算整组 MoE 源区间。执行器能力已在解码时逐卡核对。
  * @param cmd 已解码的原始模型加载请求。
@@ -126,6 +175,11 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
                     throw std::runtime_error("unsupported model feature: chunked_prefill");
                 if (cmd.requestSlots > 1 && !has("preempt_release"))
                     throw std::runtime_error("unsupported model feature: preempt_release");
+                if ((cmd.modelType == "qwen3" || cmd.modelType == "qwen2_moe") &&
+                    (has("expert_parallel") || has("single_request") || has("host_logits") ||
+                     !has("preempt_release") || !has("random_sampling") ||
+                     has("moe") != (cmd.modelType == "qwen2_moe")))
+                    throw std::runtime_error("inconsistent scheduled TP capabilities");
                 if (cmd.modelType == "qwen3_5" && has("expert_parallel"))
                     throw std::runtime_error("unexpected expert parallel capability on dense model");
                 if (cmd.modelType == "qwen3_5_moe" && has("expert_parallel") != (devices.size() > 1))
@@ -150,6 +204,8 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
         // 容量不足不能掩盖其他卡的协议或分片故障。校验仍按原组规模和各卡的实际 Rank 计算。
         if (cmd.modelType == "qwen3_5") qwen35::ValidateWeightReports(cmd, devices, replies);
         else if (cmd.modelType == "qwen3_5_moe") ValidateMoe(cmd, devices, replies);
+        else if (cmd.modelType == "qwen3") ValidateFullAttentionTP(cmd, devices, replies, ShardModel::DenseQwen3);
+        else if (cmd.modelType == "qwen2_moe") ValidateFullAttentionTP(cmd, devices, replies, ShardModel::Qwen2MoeTP);
         else throw std::runtime_error("unregistered weight validator: " + cmd.modelType);
         if (shortage) throw *shortage;
 

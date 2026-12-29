@@ -2096,7 +2096,7 @@ private:
                 } else TraceItem(req, item, ids);
                 if (!releaseTraceDir.empty() && !item.start)
                     TraceProgress(ItemPath(req, item, releaseTraceDir, "initial"), req, ids);
-            });
+            }, bool(verification));
             if (pending) return std::nullopt;
             if (verification) {
                 if (prefixes && before != req.pages.size()) prefixes->Prune();

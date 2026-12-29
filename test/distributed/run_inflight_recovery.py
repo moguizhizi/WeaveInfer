@@ -8,13 +8,15 @@ from unittest.mock import patch
 from generation_alignment import compare_generation_top5
 from run_http_admission import require
 from run_qwen35_batch import run_suite
-from run_qwen35_dp import environment
+from run_qwen35_dp import environment, request
 from run_resident_load import factory
 from run_worker_recovery import stop_test_worker, verify_stops
 from weaveinfer.qwen3_process_session import GenerationInterrupted
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 DEVICE = ("prefill_tp1", "prefill_tp2", "decode_tp1", "decode_tp2")
+TERMINAL = ("interrupt_silent", "interrupt_length", "interrupt_eos", "interrupt_stop",
+            "cleanup_length", "cleanup_eos", "cleanup_stop")
 TRACE = ("restart", "interruption", "no_chunk", "late", "skip_begin", "wrong_generation", "replay")
 STOPS = {"stop_session": "mixed worker sessions", "stop_pid": "incomplete termination evidence",
          "stop_extra": "mixed worker sessions", "stop_duplicate": "incomplete termination evidence",
@@ -207,8 +209,55 @@ def invalid_stops(directory, name, row):
     raise AssertionError("accepted unconfirmed stop")
 
 
+def terminal_handoff(directory, name, row):
+    """/**
+     * 首步固定输出 3。对同一结束条件分别发送中断和收尾回执，验证常驻会话的复用边界。
+     * @param directory 本次后台运行目录。
+     * @param name 交接类型与停止条件，silent 为仍能继续生成的非流式对照。
+     * @param row 保存交付片段及最终回执或隔离原因。
+     */"""
+    root = directory / ("resident_load_dp_wr_terminal_" + name)
+    root.mkdir()
+    (root / "trigger").touch()
+    (root / "resume").touch()
+    kind, reason = name.split("_")
+    prompt = request()
+    if reason != "length":
+        prompt["max_new_tokens"] = 2
+    if reason in ("eos", "stop"):
+        prompt[reason + "_token_ids"] = [3]
+    stream = reason in ("length", "eos")
+    tokens = row["tokens"] = []
+    loads = row["loads"] = []
+
+    with environment():
+        config = factory(root, 2, "--worker-restart-limit", "1", "--worker-restart-interval-ms", "0")
+        with make_normal_llm_model(config) as model:
+            model.session.load_observer = loads.append
+            try:
+                result = row["result"] = model.generate(prompt, on_token=tokens.append if stream else None)
+                require(kind == "cleanup" and result["finish_reason"] == reason and result["token_ids"] == [3],
+                        "lost confirmed finish reason")
+            except GenerationInterrupted as error:
+                row["result"] = error.report
+                require(reason == "silent" and error.report["steps"] == [{"token_id": 3}],
+                        "completed request accepted as interrupted")
+            except RuntimeError as error:
+                require(kind == "interrupt" and reason != "silent" and model.state == "failed" and
+                        "invalid interrupted generation progress" in str(error), f"unexpected rejection: {error}")
+                row["rejected"] = str(error)
+
+            require(tokens == ([3] if stream else []) and len(loads) == 2, "wrong output before handoff")
+            if "rejected" not in row:
+                require(model.state == "ready" and model.generate(request())["token_ids"] == [3],
+                        "valid handoff broke the next request")
+        require(model.session.process_group_reaped, "worker group not reaped")
+
+
 def fixture(directory, name, row):
     """/** 模拟服务路径使用独立的子进程和模型工厂，不加载模型或运行设备检查。 */"""
+    if name in TERMINAL:
+        return terminal_handoff(directory, name, row)
     if name in STOPS:
         return invalid_stops(directory, name, row)
     if name in TRACE:
@@ -242,5 +291,5 @@ def probe(args, directory, row, *, peer=False):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("分块输入与解码中的工作组恢复", (*DEVICE, *TRACE, *STOPS), (), DEVICE, fixture, audit,
+    raise SystemExit(run_suite("分块输入与解码中的工作组恢复", (*DEVICE, *TRACE, *STOPS, *TERMINAL), (), DEVICE, fixture, audit,
                                probe=probe, device_backend="process/TP1、TP2"))

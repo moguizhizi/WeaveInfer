@@ -646,11 +646,12 @@ def fail_group(channel, reader, mode):
 
 
 def handoff(channel, root, report, ready, children, stack, cache, data):
-    """/** 已有一次流式交付后重建，在同一请求标识上反馈中断或收尾。不为中断请求伪造最终 Token。 */"""
+    """/** 首步后重建，按原提交的流式选项反馈中断或收尾。中断只携带逐步记录。 */"""
     mode = recovery_mode(root.name)
+    cleanup = mode == "cleanup" or mode.startswith("terminal_cleanup_")
     key = dict(id=data["id"], uuid=data["uuid"])
     send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(report, 2)))
-    if mode != "retry":
+    if mode != "retry" and data.get("stream_tokens"):
         send(channel, dict(key, event="token", index=0, token_id=3))
     replace_workers(channel, root, report, ready, children, stack)
     if mode == "retry":
@@ -662,9 +663,10 @@ def handoff(channel, root, report, ready, children, stack, cache, data):
                   admitted=True, reusable=True)
     if mode != "retry":
         result["worker_recovery"] = dict(generation="1", worker_epoch=1,
-                                         kind="cleanup" if mode == "cleanup" else "interrupted")
-    if mode in ("retry", "cleanup"):
-        result.update(token_ids=[3], finish_reason="length", cache_after_generate=cache)
+                                         kind="cleanup" if cleanup else "interrupted")
+    if mode == "retry" or cleanup:
+        reason = mode.removeprefix("terminal_cleanup_") if mode.startswith("terminal_cleanup_") else "length"
+        result.update(token_ids=[3], finish_reason=reason, cache_after_generate=cache)
     else:
         result.update(status="FAIL", cancelled=False, finish_reason="error", cache_after_error=cache,
                       error="generation interrupted by worker group failure")
@@ -820,7 +822,8 @@ def serve(args, report, children, stack):
         send(channel, ready)
         stopping = case.startswith("resident_load_dp_wr_stop_")
         restarting = recovery_mode(case)
-        midflight = stopping or restarting in ("retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")
+        midflight = (stopping or restarting in ("retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")
+                     or case.startswith("resident_load_dp_wr_terminal_"))
         deferred = resize in ("waiting", "retry", "leak", "stale", "unmarked", "old_reject")
         if (restarting and not midflight and not deferred
                 and not case.endswith(("_no_ack", "_slow", "_probe"))):

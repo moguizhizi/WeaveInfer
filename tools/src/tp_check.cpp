@@ -2539,6 +2539,7 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
         if (comparison) {
             const auto name = mode.substr(6);
             events.continuationMode = ParseContinuationMode(name.c_str());
+            events.measureContinuation = true;
             Require(events.continuationMode == (mode == "round_serial" ? ContinuationMode::Serial :
                                                 ContinuationMode::Prepare), "wrong continuation mode");
             Require(ParseContinuationMode(nullptr) == ContinuationMode::Submit &&
@@ -2666,6 +2667,11 @@ void RunRoundCase(const std::string &mode, json11::Json::object &report, bool pr
             const auto expected = mode == "round_serial" ? 0 : 4;
             Require(drafted == expected && adopted == expected && frames.size() == 3 && received == 3,
                     "unexpected preparation, submission or receipt count");
+            for (const auto &entry : finished) {
+                const auto &data = entry.second.continuation;
+                Require(data.drafted == uint64_t(expected / 2) && data.adopted == data.drafted &&
+                        !data.ahead && data.sharedDecode == 2, "wrong per-request comparison counts");
+            }
             report["async_receipts"] = received;
             report["drafted"] = drafted;
             report["adopted"] = adopted;

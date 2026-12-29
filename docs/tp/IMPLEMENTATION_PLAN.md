@@ -711,9 +711,9 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 
 <a id="process-gpu-utilization"></a>
 
-### 5.11 设置单卡进程的显存比例
+### 5.11 设置进程后端的显存比例
 
-显式选择 Qwen3.5 稠密版 TP1 进程时，可传入 `--gpu-memory-utilization 0.75`，让本卡引擎预算上限为整卡总量的 75%。取值大于 0 且不超过 1，默认 0.90。设置为 1 也要核对设备实际空闲量。该项只在会话启动时确定，不改变推理后端默认选择。
+显式选择 Qwen3.5 稠密版单卡或[普通 TP 进程](#tp-gpu-utilization)时，可传入 `--gpu-memory-utilization 0.75`，让本卡引擎预算上限为整卡总量的 75%。取值大于 0 且不超过 1，默认 0.90。设置为 1 也要核对设备实际空闲量。该项只在会话启动时确定，不改变推理后端默认选择。
 
 | 位置 | 实现与验证 |
 | --- | --- |
@@ -2977,3 +2977,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 显存管理器](../../src/distributed/worker_budget.h)在每笔启动申请前检查设备总量及本卡空闲量。空闲量至少要覆盖尚未申请的托管存储、批次工作区及专用池缺口，已申请部分不重扣。最后一次分配后复查托管总量及剩余预留，读数异常或容量不足时停止发布。
 - [C++ Worker](../../src/distributed/executor_worker.cpp)各自申请结果槽、采样工作区和词表汇总区。普通 TP 仅根卡需要排序区，各卡都按词表分片准备汇总区。通过 [CUDA Runtime 接口](../../src/distributed/worker_memory.h)操作绑定设备，不增加卡间等待。核对只覆盖读数时点，不能阻止外部进程后续申请显存。
 - [Python 检查器](../../test/distributed/run_qwen35_tp_budget.py)通过 `--tp-budget-only` 选择合成、主机或设备检查。[C++ 主机用例](../../test/distributed/qwen35_index_check.cpp)控制分配之间的余量变化。[C++ 进程组](../../test/distributed/qwen35_group_check.cpp)复用双请求混排的逐卡查询。Python 按头数、词表、预热峰值及各卡实际页数复算，核对 TP2 与 TP4 普通 Eager 启动和运行中读数。
+
+<a id="tp-gpu-utilization"></a>
+
+### 7.157 普通 TP 的逐卡显存比例
+
+- [Python 命令和会话入口](../../tools/weaveinfer/qwen3_process_chat.py)与 [C++ 生成会话](../../src/distributed/process_generation.cpp)沿用同一个比例值，普通 TP 的各卡独立计算上限。比如设置 0.75，24 GiB 和 80 GiB 的两张卡分别获得 18 GiB 和 60 GiB 的预算。
+- [C++ 预算管理器](../../src/distributed/worker_budget.h)对默认 90% 使用整数比例。自定义比例按协议实际传递的双精度值拆为整数有效位和二的幂。用 128 位中间结果精确相乘，下取整到字节。安全余量只扣一次，托管申请仍须满足[本卡实际余量](#worker-tp-reservation)。
+- [Python 多卡检查入口](../../test/distributed/run_qwen35_tp_utilization.py)使用 `--tp-utilization-only`，复用[入口检查](../../test/distributed/run_qwen35_entry.py)核对各卡预算和实际输出。模拟、[C++ 主机检查](../../test/distributed/executor_contract.cpp)及真实设备验证分开记录。

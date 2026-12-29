@@ -2895,7 +2895,7 @@ flowchart TD
 
 以 24 GiB 显卡为例，默认预算上限为 21.6 GiB，预算外留出 2.4 GiB。若权重和其他常驻资源已占用 14 GiB，引擎预算还剩 7.6 GiB。安全余量已在计算上限时留出，后续不再扣减。该余量不会被引擎锁定，其他进程仍可能占用显存，因此还要核对本卡实际空闲量。
 
-**当前实现。** Qwen3.5 稠密单卡进程已接入[显存使用比例配置](IMPLEMENTATION_PLAN.md#process-gpu-utilization)，正式入口同时接受 `--gpu-memory-utilization` 和原有 `--gpu_mem_ratio`。启动时先检查目标权重上限，预热后核算托管余额。多卡联合规划、预热峰值验证及自动调整仍分项跟踪。
+**当前实现。** Qwen3.5 稠密单卡与[普通 TP 进程](IMPLEMENTATION_PLAN.md#tp-gpu-utilization)已接入[显存使用比例配置](IMPLEMENTATION_PLAN.md#process-gpu-utilization)，正式入口同时接受 `--gpu-memory-utilization` 和原有 `--gpu_mem_ratio`。启动时先检查目标权重上限，预热后核算托管余额。多卡联合规划、预热峰值验证及自动调整仍分项跟踪。
 
 <a id="startup-batch-defaults"></a>
 

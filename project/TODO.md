@@ -1031,10 +1031,13 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE5c1](#tp-04ae5c1) | 共享池扩容记录判定 | Python 合成日志与回执 | 17/17 通过 | 验收成功 | 仅验收整页取整、设备和页规格、校准顺序、回执与物理存储核对 |
 | [TP-04AE5c2](#tp-04ae5c2) | 预算余量及页数回执 | 已接 20 项 C++ 主机用例 | 待编译及验证 | 未验收 | 核对显存上下限、重复记账、整页边界、旧回执、损坏帧和多槽合计 |
 | [TP-04AE5c3](#tp-04ae5c3) | 双请求共用扩容后的 KV 池 | 已接稠密 TP1 正式进程组设备用例 | 待编译及 GPU 验证 | 未验收 | 核对从 16 页增加到 18 页、逐请求归还及两步贪心结果 |
-| [TP-04AE6](#tp-04ae6) | [进程后端显存使用比例配置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已接[稠密 TP1 配置与逐卡核算](../docs/tp/IMPLEMENTATION_PLAN.md#process-gpu-utilization)，多卡接入待补 | 待编译及 GPU 验证 | 未验收 | 核对省略和显式设置 `--gpu-memory-utilization` 时各 Worker 收到的比例与本卡预算上限 |
+| [TP-04AE6](#tp-04ae6) | [进程后端显存使用比例配置](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 已接[稠密 TP1 配置与逐卡核算](../docs/tp/IMPLEMENTATION_PLAN.md#process-gpu-utilization)与[普通 TP 逐卡核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-gpu-utilization) | 待编译及 GPU 验证 | 未验收 | 核对省略和显式设置 `--gpu-memory-utilization` 时各 Worker 收到的比例与本卡预算上限 |
 | [TP-04AE6a](#tp-04ae6a) | 显存比例参数与应答判定 | Python 入口与进程模拟 | 10/10 通过 | 验收成功 | 仅验证默认、自定义、两种拼写、非法值和自定义比例缺失 |
 | [TP-04AE6b](#tp-04ae6b) | 显存比例加载协议 | 已接 C++ 可选扩展与 12 项主机用例 | 待编译及验证 | 未验收 | 校验帧兼容、组合字段、取值范围、损坏帧及按总量计算 |
 | [TP-04AE6c](#tp-04ae6c) | 单卡启动比例实机核对 | 已接命令行、服务和单次入口的设备用例 | 待编译及 GPU 验证 | 未验收 | 对照协调器应答与本卡日志的总显存、预算上限和设备编号 |
+| [TP-04AE6d](#tp-04ae6d) | [多卡显存比例传递和记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-gpu-utilization) | Python 正式入口模拟与合成记录 | 21/21 通过 | 验收成功 | TP2、TP4 的省略、显式默认、自定义、旧拼写、单次入口及每卡上限判读 |
+| [TP-04AE6e](#tp-04ae6e) | [本卡预算整数边界](../docs/tp/IMPLEMENTATION_PLAN.md#tp-gpu-utilization) | 已接 C++ 生产计算与主机检查器 | 待编译和运行 0/4 | 未验收 | 精确向下取整、极小值、接近 1 和不同总容量的加载帧 |
+| [TP-04AE6f](#tp-04ae6f) | [多卡显存比例实机核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-gpu-utilization) | 已接 Python 进程入口和逐卡核对 | 待编译和 GPU 运行 0/5 | 未验收 | 命令行、服务及单次生成，逐卡对照总显存和实际预算，检查生成或健康应答及退出 |
 | [TP-04AE7](#tp-04ae7) | [动态显存安全余量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-memory-utilization) | 后续独立优化，待讨论 | 待确定验证方案 | 未验收 | 对照首版固定比例，评估按实测峰值调整余量对缓存容量及显存溢出风险的影响 |
 | [TP-04AE8](#tp-04ae8) | [在线与离线调度参数初始档位](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-batch-defaults) | 已接[稠密 TP1 自动选档](../docs/tp/IMPLEMENTATION_PLAN.md#worker-schedule-profile)，多卡待接 | 待编译及 GPU 验证 | 未验收 | 仅评估初始候选，实际可用上限另行验证 |
 | [TP-04AE8a](#tp-04ae8a) | 使用场景与初值应答判定 | Python 合成应答及入口模拟 | 13/13 和 5 个入口通过 | 验收成功 | 只验收场景传递、字段校验和离线兼容，不含设备选档 |
@@ -5119,6 +5122,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ae6c"></a>
 
 **TP-04AE6c｜单卡启动比例实机核对**　通过 [Python 设备检查](../test/distributed/run_qwen35_entry.py)启动现有原生产物，对照省略参数、显式默认值、非默认值和原有拼写。核对同一卡加载日志中的实际字节上限，按入口验证生成输出或监听前健康状态，核对退出结果。
+
+<a id="tp-04ae6d"></a>
+
+**TP-04AE6d｜多卡显存比例传递和记录判读**　后台执行[多卡显存比例检查](../test/distributed/run_qwen35_tp_utilization.py) `--tp-utilization-only --fixtures-only`。首轮 `20261229T035418Z_qwen35_tp_utilization_66fa0eb4` 中 4 个常驻场景未取得模拟多路复用应答，改用已有完整常驻模拟后在 `20261229T035445Z_qwen35_tp_utilization_1caef2f6` 复核。5 个入口模拟和 16 个合成判读，未运行原生程序。
+
+<a id="tp-04ae6e"></a>
+
+**TP-04AE6e｜本卡预算整数边界**　[主机检查器](../test/distributed/executor_contract.cpp)使用实际加载指令编解码和预算函数。覆盖接近整字节但应向下取整的非默认值、最小正规比例、接近 1 的上界和异构总容量。
+
+<a id="tp-04ae6f"></a>
+
+**TP-04AE6f｜多卡显存比例实机核对**　[多卡实机入口](../test/distributed/run_qwen35_tp_utilization.py)分别覆盖 TP2 默认离线、TP2 显式默认在线、TP2 自定义离线、TP4 旧选项在线和 TP4 单次生成。每卡按自己的总量验算，拒绝缺失卡、重复卡、重复字段及错误上限。
 
 <a id="tp-04ae7"></a>
 

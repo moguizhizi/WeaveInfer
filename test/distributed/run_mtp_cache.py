@@ -15,6 +15,8 @@ from run_qwen35_progress import RANGE, cache_parts, tensor
 
 DEVICE = {"single": (5, 6, 1, 0), "page": (127, 8, 5, 0), "chunk": (129, 8, 3, 0),
           "tail_fit": (122, 8, 5, 0), "new_page": (128, 8, 5, 0), "second_boundary": (255, 8, 5, 0)}
+INPUT_CASES = {"input_rollback": "", "input_missing": "coverage", "input_short": "length",
+               "input_real": "token", "input_candidate": "token", "input_stale": "position"}
 PAGE_CASES = {"map_cross": "", "map_full": "", "map_reuse": "", "map_source": "source offset",
               "map_missing": "coverage", "map_extra": "coverage", "map_duplicate": "identity",
               "map_key": "copy", "map_rejected": "copy", "map_past": "moved page", "map_alias": "aliased",
@@ -116,6 +118,49 @@ def compare(directory, layout, prompt, row):
     stats["rollback_coverage"] = "observed" if stats["rollback_continued"] else "SKIP"
     require(checks.intersection(compared), "no comparable verification")
     stats["numeric_status"] = "WARNING" if stats["first_diff"] else "PASS"
+
+
+def verify_inputs(path, row):
+    """/**
+     * 核对前向后回读的设备输入。每轮起点由上一次保留长度确定，验证宽度仍包含后续拒绝的位置。
+     * @param path 单卡诊断目录。
+     * @param row 保存从采样回执重建的历史和本次实际读到的输入。
+     */"""
+    runs = row["retention"]
+    files = [f"verify_input_1_1_{r['start']}_{len(r['candidates'])+1}_decode.bin" for r in runs]
+    require(runs and len(set(files)) == len(files) and
+            {p.name for p in path.glob("verify_input_*")} == set(files), "verify input coverage")
+    checked = row["verification_inputs"] = []
+    expected = runs[0]["start"]
+    for name, run in zip(files, runs, strict=True):
+        tokens = [run["x"], *run["candidates"]]
+        width = len(tokens)
+        raw = (path / name).read_bytes()
+        require(len(raw) == 8 * width, f"verify input length {name}")
+        inputs, positions = np.frombuffer(raw, dtype=np.float32).reshape(2, width)
+        require(np.isfinite(inputs).all() and np.array_equal(inputs, tokens), f"verify input token {name}")
+        require(run["start"] == expected and np.array_equal(positions, np.arange(expected, expected + width)),
+                f"verify input position {name}")
+        checked.append(dict(start=expected, tokens=inputs.astype(int).tolist(), positions=positions.astype(int).tolist()))
+        expected = run["end"]
+
+
+def input_fixture(directory, name, row):
+    """/** 首轮跨页并拒绝后缀，次轮缩短验证宽度，验证主模型实际起点回到保留边界。 */"""
+    row["retention"] = [dict(start=127, x=15, candidates=[35, 45, 55], end=129),
+                        dict(start=129, x=65, candidates=[75], end=130)]
+    (directory / "verify_input_1_1_127_4_decode.bin").write_bytes(
+        struct.pack("=8f", 15, 35, 45, 56 if name == "input_candidate" else 55, 127, 128, 129, 130))
+    data = struct.pack("=4f", 15 if name == "input_real" else 65, 75, 131 if name == "input_stale" else 129, 130)
+    if name != "input_missing":
+        (directory / "verify_input_1_1_129_2_decode.bin").write_bytes(data[:-1] if name == "input_short" else data)
+    try:
+        verify_inputs(directory, row)
+    except ValueError as error:
+        require(INPUT_CASES[name] and INPUT_CASES[name] in str(error), str(error))
+        row["expected_error"] = str(error)
+    else:
+        require(not INPUT_CASES[name], "missed input failure")
 
 
 def verify_pages(path, layout, row):
@@ -227,12 +272,15 @@ def probe(args, directory, row, *, peer=False):
 def audit(directory, request, vocab, decode, row):
     """/** 先验证实际候选、保留长度和生成结果，再校验各层张量。 */"""
     process.audit(directory, request, vocab, decode, row)
+    verify_inputs(directory / "mtp", row)
     verify_pages(directory / "mtp", row["layout"], row)
     compare(directory, row["layout"], request["token_ids"], row)
 
 
 def fixture(directory, name, row):
     """/** 模拟跨页验证、拒绝后续算和矩阵转置，单独破坏各类证据核对检查器结论。 */"""
+    if name in INPUT_CASES:
+        return input_fixture(directory, name, row)
     if name in PAGE_CASES:
         return page_fixture(directory, name, row)
     prompt = [5] * 127
@@ -301,5 +349,5 @@ def fixture(directory, name, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("Qwen3.5 单卡 MTP 有效前缀逐层对照", (*FIXTURES, *PAGE_CASES), (), DEVICE,
-                               fixture, audit, probe=probe))
+    raise SystemExit(run_suite("Qwen3.5 单卡 MTP 有效前缀逐层对照",
+                               (*FIXTURES, *PAGE_CASES, *INPUT_CASES), (), DEVICE, fixture, audit, probe=probe))

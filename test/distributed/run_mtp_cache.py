@@ -188,13 +188,14 @@ def verify_pages(path, layout, row):
         for at in range(0, len(data), size):
             layer, part, pos, page, offset, capacity, h, d = HEADER.unpack_from(data, at)
             index = layer, part, pos
-            source = page == -1
+            source = page in (-1, -2)
             require(index in pairs and source not in pairs[index], f"verify KV identity {name} {index}")
             require((h, d) == (heads, width), f"verify KV shape {name} {index}")
             raw = data[at + HEADER.size:at + size]
             require(np.isfinite(np.frombuffer(raw, dtype=np.float16)).all(), f"non-finite KV {name} {index}")
             pairs[index][source] = raw
             if source:
+                require(page == row["verification_source"], f"source layout {name} {index}")
                 require((offset, capacity) == (pos - start, count), f"source offset {name} {index}")
                 continue
             logical, within = divmod(pos, 128)
@@ -204,12 +205,14 @@ def verify_pages(path, layout, row):
 
         for index, pair in pairs.items():
             require(pair[True] == pair[False], f"FP16 copy {name} {index}")
-        checked.append(dict(start=start, width=count, kept=keep-start, page_map=mapping, exact_rows=len(pairs)))
+        checked.append(dict(start=start, width=count, kept=keep-start, page_map=mapping, exact_rows=len(pairs),
+                            source_layout="HTD" if row["verification_source"] == -1 else "1THD"))
         history = {n: page for n, page in mapping.items() if n * 128 < keep}
 
 
 def page_fixture(directory, name, row):
     """/** 两层、两头，用非连续页验证拒绝后重新申请新页和保留旧尾页两种情况。 */"""
+    row["verification_source"] = -1 if name in ("map_full", "map_source") else -2
     start = 122 if name == "map_full" else 127
     keep = 128 if name == "map_reuse" else 129
     row["retention"] = [dict(start=start, end=min(keep, start + 6), candidates=[1] * 5),
@@ -224,8 +227,8 @@ def page_fixture(directory, name, row):
                 for part in (0, 1):
                     for pos in range(begin, begin + count):
                         page = 6 if pos < 128 else (2 if step and name in ("map_reuse", "map_full") else 4)
-                        header = [layer, part, pos, -1 if source else page, pos-begin if source else pos % 128,
-                                  count if source else 8, 2, 3]
+                        header = [layer, part, pos, row["verification_source"] if source else page,
+                                  pos-begin if source else pos % 128, count if source else 8, 2, 3]
                         values = np.arange(6, dtype=np.float16) + (pos + layer * 10 + part * 100)
                         if not step and source and name == "map_source":
                             header[4] += 1
@@ -266,6 +269,8 @@ def probe(args, directory, row, *, peer=False):
     """/** 只为本专项开启完整进度记录，使用正式生成入口和相同的分块限制。 */"""
     config = json.loads((args.model / "config.json").read_text())
     row["layout"] = cache_layout(config.get("text_config", config))
+    # 负页号由写页前的实际形状产生。指定两例要求融合后按头排列，其余按位置直接写页。
+    row["verification_source"] = -1 if row["case"] in ("tail_fit", "new_page") else -2
     return process.probe(args, directory, row, cases=DEVICE, progress=True)
 
 

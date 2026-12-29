@@ -243,6 +243,11 @@ def generate(args, directory, row, request, label, world, prefix, *, graph=False
                     WEAVEINFER_SKIP_WARMUP="0", WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0")
     if world > 1 or graph:
         settings["WEAVEINFER_QWEN35_GRAPH_TRACE_DIR"] = str(path)
+    if "verification_source" in row:
+        # 同一用例两侧固定相同的融合开关和阈值，最终按写页前证据判定实际布局。
+        settings.update(WEAVEINFER_CUDA_QWEN35_FUSED_ATTN_PREFILL="1",
+                        WEAVEINFER_CUDA_QWEN35_FUSED_ATTN_PREFILL_MIN_BATCH=(
+                            "1" if row["verification_source"] == -1 else "128"))
     if progress:
         settings["WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR"] = str(path)
         if label == "mtp":

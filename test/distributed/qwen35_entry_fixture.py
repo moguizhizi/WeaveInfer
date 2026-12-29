@@ -262,6 +262,13 @@ def resident_load(report, active):
     """/** 模拟各卡有效单池上限不同、同一请求占用的活动页数相同。 */"""
     pages = report.get("kv_capacity", {}).get("rank_pages") or [16 + w["rank"] for w in report["workers"]]
     workers = [dict(rank=i, total_pages=n, free_pages=n - active) for i, n in enumerate(pages)]
+    if report.get("ep", 1) > 1:
+        # 单个 EP 请求只占归属卡的页。重建前后分别选最后和第一张卡，检验旧归属不会继续生效。
+        owner = 0 if report.get("worker_epoch") else len(pages) - 1
+        for worker in workers:
+            if worker["rank"] != owner:
+                worker["free_pages"] = worker["total_pages"]
+        return dict(workers=workers, kv_cache_usage=active / pages[owner])
     return dict(workers=workers, kv_cache_usage=active / min(pages))
 
 
@@ -270,10 +277,6 @@ def resident_events(channel, report, data, case):
     if not data.get("stream_load"):
         return
     first = resident_load(report, 2)
-    if case.startswith("resident_load_moe_ep_"):
-        for worker in first["workers"][:-1]:
-            worker["free_pages"] = worker["total_pages"]
-        first["kv_cache_usage"] = 2 / first["workers"][-1]["total_pages"]
     if case == "resident_load_unbalanced":
         first["workers"][1]["free_pages"] += 1
     if case == "resident_load_drift":
@@ -351,9 +354,17 @@ def dp_pair(channel, reader, model, report, cache):
         send(channel, result)
 
 
+def recovery_mode(case):
+    """/** 让普通 TP 和专家组共用同一组故障与交接场景，过滤其他入口的相似名字。 */"""
+    for prefix in ("resident_load_dp_wr_", "resident_load_moe_ep_wr_"):
+        if case.startswith(prefix):
+            return case.removeprefix(prefix)
+    return None
+
+
 def replace_workers(channel, root, report, ready, children, stack, during=None):
     """/** 在同一模拟协调器内实际回收旧子进程并换新。父进程用标记文件控制故障和恢复时机。 */"""
-    mode = root.name.removeprefix("resident_load_dp_wr_")
+    mode = recovery_mode(root.name)
     if report["workers"][0]["device"] and mode != "all":
         return
 
@@ -409,6 +420,8 @@ def replace_workers(channel, root, report, ready, children, stack, during=None):
         workers[0]["pid"] = pid
     report.update(workers=workers, worker_epoch={"epoch": 0, "skip": 2, "excess": 3, "bool": True}.get(mode, 1))
     fresh = dict(ready, event="worker_group_ready", **report)
+    if report.get("ep", 1) > 1 and not mode.startswith("resize_"):
+        fresh["kv_capacity"] = dict(ready["kv_capacity"], rank_pages=[w["total_pages"] for w in ready["load"]["workers"]])
     if mode == "capacity":
         fresh["kv_capacity"]["max_available_pages"] += 1
     if mode == "history":
@@ -569,7 +582,7 @@ def fail_group(channel, reader, mode):
 
 def handoff(channel, root, report, ready, children, stack, cache, data):
     """/** 已有一次流式交付后重建，在同一请求标识上反馈中断或收尾。不为中断请求伪造最终 Token。 */"""
-    mode = root.name.removeprefix("resident_load_dp_wr_")
+    mode = recovery_mode(root.name)
     key = dict(id=data["id"], uuid=data["uuid"])
     send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(report, 2)))
     if mode != "retry":
@@ -736,10 +749,10 @@ def serve(args, report, children, stack):
             ready["load"] = resident_load({"kv_capacity": {"rank_pages": [18, 21]}, "workers": report["workers"]}, 0)
         send(channel, ready)
         stopping = case.startswith("resident_load_dp_wr_stop_")
-        midflight = stopping or case in {"resident_load_dp_wr_" + name for name in (
-            "retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")}
+        restarting = recovery_mode(case)
+        midflight = stopping or restarting in ("retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")
         deferred = resize in ("waiting", "retry", "leak", "stale", "unmarked", "old_reject")
-        if (case.startswith("resident_load_dp_wr_") and not midflight and not deferred
+        if (restarting and not midflight and not deferred
                 and not case.endswith(("_no_ack", "_slow", "_probe"))):
             replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
         with channel.makefile("rb") as reader:
@@ -819,7 +832,7 @@ def serve(args, report, children, stack):
                     if deferred and data["id"] == 1:
                         reject_resize(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
                         continue
-                    resident_events(channel, ready if resize else report, data, case)
+                    resident_events(channel, ready if resize or restarting == "resize_ep" else report, data, case)
                 if case.startswith(("resident_prefix_", "resident_load_dp_")) and data["op"] == "clear_prefix_cache":
                     send(channel, dict(event="prefix_cache_cleared", id=data["id"], status="PASS",
                                        execution="eager", cache=cache))
@@ -869,12 +882,12 @@ def serve(args, report, children, stack):
                     }.get(case, 256 if data["id"] == 2 else 0)
                     if case == "resident_prefix_absent":
                         result.pop("restored_tokens")
-                if case == "resident_load_dp_wr_probe" and data["request"].get("trace_top5"):
+                if restarting == "probe" and data["request"].get("trace_top5"):
                     top = dict(format="native_top5_v1", vocab_size=16, logits_max=5, log_sum_exp=0.5,
                                candidates=[dict(token_id=3 + i, logit=5 - i) for i in range(5)])
                     result["steps"] = [dict(token_id=3, top5=top)]
                 send(channel, result)
-                if (case in ("resident_load_dp_wr_slow", "resident_load_dp_wr_probe") or resize == "slow") and data["id"] == 1:
+                if (restarting in ("slow", "probe") or resize == "slow") and data["id"] == 1:
                     replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
 
 

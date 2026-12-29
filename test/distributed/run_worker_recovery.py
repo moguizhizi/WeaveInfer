@@ -270,7 +270,7 @@ def exercise(config, tp, dp, row, *, fixture_root=None):
     """/**
      * 通过正式模型入口执行故障前后相同输入。独立副本必须在故障组恢复前接单。
      * @param config 本用例专用的模型工厂参数，显式允许一次整组重建。
-     * @param tp 每个副本的卡数，TP2 使末卡退出。
+     * @param tp 每个副本的物理卡数，普通 TP 与专家组都使末卡退出。
      * @param dp 独立副本数，DP2 额外验证健康组及恢复后再次路由。
      * @param row 逐步保存进程身份、原始生成结果及退出记录。
      * @param fixture_root 模拟协调器的控制目录，设备路径为空。
@@ -285,8 +285,13 @@ def exercise(config, tp, dp, row, *, fixture_root=None):
         else:
             target.load_observer = lambda state: None
         before = row["before"] = [s.ready for s in sessions]
-        require(target.ready["backend"] == f"qwen35_process_tp{tp}_eager" and
+        expert = getattr(config, "ep", 1) > 1
+        expected = f"qwen35_moe_process_ep{tp}_eager" if expert else f"qwen35_process_tp{tp}_eager"
+        require(target.ready["backend"] == expected and
                 [w["device"] for w in target.ready["workers"]] == list(range(tp)), "wrong device path")
+        if expert:
+            require(dp == 1 and config.ep == tp == target.ready["ep"] == target.ready["attention_dp"],
+                    "wrong expert topology")
 
         def generate(label, rank):
             tokens = row[label + "_stream"] = []

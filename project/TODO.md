@@ -1438,6 +1438,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AS6a](#tp-04as6a) | [等待重建的停止回执模拟](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-stop) | Python 常驻会话已接入 | 10/10 模拟通过 | 验收成功 | 新组放行前按原提交取消或到期，拒绝无效回执 |
 | [TP-04AS6b](#tp-04as6b) | [等待重建的调度主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-stop) | 已补 3 个 C++ 场景 | 待编译运行 | 未验收 | 装载未结束时消费取消和时限，核对同时到达的事件裁决 |
 | [TP-04AS7a](#tp-04as7a) | [重建最终失败的服务反馈模拟](../docs/tp/IMPLEMENTATION_PLAN.md#worker-final-failure) | 已接会话和普通 DP | 12/12 模拟通过 | 验收成功 | 核对错序回执、未确认提交、故障隔离与健康副本，不含原生执行 |
+| [TP-04AS7b](#tp-04as7b) | [故障组输出与结束原因核对](../docs/tp/IMPLEMENTATION_PLAN.md#worker-final-failure) | 已接 Python 常驻会话读者 | 16/16 模拟通过 | 验收成功 | 限流式末步、非流式可行性及整组坏帧隔离，原生故障见 [TP-04AS7](#tp-04as7) |
 | [TP-04AS8](#tp-04as8) | [19.2 运行中请求的透明恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 后续讨论如何从中断位置继续生成，首版不承诺恢复 Decode |
 | [TP-04AS9](#tp-04as9) | [19.2 已接收请求的跨副本迁移](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 后续讨论故障组已有请求能否转交健康副本 |
 | [TP-04AT1](#tp-04at1) | [19.3 协调进程故障检测与副本隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 普通 DP 已监听连接和组长退出 | [模拟通过](#tp-04s10a) | 未验收 | 现有 Python 服务监督协调进程，失联副本立即停止接单 |
@@ -6941,6 +6942,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04as7a"></a>
 
 **TP-04AS7a｜重建最终失败的服务反馈模拟**　2026-12-28 [服务专项](../test/distributed/run_recovery_failure.py) 20261228T062321Z_recovery_failure_4c9dd518。四个并发提交分别处于等待、预填充、解码和收尾，倒序返回，核对每个 UUID 的步数、原原因和已转交片段。另查未登记、回收失败、普通 DP 健康副本继续服务及八种坏帧。只覆盖模拟协调器与正式 Python 入口。
+
+<a id="tp-04as7b"></a>
+
+**TP-04AS7b｜故障组输出与结束原因**　2026-12-29 [服务专项](../test/distributed/run_recovery_failure.py)在修复前复现 8 种矛盾记录被接受。修复后 `20261229T183330Z_recovery_failure_becb566a` 退出码 0，新增的 5 种合法记录与 11 种错误记录全部符合预期。四请求并发时末行原因错误会让整组拒绝该帧。另复查原有 12 项故障反馈和 10 项重建期间停止，均通过。仅模拟协调器，未启动 GPU。
 
 <a id="tp-04as8"></a>
 

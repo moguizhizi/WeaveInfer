@@ -31,6 +31,7 @@
 #ifdef USE_CUDA
 #include "models/qwen3_cuda_common.h"
 #include "models/qwen3_5_projection.h"
+#include "devices/cuda/attention/fastllm-attention-backend.h"
 #include "../distributed/worker_cuda_graph.h"
 #endif
 
@@ -4907,6 +4908,56 @@ namespace weaveinfer {
             }
         }
 
+        /**
+         * 用验证行已提交的同源主机与设备页表调用公共分页注意力。执行器在本次前向期间
+         * 独占本行，所有全注意力层读取同一份映射。后端失败时不能改用另一条路径重复提交。
+         * @param state 请求本轮固定输入与页表，主机镜像在写页前已核对。
+         * @param q 本卡 FP16 [H,T,D] 查询，T 为真实输入加候选数量。
+         * @param key 当前层 K 页引用。
+         * @param value 同层 V 页引用。
+         * @param output 预留的 FP16 结果，返回时按 [T,H,D] 排列。
+         * @param group 每个 KV 头对应的查询头数。
+         * @param layer 从零开始的模型层号。
+         * @param device 当前 Worker 所属设备。
+         */
+        static void Qwen35VerificationAttention(Qwen3_5Model::ProcessVerification &state, Data &q,
+                Data &key, Data &value, Data &output, int group, int layer, int device) {
+            if (q.dims.size() != 3 || q.dims[1] <= 1 || q.dims[2] <= 0 || q.dataType != DataType::FLOAT16 ||
+                !q.cudaData || !output.cudaData || q.cudaData == output.cudaData || output.dataType != q.dataType ||
+                output.dataDevice != DataDevice::CUDA || output.expansionSize < q.Count(0) ||
+                output.dataDeviceIds != q.dataDeviceIds)
+                throw std::runtime_error("invalid Qwen3.5 verification attention buffers");
+            output.Resize(q.dims);
+
+            CudaAttentionInvocation call;
+            call.cacheLayout = CudaAttentionCacheLayout::PAGED;
+            call.phase = CudaAttentionPhase::PREFILL;
+            call.dataType = q.dataType;
+            call.deviceId = device;
+            call.batch = 1;
+            call.group = group;
+            call.headDim = q.dims[2];
+            call.scale = 1.0f / std::sqrt(float(call.headDim));
+            call.attentionType = 1;
+            call.inited = layer > 0;
+            call.sync = false;
+            call.hostPageTableCurrent = true;
+            call.q = &q;
+            call.kCaches = &key;
+            call.vCaches = &value;
+            call.qSizes = &state.queries;
+            call.pageSizes = &state.pageSizes;
+            call.pageIndexs = &state.pages;
+            call.lastPageLens = &state.tail;
+            call.output = &output;
+
+            std::string backend, error;
+            if (!RunCudaAttentionBackend(call, backend, error))
+                throw std::runtime_error("Qwen3.5 verification attention: " + error);
+            if (output.dims != std::vector<int>{q.dims[1], q.dims[0], q.dims[2]})
+                throw std::runtime_error("invalid Qwen3.5 verification attention result");
+        }
+
         static void Qwen35CudaAttentionPagedBlock(
                 Qwen3CudaDirectRunner &runner,
                 Data *attenInput,
@@ -5134,24 +5185,22 @@ namespace weaveinfer {
                 Data &qForAttention =
                     preparePagedAttentionQ(*q, kCaches.dataType);
                 if (verify) {
-                    qSizes = &verify->queries;
-                    pageSizes = &verify->pageSizes;
-                    pageIndexs = &verify->pages;
-                    lastPageLens = &verify->tail;
+                    Qwen35VerificationAttention(*verify, qForAttention, kCaches, vCaches,
+                                                *attenOutput, group, layerIdx, runner.DeviceId());
                 } else {
                     Qwen3CudaGeneratePagedBatchParams(
                         runner, qForAttention, *batchPastKeys, batch,
                         *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
                         seqLens);
+                    Qwen3CudaAttentionPagedBatch(
+                        runner, qForAttention, kCaches, vCaches,
+                        *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
+                        *attenOutput, group,
+                        1.0f / std::sqrt((float)headDim),
+                        1, layerIdx > 0,
+                        enableFlashInferCudaGraph,
+                        flashInferCudaGraph);
                 }
-                Qwen3CudaAttentionPagedBatch(
-                    runner, qForAttention, kCaches, vCaches,
-                    *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
-                    *attenOutput, group,
-                    1.0f / std::sqrt((float)headDim),
-                    1, layerIdx > 0,
-                    enableFlashInferCudaGraph,
-                    flashInferCudaGraph);
                 attenOutput->Reshape(
                     {1, seqlen, numAttentionHeads * headDim});
             } else {

@@ -9858,7 +9858,7 @@ total += weights[nextExpert * 2 + 1]->GetBytes();
                 *invocation.q, *invocation.kCaches, *invocation.vCaches,
                 *invocation.qSizes, *invocation.pageSizes,
                 *invocation.pageIndexs, *invocation.lastPageLens,
-                *invocation.output, invocation.group, invocation.scale);
+                *invocation.output, invocation.group, invocation.scale, invocation.hostPageTableCurrent);
             if (invocation.sync) {
                 DeviceSync();
             }

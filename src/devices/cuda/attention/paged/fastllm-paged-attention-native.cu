@@ -1883,6 +1883,44 @@ static bool FastllmCudaHalfPagedAttentionBatchCapturable(
     return ok;
 }
 
+/**
+ * 校验单个分页区间的主机镜像。调用者保证同流设备表来自同一轮提交，不能凭非空镜像推断新鲜度。
+ * @param q 连续查询 [H,T,D]，T 大于 1。
+ * @param key 当前层 K 缓存，持有本卡物理页号。
+ * @param value 同一请求的 V 缓存，与 K 各自持有等长同号的页。
+ * @param queries 查询区间 [0,T]。
+ * @param sizes 物理页区间 [0,N]。
+ * @param pages 本轮逻辑顺序的 N 个页号。
+ * @param tail 最后一页的有效位置数，满页为页长。
+ * @return 镜像与请求持有的完整页表一致时返回 true，否则在启动计算前拒绝。
+ */
+static bool FastllmCurrentSinglePageTable(
+        const weaveinfer::Data &q, const weaveinfer::Data &key, const weaveinfer::Data &value,
+        const weaveinfer::Data &queries, const weaveinfer::Data &sizes, const weaveinfer::Data &pages,
+        const weaveinfer::Data &tail) {
+    const auto n = key.pageIndex.size();
+    auto mirror = [](const weaveinfer::Data &data, size_t count) {
+        return data.dataDevice == weaveinfer::DataDevice::CUDA && data.cudaData &&
+               data.dataType == weaveinfer::DataType::INT32 && data.dims.size() == 1 &&
+               data.dims[0] > 0 && size_t(data.dims[0]) == count && data.cpuIntDatas.size() == count;
+    };
+    if (!mirror(queries, 2) || !mirror(sizes, 2) || !mirror(pages, n) || !mirror(tail, 1) ||
+        q.dims.size() != 3 || q.dims[1] <= 1 || queries.cpuIntDatas[0] || queries.cpuIntDatas[1] != q.dims[1] ||
+        sizes.cpuIntDatas[0] || sizes.cpuIntDatas[1] != pages.dims[0] ||
+        key.pageLen <= 0 || key.pageLen != value.pageLen || key.lastPageLen != value.lastPageLen ||
+        key.lastPageLen <= 0 || key.lastPageLen > key.pageLen || tail.cpuIntDatas[0] != key.lastPageLen ||
+        key.pageIndex != value.pageIndex || key.pageIndex != pages.cpuIntDatas ||
+        !key.pagedKVCacheData || !value.pagedKVCacheData ||
+        key.dims.size() != 3 || key.dims != value.dims || key.dims[1] < q.dims[1] ||
+        (n - 1) * key.pageLen + key.lastPageLen != size_t(key.dims[1]))
+        return false;
+
+    for (int page : key.pageIndex)
+        if (page < 0 || page >= key.pagedKVCacheData->maxPages || page >= value.pagedKVCacheData->maxPages)
+            return false;
+    return true;
+}
+
 bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
     weaveinfer::Data &q,
     weaveinfer::Data &kCaches,
@@ -1893,7 +1931,11 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
     weaveinfer::Data &lastPageLens,
     weaveinfer::Data &output,
     int group,
-    float scale) {
+    float scale,
+    bool hostPageTableCurrent) {
+    if (hostPageTableCurrent && !FastllmCurrentSinglePageTable(
+            q, kCaches, vCaches, qSizes, pageSizes, pageIndexs, lastPageLens))
+        return false;
     uint32_t batch_size = qSizes.dims[0] - 1;
     if (batch_size == 0) {
         return false;
@@ -1959,8 +2001,10 @@ bool FastllmCudaHalfPagedAttentionBatchFastllmFallback(
 
     // 分页元数据（qSizes/pageSizes/pageIndexs/lastPageLens）在 decode 阶段可能只在 GPU 上更新
     // （见 fillLastPageLensOnDevice 等机制），host 端的 cpuIntDatas 可能是过期值。
-    // 这里统一从 GPU 拷贝最新值，与 FlashInfer 路径读取的缓冲保持一致。
-    auto loadHostInts = [](weaveinfer::Data &data, int count, const std::vector<int> &fallbackHost) -> std::vector<int32_t> {
+    // 仅显式声明同源并通过逐层校验的多位置输入允许复用主机表。实际收集仍读取本卡页号。
+    auto loadHostInts = [hostPageTableCurrent](weaveinfer::Data &data, int count,
+                                              const std::vector<int> &fallbackHost) -> std::vector<int32_t> {
+        if (hostPageTableCurrent) return fallbackHost;
         std::vector<int32_t> host((size_t)std::max(count, 0));
         if (count <= 0) {
             return host;

@@ -126,6 +126,8 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
         family = compat or model_backend(path)
         if allow_pd or family not in SESSION_EXECUTORS or (is_attention_ep(args) and family != QWEN35_MOE_BACKEND):
+            if "release_retry_limit" in recovery:
+                raise ValueError("release retry requires a resident process executor")
             raise ValueError("worker restart requires a resident process executor")
         allowed.update(recovery)
     admission = process_admission.options(args)

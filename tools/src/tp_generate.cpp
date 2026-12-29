@@ -732,6 +732,7 @@ int main(int argc, char **argv) {
                 key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
                 key != "--max-batch" && key != "--max-batched-tokens" &&
                 key != "--worker-restart-limit" && key != "--worker-restart-interval-ms" &&
+                key != "--release-retry-limit" && key != "--release-retry-interval-ms" &&
                 key != "--scheduling-policy" && key != "--admission-lookahead" && key != "--waiting-protection-ms" &&
                 key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
                 !args.emplace(key, argv[i+1]).second) {
@@ -875,6 +876,18 @@ int main(int argc, char **argv) {
         report["execution"] = options.cudaGraph ? "decode_cuda_graph" : "eager";
         options.workerPath = fs::absolute(args.at("--worker")).string();
         options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
+        if (args.count("--release-retry-limit") || args.count("--release-retry-interval-ms")) {
+            if (!session || !args.count("--model-type") || !args.count("--release-retry-limit") ||
+                !args.count("--release-retry-interval-ms"))
+                throw std::invalid_argument("release retry requires a resident executor and both retry options");
+            readLimit("--release-retry-limit", 1, options.releaseRetry.retries);
+            readLimit("--release-retry-interval-ms", 1, options.releaseRetry.intervalMs);
+            if (!options.releaseRetry.Valid(options.operationTimeoutMs))
+                throw std::invalid_argument("release retry exceeds control deadline");
+            report["release_retry_limit"] = int(options.releaseRetry.retries);
+            report["release_retry_interval_ms"] = int(options.releaseRetry.intervalMs);
+        }
+
         auto devices = args.count("--devices") ? args.at("--devices") : "0,1";
         if (devices.empty() || devices.back() == ',') throw std::runtime_error("invalid devices");
         std::istringstream stream(devices);

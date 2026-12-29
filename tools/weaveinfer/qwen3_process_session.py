@@ -221,7 +221,8 @@ class Qwen3ProcessSession:
                  max_batch=-1, max_batched_tokens=-1, scheduling_policy="fcfs", admission_lookahead=8,
                  waiting_protection_ms=5000, snapshot_tokens=None, snapshot_pages=-1,
                  worker_restart_limit=None, worker_restart_interval_ms=None, cuda_graph_padding=True, mtp=0,
-                 expert_routing=None, qwen3_batch=False, qwen2_moe_batch=False):
+                 expert_routing=None, qwen3_batch=False, qwen2_moe_batch=False,
+                 release_retry_limit=None, release_retry_interval_ms=None):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -247,6 +248,13 @@ class Qwen3ProcessSession:
                                        expert_routing=expert_routing) if self._uses_executor else family)
         if family == QWEN35_MOE_BACKEND and prefix_cache:
             raise ValueError("Qwen3.5 MoE does not support prefix cache")
+        self._release_retry = {}  # 显式设置时保存原生握手必须回显的两个整数。空字典沿用首次归还协议。
+        if release_retry_limit is not None or release_retry_interval_ms is not None:
+            worker_recovery.validate_release(release_retry_limit, release_retry_interval_ms)
+            if not self._uses_executor:
+                raise ValueError("release retry requires a resident process executor")
+            self._release_retry.update(release_retry_limit=release_retry_limit,
+                                       release_retry_interval_ms=release_retry_interval_ms)
         if worker_restart_limit is not None or worker_restart_interval_ms is not None:
             worker_recovery.validate(worker_restart_limit, worker_restart_interval_ms)
             if not self._uses_executor:
@@ -655,6 +663,8 @@ class Qwen3ProcessSession:
                     if self._restart_limit is not None:
                         command += ["--worker-restart-limit", str(self._restart_limit),
                                     "--worker-restart-interval-ms", str(self._restart_interval)]
+                    for name, value in self._release_retry.items():
+                        command += ["--" + name.replace("_", "-"), str(value)]
                     command += self._schedule_flags
                     if self.online:
                         command += ["--schedule-mode", "online"]
@@ -787,6 +797,9 @@ class Qwen3ProcessSession:
                         self.ready["request_deadline"] != "monotonic_ns" or not multiplex
                         or not self._uses_executor or "kv_capacity" not in self.ready):
                     raise RuntimeError("invalid request deadline capability")
+                receipt = {k: self.ready[k] for k in ("release_retry_limit", "release_retry_interval_ms") if k in self.ready}
+                if not worker_recovery.same(receipt, self._release_retry):
+                    raise RuntimeError("inconsistent release retry configuration")
                 worker_recovery.check_initial(self.ready, self._restart_limit, self._restart_interval)
                 if self._restart_limit is not None:
                     self._initial_workers = copy.deepcopy(self._workers)

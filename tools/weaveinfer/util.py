@@ -519,6 +519,10 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help='Qwen2 MoE执行方式；tp选择普通DP×TP，ep选择Attention DP/EP；auto保留原有识别')
     parser.add_argument('--dp-routing', choices=['round_robin', 'prefix', 'load'], default=None,
                         help='普通进程DP默认load：按请求数和KV压力排队；其它模式默认round_robin；prefix要求前缀缓存')
+    parser.add_argument('--release-retry-limit', type=_positive_int, default=None,
+                        help='常驻进程执行器的资源归还重试次数，至少两次时最后一次只查回执，默认关闭')
+    parser.add_argument('--release-retry-interval-ms', type=_positive_int, default=None,
+                        help='归还重试间隔毫秒数，与次数一起指定，最后一次须早于 30 秒总时限')
     parser.add_argument('--worker-restart-limit', type=_positive_int, default=None,
                         help='常驻协调器会话内 Worker 整组重建的累计次数上限，与间隔一起指定')
     parser.add_argument('--worker-restart-interval-ms', type=int, default=None,

@@ -374,6 +374,10 @@ elif [[ ${1:-} == --sampling-protocol-only ]]; then
     shift
     name=sampling_protocol
     runner=run_sampling_protocol.py
+elif [[ ${1:-} == --sampling-penalty-only ]]; then
+    shift
+    name=sampling_penalty
+    runner=run_sampling_penalty.py
 elif [[ ${1:-} == --sampling-only ]]; then
     shift
     name=process_sampling

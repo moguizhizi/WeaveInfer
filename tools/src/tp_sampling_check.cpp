@@ -178,7 +178,8 @@ int main(int argc, char **argv) {
     Json::array cases;
     bool passed = true;
     auto check = [&](const std::string &name, const std::vector<float> &logits,
-                     GenerationOptions options, double draw, int expected, const RepeatHistory &history = RepeatHistory{}) {
+                     GenerationOptions options, double draw, int expected, const RepeatHistory &history = RepeatHistory{},
+                     bool expectNonfinite = false) {
         if (argc == 3 && name != argv[2]) return;
         Json::object row{{"case", name}, {"expected", expected}, {"backend", "coordinator_cpu_sampler"}};
         bool correct = false;
@@ -186,9 +187,12 @@ int main(int argc, char **argv) {
             auto token = SampleCpuReference(logits, options, draw, history);
             row["actual"] = static_cast<long long>(token);
             correct = expected >= 0 && token == uint32_t(expected);
+        } catch (const NonfiniteCpuLogits &error) {
+            row["error"] = error.what();
+            correct = expected < 0 && expectNonfinite;
         } catch (const std::exception &error) {
             row["error"] = error.what();
-            correct = expected < 0;
+            correct = expected < 0 && !expectNonfinite;
         }
         row["status"] = correct ? "PASS" : "FAIL";
         row["max_abs_error"] = correct ? 0 : 1;
@@ -207,9 +211,13 @@ int main(int argc, char **argv) {
         penalized.repeatPenalty = 2;
         check("penalty_positive", {8, 3}, penalized, 0, 1, history);
         check("penalty_negative", {-1, -3}, penalized, 0, 1, history);
+        check("penalty_mul_overflow", {std::numeric_limits<float>::lowest(), 3}, penalized, 0, -1, history, true);
         penalized.temperature = 1;
         penalized.topK = 1;
         check("penalty_topk", {8, 3}, penalized, 0, 1, history);
+        penalized.repeatPenalty = 0.5;
+        check("penalty_div_overflow", {std::numeric_limits<float>::max(), 3}, penalized, 0, -1, history, true);
+        penalized.repeatPenalty = 2;
         for (uint32_t i = 0; i < RepeatHistory::window; ++i) history.Push(1);
         check("penalty_window", {1, 2}, penalized, 0, 0, history);
         penalized.repeatPenalty = 0;
@@ -241,8 +249,8 @@ int main(int argc, char **argv) {
     check("tiny_temperature", {-3.4e38f, 3.4e38f}, options, 0.99, 1);
     options = GenerationOptions{};
     check("empty", {}, options, 0, -1);
-    check("nan_logits", {std::numeric_limits<float>::quiet_NaN()}, options, 0, -1);
-    check("inf_logits", {std::numeric_limits<float>::infinity()}, options, 0, -1);
+    check("nan_logits", {std::numeric_limits<float>::quiet_NaN()}, options, 0, -1, {}, true);
+    check("inf_logits", {std::numeric_limits<float>::infinity()}, options, 0, -1, {}, true);
     check("draw_one", {0}, options, 1, -1);
     check("draw_negative", {0}, options, -0.1, -1);
     check("draw_nan", {0}, options, std::numeric_limits<double>::quiet_NaN(), -1);

@@ -26,7 +26,8 @@ void Check(ncclResult_t code) {
 
 /** 只在此专项使用独立的请求身份验证非有限分数后的同组复用。 */
 bool FailureMode(const std::string &mode) {
-    return mode == "broadcast_failure_greedy" || mode == "broadcast_failure_random";
+    return mode == "broadcast_failure_greedy" || mode == "broadcast_failure_random" ||
+           mode == "broadcast_failure_cpu";
 }
 
 /**
@@ -48,7 +49,9 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
     const bool broadcast = mode.rfind("broadcast_", 0) == 0;
     const bool recordGroup = broadcast || mode == "independent_resume";
     // 只在检查器中显式比较独立采样路径，正式 Worker 仍选未经验证时的默认路径。
-    const SamplingGroup group({device, rank, world}, comm, !broadcast);
+    const bool cpu = mode == "broadcast_failure_cpu";
+    const SamplingGroup group({device, rank, world}, comm, !broadcast, cpu);
+    if (group.CpuReference() != (cpu && rank == 0)) throw std::runtime_error("unexpected CPU sampler");
     const auto stride = op.Local().count + pad;
     const auto suffix = "_" + std::to_string(rank) + ".bin";
     const auto path = dir / ("input" + suffix);
@@ -80,7 +83,10 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
         if (recordGroup) evidence.open(dir / ("sampler" + suffix), std::ios::binary);
         const bool failure = FailureMode(mode);
         const bool greedy = mode == "greedy" || mode == "broadcast_greedy" || mode == "broadcast_failure_greedy";
-        const auto params = greedy ? SamplingParameters{} : SamplingParameters{1.0, 3, 0.61, 42};
+        auto params = greedy ? SamplingParameters{} : SamplingParameters{1.0, 3, 0.61, 42};
+        // 两种有限输入在重复惩罚后才变为无穷。第二个请求沿用系数但没有首个请求的历史。
+        const bool overflow = failure && (vocab == 21 || vocab == 23);
+        if (overflow) params.repeatPenalty = vocab == 21 ? 2.0 : 0.5;
         const uint32_t accepted = mode == "independent_resume" || mode == "broadcast_resume" ? 7 : 0;
         std::optional<RequestSamplingStream> stream;
         if (recordGroup && !failure && group.NeedsDraw(params)) stream.emplace(params.seed, accepted);
@@ -100,11 +106,14 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
             LogitsView single{std::move(buffer), vocab, 0, vocab, {SampleRow{key, step}}};
             std::vector<float> trace;
             const auto uniform = stream ? stream->Draw(step) : (greedy || recordGroup ? 0.0 : 0.78);
+            RepeatHistory history;
+            if (overflow && !row) history.Push(vocab - 1);
+            const bool workspace = group.Samples() && (group.NeedsDraw(params) || history.count);
             uint32_t id{};
             bool rejected = false;
             try {
                 id = SampleDeviceRow(group, single, static_cast<float *>(result) + rank, params,
-                                     uniform, plan, group.NeedsDraw(params) ? scratch : nullptr, &trace);
+                                     uniform, plan, workspace ? scratch : nullptr, &trace, history);
             } catch (const NonfiniteLogits &) {
                 // 只把正式采样器的专用异常写为无效 ID，其他 CUDA 或通信错误仍由检查器上抛。
                 if (!failure || row || (world > 1 && !group.Broadcasts())) throw;

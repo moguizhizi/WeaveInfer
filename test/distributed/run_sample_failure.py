@@ -9,6 +9,9 @@ from run_vocabulary_logits import pack, run_suite
 
 INVALID = 2**32 - 1
 MODES = ("broadcast_failure_greedy", "broadcast_failure_random")
+CPU_MODE = "broadcast_failure_cpu"
+FP32_MAX = float.fromhex("0x1.fffffep+127")
+FIRST_SCORE = {16: math.nan, 17: math.inf, 19: -math.inf, 21: -FP32_MAX, 23: FP32_MAX}
 FAULTS = {"wrong_reject": "sample outcome", "token_zero": "sample outcome", "stale": "sample outcome",
           "missing_peer": "result_1.bin", "lost_marker": "score layout", "wrong_next": "sample outcome",
           "draw": "sampler metadata", "peer_draw": "sampler metadata", "peer_sample": "sampler metadata",
@@ -16,20 +19,22 @@ FAULTS = {"wrong_reject": "sample outcome", "token_zero": "sample outcome", "sta
 
 
 def matrix(devices):
-    """/** 各种并行度均检查两种采样方式，非法分数落在末卡实际分片内。 */"""
+    """/** 末卡实际分片提供非法分数或有限极值。CPU 参考广播仅用于多卡。 */"""
     cases = [((world, vocab, 2, 2), mode, None) for world in (1, 2, 4) if not devices or world <= len(devices)
-             for vocab in (16, 17, 19) for mode in MODES]
+             for vocab in FIRST_SCORE for mode in MODES]
+    # 根卡 CPU 路径分别检查原始非有限、惩罚乘法和除法溢出。
+    cases.extend(((world, vocab, 2, 2), CPU_MODE, None) for world in (2, 4)
+                 if not devices or world <= len(devices) for vocab in (17, 21, 23))
     if not devices:
         cases.extend(((2, 17, 2, 2), MODES[1], fault) for fault in FAULTS)
     return cases
 
 
 def prepare(directory, world, vocab, pad, rows):
-    """/** 两个独立 FP32 词表行，末列分别为非法值与合法最大分数。本卡行尾填充不参与抽样。 */"""
+    """/** 首请求的末列直接非法或经惩罚溢出，第二个请求无历史。填充不参与抽样。 */"""
     if rows != 2:
         raise ValueError("expected two requests")
-    invalid = {16: math.nan, 17: math.inf, 19: -math.inf}[vocab]
-    reference = [[float(i % 3) for i in range(vocab - 1)] + [invalid],
+    reference = [[float(i % 3) for i in range(vocab - 1)] + [FIRST_SCORE[vocab]],
                  [-float(i) for i in range(vocab - 1)] + [0.25]]
     (directory / "reference.bin").write_bytes(b"".join(map(pack, reference)))
     first = 0
@@ -94,6 +99,9 @@ def verify(directory, world, reference, mode, row):
     stride = (len(reference[1]) + 1) * 4
     errors = []
     row.update(expected_token=token, seed=42, rank_records=[])
+    if math.isfinite(reference[0][-1]):
+        penalty = 2.0 if reference[0][-1] < 0 else 0.5
+        row.update(repeat_penalty=penalty, history=[[len(reference[0]) - 1], []])
     for rank in range(world):
         data = (directory / f"result_{rank}.bin").read_bytes()
         sampler = (directory / f"sampler_{rank}.bin").read_bytes()

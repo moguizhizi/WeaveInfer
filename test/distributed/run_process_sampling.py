@@ -11,8 +11,6 @@ GOLDEN = {
     "uniform_below_boundary": 0, "uniform_right": 3, "top_p_boundary": 1, "top_p_above_boundary": 2,
     "top_p_below_boundary": 1, "top_k": 2, "top_k_then_p": 1, "top_k_larger_than_vocab": 1,
     "tiny_temperature": 1,
-    "penalty_positive": 1, "penalty_negative": 1, "penalty_topk": 1, "penalty_window": 0,
-    "penalty_zero": "invalid sampling parameters",
     **dict.fromkeys(("empty", "draw_one", "draw_negative", "draw_nan"), "invalid sampling input"),
     **dict.fromkeys(("nan_logits", "inf_logits"), "nonfinite logits"),
     **dict.fromkeys(("negative_temperature", "infinite_temperature", "zero_top_p", "large_top_p", "nan_top_p"),
@@ -27,20 +25,21 @@ FIXTURES = {"valid_id": "", "valid_error": "", "valid_stream": "", "wrong_error"
             "float_id": "sampled token", "failed_process": "native sampling failed"}
 
 
-def audit(name, report):
+def audit(name, report, golden=GOLDEN):
     """/**
      * 校验单项原生证据。抽样随机数以 53 位整数的十进制字符串逐位比较。
      * @param name 调用方请求的黄金用例或随机流用例。
      * @param report 已核对进程退出码的原生结果。
+     * @param golden 本组主机用例的预期 Token ID 或错误消息。
      */"""
     if report.get("status") != "PASS":
         raise ValueError("native sampling failed")
-    if name in GOLDEN:
+    if name in golden:
         items = report.get("cases", [])
         if (len(items) != 1 or items[0].get("case") != name or items[0].get("status") != "PASS"
                 or items[0].get("backend") != "coordinator_cpu_sampler" or items[0].get("failed_elements") != 0):
             raise ValueError("sampling identity")
-        item, expected = items[0], GOLDEN[name]
+        item, expected = items[0], golden[name]
         if isinstance(expected, str):
             if "actual" in item or item.get("error") != expected:
                 raise ValueError("sampling rejection")
@@ -110,21 +109,22 @@ def fixture(directory, name, row):
             raise AssertionError(f"invalid sampling report accepted: {name}")
 
 
-def probe(args, directory, row, *, peer=False):
+def probe(args, directory, row, *, peer=False, golden=GOLDEN):
     """/**
      * 从指定构建目录启动已有主机检查器，不启动 Worker、不构建。
      * @param args 含已有产物所在目录。
      * @param directory 单个用例的日志路径。
      * @param row 记录完整命令、种子、证据及失败原因。
      * @param peer 统一运行接口的保留参数。
+     * @param golden 本次启动器选择的主机采样用例及预期结果。
      */"""
     name = row["case"]
     binary = args.build.resolve() / "weaveinfer_tp_sampling_check"
     if name in STREAMS:
         row["seed"] = {"seed_max": 2**32 - 1, "seed_zero": 0}.get(name, 42)
-    mode = "--case" if name in GOLDEN else "--stream"
+    mode = "--case" if name in golden else "--stream"
     result = row["native"] = run_case(name, [str(binary), mode, name], directory, 30)
-    audit(name, result)
+    audit(name, result, golden)
 
 
 if __name__ == "__main__":

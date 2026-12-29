@@ -268,6 +268,14 @@ def concurrent(channel, model, report, cache):
             send(channel, dict(success(b), token_ids=[16], admitted=True, steps=[dict(token_id=16)]))
             reader.read(1)
             return
+        if case == "mux_large_sampling":
+            # 模拟协调器按双精度解析 19 位采样参数，18 位整数仍原样回显。
+            b["request"]["repeat_penalty"] = float(b["request"]["repeat_penalty"])
+        if case == "mux_bool_echo":
+            send(channel, token(b))
+            send(channel, dict(success(b), request=dict(b["request"], max_new_tokens=True)))
+            reader.read(1)
+            return
         if case in ("mux_bad_step", "mux_missing_step", "mux_not_admitted"):
             send(channel, token(b))
             answer = success(b)
@@ -1231,6 +1239,12 @@ def main():
             serve(args, report, children, stack)
         else:
             request = json.loads(Path(args["--request"]).read_text())
+            if model.name == "tp1_large_sampling":
+                request["temperature"] = float(request["temperature"])
+            if model.name == "tp1_echo_bool":
+                request["temperature"] = False
+            if model.name == "tp1_echo_float":
+                request["token_ids"][0] = 1.0
             report["cache_after_generate"] = [dict(active=False, tokens=0, capacity=0, device_bytes=0)
                                               for _ in devices]
             report["cache_after_unload"] = [dict(item) for item in report["cache_after_generate"]]

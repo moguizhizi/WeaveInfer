@@ -37,6 +37,7 @@ OUTPUT_FAULTS = {
     "tp1_no_steps": "generation steps", "tp1_bad_token": "generation steps",
     "tp1_bad_type": "generation steps", "tp1_extra_step": "generation steps",
     "tp1_outside_vocab": "invalid session generated output",
+    "tp1_echo_bool": "generation request mismatch", "tp1_echo_float": "generation request mismatch",
 }
 
 
@@ -103,6 +104,8 @@ def simulate(name, folder, row):
         model_type = "qwen3" if name.startswith("compat_qwen3_") else "qwen2_moe"
     (folder / "config.json").write_text(json.dumps(dict(model_type=model_type, vocab_size=vocab)))
     request = dict(token_ids=[1, 2], max_new_tokens=1, temperature=0, top_k=0, top_p=1, seed=0, eos_token_ids=[])
+    if name == "tp1_large_sampling":
+        request.update(temperature=10**18 + 1, repeat_penalty=10**18 - 1)
     invalid = OUTPUT_FAULTS.get(name)
     row.update(devices=devices, request=request)
     try:
@@ -114,6 +117,11 @@ def simulate(name, folder, row):
         row["detected"] = str(error)
         return
     expected = BACKEND if compat else qwen35_backend(devices)
+    if name == "tp1_large_sampling":
+        wire = json.loads((folder / "request.json").read_text())
+        if (type(wire["temperature"]) is not float or wire["temperature"] != 1e18
+                or wire["repeat_penalty"] != 10**18 - 1 or request["temperature"] != 10**18 + 1):
+            raise AssertionError("changed input or inconsistent sampling precision")
     if invalid or row["result"]["token_ids"] != [3] or row["result"]["backend"] != expected:
         raise RuntimeError("unexpected simulated generation")
 
@@ -195,7 +203,7 @@ def main():
         if args.devices or args.model or args.architecture or args.resident:
             parser.error("模拟不需要设备或模型配置")
         cases = {name: [] for name in ("tp1", "tp2", "tp4", "compat_qwen3_ok", "compat_qwen2_moe_ok",
-                                       *OUTPUT_FAULTS, *FAULTS)}
+                                       "tp1_large_sampling", *OUTPUT_FAULTS, *FAULTS)}
     else:
         if not args.devices or not args.model or not args.architecture:
             parser.error("需要设备列表、模型目录和编译架构")

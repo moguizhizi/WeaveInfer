@@ -9,7 +9,7 @@ import time
 from unittest.mock import patch
 
 from run_qwen35_batch import run_suite
-from run_session_io import probe as probe_session
+from run_session_io import fixture as concurrent_fixture, probe as probe_session
 from weaveinfer import tp_session_io
 from weaveinfer.qwen3_process_chat import parse_report
 from weaveinfer.qwen3_process_session import Qwen3ProcessSession
@@ -26,6 +26,7 @@ FILE = ("valid", "alias", "array", "overflow", "nan")
 FIXTURES = tuple("mux_" + name for name in MUX) + tuple("sync_" + name for name in SYNC)
 FIXTURES += tuple("file_" + name for name in FILE)
 FIXTURES += ("deadline_ready", "deadline_missing", "deadline_boundary", "deadline_late")
+FIXTURES += ("mux_large_sampling", "mux_bool_echo")
 HOST = tuple("session_json_" + name for name in (
     "valid", "precision", "id", "alias", "op", "uuid", "cancel", "child", "array", "surrogate", "badkey", "utf8", "overflow"))
 SAMPLING = dict(temperature=1e-15, top_p=1 / 3, repeat_penalty=1.0000000000000002,
@@ -212,6 +213,8 @@ def fixture(directory, case, row):
      * @param case 入口与输入组合。
      * @param row 保留异常证据。
      */"""
+    if case in ("mux_large_sampling", "mux_bool_echo"):
+        return concurrent_fixture(directory, case, row, broken=dict(mux_bool_echo="invalid session generated output"))
     kind, name = case.split("_", 1)
     if kind == "deadline":
         return check_deadline(name, row)

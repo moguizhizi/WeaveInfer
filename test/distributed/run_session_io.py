@@ -90,6 +90,8 @@ def fixture(directory, name, row, *, broken=BROKEN, rejected=REJECTED):
             else:
                 raise AssertionError("active UUID reused")
         other = dict(token_ids=[3], max_new_tokens=2 if rejection else 1)
+        if name == "mux_large_sampling":
+            other.update(temperature=10**18 - 1, repeat_penalty=10**18 + 1)
         if name == "mux_round_reject_waiting":
             other["max_new_tokens"] = None  # 原生入队校验失败时，不能再用非法上限解释空步骤。
         silent = name in ("mux_round_reject_bad_steps", "mux_round_reject_outside_vocab", "mux_vocab_final")
@@ -123,6 +125,11 @@ def fixture(directory, name, row, *, broken=BROKEN, rejected=REJECTED):
             else:
                 if name in REJECTED or (result["id"], result["uuid"], result["token_ids"]) != (2, b, [4]):
                     raise AssertionError("incorrect B result")
+                if name == "mux_large_sampling":
+                    echo = row["echo"] = result["request"]
+                    if (echo["temperature"] != 10**18 - 1 or echo["repeat_penalty"] != 1e18
+                            or other["repeat_penalty"] != 10**18 + 1):
+                        raise AssertionError("changed caller input or sampling parameters")
             finally:
                 released.set()
             result = first.result(timeout=6)

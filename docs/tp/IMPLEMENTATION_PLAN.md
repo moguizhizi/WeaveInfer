@@ -3293,3 +3293,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 设备检查](../../test/distributed/run_tp_startup_capacity.py)通过[常驻进程入口](../../tools/weaveinfer/qwen3_process_session.py)加载四槽组，显式收紧各卡上限，使用冷前缀和 2047 个输入位置生成两个 Token。检查每卡完整的层号、局部 KV 头数对应的 FP16 字节数、实际容量和逐步页序，允许各卡有不同的物理页号。每卡最终输入必须是同一请求的第一个采样结果。
 - Eager 分别让首卡、末卡只有 16 页。图用例采用组内共同规格，16 页时全部可供请求使用，17 页时分别验证保留末页和关闭补齐。图专项使用 `prepare` 以便唯一的 Decode 通过正常图选择路径提交，要求每卡一次单行回放。此项验证容量与输入归属，三行补齐的实际执行另行验收。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--tp-startup-capacity-only`，离线追加 `--fixtures-only`，TP2、TP4 设备运行提供 `--build`、`--model` 和 `--architecture`。
+
+<a id="tp-decode-rejection"></a>
+
+### 7.194 单卡普通 Decode 超出本代容量时的批内隔离
+
+- [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)与 [C++ MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)分别按初始化确认的容量预检。仅当当前写入位置恰好到达容量上限、尚未提交该行、原进度与持有资源可核实时，才在普通单卡多请求批次中保留其他合法行。原请求保留原有页和末次采样，拒绝行不分配新页、不前向、不推进随机流。沿用各自现有 CUDA C++ 前向及采样算子。
+- [C++ Worker](../../src/distributed/executor_batch.h)在采样前核对请求代次、位置、上一步 ID、步数与原占用。[公共应答](../../include/distributed/executor_command.h)沿用现有单行拒绝帧。拒绝行须单独收尾，不能直接增加可用容量。图回放、跨卡、提前提交窗口及 MTP 验证不允许按此路径删行。原有长度停止和调度预算不变。
+- [C++ 进程用例](../../test/distributed/input_rejection_check.cpp)直接提交一条超过本代容量的普通 Decode，检查其他行仍能续算并在原进程退出前分别归还。[Python 用例](../../test/distributed/run_decode_rejection.py)通过后台入口 `--decode-rejection-only` 核对每条请求的阶段、采样步、设备槽和同一份分数的贪心 ID。该项验证证据归属和采样一致性，模型生成准确性单独验收。离线 32 项、主机 15 项、稠密和 MoE 设备各 1 项分列 [TP-04B10h](../../project/TODO.md#tp-04b10h) 至 [TP-04B10k](../../project/TODO.md#tp-04b10k)。

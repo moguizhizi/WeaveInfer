@@ -357,6 +357,15 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
     }, nullptr, initial ? &key : nullptr);
 }
 
+/**
+ * 检查原始提交，不重发初始化指令。尚未完成前缀协商的延迟申请沿用提交时的失败处理。
+ * @return 未完成返回空值，完成返回编码结果。异常保留原作用域，由调用方隔离。
+ */
+std::optional<std::vector<uint8_t>> ExecutorWorker::PollExecution() {
+    return prefixVote.Guard([this] { return pending.Poll(); },
+                            [this](uint8_t *flags, size_t count) { IntersectPrefix(flags, count); });
+}
+
 std::vector<uint8_t> ExecutorWorker::Dispatch(
         const std::vector<uint8_t> &payload, const std::function<void()> &prefetch,
         const std::function<uint32_t()> &revoked) {
@@ -568,14 +577,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         case ExecutorOp::BeginRequest: {
             const bool participating = cmd.restoreLimit && parallel.world > 1;
             prefixVote.Begin(participating);
-            try {
-                return Begin(std::move(cmd));
-            } catch (const BeginRejected &) {
-                // 包含输入分配失败和执行器同步拒绝。纵使本卡没有任何候选，也不能跳过其他卡已进入的求交。
-                if (participating)
-                    prefixVote.Reject([this](uint8_t *flags, size_t count) { IntersectPrefix(flags, count); });
-                throw;
-            }
+            return prefixVote.Guard([&] { return Begin(std::move(cmd)); },
+                                    [this](uint8_t *flags, size_t count) { IntersectPrefix(flags, count); });
         }
         case ExecutorOp::ExecuteBatch: {
             if (!cmd.release || std::find(model.enabled.begin(), model.enabled.end(),

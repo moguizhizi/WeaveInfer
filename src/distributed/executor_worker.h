@@ -48,7 +48,7 @@ public:
     /** 区分未完成的初始化、批次与独立跟踪的普通归还。 */
     bool PendingExecution() const { return pending.Pending(); }
     /** 非阻塞推进原始提交，返回空值时继续保留本次提交映射。 */
-    std::optional<std::vector<uint8_t>> PollExecution() { return pending.Poll(); }
+    std::optional<std::vector<uint8_t>> PollExecution();
     /** 检查已启动的本卡归还。空值表示尚未结束，失败时由上层隔离本 Worker。 */
     std::optional<std::vector<uint8_t>> PollRelease();
     /** 在显式卸载或通信组关闭时解除本卡模型借用。在途归还或活动请求存在时拒绝销毁。 */

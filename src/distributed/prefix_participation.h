@@ -1,6 +1,9 @@
 #pragma once
 
+#include "distributed/executor_command.h"
+
 #include <algorithm>
+#include <new>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -49,6 +52,50 @@ public:
         Submit(empty.data(), empty.size(), intersect);
         if (std::any_of(empty.begin(), empty.end(), [](uint8_t bit) { return bit != 0; }))
             throw std::runtime_error("nonempty rejected prefix");
+    }
+
+    /**
+     * 包围本卡初始化提交及延迟结果检查，补齐求交前本地失败的空候选。
+     *
+     * 抢占重入和缩短重试也可能在其他卡进入求交后发现请求上下文失效。
+     * 只在原协商尚未提交且错误局限于主机准备或请求预检时补齐，原异常继续上报。
+     * 设备状态未知、通信异常或求交后失败时禁止再次进入集合通信。
+     * @param operation 本次初始化或完成检查，返回值和异常的原有处置不变。
+     * @param intersect 使用预留工作区执行本次固定宽度求交，失败时交给进程组隔离。
+     * @return 原操作的结果。没有待参与的求交时直接执行原操作。
+     */
+    template<class Operation, class Intersect>
+    auto Guard(Operation operation, Intersect intersect) -> decltype(operation()) {
+        if (!pending) return operation();
+        try {
+            return operation();
+        } catch (const BeginRejected &) {
+            // 初次明确拒绝必须发生在求交之前，违反时仍按重复提交隔离。
+            Reject(intersect);
+            throw;
+        } catch (const ExecutorFailure &failure) {
+            const auto &error = failure.detail;
+            if (pending && error.scope == ErrorScope::Request && error.key && !error.nativeCode) {
+                switch (error.code) {
+                    case ExecutorCode::INVALID_ARGUMENT:
+                    case ExecutorCode::UNSUPPORTED:
+                    case ExecutorCode::NOT_READY:
+                    case ExecutorCode::REQUEST_EXISTS:
+                    case ExecutorCode::REQUEST_NOT_FOUND:
+                    case ExecutorCode::GENERATION_MISMATCH:
+                    case ExecutorCode::BUSY:
+                    case ExecutorCode::RESOURCE_EXHAUSTED:
+                    case ExecutorCode::INVALID_STATE:
+                        Reject(intersect);
+                        break;
+                    default: break;
+                }
+            }
+            throw;
+        } catch (const std::bad_alloc &) {
+            if (pending) Reject(intersect);
+            throw;
+        }
     }
 
     /** 成功交付初始化结果前检查没有遗漏应有的协商。 */

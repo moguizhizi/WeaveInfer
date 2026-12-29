@@ -2920,3 +2920,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [CUDA 后端分派](../../src/devices/cuda/cudadevice.cpp)使用 C++ 传递图预热条件。[原生分页内核](../../src/devices/cuda/attention/paged/fastllm-paged-attention-native.cu)使用 CUDA C++，同源页表验证图在预热与捕获时都由设备读取历史长度和页号。普通多位置 Eager 仍使用已有分块路径。
 - [FlashInfer 分页适配](../../src/devices/cuda/attention/fastllm-attention.cu)使用 CUDA C++，对有独立图所有者的单请求固定宽度查询，复用设备规划内核动态更新分块及合并边界。计划归属由固定元数据地址区分，图销毁后按所有者释放。预热建表或提交失败向调用方返回错误。
 - [C++ 检查器](../../tools/src/tp_paged_cache_check.cpp)用公共 Worker 图和正式分页入口，固定四个查询位置，切换 256、128、136 个可见历史位置并改变页序。[Python 用例](../../test/distributed/run_ft_paged_cache.py)独立复算每个位置的均值，保存原始输出和误差，数值超限记录 WARNING。启用 CUDA 共 17 例，额外启用 FlashInfer 共 18 例。此项仅覆盖分页算子，整模型验证图单独验收。
+
+<a id="mtp-verification-one-graph"></a>
+
+### 7.150 Qwen3.5 稠密单请求主模型验证图
+
+- [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)仅在同时启用预测和计算图时预热单请求规格，宽度为本次候选上限加一。启动前分配验证槽零和共享工作区，已分配部分从待申请预算扣除。每次改变页池前先销毁图和私有注意力计划，重建后重新捕获。完成最终核对才上报共同选图所需能力。
+- [模型前向](../../src/models/qwen3_5.cpp)通过 [C++ 捕获上下文](../../include/models/qwen3_5.h)借用固定地址，图内只录制主模型前向。输入和页表由 CUDA C++ 在图外填入，卷积窗口和 VK 递归矩阵在本卡固定中转区与请求间复制。各卡的 FP16 投影、最终隐状态及各前缀快照直接写入本轮独占的租约。验证后沿用原采样、接受和缓存回退流程。
+- [公共图生命周期](../../src/distributed/worker_graph.h)约束捕获、回放和销毁。核对捕获时的完整逐层写入记录、页池和槽位地址。本卡设备操作完成且布局通过检查才确认回放。候选不足时保留实际候选执行 Eager，已提交后失败隔离本卡。
+- [Python 进程用例](../../test/distributed/run_mtp_graph.py)通过 `--mtp-graph-only` 对照同配置生成，核验每卡加载能力、每次真实执行路径和卸载计数。多请求整批验证图仍须另行覆盖。

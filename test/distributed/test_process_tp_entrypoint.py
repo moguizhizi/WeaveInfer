@@ -68,6 +68,12 @@ class ProcessEntryTests(unittest.TestCase):
         self.assertEqual(model.state, 'closed')
         self.assertTrue((model.output / 'session/shutdown.json').exists())
 
+    def test_user_stop_text_and_stream(self):
+        with make_normal_llm_model(self.args()) as model:
+            self.assertEqual(model.response("你好", max_length=1, stop_token_ids=[1]), "")
+            self.assertEqual("".join(model.stream_response("你好", max_length=1, stop_token_ids=[1])), "")
+            self.assertEqual(model.response("你好", max_length=1), "答")
+
     def test_generator_close_cancels_and_next_request_reuses_session(self):
         with make_normal_llm_model(self.args()) as model:
             stream = model.stream_response('你好', max_length=16)
@@ -78,9 +84,19 @@ class ProcessEntryTests(unittest.TestCase):
             self.assertTrue(report['cancelled'])
             self.assertEqual(model.response('恢复', max_length=1), '答')
 
+    def test_repeat_penalty_request_isolation(self):
+        with make_normal_llm_model(self.args()) as model:
+            self.assertEqual(model.response("你好", max_length=1, repeat_penalty=1.25), "答")
+            self.assertEqual("".join(model.stream_response("你好", max_length=1)), "答")
+            first, second = [json.loads(path.read_text())["request"]
+                             for path in sorted((model.output / "session").glob("request-*.response.json"))]
+            self.assertEqual(first["repeat_penalty"], 1.25)
+            self.assertNotIn("repeat_penalty", second)
+
     def test_invalid_prompt_or_sampling_never_reaches_native(self):
         with make_normal_llm_model(self.args()) as model:
-            for kwargs in ({'repeat_penalty': 1.1}, {'max_length': 0}, {'temperature': float('nan')}):
+            for kwargs in ({'repeat_penalty': 0}, {'repeat_penalty': False}, {'repeat_penalty': 1e-200},
+                           {'repeat_penalty': 1e100}, {'max_length': 0}, {'temperature': float('nan')}):
                 with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                     model.response('你好', **kwargs)
             self.tokenizer.apply_chat_template.return_value = [1] * 2049

@@ -2,6 +2,7 @@
 
 from .parallel_config import build_parallel_plan, is_attention_ep
 from .process_tp import ProcessTPModel
+from .qwen3_process_chat import visible_tokens
 from .qwen_moe_process_session import BACKEND
 
 
@@ -9,6 +10,7 @@ class ProcessMoeModel(ProcessTPModel):
     """/** 保留正式文本/流式生命周期；所有请求共享一个 EP 组和独立 Attention KV。 */"""
 
     backend = BACKEND
+    accepts_round_uuid = True  # 交给联合轮次会话，不预订普通 DP 调度号。
 
     def __init__(self, args):
         from .util import load_model_args
@@ -23,11 +25,11 @@ class ProcessMoeModel(ProcessTPModel):
         super().__init__(args, _device_ids=devices)
 
     def response(self, query, history=None, max_length=32, top_k=0, top_p=1.0,
-                 temperature=0.0, repeat_penalty=1.0, seed=0):
+                 temperature=0.0, repeat_penalty=1.0, seed=0, stop_token_ids=None):
         """/** 文本锁仅保护分词与解码；生成等待不占锁，允许不同Attention rank并发推进。 */"""
         with self._text_lock:
-            request = self._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed)
+            request = self._request(query, history, max_length, top_k, top_p, temperature, repeat_penalty, seed, stop_token_ids)
         report = self.generate(request)
         with self._text_lock:
-            return self.hf_tokenizer.decode(report['token_ids'], skip_special_tokens=True,
+            return self.hf_tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True,
                                             clean_up_tokenization_spaces=False)

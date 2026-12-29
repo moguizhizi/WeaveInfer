@@ -3,7 +3,9 @@
 #include "distributed/process_generation.h"
 #include "distributed/process_group.h"
 
+#include <algorithm>
 #include <iostream>
+#include <optional>
 #include <set>
 
 namespace {
@@ -27,8 +29,10 @@ void Worker(const std::string &mode) {
     auto storage = std::make_shared<std::array<float, 16>>();
     scores.buffer = {std::shared_ptr<const void>(storage, storage->data()), sizeof(*storage), {}};
     const bool decode = mode.rfind("decode_", 0) == 0;
+    const bool missing = mode == "decode_history" || mode.rfind("history_", 0) == 0;
     const bool all = mode == "all" || mode == "decode_all";
-    const bool succeeds = all || mode == "middle" || mode == "tail" || mode == "decode_mixed";
+    const bool succeeds = all || mode == "middle" || mode == "tail" || mode == "decode_mixed" ||
+                          mode == "decode_history" || mode == "history_prefill";
     const uint32_t failed = mode == "tail" ? 3 : 2;
     for (uint32_t id = 1; id <= 3; ++id) {
         const RequestKey key{{uint8_t(id)}, 7};
@@ -40,9 +44,10 @@ void Worker(const std::string &mode) {
         cmd.start = start;
         cmd.count = 2;
         cmd.step = 1;
+        if (missing && skip) active.at(key.uuid).capacityTokens = 130;
         if (decode && skip) {
             auto &req = active.at(key.uuid);
-            req.capacityTokens = mode == "decode_spare" ? 129 : 128;
+            req.capacityTokens = (missing || mode == "decode_spare") ? 129 : 128;
             req.sample = 0;
             req.accepted = 1;
             cmd.phase = Phase::Decode;
@@ -52,13 +57,15 @@ void Worker(const std::string &mode) {
         plans.push_back(cmd);
         if (skip) {
             ExecutorError error{ExecutorCode::INVALID_ARGUMENT, ErrorScope::Request, "bad input", key};
-            error.inputRejected = mode != "unproven";
+            if (missing) error.code = ExecutorCode::INVALID_STATE;
+            error.inputRejected = mode != "unproven" && mode != "history_unproven";
+            if (mode == "history_native") error.nativeCode = 3;
             if (mode == "scope") error.scope = ErrorScope::Batch;
             if (mode == "generation") ++error.key->generation;
             if (mode == "written") error.code = ExecutorCode::COMPUTE_FAILED;
             if (mode == "native") error.nativeCode = 3;
             if (mode != "unknown") error.usage = begin.usage;
-            if (mode == "changed") ++error.usage->pages;
+            if (mode == "changed" || mode == "history_wrong_usage") ++error.usage->pages;
             report.items.emplace_back(key, error);
         } else {
             report.items.emplace_back(key, ItemProgress{0, 2, {1, 0, 0}, {}, uint32_t(scores.rows.size())});
@@ -69,7 +76,10 @@ void Worker(const std::string &mode) {
     float slots[3]{};
     auto input = PrepareBatch(plans, active, slots, 3);
     input.allowInputRejection = mode != "guarded" && mode != "decode_guarded";
-    if (mode == "decode_graph") input.graphRows = 4;
+    if (mode == "history_capacity") active.at(plans[1].key.uuid).capacityTokens = 129;
+    if (mode == "history_draft") input.items[1].prepareDraft = true;
+    if (mode == "history_window") input.allowInputRejection = false;
+    if (mode == "decode_graph" || mode == "history_graph") input.graphRows = 4;
     if (mode == "decode_expert") input.expertRows = 4;
     if (mode == "decode_unknown") active.at(plans[1].key.uuid).capacityTokens = 0;
     if (mode == "decode_usage") ++std::get<ExecutorError>(report.items[1].second).usage->pages;
@@ -109,7 +119,8 @@ void Worker(const std::string &mode) {
         const auto &reply = result[i];
         Check(reply.usage.pages == 1 && reply.usage.slots == 1 && reply.computed == req.computed, "bad usage");
         if (all || i + 1 == failed) {
-            Check(reply.rejectedInput == "bad input" && (decode ? req.sample == 0 : !req.sample) &&
+            Check(reply.missingState == missing && req.outputInvalid == missing &&
+                  reply.rejectedInput == "bad input" && (decode ? req.sample == 0 : !req.sample) &&
                   req.accepted == uint64_t(decode) && req.computed == 128 && req.begin.usage.pages == 1,
                   "rejected request changed");
         } else {
@@ -140,6 +151,7 @@ void Wire(const std::string &mode) {
     const size_t offset = 12 + Get32(message.payload, 4);
     auto &payload = message.payload;
     Check(Get32(payload, offset) == kRejectedInput, "wrong failure tag");
+    if (mode == "wire_history_empty") payload.at(offset + 2) = 'S';
     if (mode == "wire_decode_phase") payload.at(offset + 28) ^= 1;
     if (mode == "wire_decode_step") payload.at(offset + 40) = 1;
     if (mode == "wire_decode_pages") payload.at(offset + 56) = 2;
@@ -163,6 +175,9 @@ void Wire(const std::string &mode) {
 
 /** 在公共调度器实际推进三条请求，核实拒绝后的收尾与释放和占用异常时的整批保护。 */
 void Round(const std::string &mode) {
+    const bool missing = mode == "round_history";
+    const bool all = mode == "round_all_rejected";
+    const auto rejected = [all](uint32_t id) { return all || id == 2; };
     GenerationBackend backend;
     backend.ranks = 1;
     backend.residentPageTokens = 128;
@@ -181,7 +196,7 @@ void Round(const std::string &mode) {
             reply.usage.slots = 1;
         } else if (cmd.op == ExecutorOp::EndRequest) {
             Check(live.erase(id) && released.insert(id).second &&
-                  cmd.reason == (id == 2 ? FinishReason::ERROR : FinishReason::LENGTH), "incorrect release");
+                  cmd.reason == (rejected(id) ? FinishReason::ERROR : FinishReason::LENGTH), "incorrect release");
         } else Check(cmd.op == ExecutorOp::UnloadModel, "unexpected control");
         return reply;
     };
@@ -190,29 +205,35 @@ void Round(const std::string &mode) {
         std::vector<ExecutorReply> replies;
         for (const auto &cmd : commands) {
             const uint32_t id = cmd.key.uuid.front() >> 4;
-            ExecutorReply reply{32, 1, id + 7, {1, 1, 0}};
-            if (id == 2) {
-                reply.rejectedInput = "invalid prefill input range";
+            ExecutorReply reply{32, cmd.start + 1, cmd.step ? id + 7 : 0u, {1, 1, 0}};
+            if (rejected(id) && cmd.step) {
+                reply.missingState = missing;
+                reply.rejectedInput = missing ? "missing private linear history" : "invalid prefill input range";
                 reply.token = 0;
-                reply.computed = 0;
-                if (mode != "round_bad_usage") reply.usage.pages = 0;
+                reply.computed = cmd.start;
+                if (!missing && mode != "round_bad_usage") reply.usage.pages = 0;
             }
             replies.push_back(reply);
         }
         return replies;
     };
 
-    ProcessGeneration session(std::move(backend), "host", "text", 2, 0.9, {3, 3});
+    ProcessGeneration session(std::move(backend), "host", "text", missing ? 1 : 2, 0.9, {3, 3});
     GenerationEvents events;
-    std::vector<uint32_t> output;
+    std::vector<uint32_t> output, notices;
+    events.resident = [&](uint32_t id) {
+        Check(session.ActivePages() == (missing ? 3u : 2u), "unexpected running KV load");
+        notices.push_back(id);
+    };
     events.token = [&](uint32_t id, uint32_t token, const auto &) {
-        Check(id != 2 && token == id + 7, "invalid token callback");
+        Check(!rejected(id) && token == id + 7, "invalid token callback");
         output.push_back(id);
     };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
         Check(released.count(id) && delivered.insert(id).second, "duplicate or premature finish");
-        if (id == 2)
-            Check(result.finishReason == "error" && result.tokenIds.empty() && error == "invalid prefill input range",
+        if (rejected(id))
+            Check(result.finishReason == "error" && result.tokenIds.empty() &&
+                  error == (missing ? "missing private linear history" : "invalid prefill input range"),
                   "wrong isolated error");
         else
             Check(result.finishReason == "length" && result.tokenIds == std::vector<uint32_t>{id + 7} &&
@@ -221,16 +242,25 @@ void Round(const std::string &mode) {
     GenerationOptions options;
     options.maxNewTokens = 1;
     for (uint32_t id = 1; id <= 3; ++id)
-        session.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff", {5}, options);
+        session.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                        std::vector<uint32_t>(missing ? 2 : 1, 5), options);
     try {
+        if (missing) {
+            session.Advance(events);
+            Check(output.empty() && delivered.empty() && live.size() == 3 &&
+                  notices == std::vector<uint32_t>{1, 2, 3}, "invalid history setup");
+            notices.clear();
+        }
         session.Advance(events);
     } catch (const std::runtime_error &error) {
         Check(mode == "round_bad_usage" && std::string(error.what()) == "invalid generation batch progress" &&
-              delivered.empty() && released.empty() && output.empty(), "bad invalidation");
+              delivered.empty() && released.empty() && output.empty() && notices.empty(), "bad invalidation");
         return;
     }
-    Check(mode == "round" && live.empty() && delivered.size() == 3 && output == std::vector<uint32_t>{1, 3},
-          "missing results");
+    Check(notices == output, "running load reported for an unexecuted request");
+    if (missing) std::sort(output.begin(), output.end());
+    Check((mode == "round" || missing || all) && live.empty() && delivered.size() == 3 &&
+          (all ? output.empty() : output == std::vector<uint32_t>{1, 3}), "missing results");
     session.Unload();
 }
 
@@ -238,15 +268,23 @@ void Round(const std::string &mode) {
  * 正式单卡批次越界后，检查有效请求仍可 Decode，拒绝项保留原页且单独归还。
  * @param worker 已构建的独立 GPU 工作进程路径。
  * @param directory 本机稠密模型或本次生成的独立 MoE 测试模型。
- * @param mode 两个模型均检查普通 Decode 容量耗尽。MoE 另覆盖不同位置和 Prefill 分块限制。
+ * @param mode 两种模型均检查 Prefill 采样边界和普通 Decode 容量，MoE 另覆盖不同位置及分块限制。
  */
 void Device(const std::string &worker, const std::string &directory, const std::string &mode) {
-    const bool decode = mode == "decode_dense" || mode == "decode_moe";
+    const bool prefix = mode.rfind("moe_prefix_", 0) == 0;
+    const uint32_t restored = prefix ? 128u : 0u;
+    const bool history = mode == "dense_history_prefill" || mode == "dense_history_decode";
+    const bool decode = mode == "decode_dense" || mode == "decode_moe" || mode == "moe_prefix_decode" ||
+                        mode == "dense_history_decode";
     const bool moe = mode == "decode_moe" || mode.rfind("moe_", 0) == 0;
-    const bool prior = mode == "moe_prior";
+    const bool early = mode == "dense_early" || mode == "moe_early";
+    const bool missing = mode == "dense_missing" || mode == "moe_missing";
+    const bool prior = mode == "moe_prior" || missing || mode == "dense_history_prefill";
     const bool chunk = mode == "moe_chunk";
     const auto reject = [&](uint32_t id) {
-        return mode == "moe_all" || id == (mode == "moe_head" ? 1u : mode == "moe_tail" ? 3u : 2u);
+        if (mode == "moe_all" || mode == "moe_prefix_all") return true;
+        if (mode == "moe_tail" || mode == "moe_prefix_tail") return id == 3;
+        return id == (mode == "moe_head" ? 1u : 2u);
     };
     ProcessGroupOptions options;
     if (moe) {
@@ -265,34 +303,69 @@ void Device(const std::string &worker, const std::string &directory, const std::
     load.modelType = moe ? options.startupModelType : "qwen3_5";
     load.modelDir = directory;
     load.requestSlots = 3;
-    load.prefillLimit = chunk ? 2 : 8;
+    load.prefillLimit = prefix ? restored : (chunk ? 2u : 8u);
+    if (prefix) load.prefix = PrefixOptions{restored, 0};
     const auto vocab = group.ExecuteModel(load).vocab;
     Check(moe ? vocab == 16 : vocab > 1003, "wrong vocabulary");
 
+    std::optional<uint32_t> available;
     std::vector<ExecutorCommand> plans;
     for (uint32_t id = 1; id <= 3; ++id) {
         ExecutorCommand begin{ExecutorOp::BeginRequest, {{uint8_t(id)}, 1}};
-        begin.capacity = decode ? (reject(id) ? 2u : 4u) : 3u;
+        begin.capacity = restored + (decode ? (reject(id) && !history ? 2u : 4u) : 3u);
         const uint32_t base = moe ? 2 : 1000;
         begin.prompt = {base, base + id};
         if (chunk && reject(id)) begin.prompt.push_back(7);
+        if (prefix) {
+            begin.prompt.insert(begin.prompt.begin(), restored, 1);
+            begin.restoreLimit = restored;
+            begin.restorePages = 1;
+        }
         const auto state = group.ExecuteModel(begin);
-        Check(!state.computed && !state.usage.pages && state.usage.slots == 1, "invalid initial state");
+        const bool hit = prefix && id != 1;
+        Check(state.computed == (hit ? restored : 0u) && state.usage.pages == unsigned(hit) &&
+              state.sharedPages == unsigned(hit) && state.usage.slots == 1, "invalid initial state");
+
         ExecutorCommand step{ExecutorOp::ExecuteBatch, begin.key};
+        if (prefix) {
+            // 第一行先发布，另外两行必须从仍在使用的页恢复。三行都保留本卡独立的活动状态。
+            if (!hit) {
+                step.count = restored;
+                const auto first = group.ExecuteModel(step);
+                Check(first.computed == restored && first.readyPages && first.safePages == first.readyPages,
+                      "missing shared prefix");
+                available = first.readyPages;
+            } else {
+                Check(state.sharedWith == std::vector<RequestKey>{plans.front().key} &&
+                      state.readyPages == available && state.safePages == available, "prefix not reused");
+            }
+            step.start = restored;
+        }
         if (prior && reject(id)) {
             step.count = 1;
             const auto partial = group.ExecuteModel(step);
             Check(partial.computed == 1 && partial.usage.pages == 1, "missing initial page");
             step.start = 1;
         }
-        step.count = (!decode && reject(id) ? 3u : 2u) - step.start;
+        step.count = restored + 2 - step.start;
         step.step = 1;
+        if (!decode && !history && reject(id)) {
+            if (early) step.count = 1;
+            else if (missing) step.step = 0;
+            else step.count = restored + 3 - step.start;
+        }
         if (decode) {
             const auto first = group.ExecuteModel(step);
-            Check(first.computed == 2 && first.usage.pages == 1 && first.token < vocab, "invalid first sample");
+            Check(first.computed == restored + 2 && first.usage.pages == 1u + unsigned(prefix) &&
+                  first.token < vocab, "invalid first sample");
+            if (prefix) {
+                Check(available && *available && first.readyPages == *available - 1 &&
+                      first.safePages == first.readyPages, "wrong initial tail pages");
+                available = first.readyPages;
+            }
             std::cout << "FIRST " << id << ' ' << first.token << ' ' << vocab << '\n';
             step.phase = Phase::Decode;
-            step.start = 2;
+            step.start = restored + 2;
             step.count = 1;
             step.step = 2;
         }
@@ -300,6 +373,16 @@ void Device(const std::string &worker, const std::string &directory, const std::
     }
     const auto results = group.ExecuteModelBatch(plans);
     Check(results.size() == 3, "incomplete batch");
+    if (prefix) {
+        // 末项也可能被拒绝。整批全拒时无新增页，普通 Decode 则继续使用先前的尾页。
+        uint32_t added = 0;
+        for (uint32_t id = 1; id <= plans.size(); ++id) {
+            if (!decode && !reject(id)) ++added;
+        }
+        const auto &tail = results.back();
+        Check(available && *available >= added && tail.readyPages == *available - added &&
+              tail.safePages == tail.readyPages, "wrong page budget after rejection");
+    }
     for (size_t i : {1u, 0u, 2u}) {
         auto cmd = plans[i];
         const auto &reply = results[i];
@@ -308,14 +391,16 @@ void Device(const std::string &worker, const std::string &directory, const std::
               query.usage.slots == 1 && reply.vocab == vocab, "wrong post-batch state");
         const bool failed = reject(uint32_t(i + 1));
         if (failed) {
-            const auto *reason = decode ? "decode exceeds request capacity" : "invalid prefill input range";
-            Check(reply.rejectedInput == reason && reply.ValidInputRejection(cmd) &&
+            const auto *reason = history ? "missing private linear history" :
+                                 decode ? "decode exceeds request capacity" :
+                                 early || missing ? "invalid prefill sampling boundary" : "invalid prefill input range";
+            Check(reply.missingState == history && reply.rejectedInput == reason && reply.ValidInputRejection(cmd) &&
                   reply.usage.pages == (cmd.start + 127) / 128, "missing input rejection");
             if (moe || decode)
                 std::cout << "REJECT " << i + 1 << ' ' << query.computed << ' ' << query.usage.pages << '\n';
         } else {
-            Check(reply.rejectedInput.empty() && reply.computed == (decode ? 3u : 2u) && reply.usage.pages == 1 &&
-                  reply.token < vocab, "unexpected successful row");
+            Check(reply.rejectedInput.empty() && reply.computed == restored + (decode ? 3u : 2u) &&
+                  reply.usage.pages == 1u + unsigned(prefix) && reply.token < vocab, "unexpected successful row");
             cmd.phase = Phase::Decode;
             cmd.start = reply.computed;
             cmd.count = 1;
@@ -329,7 +414,8 @@ void Device(const std::string &worker, const std::string &directory, const std::
         ExecutorCommand end{ExecutorOp::EndRequest, cmd.key};
         end.reason = failed ? FinishReason::ERROR : FinishReason::LENGTH;
         const auto released = group.ExecuteModel(end);
-        Check(!released.usage.slots && !released.usage.pages, "incomplete release");
+        Check(!released.usage.slots && !released.usage.pages && released.sharedPages == unsigned(prefix && i != 2),
+              "incomplete release or wrong shared prefix count");
     }
     Check(pid == group.Workers().at(0).pid && group.ExecuteModel({ExecutorOp::UnloadModel}).HasUsageFrom(1),
           "worker replaced or unload failed");
@@ -345,10 +431,16 @@ int main(int argc, char **argv) {
         Check(argc == 2 || argc == 4, "expected case [worker model]");
         const std::string mode = argv[1];
         if (argc == 4 && (mode == "device" || mode == "decode_dense" || mode == "decode_moe" ||
+                          mode == "dense_early" || mode == "dense_missing" ||
+                          mode == "dense_history_prefill" || mode == "dense_history_decode" ||
+                          mode == "moe_early" || mode == "moe_missing" ||
                           mode == "moe_middle" || mode == "moe_head" || mode == "moe_tail" ||
-                          mode == "moe_all" || mode == "moe_prior" || mode == "moe_chunk"))
+                          mode == "moe_all" || mode == "moe_prior" || mode == "moe_chunk" ||
+                          mode == "moe_prefix_middle" || mode == "moe_prefix_tail" ||
+                          mode == "moe_prefix_all" || mode == "moe_prefix_decode"))
             Device(argv[2], argv[3], mode);
-        else if (mode == "round" || mode == "round_bad_usage") Round(mode);
+        else if (mode == "round" || mode == "round_bad_usage" || mode == "round_history" ||
+                 mode == "round_all_rejected") Round(mode);
         else if (mode.rfind("wire_", 0) == 0) Wire(mode);
         else Worker(mode);
         std::cout << "CHECKED " << mode << '\n';

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "distributed/executor_command.h"
+#include "distributed/kv_page_demand.h"
 #include "distributed/process_sampling.h"
 #include "distributed/vocabulary.h"
 #include "executor_result.h"
@@ -21,9 +22,14 @@ struct ActiveRequest {
     std::optional<ContinuationGuard> guard{}; ///< 只在本代有效，清理请求时一同销毁。
     SamplingParameters sampling{}; ///< 本卡初始化时复制，随本代归还销毁，批次换序不改变参数归属。
     std::optional<RequestSamplingStream> random{}; ///< 仅本卡正温度采样时按原种子和已接受步数重建。仅接收时为空。
-    bool outputInvalid{}; ///< 本代所在批次的采样失败。槽位仍独占，禁止续算和抢占重用，普通归还后移除。
+    bool outputInvalid{}; ///< 本代独占状态缺失或所在批次的采样失败。槽位仍独占，禁止续算和抢占重用，普通归还后移除。
     uint32_t nextDraftLimit{}; ///< 本卡上次确认的本代预测能力。缺失、未对齐或未启用时为零。
     uint32_t capacityTokens{}; ///< 初始化时确认的本代最大前向位置数。恢复前缀不重置，零表示缺少上限证据。
+    RepeatHistory history{}; ///< 本代启用惩罚时独占，重入取已接受输出的末段，只在整批核对后追加。
+    std::optional<uint32_t> restoredToken{}; ///< 完整恢复时借用的上一代末个已接受 ID，缩短前缀或完成首次前向后清除。
+
+    /** 恢复输入只用于首次解码，不能当成本代新采样或阻止执行前重新协商。 */
+    std::optional<uint32_t> DecodeInput() const { return sample ? sample : restoredToken; }
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
@@ -53,10 +59,13 @@ inline uint32_t FirstFreeSlot(const ActiveRequests &active, uint32_t capacity) {
  * @param slot 初始化前选定的本卡采样槽号。
  * @param info 执行器完成后返回的实际占用及进度。
  * @param draw 仅本卡负责非贪心抽样时建立请求的随机流。
+ * @param history 移交模型输入前从已接受输出恢复。前缀重试保留原来的历史。
+ * @param replay 重新准入时交给执行器的只读输入，仅用于核实完整恢复后的首个解码位置。
  * @return 本卡完整回执。身份、活动记录或资源不一致时隔离。
  */
 inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model, ExecutorCommand &cmd,
-                                 uint32_t slot, BeginInfo info, bool draw) {
+                                 uint32_t slot, BeginInfo info, bool draw, const RepeatHistory &history = RepeatHistory{},
+                                 const TokenBufferRef &replay = TokenBufferRef{}) {
     ExecutorReply reply{model.vocabSize};
     if (!(info.key == cmd.key) || !info.context || info.contextPool.empty() ||
         info.restoredTokens > cmd.restoreLimit || info.restoredTokens % 128 ||
@@ -78,7 +87,7 @@ inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model,
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
                                "unconfirmed prefix rollback", cmd.key});
     if ((info.safePages && (!info.readyPages || *info.safePages < *info.readyPages)) ||
-        (info.readyPages && (!cmd.restoreLimit || info.declinedPrefix ||
+        (info.readyPages && (!cmd.CanReportRestoreRoom() || info.declinedPrefix ||
          uint64_t(info.safePages.value_or(*info.readyPages)) + info.usage.pages > model.capacity.pages)))
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
                                "invalid post-restore KV capacity", cmd.key});
@@ -112,11 +121,24 @@ inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model,
                                    "stale prefix completion", cmd.key});
         current->second.begin = std::move(info);
         current->second.computed = reply.computed;
+        current->second.restoredToken.reset();
         return reply;
     }
     ActiveRequest request{info, info.restoredTokens, std::nullopt, cmd.step, slot,
                                        std::move(cmd.guard), cmd.sampling};
     request.capacityTokens = cmd.capacity;
+    if (cmd.step && info.restoredTokens) {
+        if (!replay || cmd.step >= replay->size() || info.restoredTokens >= replay->size() ||
+            replay->back() >= model.vocabSize)
+            throw std::runtime_error("invalid restored generation history");
+        if (CanResumeDecode(cmd.key, cmd.step, replay->size(), info.restoredTokens))
+            request.restoredToken = replay->back();
+    }
+    if (cmd.sampling.Penalizes()) {
+        if (history.count != std::min<uint64_t>(cmd.step, RepeatHistory::window))
+            throw std::runtime_error("missing replay sampling history");
+        request.history = history;
+    }
     if (draw)
         request.random.emplace(cmd.sampling.seed, uint32_t(cmd.step));
     if (slot >= model.capacity.slots || slot != FirstFreeSlot(active, model.capacity.slots) ||
@@ -308,7 +330,7 @@ struct SampleBindings {
                 throw std::runtime_error("changed worker sample binding");
 
             if (item.phase == Phase::Decode) {
-                if (item.decodeToken != base + slots[i] || !item.decodeId || item.decodeId != found->second.sample)
+                if (item.decodeToken != base + slots[i] || !item.decodeId || item.decodeId != found->second.DecodeInput())
                     throw std::runtime_error("changed worker decode source");
             } else if (item.decodeToken || item.decodeId) {
                 throw std::runtime_error("unexpected prefill sample source");
@@ -324,7 +346,7 @@ struct SampleBindings {
  * @param results 本卡加载期分配的 FP32[capacity]。本轮前向完成前不写入新结果。
  * @param capacity 本卡采样槽总数。
  * @param mtpLimit 本次加载允许的候选上限。普通解码和可撤销提前提交传零。
- * @param bindings 正式提交时保存目标槽。仅预检提前计划时允许省略，发生异常时丢弃本次快照。
+ * @param bindings 整批预检通过后保存目标槽。仅预检提前计划时允许省略，异常时不覆盖调用方快照。
  * @return 保留到完成时的提交快照。仅 Decode 项引用本代上一步已确认的设备采样结果。
  */
 inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active,
@@ -333,41 +355,52 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
     if (!results) throw std::runtime_error("missing worker sample storage");
     FirstFreeSlot(active, capacity);
     if (plans.size() > capacity) throw std::runtime_error("batch exceeds worker sample capacity");
-    if (bindings) *bindings = SampleBindings{results, capacity, plans.size()};
+    SampleBindings next{results, capacity, plans.size()};
 
     BatchInput batch;
     batch.items.reserve(plans.size());
     uint32_t offset = 0;
     for (const auto &cmd : plans) {
         const auto found = active.find(cmd.key.uuid);
-        if (cmd.release || found == active.end() || !(found->second.begin.key == cmd.key) ||
-            found->second.outputInvalid || !found->second.begin.context || found->second.begin.declinedPrefix ||
-            cmd.start != found->second.computed)
-            throw std::runtime_error("invalid worker execution key or position");
-
+        if (cmd.release)
+            throw ExecutorFailure({ExecutorCode::INVALID_ARGUMENT, ErrorScope::Request, "release in compute batch", cmd.key});
+        if (found == active.end())
+            throw ExecutorFailure({ExecutorCode::REQUEST_NOT_FOUND, ErrorScope::Request, "unknown worker request", cmd.key});
         const auto &req = found->second;
+        if (!(req.begin.key == cmd.key))
+            throw ExecutorFailure({ExecutorCode::GENERATION_MISMATCH, ErrorScope::Request,
+                                   "stale worker generation", cmd.key});
+        if (req.outputInvalid || !req.begin.context || req.begin.declinedPrefix || cmd.start != req.computed)
+            throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request,
+                                   "invalid worker execution key or position", cmd.key});
+
         BatchItem item{cmd.key, req.begin.context, cmd.phase, offset, cmd.count, cmd.start, std::nullopt};
         item.prepareDraft = mtpLimit && req.guard.has_value() && req.sampling.temperature == 0;
         if (cmd.step) {
-            if (cmd.step - 1 != req.accepted) throw std::runtime_error("unexpected worker sample step");
+            if (cmd.step - 1 != req.accepted)
+                throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request, "unexpected worker sample step", cmd.key});
             item.sampleStep = cmd.step;
         }
         if (cmd.draftCount) {
             if (cmd.draftCount > mtpLimit || cmd.draftCount > req.nextDraftLimit || cmd.phase != Phase::Decode || cmd.trace || !req.guard ||
                 req.sampling.temperature != 0 || !cmd.start || uint64_t(cmd.start) + cmd.count > 2048)
-                throw std::runtime_error("unsupported worker mtp plan");
+                throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Request, "unsupported worker mtp plan", cmd.key});
             item.draftCount = cmd.draftCount;
         }
+        if (req.restoredToken && (cmd.phase != Phase::Decode || cmd.draftCount))
+            throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request, "expected ordinary decode after full restoration", cmd.key});
         if (cmd.phase == Phase::Decode) {
-            if (!req.sample || !req.accepted || !cmd.step || uint64_t(cmd.draftCount) + 1 != cmd.count)
-                throw std::runtime_error("missing per-request decode token");
+            if (!req.DecodeInput() || !req.accepted || !cmd.step || uint64_t(cmd.draftCount) + 1 != cmd.count)
+                throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request, "missing per-request decode token", cmd.key});
             item.decodeToken = results + req.resultSlot;
-            item.decodeId = req.sample;
+            item.decodeId = req.DecodeInput();
         }
-        if (bindings) bindings->slots[batch.items.size()] = req.resultSlot;
+        if (bindings) next.slots[batch.items.size()] = req.resultSlot;
         batch.items.push_back(std::move(item));
         offset += cmd.count;
     }
+    // 仅整批身份、依赖和代次都通过校验后发布，拒绝尾行时保留调用方原有快照。
+    if (bindings) *bindings = next;
     return batch;
 }
 
@@ -387,8 +420,8 @@ inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const Act
         if (!req.guard || cmd.trace) throw std::runtime_error("unguarded continuation");
         const auto &guard = *req.guard;
         if ((guard.deadlineNs && guard.deadlineNs <= nowNs) ||
-            (cmd.phase == Phase::Decode && req.sample &&
-             std::find(guard.eos.begin(), guard.eos.end(), *req.sample) != guard.eos.end()))
+            (cmd.phase == Phase::Decode && req.DecodeInput() &&
+             std::find(guard.eos.begin(), guard.eos.end(), *req.DecodeInput()) != guard.eos.end()))
             skipped |= 1u << i;
     }
     return skipped;
@@ -447,7 +480,7 @@ void AcceptGreedy(const MtpVerification &verification, const std::vector<uint32_
 }
 
 /**
- * 按提交时的映射核对整批进度与采样行，所有采样成功后再统一更新 Worker 的活动表。
+ * 按提交时的映射核对整批进度、页增量与采样行，所有采样成功后再统一更新 Worker 的活动表。
  * 对已同步且可隔离的非有限分数仅保留实际占用，全批禁止重试。设备状态和已消耗的随机数
  * 不在此回滚，其他异常沿用 Worker 隔离流程。
  * @param active 仅当前控制线程可修改的记录，回填前重新按原身份和起点定位。
@@ -477,7 +510,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             if (!submitted.allowInputRejection || submitted.graphRows || submitted.expertRows ||
                 items.size() < 2 || !error->inputRejected ||
                 (item.phase != Phase::Prefill && item.phase != Phase::Decode) ||
-                error->code != ExecutorCode::INVALID_ARGUMENT ||
+                (error->code != ExecutorCode::INVALID_ARGUMENT && error->code != ExecutorCode::INVALID_STATE) ||
                 error->scope != ErrorScope::Request || !error->key || !(*error->key == item.key) ||
                 !(report.items[i].first == item.key) || error->nativeCode || !error->usage ||
                 error->message.empty() || error->message.size() > 4096 || error->message.find('\0') != std::string::npos)
@@ -505,24 +538,31 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             throw std::runtime_error("stale worker batch result");
         return &found->second;
     };
+    const ResidentKVLimit layout{0, 128};
     std::vector<ExecutorReply> replies(items.size());
     size_t row = 0;
     for (size_t i = 0; i < items.size(); ++i) {
         const auto &item = items[i];
         const auto &req = *resolve(item);
         if (const auto *error = std::get_if<ExecutorError>(&report.items[i].second)) {
-            // 只有普通 Decode 恰好耗尽初始化时确认的容量，才能在本行尚未提交时独立收尾。
+            // 独占状态丢失须有上一步进度和原持有量，不能混同普通 Decode 容量耗尽。
             // 核验在等待分数和推进任何一行随机流之前完成，不能用执行器的错误文本替代证据。
+            const bool missing = error->code == ExecutorCode::INVALID_STATE;
+            if (missing && (!item.start || !item.count || item.draftCount || item.prepareDraft ||
+                            uint64_t(item.start) + item.count > req.capacityTokens ||
+                            req.begin.usage.pages != layout.Required(item.start)))
+                throw std::runtime_error("unconfirmed missing request state");
             if (item.phase == Phase::Decode &&
-                (!item.start || item.start >= 2048 || item.start != req.capacityTokens ||
+                (!item.start || item.start >= 2048 || (!missing && item.start != req.capacityTokens) ||
                  item.count != 1 || item.draftCount || item.prepareDraft || !item.sampleStep || *item.sampleStep < 2 ||
-                 !req.sample || item.decodeId != req.sample ||
-                 !item.decodeToken || req.begin.usage.pages != (uint64_t(item.start) + 127) / 128))
+                 !req.DecodeInput() || item.decodeId != req.DecodeInput() ||
+                 !item.decodeToken || req.begin.usage.pages != layout.Required(item.start)))
                 throw std::runtime_error("unconfirmed decode capacity rejection");
             const auto &usage = req.begin.usage;
             if (usage.slots != 1 || error->usage->pages != usage.pages || error->usage->slots != usage.slots ||
                 error->usage->bytes != usage.bytes)
                 throw std::runtime_error("changed allocation on rejected input");
+            replies[i].missingState = missing;
             replies[i].rejectedInput = error->message;
             replies[i].computed = item.start;
             replies[i].vocab = vocab.total;
@@ -532,10 +572,13 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         if (!(report.items[i].first == item.key) || progress.count != item.count || progress.start != item.start ||
             progress.logitsRow.has_value() != item.sampleStep.has_value())
             throw std::runtime_error("unexpected executor progress");
-        // 故障回执只描述新增私有页。其他类型的资源变化无法据此安全归还。
-        if (progress.allocated.slots || progress.allocated.bytes || progress.released.pages ||
+        // 普通追加和候选验证只能新增 KV 页。先核对整批，避免末行异常时前面的请求已消耗随机数。
+        const auto &held = req.begin.usage;
+        if (held.slots != 1 || !layout.Matches(item.start, held.pages, req.begin.sharedPages) ||
+            progress.allocated.pages != layout.Additional(item.start, item.count) ||
+            progress.allocated.slots || progress.allocated.bytes || progress.released.pages ||
             progress.released.slots || progress.released.bytes)
-            isolateSampling = false;
+            throw std::runtime_error(item.draftCount ? "invalid verification allocation" : "invalid batch KV allocation");
         if (progress.nextDraftLimit && (!item.sampleStep || !req.guard || req.sampling.temperature != 0 ||
                                         progress.nextDraftLimit > mtpLimit))
             throw std::runtime_error("invalid next mtp limit");
@@ -549,11 +592,6 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
                 std::any_of(verified.candidates.begin(), verified.candidates.end(),
                             [&](auto id) { return id >= vocab.total; }))
                 throw std::runtime_error("invalid verification candidates");
-            if (progress.allocated.bytes || progress.allocated.slots || progress.released.pages ||
-                progress.released.slots || progress.released.bytes ||
-                req.begin.usage.pages != (item.start + 127) / 128 ||
-                progress.allocated.pages != (item.start + item.count + 127) / 128 - req.begin.usage.pages)
-                throw std::runtime_error("invalid verification allocation");
             isolateSampling = false;
         }
         if (item.sampleStep) {
@@ -612,7 +650,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         const auto previous = req.begin.usage;
         auto &verification = *std::get<ItemProgress>(report.items[i].second).verification;
         const auto final = verification.retain(reply.computed);
-        if (final.slots != 1 || final.bytes != previous.bytes || final.pages != (reply.computed + 127) / 128 ||
+        if (final.slots != 1 || final.bytes != previous.bytes || final.pages != layout.Required(reply.computed) ||
             final.pages < previous.pages || final.pages - previous.pages > reply.usage.pages)
             throw std::runtime_error("unconfirmed retained verification prefix");
         reply.usage.pages = final.pages - previous.pages;
@@ -636,7 +674,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         replies[i].usage.pages += pages;
         if (failed) {
             if (targets[i]->guard || targets[i]->begin.sharedPages || !replies[i].logits.empty() ||
-                replies[i].usage.pages != (replies[i].computed + 127) / 128 || replies[i].usage.slots != 1)
+                replies[i].usage.pages != layout.Required(replies[i].computed) || replies[i].usage.slots != 1)
                 throw std::runtime_error("unsafe batch sampling failure");
             replies[i].token = 0;
             replies[i].failedSample = failed;
@@ -644,8 +682,12 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         }
     }
     for (size_t i = 0; i < items.size(); ++i) {
-        if (!replies[i].rejectedInput.empty()) continue;
         auto &req = *targets[i];
+        if (!replies[i].rejectedInput.empty()) {
+            if (replies[i].missingState) req.outputInvalid = true;
+            continue;
+        }
+        req.restoredToken.reset();
         req.nextDraftLimit = replies[i].nextDraftLimit;
         req.computed = replies[i].computed;
         req.begin.usage = replies[i].usage;
@@ -655,6 +697,11 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             continue;
         }
         if (items[i].sampleStep) {
+            if (req.sampling.Penalizes()) {
+                if (replies[i].verified)
+                    for (auto token : replies[i].verified->prefix) req.history.Push(token);
+                req.history.Push(replies[i].token);
+            }
             req.sample = replies[i].token;
             req.accepted = *items[i].sampleStep;
             if (replies[i].verified) req.accepted += replies[i].verified->prefix.size();

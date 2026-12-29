@@ -127,6 +127,12 @@ void Respond(Connections &io, const ExecutorCommand &cmd, const std::string &mod
         const auto retry = Receive(io.remote[1], end);
         Validate(retry, Kind::ExecutorCommand, session, original + 1);
         Check(retry.payload == first.payload, "changed peer retry");
+        if (mode == "mixed") {
+            // 收到补发时本卡尚未回报，另一卡已明确在途，不应再进入未知状态。
+            const auto records = receipt.TakeReleases();
+            Check(records.size() == 1 && records[0].stage == RankRelease::Stage::Rechecking &&
+                  records[0].key == cmd.key && records[0].rank == 1 && !records[0].vocab, "wrong retry scope");
+        }
         if (race) {
             const auto joined = Receive(fd, end);
             pending.Join(joined);
@@ -165,6 +171,62 @@ void Respond(Connections &io, const ExecutorCommand &cmd, const std::string &mod
     }
 }
 
+/**
+ * 只向物理卡 1 归还，验证控制线程在最终结果前可见回收进度，卡 0 不参与也不接收补发。
+ * @param retry 等到首个补发才发回首帧的在途消息，覆盖补发与迟到进度交错。
+ * @param cmd 本次归还身份和结束原因，两次发送必须使用同一原始操作。
+ */
+void TargetRelease(bool retry, const ExecutorCommand &cmd) {
+    Connections io;
+    io.Open();
+    auto wake = std::make_shared<SchedulerWake>();
+    WorkerReceipt receipt(wake);
+    const auto body = EncodeCommand(cmd);
+    const auto expected = retry ? WrapControl(original, body) : body;
+    auto remote = std::async(std::launch::async, [&] {
+        const auto end = Clock::now() + 4s;
+        const auto fd = io.remote[1];
+        const auto first = Receive(fd, end);
+        Validate(first, Kind::ExecutorCommand, session, original);
+        Check(first.payload == expected, "wrong owner release");
+        DeferredRelease pending(first, retry);
+        if (retry) {
+            const auto duplicate = Receive(fd, end);
+            Validate(duplicate, Kind::ExecutorCommand, session, original + 1);
+            pending.Join(duplicate);
+            const auto records = receipt.TakeReleases();
+            Check(records.size() == 1 && records.front().stage == RankRelease::Stage::Rechecking &&
+                  records.front().key == cmd.key && records.front().rank == 1 && !records.front().vocab,
+                  "wrong owner recheck");
+        }
+
+        Send(fd, pending.Progress(), end);
+        std::unique_lock<std::mutex> lock(wake->mutex);
+        Check(wake->available.wait_until(lock, end, [&] { return receipt.HasReleases(lock); }) &&
+              !receipt.Ready(lock), "missing owner progress");
+        lock.unlock();
+        const auto records = receipt.TakeReleases();
+        Check(records.size() == 1 && records.front().stage == RankRelease::Stage::Draining &&
+              records.front().key == cmd.key && records.front().rank == 1 && !records.front().vocab,
+              "wrong physical rank");
+        ExecutorReply result{32};
+        result.readyPages = 18;
+        Send(fd, {Kind::ExecutorReply, session, original, EncodeReply(cmd, result, 1)}, end);
+    });
+
+    uint64_t sequence = original - 1;
+    const auto policy = retry ? ControlRetryPolicy{200, 1} : ControlRetryPolicy{};
+    const auto replies = ExchangeRetryControl(io.group, sequence, 2000, policy, body, 1, &receipt);
+    remote.get();
+    Check(replies.size() == 1 && DecodeReply(cmd, replies.front().payload, 1).readyPages == 18 &&
+          sequence == original + retry && receipt.TakeReleases().empty(), "unexpected target acknowledgement");
+    char byte;
+    Check(recv(io.remote[0], &byte, 1, MSG_DONTWAIT) == -1 && (errno == EAGAIN || errno == EWOULDBLOCK),
+          "release sent to non-owner");
+    std::cout << ",\"rank\":1,\"draining\":1,\"sends\":" << sequence - original + 1
+              << ",\"rechecks\":" << int(retry) << ",\"ready_pages\":18";
+}
+
 /** 协调器用正式接收循环核对两卡的进度和最终确认，不用进度代替容量回报。 */
 void Exchange(const std::string &mode, const ExecutorCommand &cmd) {
     Connections io;
@@ -188,8 +250,15 @@ void Exchange(const std::string &mode, const ExecutorCommand &cmd) {
     const auto remaining = receipt.TakeReleases();
     size_t draining = mode == "plain" || mode == "mixed" || mode == "silent" || mode == "error" ? 1 : 0;
     size_t finals = 0;
+    unsigned rechecking = 0;
     for (const auto &event : remaining) {
         Check(event.key == cmd.key, "wrong event owner");
+        if (event.stage == RankRelease::Stage::Rechecking) {
+            Check(event.rank < 2 && !event.vocab && !(rechecking & (1u << event.rank)), "duplicate retry event");
+            rechecking |= 1u << event.rank;
+            continue;
+        }
+        if (mode == "race") Check(rechecking == 3, "missing retry before late response");
         if (event.stage == RankRelease::Stage::Draining) {
             Check(!event.rank && !event.vocab, "invalid progress identity");
             ++draining;
@@ -199,6 +268,7 @@ void Exchange(const std::string &mode, const ExecutorCommand &cmd) {
         }
     }
     const bool invalid = mode == "identity" || mode == "session" || mode == "sequence";
+    Check(rechecking == (mode == "race" ? 3u : mode == "unsent" ? 2u : 0u), "invalid retry participants");
     Check(draining == (invalid ? 0u : 1u), "incorrect progress count");
     if (mode == "unsent") Check(finals <= 1, "accepted unsent confirmation");
     else Check(finals == (mode == "delayed" || mode == "race" ? 1u : 0u), "wrong rank receipt count");
@@ -355,6 +425,7 @@ int main(int argc, char **argv) {
         std::cout << "{\"backend\":\"process/release-progress\"";
         if (mode == "complete" || mode == "handle" || mode == "failed" || mode == "generation") Observe(mode, cmd);
         else if (mode.rfind("rx_", 0) == 0) ReceiveWhilePending(mode, cmd);
+        else if (mode == "owner_plain" || mode == "owner_retry") TargetRelease(mode == "owner_retry", cmd);
         else Exchange(mode, cmd);
         std::cout << ",\"status\":\"PASS\"}\n";
         return 0;

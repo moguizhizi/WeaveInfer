@@ -16,8 +16,12 @@ BROKEN = {"missing": "invalid rebuilt KV capacity", "fraction": "invalid rebuilt
           "length": "changed session capabilities", "mismatch": "rebuilt KV load does not match"}
 INVALID = {"stale": "inconsistent KV rejection evidence", "unmarked": "invalid KV rejection result",
            "leak": "invalid recovered capacity rejection"}
-FIXTURES = ("grow", "redistribute", "slow", "waiting", "retry", "old_reject", *BROKEN, *INVALID)
-HOST = ("equal", "shrink", "multiple", "grow", "same", "retry", "cancel", "late", "priority", "reversed")
+# 使用模拟页池触及设备入口当前上下文之外的边界。错误样本只把新旧组的页数对调。
+GROWTH = {"growth_cleanup": 16, "growth_cleanup_wrong": 18, "growth_current": 18, "growth_current_wrong": 16}
+FIXTURES = ("grow", "redistribute", "slow", "waiting", "retry", "old_reject", *GROWTH, *BROKEN, *INVALID)
+HOST = ("equal", "shrink", "multiple", "grow", "same", "retry", "cancel", "late", "priority", "reversed",
+        "shrink_cancel", "shrink_late", "retry_cancel", "retry_late", "both",
+        "vocabulary", "minimum", "alignment", "tail", "common", "rank")
 
 
 def fixture(directory, name, row):
@@ -49,6 +53,31 @@ def fixture(directory, name, row):
             require(BROKEN[name] in error and session.ready["worker_epoch"] == 0, error)
             session.discard_failed_group()
             return
+        if name in GROWTH:
+            prior = name.startswith("growth_cleanup")
+            if not prior:
+                wait(lambda: session.ready["worker_epoch"] == 1, "missing replacement before submission")
+            streamed = row["streamed"] = []
+            payload = dict(request(), token_ids=[1] * (GROWTH[name] * 128), max_new_tokens=2)
+            try:
+                session.generate(payload, on_token=streamed.append)
+            except GenerationRejected as exc:
+                kind = exc.report.get("worker_recovery", {}).get("kind")
+                require(not name.endswith("_wrong") and kind == ("cleanup" if prior else None)
+                        and str(exc) == "next generation step exceeds resident KV capacity"
+                        and exc.report["steps"] == [dict(token_id=7)] and streamed == [7]
+                        and "_received_capacity" not in exc.report,
+                        "incorrect growth delivery")
+                require([min(w["total_pages"] for w in sample["workers"]) for sample in events] ==
+                        [16 if prior else 18, 18], "load attributed to wrong worker group")
+            except RuntimeError as exc:
+                if (not name.endswith("_wrong") or "inconsistent KV growth evidence" not in str(exc)
+                        or streamed != [7] or session.state != "failed" or not session.process_group_reaped):
+                    raise
+                row["rejected"] = str(exc)
+                return
+            else:
+                raise AssertionError("growth error accepted as successful generation")
         if name in INVALID or name in ("waiting", "retry", "old_reject"):
             try:
                 session.generate(dict(request(), token_ids=[1] * 2049))
@@ -73,7 +102,7 @@ def fixture(directory, name, row):
                     "old response lost its capacity")
         wait(lambda: not session.worker_recovering and session.ready["worker_epoch"] == 1, "new snapshot missing")
         after = row["replacement"] = session.ready["kv_capacity"]
-        pages = [20, 18] if slow or name == "grow" else [19, 16]
+        pages = [20, 18] if slow or name == "grow" or name in GROWTH else [19, 16]
         require(after["rank_pages"] == pages and after["max_available_pages"] == min(pages)
                 and "rank_pages" not in before, "capacity or original record changed")
         result = session.generate(request())

@@ -1,5 +1,6 @@
 #pragma once
 #include "decode_graph_plan.h"
+#include "distributed/kv_page_demand.h"
 #include "distributed/startup_schedule.h"
 #include "distributed/scheduler_wake.h"
 #include <type_traits>
@@ -66,18 +67,23 @@ inline void PutKey(std::vector<uint8_t> &out, const RequestKey &key) {
 }
 
 /**
- * 禁止把不属于计算行的参数附在批次上，避免本地计划与实际下发内容不一致。
- * @param cmd 单个计算项。归还指令、初始化数据和协调器选卡条件均不能写入计算行。
+ * 检查普通计算行与兼容首批共用的元数据，提示词和容量由对应帧另行核对。
+ * @param cmd 单个计算项。归还指令、采样参数和协调器选卡条件均不能写入计算行。
  * @param multi 多请求批次不能回传单请求诊断分数。
  * @return 仅检查字段归属和必需身份。调用方确认全批身份无歧义后再定位范围错误。
  */
-inline bool ValidPlanFields(const ExecutorCommand &cmd, bool multi) {
+inline bool ValidPlanMetadata(const ExecutorCommand &cmd, bool multi) {
     return cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.guard && cmd.sampling.IsDefault() &&
            !cmd.memoryStats && !cmd.mtp && !cmd.prefillLimit && !cmd.prefix && !cmd.restoreLimit &&
            !cmd.restorePages && !cmd.retryPrefix && cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization &&
-           cmd.modelDir.empty() && cmd.modelType.empty() && cmd.prompt.empty() && !cmd.capacity &&
+           cmd.modelDir.empty() && cmd.modelType.empty() &&
            cmd.requestSlots == 1 && cmd.reason == FinishReason::NONE && cmd.expertEligible.empty() &&
            cmd.key.uuid != RequestId{} && cmd.key.generation && (!cmd.trace || (!multi && cmd.step));
+}
+
+/** 独立初始化后的标准计算行不允许重复携带提示词和请求容量。 */
+inline bool ValidPlanFields(const ExecutorCommand &cmd, bool multi) {
+    return ValidPlanMetadata(cmd, multi) && cmd.prompt.empty() && !cmd.capacity;
 }
 
 /**
@@ -197,7 +203,7 @@ inline FeatureSet ReadModelFeatures(BodyReader &in) {
 
 /**
  * 核对普通 TP 兼容生成的加载回执。固定头仍由调用方检查权重数量和字节数。
- * 兼容入口仅回传本地词表分数，采样能力由调用方决定，禁止误报设备采样和调度图规格。
+ * 旧兼容组可仅回传本地分数。设备采样要求请求身份和随机采样能力同时就绪。
  * @param data 旧权重头和已协商的公共能力段。
  * @param graph 本组是否为逐请求解码启用图路径，实际捕获与回放由运行计数另行验证。
  * @param prefix 本组是否允许复用完整前缀。
@@ -214,7 +220,15 @@ inline FeatureSet ReadCompatFeatures(const std::vector<uint8_t> &data, bool grap
     FeatureSet expected{"text", "single_request", "host_logits"};
     if (graph) expected.emplace_back("legacy_decode_graph");
     if (prefix) expected.emplace_back("prefix_cache");
-    if (std::find(features.begin(), features.end(), "moe") != features.end()) expected.emplace_back("moe");
+    const bool moe = std::find(features.begin(), features.end(), "moe") != features.end();
+    if (moe) expected.emplace_back("moe");
+    if (std::find(features.begin(), features.end(), "gpu_sampling") != features.end()) {
+        expected.emplace_back("request_identity");
+        expected.emplace_back("gpu_sampling");
+        expected.emplace_back("random_sampling");
+    } else if (!moe && std::find(features.begin(), features.end(), "request_identity") != features.end()) {
+        expected.emplace_back("request_identity");
+    }
     if (features.size() != expected.size() || !std::is_permutation(features.begin(), features.end(), expected.begin()))
         throw std::runtime_error("inconsistent compatibility features");
     return features;
@@ -242,6 +256,8 @@ inline ReleasePoint ReadReleasePoint(BodyReader &in) {
 inline constexpr uint32_t kContinuationGuard = 0x31445247; // GRD1
 /** 固定采样参数位于步数和可选停止条件之后，标签及载荷共 28 字节。 */
 inline constexpr uint32_t kSamplingParameters = 0x31504d53; // SMP1
+/** 非默认重复惩罚专用版本。固定四项之后追加 FP64 系数，旧帧长度及旧诊断不变。 */
+inline constexpr uint32_t kPenaltySampling = 0x32504d53; // SMP2
 inline constexpr uint32_t kPrefixOptions = 0x31584650; // PFX1，加载时声明快照间隔。
 inline constexpr uint32_t kReadyPages = 0x3152564b; // KVR1，批末或归还后可直接领取的本卡页数。
 inline constexpr uint32_t kPageRoom = 0x3252564b; // KVR2，空闲页和回收后总量同帧，不允许截断为旧回执。
@@ -309,6 +325,7 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
     Put32(out, uint32_t(cmd.op));
     const bool customMemory = cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization;
     const bool withSampling = !cmd.sampling.IsDefault();
+    const bool withPenalty = cmd.sampling.repeatPenalty != 1;
     if (cmd.draftCount) throw std::invalid_argument("mtp verification requires batch submission");
     if (cmd.mtp && cmd.op != ExecutorOp::LoadModel)
         throw std::invalid_argument("mtp limit requires model load");
@@ -402,7 +419,7 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 Put32(out, cmd.restorePages);
             }
             if (cmd.guard) {
-                if (cmd.guard->eos.size() > (kMaxPayload - out.size() - 16 - (withSampling ? 28 : 0)) / 4)
+                if (cmd.guard->eos.size() > (kMaxPayload - out.size() - 16 - (withPenalty ? 36 : withSampling ? 28 : 0)) / 4)
                     throw std::invalid_argument("oversized continuation guard");
                 Put32(out, kContinuationGuard);
                 Put64(out, cmd.guard->deadlineNs);
@@ -410,8 +427,9 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 for (auto token : cmd.guard->eos) Put32(out, token);
             }
             if (withSampling) {
-                Put32(out, kSamplingParameters);
+                Put32(out, withPenalty ? kPenaltySampling : kSamplingParameters);
                 PutSamplingValues(out, cmd.sampling);
+                if (withPenalty) PutSamplingDouble(out, cmd.sampling.repeatPenalty);
             }
             break;
         case ExecutorOp::ExecuteBatch:
@@ -532,8 +550,12 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                             throw std::runtime_error("invalid prefix restore limit");
                         continue;
                     }
-                    if (tag == kSamplingParameters) {
+                    if (tag == kSamplingParameters || tag == kPenaltySampling) {
                         cmd.sampling = {ReadSamplingDouble(in), in.U32(), ReadSamplingDouble(in), in.U32()};
+                        if (tag == kPenaltySampling) {
+                            cmd.sampling.repeatPenalty = ReadSamplingDouble(in);
+                            if (cmd.sampling.repeatPenalty == 1) throw std::runtime_error("redundant sampling penalty");
+                        }
                         if (!cmd.sampling.Valid() || cmd.sampling.IsDefault())
                             throw std::runtime_error("invalid sampling extension");
                         break; // 采样参数必须是最后一段，Finish 拒绝重复段或尾部残留。
@@ -666,7 +688,7 @@ inline std::vector<uint8_t> EncodeQueryError(const ExecutorCommand &cmd, Executo
  */
 inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const ExecutorReply &reply, size_t rank = 0) {
     if (!reply.ValidVerification(cmd)) throw std::invalid_argument("invalid local mtp result");
-    if (reply.failedSample || !reply.rejectedInput.empty())
+    if (reply.failedSample || reply.missingState || !reply.rejectedInput.empty())
         throw std::invalid_argument("unexpected single execution failure");
     const bool progressOnly = rank && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
     std::vector<uint8_t> out;
@@ -777,7 +799,7 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         Put32(out, reply.sharedPages);
     }
     if (reply.readyPages) {
-        const bool restore = cmd.op == ExecutorOp::BeginRequest && cmd.restoreLimit && !reply.declinedPrefix;
+        const bool restore = cmd.CanReportRestoreRoom() && !reply.declinedPrefix;
         if (!restore && cmd.op != ExecutorOp::ExecuteBatch && cmd.op != ExecutorOp::EndRequest)
             throw std::invalid_argument("invalid available KV pages");
     }
@@ -800,9 +822,14 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
  * @param cmd 已提交的指令。
  * @param data 仅当前请求的帧体，缺失或多余字段均拒绝。
  * @param rank 由连接确定的组内编号，禁止依据帧长度选择角色。
+ * @param compatPageTokens 普通 TP 兼容计算的实际页长，该路径只占 KV 页。零沿用混合模型的 128 及状态槽校验。
  * @return 本卡回执，普通批次非根卡仅供核对进度和占用。
  */
-inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<uint8_t> &data, size_t rank = 0) {
+inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<uint8_t> &data, size_t rank = 0,
+                                 uint32_t compatPageTokens = 0) {
+    if (compatPageTokens && (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || cmd.draftCount))
+        throw std::invalid_argument("invalid compatibility execution");
+    const uint32_t pageTokens = compatPageTokens ? compatPageTokens : 128;
     BodyReader in(data);
     if (in.U32() != uint32_t(cmd.op) || !(in.Key() == cmd.key) || in.U64() != cmd.step)
         throw std::runtime_error("executor reply identity mismatch");
@@ -818,19 +845,24 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
                                                      ExecutorCode::GENERATION_MISMATCH);
     }
     reply.computed = in.U32();
-    const bool progressOnly = rank && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
+    const bool executing = cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
+    const bool progressOnly = rank && executing;
     if (!progressOnly) reply.token = in.U32();
     reply.usage = {in.U64(), in.U64(), in.U64()};
     const auto count = progressOnly ? 0u : in.U32();
     const bool aggregate = (cmd.op == ExecutorOp::QueryState && cmd.key.uuid == RequestId{}) ||
                            cmd.op == ExecutorOp::ClearCache;
+    // 按本卡进度核对总页数，防止全组一致少报。候选验证按最终保留位置核对，兼容协议自行核对实际页长。
+    const bool invalidAppend = executing && !cmd.draftCount &&
+        (reply.computed != uint64_t(cmd.start) + cmd.count ||
+         (!compatPageTokens && reply.usage.pages != ResidentKVLimit{0, pageTokens}.Required(reply.computed)));
     if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace && !progressOnly ? reply.vocab : 0u) ||
         (cmd.op != ExecutorOp::ExecuteBatch && reply.token) ||
         (cmd.op == ExecutorOp::QueryState && !aggregate && reply.usage.slots != 1) ||
         reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) ||
-        reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 16) ||
-        (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && ((!cmd.draftCount && reply.computed != uint64_t(cmd.start) + cmd.count) ||
-         reply.usage.slots != 1 || (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
+        reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 1 + 2047 / pageTokens) ||
+        invalidAppend || (executing && (reply.usage.slots != (compatPageTokens ? 0u : 1u) ||
+            (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
         (cmd.release && (cmd.op != ExecutorOp::ExecuteBatch || reply.token || count)) ||
         (cmd.op == ExecutorOp::BeginRequest && (reply.computed > cmd.restoreLimit || reply.computed % 128 ||
             (reply.computed && !cmd.retryPrefix && reply.computed >= cmd.prompt.size()) ||
@@ -932,8 +964,7 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
             reply.sharedWith.push_back(source);
         }
     }
-    if (cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::ExecuteBatch ||
-        (cmd.op == ExecutorOp::BeginRequest && cmd.restoreLimit))
+    if (cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::ExecuteBatch || cmd.CanReportRestoreRoom())
         ReadPageRoom(in, reply);
     if (cmd.memoryStats) {
         if (cmd.op != ExecutorOp::QueryState || !(cmd.key == RequestKey{}) || in.U32() != kMemoryStats)
@@ -1249,6 +1280,8 @@ inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payl
 
 /** BRI1 固定表示单卡多请求批次中的请求级 INVALID_ARGUMENT，不能与成功行混用字段。 */
 inline constexpr uint32_t kRejectedInput = 0x31495242;
+/** BRS1 沿用单项拒绝布局，专指原占用可证实的请求级 INVALID_STATE，禁止按错误文本推断。 */
+inline constexpr uint32_t kMissingState = 0x31535242;
 
 /**
  * 仅编码已确认未写入的单项拒绝。原始计划作为身份与位置证据，不传虚假的采样结果。
@@ -1261,7 +1294,7 @@ inline std::vector<uint8_t> EncodeRejectedInput(const ExecutorCommand &cmd, cons
     if (rank || !reply.ValidInputRejection(cmd) || reply.usage.pages != (uint64_t(cmd.start) + 127) / 128)
         throw std::invalid_argument("invalid input rejection");
     std::vector<uint8_t> out;
-    Put32(out, kRejectedInput);
+    Put32(out, reply.missingState ? kMissingState : kRejectedInput);
     PutPlan(out, cmd);
     Put32(out, reply.vocab);
     Put64(out, reply.usage.pages);
@@ -1281,7 +1314,8 @@ inline std::vector<uint8_t> EncodeRejectedInput(const ExecutorCommand &cmd, cons
  */
 inline ExecutorReply DecodeRejectedInput(const ExecutorCommand &cmd, const std::vector<uint8_t> &frame) {
     BodyReader in(frame);
-    if (in.U32() != kRejectedInput) throw std::runtime_error("missing input rejection marker");
+    const auto tag = in.U32();
+    if (tag != kRejectedInput && tag != kMissingState) throw std::runtime_error("missing input rejection marker");
     const auto row = ReadPlan(in);
     if (!(row.key == cmd.key) || row.start != cmd.start || row.count != cmd.count || row.step != cmd.step ||
         row.phase != cmd.phase || row.trace != cmd.trace)
@@ -1292,6 +1326,7 @@ inline ExecutorReply DecodeRejectedInput(const ExecutorCommand &cmd, const std::
     reply.vocab = in.U32();
     reply.usage = {in.U64(), in.U64(), in.U64()};
     reply.rejectedInput = in.Text(4096);
+    reply.missingState = tag == kMissingState;
     ReadPageRoom(in, reply);
     in.Finish();
     // 本版普通协议沿用初始化帧的 128 Token 页长，拒绝项保留原尾页。
@@ -1425,7 +1460,8 @@ inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCo
     replies.reserve(plans.size());
     for (const auto &cmd : plans) {
         auto frame = in.ReplyFrame();
-        const bool rejected = Get32(frame, 0) == kRejectedInput;
+        const auto tag = Get32(frame, 0);
+        const bool rejected = tag == kRejectedInput || tag == kMissingState;
         if (rejected && (rank || !allowInputRejection)) throw std::runtime_error("unexpected batch input rejection");
         auto reply = rejected ? DecodeRejectedInput(cmd, frame) : DecodeReply(cmd, frame, rank);
         if (reply.readyPages && replies.size() + 1 != plans.size())

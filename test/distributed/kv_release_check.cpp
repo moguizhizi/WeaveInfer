@@ -1,6 +1,7 @@
 // 常驻调度主机检查。用模拟的逐卡容量和回执驱动公共调度器，不创建 CUDA 上下文。
 #include "distributed/process_generation.h"
 
+#include <algorithm>
 #include <future>
 #include <iostream>
 #include <set>
@@ -42,17 +43,30 @@ void Budget(const std::string &mode) {
 
 /**
  * 用真实常驻队列核对 A 归还时 B 的跨页追加、C 的尾页追加及实际交付。
- * @param mode 选择单卡、跨卡、超时、分块、空闲页及整页保留路径。
+ * @param mode 选择单卡、跨卡、超时、分块、空闲页、整页保留及等待队列缺页路径。
  */
 void Run(const std::string &mode) {
     const bool prefill = mode == "flow_prefill";
     const bool third = mode == "flow_peer";
     const bool full = mode == "flow_full";
-    const bool ready = mode == "flow_ready";
+    const bool badBatch = mode == "flow_batch_over";
+    const bool badRelease = mode == "flow_release_over";
+    const bool badSafe = mode == "flow_split_unsafe";
+    const bool badLast = mode == "flow_split_over" || badSafe;
+    const bool mixed = mode == "flow_split_room" || badLast;
+    const bool ready = mode == "flow_ready" || mixed;
     const bool timeout = mode == "flow_timeout";
-    const bool paired = full || ready || third;
+    const bool blocked = mode == "flow_waiting_blocked";
+    const bool growth = mode == "flow_waiting_growth";
+    const bool twoPages = mode == "flow_waiting_minimum";
+    const bool aligned = twoPages || mode == "flow_waiting_short_tail";
+    const bool waiting = blocked || growth || aligned || mode == "flow_waiting_evictable";
+    const bool paired = full || ready || third || blocked || growth || twoPages;
     const size_t world = mode == "flow_single" ? 1 : 2;
-    const size_t rows = third ? 3 : 2;
+    const size_t rows = third || waiting ? 3 : 2;
+    const size_t initial = third ? 3 : 2;
+    const uint32_t secondInput = growth ? 127 : waiting ? 1 : 128;
+    const uint32_t queuedInput = twoPages ? 129 : 1;
     size_t batches = 0, pairs = 0, failures = 0;
     std::set<uint32_t> done;
     std::vector<size_t> partial;
@@ -67,6 +81,12 @@ void Run(const std::string &mode) {
             reply.rankUsage.assign(world, reply.usage);
             if (available) {
                 reply.rankReadyPages = {*available + 1, *available};
+                if (waiting || badSafe) {
+                    // 第二张卡决定共同余量。可淘汰用例中没有直接空闲页，但仍能准入一个新请求。
+                    const uint32_t safe = std::max(*available, uint32_t(!blocked));
+                    reply.safePages = safe;
+                    reply.rankSafePages = {safe + 1, safe};
+                }
             }
         }
         return reply;
@@ -75,9 +95,12 @@ void Run(const std::string &mode) {
         ExecutorReply reply{32};
         if (cmd.op == ExecutorOp::LoadModel) {
             reply.kvPages = 16;
+            if (aligned) reply.prefill = PrefillLimits{129, 1, 1};
             if (world > 1) reply.rankKVPages.assign(world, 16);
         } else if (cmd.op == ExecutorOp::BeginRequest) {
             if (!first.generation) first = cmd.key;
+            if (waiting && cmd.key.uuid[0] == 0x30)
+                Require(done.count(1) && pairs == size_t(paired), "queued request used pending release");
             reply.usage.slots = 1;
         } else {
             Require(cmd.op == ExecutorOp::UnloadModel, "unexpected synchronous operation");
@@ -95,8 +118,16 @@ void Run(const std::string &mode) {
     backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
         std::vector<ExecutorReply> results;
         if (++batches == 1) {
-            Require(plans.size() == rows && plans.front().key == first && plans[1].count == 128,
+            Require(plans.size() == initial && plans.front().key == first && plans[1].count == secondInput,
                     "unexpected first batch");
+        } else if (waiting) {
+            const bool resumeSecond = !paired || growth;
+            Require(batches == 2 && done.count(1) && plans.size() == (resumeSecond ? 2u : 1u) &&
+                    plans.back().key.uuid[0] == 0x30 && plans.back().phase == Phase::Prefill &&
+                    !plans.back().start && plans.back().count == queuedInput, "queued request not resumed normally");
+            if (resumeSecond)
+                Require(plans.front().key.uuid[0] == 0x20 && plans.front().phase == Phase::Decode &&
+                        plans.front().start == (growth ? 128u : 1u), "unexpected post-release position");
         } else {
             Require(batches == 2 && done.count(1) && !timeout && plans.size() == 1 && plans[0].start == 128 &&
                     plans[0].count == 1 && plans[0].phase == (prefill ? Phase::Prefill : Phase::Decode),
@@ -107,16 +138,26 @@ void Run(const std::string &mode) {
                 std::optional<uint32_t>(ready && batches == 1 ? 1 : 0) : std::nullopt;
             results.push_back(compute(plans[i], free));
         }
+        // 两个活动请求各占一页。第二张卡报告零页，不能掩盖首卡多报一页。
+        if (badBatch) results.back().rankReadyPages[0] = 15;
         return results;
     };
     backend.releaseAsync = [&](const ExecutorCommand &cmd, const std::shared_ptr<WorkerReceipt> &signal) {
         std::promise<ExecutorReply> promise;
         auto future = promise.get_future();
+        // 原回执迟到，覆盖单卡最终核实、多卡部分核实及核实期间超时。
+        if (cmd.key == first) {
+            signal->PublishRelease({cmd.key, 0, 0, RankRelease::Stage::Rechecking});
+            if (world > 1) signal->PublishRelease({cmd.key, 1, 0, RankRelease::Stage::Rechecking});
+            if (prefill) signal->PublishRelease({cmd.key, 0, 0, RankRelease::Stage::Draining});
+        }
         if (world > 1) signal->PublishRelease({cmd.key, 1, 32});
         if (timeout && cmd.key == first) {
             promise.set_exception(std::make_exception_ptr(std::runtime_error("process TP control timeout")));
         } else {
-            promise.set_value(group(ExecutorReply{32}, mode == "flow_empty" ? 0 : 1));
+            auto reply = group(ExecutorReply{32}, mode == "flow_empty" ? 0 : 1);
+            if (badRelease && cmd.key == first) reply.rankReadyPages[0] = 16;
+            promise.set_value(std::move(reply));
         }
         signal->Publish();
         return future;
@@ -124,13 +165,29 @@ void Run(const std::string &mode) {
     backend.releaseBatchAsync = [&](const ExecutorCommand &end, const std::vector<ExecutorCommand> &plans,
                                     const std::shared_ptr<ReleaseBatchWindow> &window) {
         Require(paired && ++pairs == 1 && end.key == first && plans.size() == 1 &&
-                plans[0].phase == Phase::Decode && plans[0].start == (third ? 1u : 128u),
+                plans[0].phase == Phase::Decode && plans[0].start == (third ? 1u : secondInput) &&
+                (!waiting || plans[0].key.uuid[0] == 0x20),
                 "invalid independent continuation");
         window->batch.push_back(compute(plans[0], 0));
         window->batchLast.assign(world, 0);
-        window->released = group(ExecutorReply{32}, 1);
+        window->released = group(ExecutorReply{32}, growth || twoPages ? 2 : 1);
+        if (mixed) {
+            // A 归还一页，B 从 128 增长到 129。首卡先归还，可先报 15；末卡后归还，最多报 14。
+            window->batchLast = {1, 0};
+            window->batch.back() = compute(plans[0], 13);
+            auto &reply = window->released;
+            reply.readyPages = badLast ? 12 : 14;
+            reply.rankReadyPages = badLast ? std::vector<uint32_t>{12, badSafe ? 13u : 15u} :
+                                             std::vector<uint32_t>{15, 14};
+            if (badSafe) {
+                reply.safePages = 12;
+                reply.rankSafePages = {12, 15};
+            }
+        }
+        const auto early = mixed ? 0u : 1u;
+        window->first->PublishRelease({end.key, early, 0, RankRelease::Stage::Rechecking});
         window->Publish(ReleaseBatchWindow::First::Batch);
-        window->done->PublishRelease({end.key, 1, 32});
+        window->done->PublishRelease({end.key, early, 32});
         std::promise<void> promise;
         auto future = promise.get_future();
         promise.set_value();
@@ -138,13 +195,19 @@ void Run(const std::string &mode) {
         return future;
     };
 
-    ProcessGeneration engine(std::move(backend), "host", "text", 128, 0.9, {3, 2048}, {}, PrefixOptions{128});
+    // 等待用例由 A、B 用完首轮预算。增长用例中 B 续算后刚好写满尾页，
+    // 另两例的中间块下限都为 129，但短尾块只需 1 个位置。
+    const uint32_t firstInput = full ? 128 : aligned ? 130 : waiting ? 2 : 1;
+    const uint32_t tokens = waiting ? firstInput + secondInput : 2048;
+    ProcessGeneration engine(std::move(backend), "host", "text", aligned ? 130 : 128, 0.9,
+                             {3, tokens}, {}, PrefixOptions{128});
     GenerationOptions options;
     options.maxNewTokens = 1;
-    engine.Enqueue(1, "10112233445546778899aabbccddeeff", std::vector<uint32_t>(full ? 128 : 1, 1), options);
-    options.maxNewTokens = prefill ? 1 : 2;
-    engine.Enqueue(2, "20112233445546778899aabbccddeeff", std::vector<uint32_t>(prefill ? 129 : 128, 2), options);
-    if (third) engine.Enqueue(3, "30112233445546778899aabbccddeeff", {3}, options);
+    engine.Enqueue(1, "10112233445546778899aabbccddeeff", std::vector<uint32_t>(firstInput, 1), options);
+    options.maxNewTokens = prefill ? 1 : growth ? 3 : 2;
+    engine.Enqueue(2, "20112233445546778899aabbccddeeff", std::vector<uint32_t>(prefill ? 129 : secondInput, 2), options);
+    if (waiting) options.maxNewTokens = 1;
+    if (third || waiting) engine.Enqueue(3, "30112233445546778899aabbccddeeff", std::vector<uint32_t>(queuedInput, 3), options);
 
     GenerationEvents events;
     events.wake = std::make_shared<SchedulerWake>();
@@ -156,17 +219,21 @@ void Run(const std::string &mode) {
     events.rankReleased = [&](const RequestKey &key, size_t rank) {
         if (key == first) {
             // 独立批次先确认时，跨页 Decode 已增加 B 的一页，A 的旧页此时仍须计入。
-            const auto expected = rows + (ready || full ? 1u : 0u);
+            const auto expected = initial + (ready || full || aligned ? 1u : 0u);
+            if (waiting) Require(engine.NextWaiting() == 3, "lost queue head during release");
             Require(engine.ActivePages() == expected && done.empty(), "early credit");
             partial.push_back(rank);
         }
     };
     events.cleanupFailed = [&](uint32_t id, const auto &) {
-        Require(timeout && id == 1 && engine.CleanupFailure().has_value(), "unexpected cleanup failure");
+        Require((timeout || badRelease || badLast) && id == 1 && engine.CleanupFailure().has_value(),
+                "unexpected cleanup failure");
         ++failures;
     };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
-        const auto expected = id == 1 || prefill ? std::vector<uint32_t>{7} : std::vector<uint32_t>{7, 8};
+        const bool single = id == 1 || prefill || (waiting && id == 3);
+        const auto expected = single ? std::vector<uint32_t>{7} :
+                              growth ? std::vector<uint32_t>{7, 8, 9} : std::vector<uint32_t>{7, 8};
         Require(!timeout && id && id <= rows && done.insert(id).second && error.empty() &&
                 result.finishReason == "length" && result.tokenIds == expected, "incorrect final output");
     };
@@ -174,12 +241,22 @@ void Run(const std::string &mode) {
         engine.Advance(events);
         if (done.size() != rows) engine.Advance(events);
         engine.RequireIdle();
-        Require(!timeout && done.size() == rows && !engine.ActivePages(), "incomplete delivery");
+        Require(!timeout && !badBatch && !badLast && !badRelease && done.size() == rows && !engine.ActivePages(),
+                "incomplete delivery or invalid page room accepted");
     } catch (const std::runtime_error &error) {
-        if (!timeout || std::string(error.what()) != "process TP control timeout") throw;
-        Require(failures == 1 && done.empty() && batches == 1 && engine.ActivePages() == 2, "timeout credited pages");
+        if (badBatch || badRelease || badLast) {
+            if (std::string(error.what()) != "worker KV capacity exceeded") throw;
+            Require(failures == size_t(!badBatch) && done.empty() && batches == 1 &&
+                    pairs == size_t(badLast) && engine.ActivePages() == (badBatch ? 0u : badRelease ? 2u : 3u),
+                    "incorrect progress after invalid page room");
+        } else {
+            if (!timeout || std::string(error.what()) != "process TP control timeout") throw;
+            Require(failures == 1 && done.empty() && batches == 1 && engine.ActivePages() == 2, "timeout credited pages");
+        }
     }
-    Require(partial == (world == 1 ? std::vector<size_t>{} : std::vector<size_t>{1}), "wrong rank progress");
+    std::vector<size_t> expectedPartial;
+    if (world > 1 && !badBatch) expectedPartial.push_back(mixed ? 0 : 1);
+    Require(partial == expectedPartial, "wrong rank progress");
     std::cout << ",\"batches\":" << batches << ",\"paired\":" << pairs << ",\"done\":" << done.size()
               << ",\"failures\":" << failures << ",\"partial\":" << partial.size();
 }

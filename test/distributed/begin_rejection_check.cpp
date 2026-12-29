@@ -5,6 +5,8 @@
 #include "distributed/process_group.h"
 #include "distributed/process_sampling.h"
 
+#include <array>
+#include <chrono>
 #include <iostream>
 #include <set>
 
@@ -69,11 +71,12 @@ void VerifyReceipts(const std::string &mode) {
 }
 
 /**
- * 核对首次初始化的私有分配失败。先检查 Worker 对即时和延迟回执的处置，再独立核对协议证据。
+ * 核对每代首次初始化的私有分配失败。先检查 Worker 对即时和延迟回执的处置，再独立核对协议证据。
  * @param mode 每次仅注入一个异常条件。错误的拒绝回执必须扩大隔离范围。
  */
 void VerifyAllocation(const std::string &mode) {
     ExecutorCommand cmd{ExecutorOp::BeginRequest, {{1}, 1}};
+    if (mode == "reentry" || mode == "old_generation") cmd.key.generation = 2;
     const size_t ranks = mode == "single" || mode == "owner" ? 1 : 4;
     const uint32_t owner = mode == "owner" ? 3 : 0;
     std::vector<Message> replies;
@@ -90,6 +93,7 @@ void VerifyAllocation(const std::string &mode) {
             if (mode == "native") failure.nativeCode = 1;
             if (mode == "scope") failure.scope = ErrorScope::Worker;
             if (mode == "generation") ++failure.key->generation;
+            if (mode == "old_generation") --failure.key->generation;
             if (mode == "uuid") ++failure.key->uuid[0];
             if (mode == "retry") cmd.retryPrefix = 128;
             if (mode == "late") failure.inputRejected = true;
@@ -98,7 +102,7 @@ void VerifyAllocation(const std::string &mode) {
         sync_worker::PendingExecution pending;
         const bool delayed = last && mode == "pending";
         const bool untrusted = last && (mode == "absent" || mode == "pages" || mode == "slots" ||
-            mode == "bytes" || mode == "native" || mode == "scope" || mode == "generation" || mode == "uuid" ||
+            mode == "bytes" || mode == "native" || mode == "scope" || mode == "generation" || mode == "old_generation" || mode == "uuid" ||
             mode == "retry" || mode == "late" || delayed);
         Completion<BeginInfo> value([failure, wait = delayed]() mutable -> std::optional<Result<BeginInfo>> {
             if (std::exchange(wait, false)) return std::nullopt;
@@ -131,7 +135,7 @@ void VerifyAllocation(const std::string &mode) {
     if (mode == "different")
         replies.back() = EncodeBeginRejection(BeginRejected(cmd.key, ExecutorCode::BUSY, "busy"), {19, 8, 3, cmd.op});
 
-    const bool valid = mode == "single" || mode == "group" || mode == "owner";
+    const bool valid = mode == "single" || mode == "group" || mode == "owner" || mode == "reentry";
     try {
         const auto confirmed = ConfirmBeginRejection(cmd, replies, 19, 8, ranks, owner);
         Check(valid && confirmed.Confirmed(cmd.key, ranks) && confirmed.usage && !confirmed.SlotsBusy() &&
@@ -250,6 +254,7 @@ void Drive(const std::string &mode, bool allocation = false, bool partial = fals
         std::set<uint32_t> done;
         events.done = [&](uint32_t seq, const GenerationResult &result, const std::string &error) {
             Check(done.insert(seq).second, "duplicate delivery");
+            Check(result.admitted == (seq != 2), "incorrect admission after initial rejection");
             if (seq == 2)
                 Check(result.tokenIds.empty() &&
                       (notified ? (result.finishReason == "cancelled" && error == GenerationCancelled().what()) :
@@ -274,12 +279,15 @@ void Drive(const std::string &mode, bool allocation = false, bool partial = fals
  * @param mode 核对等待、恢复排队后的取消、等待应答期间取消，以及无已知占用的异常。
  */
 void DriveBusy(const std::string &mode) {
+    using Clock = AdmissionTicket::Clock;
     const bool untracked = mode == "untracked";
     const bool awaiting = mode == "defer_wait";
     const bool cancelled = awaiting || mode == "defer_cancel";
     bool busy = false;
     std::vector<int> attempts, executed, released;
     std::set<int> held;
+    // 请求 1～3 的初次入队和最近一次出队各取两个时间界限，无需假定初始化耗时。
+    std::array<Clock::time_point, 4> beforeEnqueue{}, afterEnqueue{}, candidate{}, begin{};
     GenerationBackend backend;
     backend.ranks = 1;
     backend.residentPageTokens = 128;
@@ -294,6 +302,7 @@ void DriveBusy(const std::string &mode) {
         }
         if (cmd.op == ExecutorOp::BeginRequest) {
             Check(cmd.key.generation == 1 && !cmd.step, "wrong retry generation");
+            begin.at(id) = Clock::now();
             attempts.push_back(id);
             if (id == 2 && !busy) {
                 busy = true;
@@ -324,6 +333,12 @@ void DriveBusy(const std::string &mode) {
     };
 
     GenerationEvents events;
+    if (mode == "defer") {
+        events.measureContinuation = true;
+        events.budget = [&](BudgetPoint point, uint32_t seq, AdmissionRoom) {
+            if (point == BudgetPoint::Candidate) candidate.at(seq) = Clock::now();
+        };
+    }
     bool notified = false;
     if (awaiting) {
         events.cancelled = [&](uint32_t seq) { return seq == 2 && busy; };
@@ -351,6 +366,16 @@ void DriveBusy(const std::string &mode) {
     std::set<uint32_t> done;
     events.done = [&](uint32_t seq, const GenerationResult &result, const std::string &error) {
         Check(done.insert(seq).second, "duplicate terminal result");
+        if (events.measureContinuation) {
+            // 2 首次无槽，重试仍从原入队时刻累计。3 与 2 同轮准入，须计入等待 2 初始化的时间。
+            using Ns = std::chrono::nanoseconds;
+            const auto lower = std::chrono::duration_cast<Ns>(candidate.at(seq) - afterEnqueue.at(seq));
+            const auto upper = std::chrono::duration_cast<Ns>(begin.at(seq) - beforeEnqueue.at(seq));
+            const auto elapsed = result.continuation.queuedNs;
+            Check(lower >= Ns::zero() && upper >= lower &&
+                  elapsed >= uint64_t(lower.count()) && elapsed <= uint64_t(upper.count()),
+                  "incorrect cumulative waiting time across admission or retry");
+        }
         if (seq == 2 && cancelled)
             Check(result.finishReason == "cancelled" && error == GenerationCancelled().what() &&
                   !result.admitted && result.tokenIds.empty(), "changed cancellation");
@@ -363,7 +388,9 @@ void DriveBusy(const std::string &mode) {
     for (uint32_t seq : {1u, 2u, 3u}) {
         if (untracked && seq == 1) continue;
         options.maxNewTokens = seq == 1 ? 3 : 1;
+        beforeEnqueue.at(seq) = Clock::now();
         session.Enqueue(seq, std::to_string(seq) + "0112233445546778899aabbccddeeff", {5}, options);
+        afterEnqueue.at(seq) = Clock::now();
     }
     if (untracked) {
         try {
@@ -438,16 +465,16 @@ void FailedVote(const std::string &mode) {
             }
             return pending.Start(std::move(operation), [](BeginInfo) -> std::vector<uint8_t> {
                 throw std::logic_error("unexpected allocation");
-            }, nullptr, initial ? &key : nullptr);
+            }, nullptr, (initial || mode == "vote_fail_resume") ? &key : nullptr);
         }, intersect);
         Check(later && pending.Pending() && !calls, "vote before completion");
         vote.Guard([&] { return pending.Poll(); }, intersect);
         Check(false, "lost failure");
     } catch (const BeginRejected &error) {
-        Check(initial && error.key == key && error.code == fault.code, "unsafe downgrade");
+        Check((initial || mode == "vote_fail_resume") && error.key == key && error.code == fault.code, "unsafe downgrade");
     } catch (const ExecutorFailure &failure) {
         const auto &error = failure.detail;
-        Check(!initial && !memory && error.key && *error.key == key && error.code == fault.code &&
+        Check(!initial && mode != "vote_fail_resume" && !memory && error.key && *error.key == key && error.code == fault.code &&
               error.scope == fault.scope && error.nativeCode == fault.nativeCode, "changed failure");
     } catch (const std::bad_alloc &) {
         Check(memory, "unexpected host error");
@@ -524,7 +551,8 @@ void Vote(const std::string &mode) {
  */
 void Partial(const std::string &name, const std::string &worker) {
     const auto mode = name.substr(0, name.find('_'));
-    const bool valid = mode == "rollok" || mode == "rollretry" || mode == "rollpending" || mode == "rollxok";
+    const bool valid = mode == "rollok" || mode == "rollretry" || mode == "rollpending" ||
+                       mode == "rollxok" || mode == "rollxresume";
     ProcessGroupOptions options;
     options.workerPath = worker;
     options.devices = {0, 1};
@@ -537,6 +565,7 @@ void Partial(const std::string &name, const std::string &worker) {
     ExecutorCommand begin{ExecutorOp::BeginRequest, {{1}, 1}};
     begin.capacity = 3;
     begin.prompt = {1};
+    if (mode == "rollxresume") begin.key.generation = 2;
     if (mode.rfind("rollx", 0) == 0) {
         begin.capacity = 130;
         begin.prompt.assign(129, 1);

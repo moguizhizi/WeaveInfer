@@ -26,13 +26,15 @@ def audit_sampling(directory, expected, row):
             raise ValueError(f"duplicate sampling step {name}")
         seen.add(name)
         path = directory / name
-        if not path.is_file() or path.stat().st_size != RECORD.size:
+        if not path.is_file() or len(wanted) not in (RECORD.size, RECORD.size + 8) or path.stat().st_size != len(wanted):
             raise ValueError(f"missing sampling record or wrong size {name}")
         actual = path.read_bytes()
         if actual != wanted:
             raise ValueError(f"wrong sampling record {name} expected={wanted.hex()} actual={actual.hex()}")
-        uuid, generation, context, step, temperature, top_k, top_p, seed = RECORD.unpack(actual)
+        uuid, generation, context, step, temperature, top_k, top_p, seed = RECORD.unpack_from(actual)
         records.append(dict(uuid=uuid.hex(), generation=generation, context=context, step=step,
                             temperature=temperature, top_k=top_k, top_p=top_p, seed=seed))
+        if len(actual) > RECORD.size:
+            records[-1]["repeat_penalty"] = struct.unpack_from("<d", actual, RECORD.size)[0]
     if {p.name for p in directory.glob("sampling_*")} != seen:
         raise ValueError("unexpected sampling record")

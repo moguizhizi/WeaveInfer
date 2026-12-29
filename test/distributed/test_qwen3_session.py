@@ -28,6 +28,9 @@ from qwen3_layer_reference import prefill
 
 def fixture():
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+    if "--check-device-low" in args:
+        from qwen35_entry_fixture import check_device
+        check_device(args)
     mode = Path(args["--model"]).name
     channel = socket.socket(fileno=int(args["--session-fd"]))
     cancellation = socket.socket(fileno=int(args["--cancel-fd"]))
@@ -50,7 +53,7 @@ def fixture():
         for w in workers:
             previous = mode == "nccl_old" or (mode == "nccl_mixed" and w["rank"] == 1)
             w.update(gpu="Tesla V100-SXM2-32GB", nccl_version=22803 if previous else 22907)
-    cache = [EMPTY.copy() for _ in devices]
+    cache = [dict(EMPTY, device_bytes=0.0) for _ in devices]
     graph_enabled = args.get("--cuda-graph") == "1"
     graph = dict(enabled=graph_enabled, active=False, captures=0, replays=0, warmups=0, eager_decodes=0, workspace_bytes=0)
     custom_enabled = args.get('--custom-allreduce') == '1'
@@ -96,16 +99,30 @@ def fixture():
     def send(value):
         nonlocal saved_prompt
         if mode.startswith("compat_caps_") and value["event"] in ("ready", "shutdown"):
+            if mode == "compat_caps_changed" and value["event"] == "shutdown":
+                value["workers"] = workers[::-1]
+            if mode == "compat_caps_bool_device" and value["event"] == "ready":
+                value["workers"][1]["device"] = False
             names = ["text", "single_request", "host_logits"]
-            if mode == "compat_caps_moe":
+            if mode in ("compat_caps_moe", "compat_caps_gpu_moe"):
                 names.append("moe")
+            if mode not in ("compat_caps_previous", "compat_caps_moe"):
+                names.append("request_identity")
+            if mode.startswith("compat_caps_gpu"):
+                names.extend(("gpu_sampling", "random_sampling"))
             if graph_enabled:
                 names.append("legacy_decode_graph")
             if prefix_enabled:
                 names.append("prefix_cache")
             ranks = [names[:], names[::-1]]
+            if mode == "compat_caps_gpu_no_random":
+                ranks[0].remove("random_sampling")
+            if mode == "compat_caps_gpu_partial":
+                ranks[1].remove("gpu_sampling")
             if mode == "compat_caps_wrong_rank":
                 ranks[1][-1] = "gpu_sampling"
+            if mode == "compat_caps_partial_identity":
+                ranks[1].remove("request_identity")
             if mode != "compat_caps_lost" or value["event"] == "ready":
                 value["model_features"] = dict(common=names, ranks=ranks)
         if mode == 'dp_routing_uuid':
@@ -312,6 +329,9 @@ def fixture():
                       workers=workers, reusable=True, request=request, token_ids=[request["token_ids"][0]],
                       finish_reason="eos" if request["token_ids"][0] in request.get("eos_token_ids", []) else "length",
                       cache_after_generate=cache)
+        if (result["finish_reason"] != "eos" and result["token_ids"][0] in request.get("stop_token_ids", [])
+                and mode != "ignore_stop"):
+            result["finish_reason"] = "stop"
         if (mode in ('graph_normal', 'graph_stale', 'dp_smoke') or mode.startswith(('ar_', 'prefix_', 'dp_routing', 'dp_load'))) and request.get('max_new_tokens', 0) > 0:
             result['token_ids'] *= request['max_new_tokens']
             result['steps'] = [dict(token_id=token) for token in result['token_ids']]
@@ -361,6 +381,8 @@ def fixture():
             result["id"] += 1
         if mode == "dirty_kv":
             result["cache_after_generate"] = [dict(EMPTY, active=True), EMPTY]
+        if mode == "compat_caps_bool_tokens":
+            result["cache_after_generate"][1]["tokens"] = False
         if mode == "float_id":
             result["token_ids"] = [1.0]
         if mode == "fatal":
@@ -395,13 +417,42 @@ class SessionTests(unittest.TestCase):
         with self.compat_session("dense", cuda_graph=True, prefix_cache=True) as session:
             info = session.ready["model_features"]
             self.assertIn("legacy_decode_graph", info["common"])
+            self.assertIn("request_identity", info["common"])
             self.assertIn("prefix_cache", info["common"])
             self.assertEqual(session.generate(self.request)["token_ids"], [1])
         self.assertEqual(session.shutdown["model_features"], info)
 
+    def test_compat_previous_identity(self):
+        with self.compat_session("previous") as session:
+            self.assertNotIn("request_identity", session.ready["model_features"]["common"])
+            self.assertEqual(session.generate(self.request)["token_ids"], [1])
+
+    def test_compat_partial_identity(self):
+        with self.assertRaisesRegex(RuntimeError, "compatibility features at rank 1"):
+            self.compat_session("partial_identity").start().wait_ready()
+
     def test_compat_moe(self):
         with self.compat_session("moe", "qwen2_moe") as session:
             self.assertIn("moe", session.ready["model_features"]["common"])
+
+    def test_compat_gpu_dense(self):
+        with self.compat_session("gpu", cuda_graph=True, prefix_cache=True) as session:
+            info = session.ready["model_features"]
+            self.assertTrue({"gpu_sampling", "request_identity", "random_sampling"} <= set(info["common"]))
+            self.assertEqual(session.generate(self.request)["token_ids"], [1])
+        self.assertEqual(session.shutdown["model_features"], info)
+
+    def test_compat_gpu_moe(self):
+        with self.compat_session("gpu_moe", "qwen2_moe") as session:
+            self.assertTrue({"gpu_sampling", "moe", "request_identity"} <= set(session.ready["model_features"]["common"]))
+
+    def test_compat_gpu_missing_random(self):
+        with self.assertRaisesRegex(RuntimeError, "compatibility features at rank 0"):
+            self.compat_session("gpu_no_random").start().wait_ready()
+
+    def test_compat_gpu_partial(self):
+        with self.assertRaisesRegex(RuntimeError, "compatibility features at rank 1"):
+            self.compat_session("gpu_partial").start().wait_ready()
 
     def test_compat_wrong_family(self):
         with self.assertRaisesRegex(RuntimeError, "compatibility features at rank 0"):
@@ -414,6 +465,25 @@ class SessionTests(unittest.TestCase):
     def test_compat_lost_on_unload(self):
         session = self.compat_session("lost").start().wait_ready()
         with self.assertRaisesRegex(RuntimeError, "compatibility features changed"):
+            session.close()
+        self.assertTrue(session.process_group_reaped)
+
+    def test_compat_bool_device(self):
+        session = self.compat_session("bool_device").start()
+        with self.assertRaisesRegex(RuntimeError, "invalid session workers"):
+            session.wait_ready()
+        self.assertTrue(session.process_group_reaped)
+
+    def test_compat_bool_tokens(self):
+        with self.compat_session("bool_tokens") as session:
+            with self.assertRaisesRegex(RuntimeError, "per-worker release evidence"):
+                session.generate(self.request)
+            self.assertEqual(session.state, "failed")
+            self.assertTrue(session.process_group_reaped)
+
+    def test_compat_changed_at_unload(self):
+        session = self.compat_session("changed").start().wait_ready()
+        with self.assertRaisesRegex(RuntimeError, "worker changed during shutdown"):
             session.close()
         self.assertTrue(session.process_group_reaped)
 
@@ -522,6 +592,27 @@ class SessionTests(unittest.TestCase):
                 session.generate(dict(self.request, max_new_tokens=16), on_token=fail)
             self.assertEqual(session.state, "ready")
             self.assertEqual(session.generate(self.request)["id"], 2)
+
+    def test_user_stop_and_eos_precedence(self):
+        with self.session() as session:
+            seen = []
+            request = dict(self.request, max_new_tokens=5, stop_token_ids=[1])
+            self.assertEqual(session.generate(request, on_token=seen.append)["finish_reason"], "stop")
+            self.assertEqual(seen, [1])
+            self.assertEqual(session.generate(dict(request, eos_token_ids=[1]))["finish_reason"], "eos")
+            self.assertEqual(session.generate(self.request)["finish_reason"], "length")
+
+    def test_user_stop_past_boundary(self):
+        seen = []
+        with self.assertRaisesRegex(RuntimeError, "out-of-order token event"):
+            with self.session("stream_burst") as session:
+                session.generate(dict(self.request, max_new_tokens=2, stop_token_ids=[1]), on_token=seen.append)
+        self.assertEqual(seen, [1])
+
+    def test_user_stop_wrong_reason(self):
+        with self.assertRaisesRegex(RuntimeError, "invalid session stopping condition"):
+            with self.session("ignore_stop") as session:
+                session.generate(dict(self.request, stop_token_ids=[1]))
 
     def test_stream_protocol_corruption_fails_closed(self):
         for mode in ("stream_bad_index", "stream_bad_id", "stream_bad_token", "stream_missing", "stream_mismatch", "stream_error_float"):

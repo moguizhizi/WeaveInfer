@@ -39,6 +39,9 @@
 #include "distributed/executor_failure.h"
 #include "distributed/control_replay.h"
 #include "distributed/qwen3_compat.h"
+#include "distributed/compat_sampling.h"
+#include "distributed/moe_round_protocol.h"
+#include "distributed/moe_round_sampling.h"
 #include "distributed/qwen3_executor.h"
 #endif
 
@@ -84,6 +87,33 @@ void CheckCuda(cudaError_t result) {
     }
 }
 
+/**
+ * 在独立短时进程中检查本卡是否能建立新上下文、分配并读写新显存，退出前销毁该上下文。
+ * 不初始化通信、缓存或模型，不访问故障组的地址。异常由调用方按失败退出，禁止继续启动。
+ * @param device 当前进程可见的逻辑卡号。
+ * @param low 首次握手 UUID 的前八字节，按协议小端序读取。
+ * @param high 首次握手 UUID 的后八字节。
+ */
+void CheckRebuildDevice(int device, uint64_t low, uint64_t high) {
+    cudaDeviceProp properties{};
+    CheckCuda(cudaGetDeviceProperties(&properties, device));
+    std::vector<uint8_t> uuid(16);
+    std::memcpy(uuid.data(), properties.uuid.bytes, uuid.size());
+    if ((!low && !high) || Get64(uuid, 0) != low || Get64(uuid, 8) != high)
+        throw std::runtime_error("CUDA device UUID mismatch before worker rebuild");
+
+    CheckCuda(cudaSetDevice(device));
+    void *buffer = nullptr;
+    uint32_t observed = 0;
+    CheckCuda(cudaMalloc(&buffer, sizeof(observed)));
+    CheckCuda(cudaMemsetAsync(buffer, 0xa5, sizeof(observed), cudaStreamPerThread));
+    CheckCuda(cudaMemcpyAsync(&observed, buffer, sizeof(observed), cudaMemcpyDeviceToHost, cudaStreamPerThread));
+    CheckCuda(cudaStreamSynchronize(cudaStreamPerThread));
+    CheckCuda(cudaFree(buffer));
+    CheckCuda(cudaDeviceReset());
+    if (observed != 0xa5a5a5a5u) throw std::runtime_error("CUDA memory readback mismatch before worker rebuild");
+}
+
 void CheckNccl(ncclResult_t result) {
     if (result != ncclSuccess) {
         throw std::runtime_error(std::string("NCCL: ") + ncclGetErrorString(result));
@@ -103,13 +133,15 @@ struct DeviceRuntime {
     bool customAllReduce;   ///< 进程组初始化时选择归约后端。
     bool prefixCache;       ///< 允许跨请求复用完整前缀页。
     bool batchInvariant = false; ///< 仅用于现有 MoE 专用模式。
-    bool reportCompatFeatures = false; ///< 启动时由普通生成入口确定，仅向该连接返回兼容能力段。
+    bool reportCompatFeatures = false; ///< 启动时由兼容生成入口确定，仅向该连接返回兼容能力段。
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
     cudaStream_t stream = nullptr; ///< 本线程默认流，模型卸载后仍可复用。
     ncclComm_t comm = nullptr;     ///< 进程组通信句柄，最后一个模型卸载后才可销毁。
     std::unique_ptr<weaveinfer::distributed::ProcessAllReduce> allReduce; ///< 本组归约服务。
     std::unique_ptr<weaveinfer::hicache::Runtime> hierarchicalCache; // 本 Rank 预算，生命周期覆盖执行器与权重。
     std::unique_ptr<weaveinfer::distributed::Qwen3DeviceWeights> weights; ///< 本卡权重，后于层实例释放。
+    std::unique_ptr<weaveinfer::distributed::MoeRoundSampling> moeSampler; ///< EP 加载权重时创建，本卡请求按轮复用。
+    std::unique_ptr<weaveinfer::distributed::CompatSampling> sampler; ///< 普通 TP 设备采样及本卡结果槽，晚于层和图释放。
     std::unique_ptr<weaveinfer::distributed::Qwen3LayerExecutor> layerExecutor; ///< 诊断及 PD 共用本卡唯一层实例。
     std::unique_ptr<weaveinfer::distributed::Qwen3Compat> dense; ///< 仅普通稠密 Qwen3 加载后持有。
     bool pdRequest = false; ///< PD 接收端已成功准备独立上下文，直到收尾或卸载。
@@ -310,21 +342,49 @@ struct DeviceRuntime {
                 *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
         if (reportCompatFeatures && !moe) {
+            FeatureSet enabled;
             if (dense) {
-                PutModelFeatures(result, dense->Features());
+                enabled = dense->Features();
             } else {
                 // 旧加载入口也可能命中 Qwen2 MoE 的普通 TP 分片。它不持有稠密执行器。
                 if (cudaGraph && weights->Offloaded())
                     throw std::runtime_error("CPU weight offload requires Eager execution");
-                FeatureSet enabled{"text", "single_request", "host_logits", "moe"};
+                enabled = {"text", "single_request", "host_logits", "moe"};
                 if (cudaGraph) enabled.emplace_back("legacy_decode_graph");
                 if (prefixCache) enabled.emplace_back("prefix_cache");
-                PutModelFeatures(result, enabled);
             }
+
+            const auto &plan = weights->Plan();
+            if (plan.vocabSize <= 250000) {
+                int device = -1;
+                CheckCuda(cudaGetDevice(&device));
+                const auto count = uint32_t(plan.vocabCount);
+                sampler = std::make_unique<CompatSampling>(ParallelConfig{device, uint32_t(rank), uint32_t(world)}, comm,
+                    VocabularyShard{uint32_t(plan.vocabSize), uint32_t(plan.vocabBegin), count, count},
+                    uint32_t(weaveinfer::GetPageLen()));
+                if (!dense) enabled.emplace_back("request_identity");
+                enabled.emplace_back("gpu_sampling");
+                enabled.emplace_back("random_sampling");
+            }
+            PutModelFeatures(result, enabled);
         }
         if (batchInvariant) {
             Put32(result, 1);
             for (auto value : weaveinfer::distributed::MoeBatchInvariantConfig()) Put32(result, value);
+        }
+        if (reportCompatFeatures && moe) {
+            const auto &plan = weights->Plan();
+            if (!plan.vocabSize || plan.vocabSize > (kMaxPayload - 20) / 4 || plan.vocabBegin ||
+                plan.vocabCount != plan.vocabSize)
+                throw std::runtime_error("MoE sampling requires full local vocabulary");
+            if (plan.vocabSize <= 250000) {
+                int device = -1;
+                CheckCuda(cudaGetDevice(&device));
+                moeSampler = std::make_unique<MoeRoundSampling>(device, uint32_t(plan.vocabSize));
+                layerExecutor->ReserveMoeSampling(moeSampler->Bytes());
+            }
+            Put32(result, kMoeRoundDeviceV2);
+            Put32(result, uint32_t(plan.vocabSize));
         }
         return result;
 #else
@@ -362,19 +422,29 @@ struct DeviceRuntime {
             throw std::runtime_error("Qwen3 weights require CUDA");
         }
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+        if ((sampler && sampler->Active()) || (moeSampler && moeSampler->Active()))
+            throw std::runtime_error("unreleased sampling request");
         if (dense) {
             dense->Unload();
             dense.reset();
             pdRequest = false;
-            return;
+        } else {
+            if (layerExecutor) {
+                layerExecutor->Clear();
+                layerExecutor.reset();
+            }
+            if (weights) {
+                weights->Clear();
+                weights.reset();
+            }
         }
-        if (layerExecutor) {
-            layerExecutor->Clear();
-            layerExecutor.reset();
+        if (moeSampler) {
+            moeSampler->Close();
+            moeSampler.reset();
         }
-        if (weights) {
-            weights->Clear();
-            weights.reset();
+        if (sampler) {
+            sampler->Close();
+            sampler.reset();
         }
 #endif
     }
@@ -457,22 +527,27 @@ struct DeviceRuntime {
      * @param rank 当前 Attention/EP rank。
      * @param world 共同通信组大小。
      * @param payload 轮次头及逐 rank 的动作、容量、位置和 Token ID。
-     * @return 本 rank FP32 logits；空闲为零长度，失败终止 worker。
+     * @return 本卡的设备采样结果或兼容路径分数，空闲时无结果，失败终止 Worker。
      */
     std::vector<uint8_t> StepMoe(int rank, int world, const std::vector<uint8_t> &payload) {
         if (controlOnly || payload.size() < 12 || Get32(payload, 0) != uint32_t(world) ||
-            Get32(payload, 4) > 1 || !Get32(payload, 8) || Get32(payload, 8) > INT_MAX) {
+            !Get32(payload, 8) || Get32(payload, 8) > INT_MAX) {
             throw std::runtime_error("invalid joint MoE payload");
         }
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         using namespace weaveinfer::distributed;
         if (!weights || weights->Plan().model != ShardModel::Qwen2Moe) throw std::runtime_error("MoE weights not loaded");
-        const bool graph = Get32(payload, 4);
+        const auto flags = Get32(payload, 4);
+        const bool graph = flags & 1u;
+        const bool withState = flags & kMoeWithState;
+        if ((flags & ~(1u | kMoeWithState)) || (withState && !reportCompatFeatures))
+            throw std::runtime_error("unsupported joint MoE flags");
         QwenMoeStep local;
         size_t offset = 12;
         for (int peer = 0; peer < world; ++peer) {
             QwenMoeStep step;
-            step.action = static_cast<QwenMoeAction>(Get32(payload, offset));
+            const uint32_t action = Get32(payload, offset);
+            step.action = static_cast<QwenMoeAction>(action & ~(kMoeStepUuid | kMoeStepSample));
             step.capacity = Get32(payload, offset + 4);
             step.positionBegin = Get32(payload, offset + 8);
             const uint32_t count = Get32(payload, offset + 12);
@@ -489,20 +564,34 @@ struct DeviceRuntime {
                 throw std::runtime_error("invalid prepared MoE notification path");
             step.notifyPath.assign(payload.begin() + offset, payload.begin() + offset + pathLength);
             offset += pathLength;
+            if (action & kMoeStepUuid) {
+                if (payload.size() - offset < step.uuid.size()) throw std::runtime_error("truncated MoE UUID");
+                std::copy_n(payload.begin() + offset, step.uuid.size(), step.uuid.begin());
+                offset += step.uuid.size();
+                CheckMoeIdentityField(step);
+            }
+            if (action & kMoeStepSample) ReadMoeSampling(payload, offset, step);
+            ValidateMoeStep(step, graph);
             if (peer == rank) local = std::move(step);
         }
         if (offset != payload.size()) throw std::runtime_error("trailing joint MoE payload");
         if (!layerExecutor) layerExecutor = std::make_unique<Qwen3LayerExecutor>(
             *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
-        auto logits = layerExecutor->StepMoe(local, graph);
-        std::vector<uint8_t> result;
-        Put32(result, logits.size());
-        for (float value : logits) {
-            uint32_t bits;
-            memcpy(&bits, &value, sizeof(bits));
-            Put32(result, bits);
+        QwenMoeResult result;
+        if (local.sampleStep) {
+            if (!moeSampler) throw std::runtime_error("MoE sampler not negotiated");
+            result = moeSampler->Execute(local, *layerExecutor, graph);
+            layerExecutor->CheckScoreRelease();
+        } else {
+            if (moeSampler && moeSampler->Active() && local.action != QwenMoeAction::End)
+                throw std::runtime_error("unexpected change of MoE sampling mode");
+            result.logits = layerExecutor->StepMoe(local, graph);
+            if (local.action == QwenMoeAction::End && moeSampler) moeSampler->End();
         }
-        return result;
+        auto row = EncodeMoeResult(local, result);
+        // 只读快照与当前动作在同一个 Worker 线程完成，收尾行也报告释放后的真实占用。
+        if (withState) AppendMoeState(row, RequestState(false, false, -1, false, {}));
+        return row;
 #else
         throw std::runtime_error("worker built without CUDA");
 #endif
@@ -544,21 +633,76 @@ struct DeviceRuntime {
 #endif
     }
 
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
     /**
-     * 解码无状态 Prefill、请求初始化或单 token Decode，统一打包词表分片。
-     * @param payload 前两项为 position/token、timeout；Begin 另有 capacity，之后为 Prompt ID。
+     * 从普通 TP 的设备采样帧派发模型计算，模型仅产生分片，公共模块负责汇总和选取。
+     * @param payload 已识别的设备采样计划。
+     * @param begin 是否含首批输入及固定参数。
+     * @param cancelled 仅回载阶段受理的取消探针。
+     * @return 单行公共回执，成功后已释放分片引用，图可以在下一步复用。
+     */
+    std::vector<uint8_t> SamplePlan(const std::vector<uint8_t> &payload, bool begin,
+                                    const std::function<bool()> &cancelled) {
+        using namespace weaveinfer::distributed;
+        if (!sampler || !weights || pdRequest) throw std::runtime_error("device sampling not enabled");
+        auto reply = sampler->Execute(payload, begin, [&](ExecutorCommand &plan, const float *slot,
+                                                          std::optional<uint32_t> token) -> LogitsView {
+            if (dense) return dense->ExecuteDevice(plan, slot, token, cancelled);
+
+            // Qwen2 MoE 普通 TP 使用原模型专有前向，不复用稠密请求上下文。
+            const auto &shard = weights->Plan();
+            if (shard.model != ShardModel::Qwen2MoeTP) throw std::runtime_error("invalid TP sampling model");
+            if (!layerExecutor) {
+                layerExecutor = std::make_unique<Qwen3LayerExecutor>(
+                    *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
+            }
+            std::shared_ptr<const void> scores;
+            if (begin) {
+                layerExecutor->PrepareRequest(std::move(plan.prompt), plan.capacity, 0, cancelled);
+                layerExecutor->ExecutePrefill(&scores, true);
+            } else {
+                if (!slot || !token) throw std::runtime_error("missing MoE decode slot");
+                layerExecutor->Decode(*token, &scores, slot);
+            }
+
+            const auto state = layerExecutor->RequestInfo();
+            if (!state.active || state.tokens != plan.start + plan.count)
+                throw std::runtime_error("invalid MoE compatibility progress");
+            const auto count = uint32_t(shard.vocabCount);
+            DeviceBuffer output{std::move(scores), count * sizeof(float), {}};
+            return LogitsView{std::move(output), count, uint32_t(shard.vocabBegin), count, {{plan.key, plan.step}}};
+        });
+        layerExecutor->CheckScoreRelease();
+        return reply;
+    }
+#endif
+
+    /**
+     * 解码无状态 Prefill、请求初始化或单 token Decode，按加载能力返回设备采样或原始分片。
+     * @param payload 稠密请求计划或旧位置/Token 帧，第二项固定为回载超时毫秒数。
      * @param kind PrefillQwen3、BeginQwen3Request 或 DecodeQwen3。
      * @param session 当前进程组会话，用于建立兼容请求键。
      * @param sequence 已验证的当前指令序号，仅 Begin 和无状态诊断用于建立请求键。
      * @param cancelled 仅可取消的 Begin 提供，借用本次控制事务的收帧回调。
-     * @return 三个 uint64（词表起点、长度、总长）及 FP32 logits；失败由 worker 终止整组。
+     * @return 设备采样为公共计算回执，原协议为三项词表元数据及 FP32 logits。失败终止整组。
      */
     std::vector<uint8_t> Prefill(const std::vector<uint8_t> &payload, Kind kind, uint64_t session, uint64_t sequence,
                                  const std::function<bool()> &cancelled = {}) {
         const bool decode = kind == Kind::DecodeQwen3, begin = kind == Kind::BeginQwen3Request;
         const size_t header = begin ? 12 : 8;
-        const bool valid = decode ? payload.size() == 8 :
-            (payload.size() >= header + 4 && payload.size() <= header + weaveinfer::distributed::kQwen3MaxPromptTokens * 4 && (payload.size() - header) % 4 == 0);
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+        if ((begin || decode) && payload.size() >= 8 && Get32(payload, 0) == kCompatGpuPlan)
+            return SamplePlan(payload, begin, cancelled);
+        if (sampler && sampler->Active() && (begin || decode))
+            throw std::runtime_error("host input during device sampling");
+        const bool planned = (begin || decode) && payload.size() >= 8 && Get32(payload, 0) == kQwen3RequestPlan;
+        if (planned && (!reportCompatFeatures || !dense || pdRequest))
+            throw std::runtime_error("unexpected Qwen3 request plan");
+#else
+        const bool planned = false;
+#endif
+        const bool valid = planned || (decode ? payload.size() == 8 :
+            (payload.size() >= header + 4 && payload.size() <= header + weaveinfer::distributed::kQwen3MaxPromptTokens * 4 && (payload.size() - header) % 4 == 0));
         if (controlOnly || !valid || !Get32(payload, 4) || Get32(payload, 4) > INT_MAX) {
             throw std::runtime_error("invalid Qwen3 prefill payload/state");
         }
@@ -567,11 +711,16 @@ struct DeviceRuntime {
             throw std::runtime_error("Qwen3 weights not loaded");
         }
         std::vector<uint32_t> ids;
-        for (size_t offset = header; offset < payload.size(); offset += 4) {
-            ids.push_back(Get32(payload, offset));
+        if (!planned) {
+            for (size_t offset = header; offset < payload.size(); offset += 4) {
+                ids.push_back(Get32(payload, offset));
+            }
         }
+
         std::vector<float> logits;
-        if (dense && begin) {
+        if (planned) {
+            logits = dense->ExecutePlan(payload, begin, cancelled);
+        } else if (dense && begin) {
             logits = dense->Begin(dense->Key(session, sequence), std::move(ids), Get32(payload, 8),
                                   Get32(payload, 0), cancelled);
         } else if (dense && kind == Kind::PrefillQwen3) {
@@ -614,6 +763,7 @@ struct DeviceRuntime {
     std::vector<uint8_t> PDStorage(const std::vector<uint8_t> &payload) {
         auto command = DecodePD(payload);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+        if (sampler && sampler->Active()) throw std::runtime_error("PD storage during device sampling");
         if (!weights || controlOnly) throw std::runtime_error("PD storage requires loaded CUDA workers");
         if (command.targetRank < -1 || command.targetRank >= weights->Plan().worldSize)
             throw std::runtime_error("invalid PD target rank");
@@ -665,7 +815,8 @@ struct DeviceRuntime {
     }
 
     /** 查询或同步释放唯一请求 KV；未加载模型也返回全零状态，禁止 control-only。 */
-    std::vector<uint8_t> RequestState(bool end, bool clearPrefix = false, int clearLayer = -1, bool preparePrefix = false) {
+    std::vector<uint8_t> RequestState(bool end, bool clearPrefix, int clearLayer, bool preparePrefix,
+                                      const std::vector<uint8_t> &payload) {
         if (controlOnly) {
             throw std::runtime_error("Qwen3 request requires CUDA");
         }
@@ -675,8 +826,21 @@ struct DeviceRuntime {
                 *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
         if (end) {
-            if (dense && !pdRequest) dense->End();
-            else if (layerExecutor) layerExecutor->EndRequest();
+            // 稠密主机帧也有身份，按活动请求的实际协议收尾。无活动请求时由各自持有者核对重复确认。
+            if (sampler && (sampler->Active() || (!dense && !payload.empty()))) {
+                if (pdRequest || (!sampler->Active() && layerExecutor && layerExecutor->RequestInfo().active))
+                    throw std::runtime_error("stale device sampling finish");
+                sampler->End(payload, [&] {
+                    if (dense) dense->End(payload);
+                    else layerExecutor->EndRequest();
+                });
+            } else {
+                if (!payload.empty() && (!reportCompatFeatures || !dense || pdRequest))
+                    throw std::runtime_error("unexpected Qwen3 finish identity");
+                if (dense && !pdRequest) dense->End(payload);
+                else if (layerExecutor) layerExecutor->EndRequest();
+            }
+            if (moeSampler) moeSampler->End();
             pdRequest = false;
         }
         if (clearPrefix) {
@@ -759,6 +923,37 @@ struct DeviceRuntime {
     }
 };
 
+/**
+ * 独立监控父进程，设备调用阻塞时仍能发现父进程退出。
+ * @param parentPid 启动时核对过的直接父进程 PID。
+ * @param rank 正式组内编号，独立检查设备时为 -1。
+ * @param fd 父进程控制通道，独立检查传 -1，仅按超时检查父进程。
+ */
+void WatchParent(pid_t parentPid, int rank, int fd) {
+    // 不用 PR_SET_PDEATHSIG：它跟随创建线程退出，可能误杀仍有效的进程组。
+    // 独立监控可在主线程阻塞于 CUDA/NCCL 时响应父进程死亡或控制连接关闭。
+    std::thread([parentPid, rank, fd]() {
+        while (true) {
+            pollfd item{fd, POLLRDHUP, 0};
+            int result = poll(&item, 1, 250);
+            pid_t observedParent = getppid();
+            if (observedParent != parentPid ||
+                (result > 0 && (item.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)))) {
+                // 单次短写避免多 worker 日志交错；不依赖可能被主线程占用的 iostream 锁。
+                char message[256];
+                int length = snprintf(message, sizeof(message),
+                    "weaveinfer_tp_worker: rank=%d pid=%d parent_watch exit_code=1 expected_parent=%d "
+                    "observed_parent=%d poll_revents=0x%x\n", rank, int(getpid()), int(parentPid),
+                    int(observedParent), static_cast<unsigned>(item.revents));
+                if (length > 0) {
+                    (void)write(STDERR_FILENO, message, std::min<size_t>(length, sizeof(message) - 1));
+                }
+                _exit(1);
+            }
+        }
+    }).detach();
+}
+
 uint64_t ParseUnsigned(const std::string &text) {
     if (text.empty() || text.find_first_not_of("0123456789") != std::string::npos) {
         throw std::runtime_error("worker expects unsigned decimal arguments");
@@ -798,14 +993,30 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("invalid/duplicate worker arguments");
             }
         }
+        // 协调进程本身已退出时，服务以同一 Worker 程序直接核对原设备。
+        if (argc == 9 && args.count("--check-device-low")) {
+            phase = "rebuild_device_check";
+            const pid_t parent = getppid();
+            if (parent <= 0 || uint64_t(parent) != args.at("--parent-pid") || args.at("--device") > INT_MAX ||
+                !args.count("--check-device-high")) throw std::runtime_error("invalid standalone device check");
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+            WatchParent(parent, -1, -1);
+            CheckRebuildDevice(int(args.at("--device")), args.at("--check-device-low"), args.at("--check-device-high"));
+            const char ready[] = "WEAVEINFER_DEVICE_READY\n";
+            _exit(write(STDOUT_FILENO, ready, sizeof(ready) - 1) == sizeof(ready) - 1 ? 0 : 1);
+#else
+            throw std::runtime_error("CUDA required for rebuild device check");
+#endif
+        }
         if (args.size() != 10 + args.count("--page-size") + args.count("--tokens") + args.count("--batch-invariant") +
                            args.count("--report-device-memory") + args.count("--report-compat-features") +
-                           args.count("--cuda-graph-padding") +
-                           args.count("--executor-ep") + args.count("--audit-tp-sampling") ||
+                           args.count("--cuda-graph-padding") + args.count("--check-device-low") +
+                           args.count("--check-device-high") +
+                           args.count("--executor-ep") + args.count("--audit-tp-sampling") + args.count("--sampling-benchmark") ||
             args.at("--control-fd") != uint64_t(kWorkerFd) ||
             (args.count("--cuda-graph-padding") && (!args.at("--cuda-graph") || args.at("--cuda-graph-padding") > 1)) ||
             (args.count("--report-compat-features") && (args.at("--report-compat-features") != 1 ||
-                args.at("--control-only") || args.count("--batch-invariant") || !modelType.empty())) ||
+                args.at("--control-only") || !modelType.empty())) ||
             (args.count("--report-device-memory") && (args.at("--report-device-memory") != 1 || args.at("--control-only"))) ||
             args.at("--world-size") == 0 || args.at("--world-size") > 1024 ||
             args.at("--rank") >= args.at("--world-size") || args.at("--device") > INT_MAX ||
@@ -826,7 +1037,17 @@ int main(int argc, char **argv) {
             args.at("--control-only") || args.at("--cuda-graph") || args.at("--custom-allreduce") ||
             args.at("--prefix-cache") || args.count("--batch-invariant") || modelType != "qwen3_5_moe"))
             throw std::runtime_error("invalid expert executor configuration");
-        if (args.count("--audit-tp-sampling") && (args.at("--audit-tp-sampling") != 1 ||
+        using weaveinfer::distributed::SamplingBenchmark;
+        auto benchmark = SamplingBenchmark::Disabled;
+        if (args.count("--sampling-benchmark")) {
+            const auto mode = args.at("--sampling-benchmark");
+            if (args.count("--audit-tp-sampling") || (args.at("--world-size") != 2 && args.at("--world-size") != 4) ||
+                (mode != uint32_t(SamplingBenchmark::Cpu) && mode != uint32_t(SamplingBenchmark::Independent)))
+                throw std::runtime_error("invalid sampling comparison configuration");
+            benchmark = SamplingBenchmark(mode);
+        }
+        if ((args.count("--audit-tp-sampling") || benchmark != SamplingBenchmark::Disabled) &&
+            ((args.count("--audit-tp-sampling") && args.at("--audit-tp-sampling") != 1) ||
             args.at("--world-size") < 2 || args.at("--control-only") || args.at("--cuda-graph") ||
             args.at("--custom-allreduce") || args.at("--prefix-cache") || args.count("--batch-invariant") ||
             args.count("--executor-ep") || modelType != "qwen3_5"))
@@ -839,31 +1060,21 @@ int main(int argc, char **argv) {
             throw std::runtime_error("worker parent is unavailable");
         }
         canReport = true;
-        // 不用 PR_SET_PDEATHSIG：它跟随创建线程退出，可能误杀仍有效的进程组。
-        // 独立监控可在主线程阻塞于 CUDA/NCCL 时响应父进程死亡或控制连接关闭。
-        std::thread([parentPid, rank]() {
-            while (true) {
-                pollfd item{kWorkerFd, POLLRDHUP, 0};
-                int result = poll(&item, 1, 250);
-                pid_t observedParent = getppid();
-                if (observedParent != parentPid ||
-                    (result > 0 && (item.revents & (POLLRDHUP | POLLHUP | POLLERR | POLLNVAL)))) {
-                    // 单次短写避免多 worker 日志交错；不依赖可能被主线程占用的 iostream 锁。
-                    char message[256];
-                    int length = snprintf(message, sizeof(message),
-                        "weaveinfer_tp_worker: rank=%d pid=%d parent_watch exit_code=1 expected_parent=%d "
-                        "observed_parent=%d poll_revents=0x%x\n", rank, int(getpid()), int(parentPid),
-                        int(observedParent), static_cast<unsigned>(item.revents));
-                    if (length > 0) {
-                        (void)write(STDERR_FILENO, message, std::min<size_t>(length, sizeof(message) - 1));
-                    }
-                    _exit(1);
-                }
-            }
-        }).detach();
+        WatchParent(parentPid, rank, kWorkerFd);
         int world = static_cast<int>(args.at("--world-size"));
         int device = static_cast<int>(args.at("--device"));
         runtime.controlOnly = args.at("--control-only") != 0;
+        if (args.count("--check-device-low") || args.count("--check-device-high")) {
+            phase = "rebuild_device_check";
+            if (runtime.controlOnly || !args.count("--check-device-low") || !args.count("--check-device-high"))
+                throw std::runtime_error("invalid rebuild device check");
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+            CheckRebuildDevice(device, args.at("--check-device-low"), args.at("--check-device-high"));
+            _exit(0);
+#else
+            throw std::runtime_error("CUDA required for rebuild device check");
+#endif
+        }
         runtime.cudaGraph = args.at("--cuda-graph") != 0;
         runtime.customAllReduce = args.at("--custom-allreduce") != 0;
         runtime.prefixCache = args.at("--prefix-cache") != 0;
@@ -1020,7 +1231,7 @@ int main(int argc, char **argv) {
                 message.kind != Kind::StepMoe && message.kind != Kind::PDStorage && message.kind != Kind::PDPrefill &&
                 message.kind != Kind::ReadWeight && message.kind != Kind::ForwardLayer &&
                 message.kind != Kind::PrefillQwen3 && message.kind != Kind::BeginQwen3Request &&
-                message.kind != Kind::ClearQwen3Prefix &&
+                message.kind != Kind::ClearQwen3Prefix && message.kind != Kind::EndQwen3Request &&
                 message.kind != Kind::DecodeQwen3 && message.kind != Kind::AllReduce && !message.payload.empty()) {
                 throw std::runtime_error("unexpected worker command payload");
             }
@@ -1056,9 +1267,13 @@ int main(int argc, char **argv) {
                                          runtime.comm, runtime.hierarchicalCache.get(), std::move(startup),
                                          runtime.cudaGraph, !args.count("--cuda-graph-padding") ||
                                                             args.at("--cuda-graph-padding") != 0,
-                                         args.count("--executor-ep") != 0, args.count("--audit-tp-sampling") != 0);
+                                         args.count("--executor-ep") != 0, args.count("--audit-tp-sampling") != 0,
+                                         runtime.allReduce.get(), benchmark);
                     if (retryControl) {
-                        payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
+                        if (IsReleaseQuery(message))
+                            payload = replay.QueryRelease(message, [&](const auto &end) { return executor->QueryRelease(end); });
+                        else
+                            payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
                         response = Kind::ExecutorReply;
                         break;
                     }
@@ -1153,7 +1368,7 @@ int main(int argc, char **argv) {
                     {
                         bool clear = message.kind == Kind::ClearQwen3Prefix;
                         int layer = -1;
-                        if (!message.payload.empty()) {
+                        if (message.kind != Kind::EndQwen3Request && !message.payload.empty()) {
                             if (!clear || message.payload.size() != 8) throw std::runtime_error("invalid prefix clear payload");
                             uint32_t target = Get32(message.payload, 0), selected = Get32(message.payload, 4);
                             if (target != UINT32_MAX && target >= uint32_t(world)) throw std::runtime_error("invalid prefix clear rank");
@@ -1162,7 +1377,7 @@ int main(int argc, char **argv) {
                             layer = selected == UINT32_MAX ? -1 : int(selected);
                         }
                         payload = runtime.RequestState(message.kind == Kind::EndQwen3Request, clear, layer,
-                                                       message.kind == Kind::ClearQwen3Prefix);
+                                                       message.kind == Kind::ClearQwen3Prefix, message.payload);
                     }
                     response = message.kind == Kind::ClearQwen3Prefix ? Kind::Qwen3PrefixCleared :
                         message.kind == Kind::EndQwen3Request ? Kind::Qwen3RequestEnded : Kind::Qwen3RequestState;
@@ -1215,7 +1430,7 @@ int main(int argc, char **argv) {
                 case Kind::LoadQwen3:
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
                     if (runtime.hierarchicalCache && runtime.hierarchicalCache->config.diskBytes)
-                        throw std::runtime_error("disk prefixes require the Qwen3.5 dense executor");
+                        throw std::runtime_error("disk prefixes require Qwen3.5 dense TP or single-GPU MoE");
 #endif
                     if (!initialized) {
                         throw std::runtime_error("LoadQwen3 before Initialize");

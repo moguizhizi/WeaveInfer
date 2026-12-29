@@ -15,12 +15,15 @@ from unittest import mock
 from run_qwen35_batch import run_suite
 from weaveinfer.process_tp import validate_options
 from weaveinfer.qwen3_process_server import ChatHTTPServer, ChatService, HTTPError
-from weaveinfer.qwen3_process_session import GenerationCancelled, Qwen3ProcessSession
+from weaveinfer.qwen3_process_session import GenerationCancelled, GenerationTimedOut, Qwen3ProcessSession
 from weaveinfer.util import make_normal_parser
 
 CASES = ("mux_http_json", "mux_http_sse", "full_cancel", "timeout_hold", "pre_submit", "reuse", "parallel",
          "unlimited", "pool_total", "invalid_body", "thread_failure", "duplicate_id", "cli_default",
-         "cli_positive", "cli_zero", "cli_negative", "cli_boolean", "http_default", "http_limit", "last_slot")
+         "cli_positive", "cli_zero", "cli_negative", "cli_boolean", "http_default", "http_limit", "last_slot",
+         "legacy_output_cancel", "legacy_output_timeout", "direct_output_cancel", "direct_output_timeout",
+         "sse_first_cancel", "sse_first_timeout", "sse_first_native", "sse_next_cancel", "sse_next_timeout",
+         "sse_next_native")
 
 
 def require(condition, message):
@@ -32,7 +35,7 @@ def payload(text="A", stream=False):
     return dict(model="fixture", messages=[dict(role="user", content=text)], max_tokens=1, stream=stream)
 
 
-def call(server, name, body=None, method="POST", *, headers=None):
+def call(server, name, body=None, method="POST", *, headers=None, raw_sse=False):
     """/** 从本机 HTTP 入口读取完整 JSON 或 SSE 输出，保留实际状态码。 */"""
     conn = http.client.HTTPConnection(*server.server_address, timeout=10)
     try:
@@ -43,6 +46,8 @@ def call(server, name, body=None, method="POST", *, headers=None):
         data = response.read().decode()
         if response.getheader("Content-Type", "").startswith("text/event-stream"):
             frames = [line[6:] for line in data.splitlines() if line.startswith("data: ")]
+            if raw_sse:
+                return response.status, [frame if frame == "[DONE]" else json.loads(frame) for frame in frames]
             require(frames[-1] == "[DONE]", "missing SSE end")
             chunks = [json.loads(frame) for frame in frames[:-1]]
             require(all(chunk["id"] == "chatcmpl-" + name for chunk in chunks), "crossed streams")
@@ -105,6 +110,119 @@ def concurrent(directory, name, row):
     require(len(logs) == 2 and session.process_group_reaped, "missing logs or cleanup")
 
 
+def late_output(directory, name, row, session):
+    """/**
+     * 固定原生返回后、HTTP 交付前的窗口，检查迟到的文本不会覆盖取消或超时。
+     * @param directory 独立的模型配置与 HTTP 日志目录。
+     * @param name 选择原队列或直接转发，以及主动取消或到期。
+     * @param row 记录原请求的响应和收尾前的名额占用。
+     * @param session 模拟执行端，生成立即完成，文本解码由测试线程放行。
+     */"""
+    timeout = name.endswith("_timeout")
+    session.generate.return_value = dict(id=1, token_ids=[2], finish_reason="length")
+    decoding, release = threading.Event(), threading.Event()
+
+    def decode(ids, **kwargs):
+        require(ids == [2], "wrong output token")
+        decoding.set()
+        require(release.wait(5), "no text release")
+        return "2"
+
+    with serving(directory, session, 1, 0.5 if timeout else 7) as (service, server), ThreadPoolExecutor(1) as client:
+        service.tokenizer.decode.side_effect = decode
+        first = client.submit(call, server, "A", payload())
+        try:
+            require(decoding.wait(3), "not decoding output")
+            with service._condition:
+                job = service._active["A"]
+            if not timeout:
+                require(call(server, "A", method="DELETE")[0] == 202, "cancel not accepted")
+            require(job.cancel.wait(3), "missing cancel or timeout")
+            row["held"] = service.health()["inflight_requests"]
+            require(row["held"] == 1 and not first.done(), "released before text completion")
+        finally:
+            release.set()
+
+        status, response = row["reply"] = first.result(timeout=4)
+        expected = (504, "request deadline exceeded") if timeout else (499, "request cancelled")
+        require((status, response.get("error", {}).get("message")) == expected, f"late output: {response}")
+        require(not service.health()["inflight_requests"], "slot leaked")
+        status, response = call(server, "B", payload())
+        require(status == 200 and response["choices"][0]["message"]["content"] == "2", "failed next request")
+        require(session.generate.call_count == 2, "unexpected submission count")
+
+
+def buffered_stream(directory, name, row, session):
+    """/**
+     * 在 HTTP 线程已取出增量但尚未写入连接时，注入取消、入口超时或原生超时。
+     * @param directory 本用例的模型配置和 HTTP 日志目录。
+     * @param name first 拦截首段，next 保留已发送的首段并拦截第二段。
+     * @param row 原样保留 JSON 或流式事件，便于核对错误和有无迟到的文本。
+     * @param session 模拟执行端，确认收尾后原请求才可归还名额。
+     */"""
+    first = "_first_" in name
+    native = name.endswith("_native")
+    cancel = name.endswith("_cancel")
+    taken, resume, retire = threading.Event(), threading.Event(), threading.Event()
+
+    def generate(request, *, on_token, **kwargs):
+        on_token(2)
+        on_token(3)
+        require(retire.wait(5), "missing generation release")
+        if native:
+            raise GenerationTimedOut(dict(id=1, error="request deadline exceeded"))
+        raise GenerationCancelled(dict(id=1, error="request cancelled"))
+
+    session.generate.side_effect = generate
+    timeout = 0.5 if name.endswith("_timeout") else 7
+    with serving(directory, session, 1, timeout) as (service, server), ThreadPoolExecutor(1) as client:
+        submit = service.submit
+
+        def hold_text(*args, **kwargs):
+            job = submit(*args, **kwargs)
+            get = job.events.get
+
+            def receive(*params, **options):
+                text = get(*params, **options)
+                if text == ("2" if first else ",3"):
+                    taken.set()
+                    require(resume.wait(5), "missing HTTP release")
+                return text
+
+            job.events.get = receive
+            return job
+
+        service.submit = hold_text
+        pending = client.submit(call, server, "A", dict(payload(stream=True), max_tokens=2), raw_sse=True)
+        try:
+            require(taken.wait(3), "no buffered text")
+            with service._condition:
+                job = service._active["A"]
+            if cancel:
+                require(call(server, "A", method="DELETE")[0] == 202, "cancel not accepted")
+            if native:
+                retire.set()
+                require(job.done.wait(3) and not job.cancel.is_set(), "expected native timeout only")
+            else:
+                require(job.cancel.wait(3), "missing HTTP cancellation")
+                require(service.health()["inflight_requests"] == 1, "slot released before confirmation")
+        finally:
+            resume.set()
+            retire.set()
+
+        status, data = row["reply"] = pending.result(timeout=4)
+        code = 499 if cancel else 504
+        message = "request cancelled" if cancel else "request deadline exceeded"
+        if first:
+            require(status == code and data["error"]["message"] == message, "started a cancelled stream")
+        else:
+            require(status == 200 and len(data) == 3 and data[0]["choices"][0]["delta"]["role"] == "assistant"
+                    and data[1]["choices"][0]["delta"] == {"content": "2"}
+                    and data[2]["error"]["code"] == code and data[2]["error"]["message"] == message,
+                    "unexpected stream content or termination")
+        require(not service.health()["inflight_requests"], "stream slot leaked")
+
+
 def controlled(directory, name, row):
     """/** 通过事件控制原生确认时机，区分已取消、已确认结束和提交前失败。 */"""
     entered, cancelled, release = threading.Event(), threading.Event(), threading.Event()
@@ -114,6 +232,11 @@ def controlled(directory, name, row):
                         ready=ready, state="ready", timeout=8, concurrency=2 if pool_mode else 1,
                         dp_size=2 if pool_mode else 1)
     session.close.side_effect = lambda: setattr(session, "state", "closed")
+    if name.startswith("sse_"):
+        return buffered_stream(directory, name, row, session)
+    if "_output_" in name:
+        session.ready["session_multiplex"] = int(name.startswith("direct_"))
+        return late_output(directory, name, row, session)
 
     def generate(request, *, cancel_event, on_token, _uuid=None):
         entered.set()

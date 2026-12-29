@@ -14,6 +14,7 @@ from run_sampling_traffic import MARK, OUTPUT, audit, execute, request, require
 PROOF = "WEAVEINFER_SAMPLE_AGREEMENT"
 NO_DRAW = 2**64 - 1
 HOST = ("greedy", "random", "uuid_first", "uuid_last", "generation", "step", "draw", "receiver", "token", "missing")
+WARMUP = ("match", "diverged", "longer", "seed", "input", "reentry", "failed")
 FAULTS = {
     "truncated": "malformed proof", "negative": "malformed proof", "uuid": "proof identity",
     "generation": "proof identity", "rank": "proof rank", "world": "proof rank", "step": "proof order",
@@ -24,7 +25,7 @@ FAULTS = {
 }
 
 
-def confirm(log, uid, tokens, world, mode, row):
+def confirm(log, uid, tokens, world, mode, row, *, warmup=False):
     """/**
      * 独立重放同种子的抽样值，要求每卡每步只有一次有效核对，并发生在对应完成回执之前。
      * @param log 单个常驻会话的全部 Worker 日志，跨卡相对顺序任意。
@@ -33,6 +34,7 @@ def confirm(log, uid, tokens, world, mode, row):
      * @param world 本次 TP 规模。
      * @param mode 贪心不抽样，随机模式重放请求级 MT19937-64。
      * @param row 保存原始证据，逐步核对的额外逻辑通信量单列。
+     * @param warmup 只核对独立计时组唯一的预热请求，禁止任何逐步回执日志和其他请求的证明。
      */"""
     require(world in (2, 4) and mode in ("random", "greedy"), "audit path")
     require(row["broadcast_peer_bytes"] == 0 and row["sampling_calls"] == OUTPUT * world, "sampling counts")
@@ -44,6 +46,7 @@ def confirm(log, uid, tokens, world, mode, row):
     require(sum(PROOF in line for line in lines) >= OUTPUT * world, "incomplete proof")
     for line in lines:
         if MARK in line:
+            require(not warmup, "unexpected traffic in timing")
             # 行结构、组归属与对外结果已经由 audit 严格校验。
             rank, step = int(line.split()[4]), int(line.split()[3])
             require(seen[rank] == step, "unconfirmed reply")
@@ -62,6 +65,8 @@ def confirm(log, uid, tokens, world, mode, row):
         require(token == tokens[step - 1], "different token")
         require(width == 48, "proof width")
         seen[rank] = step
+        if warmup:
+            receipts[rank] = step
     require(seen == receipts == [OUTPUT] * world, "incomplete proof")
     row["verification_peer_bytes"] = len(proofs) * 48 * (world - 1)
 
@@ -130,7 +135,7 @@ def main():
     if args.fixtures_only:
         cases.extend((4, "greedy" if f == "greedy_draw" else "random", f) for f in FAULTS)
     elif args.host_only:
-        cases = [(4, label, "") for label in HOST]
+        cases = [(4, label, "") for label in HOST + WARMUP]
     meta = dict(report_title="普通 TP 逐卡独立采样诊断", expected_case_count=len(cases), gpu={}, cuda={},
                 git=capture(["git", "rev-parse", "HEAD"]), command=shlex.join([sys.executable, *sys.argv]),
                 architecture=args.architecture or "无", warmup=0, iterations=1, repeats=1, seed=7,
@@ -146,12 +151,18 @@ def main():
             if args.fixtures_only:
                 fixture(world, mode, fault, row)
             elif args.host_only:
-                command = [str(args.build.resolve() / "weaveinfer_tp_sampling_check"), "--agreement", mode]
+                flag = "--warmup" if mode in WARMUP else "--agreement"
+                command = [str(args.build.resolve() / "weaveinfer_tp_sampling_check"), flag, mode]
                 result = row["native"] = run_case(name, command, args.output, 30)
                 row["backend"] = "cpp/host"
-                require(result["status"] == "PASS" and result["agreement"] == mode and
-                        result["accepted"] is (mode in ("greedy", "random")) and
-                        result["ranks"] == (3 if mode == "missing" else 4), "wrong host verdict")
+                if mode in WARMUP:
+                    require(result["status"] == "PASS" and result["warmup"] == mode and
+                            result["accepted"] is (mode == "match") and result["checks"] == (1 if mode == "failed" else 2),
+                            "wrong warmup verdict")
+                else:
+                    require(result["status"] == "PASS" and result["agreement"] == mode and
+                            result["accepted"] is (mode in ("greedy", "random")) and
+                            result["ranks"] == (3 if mode == "missing" else 4), "wrong host verdict")
             else:
                 log = execute(args, world, mode, row, meta, independent=True)
                 confirm(log, row["output"]["uuid"], row["streamed"], world, mode, row)

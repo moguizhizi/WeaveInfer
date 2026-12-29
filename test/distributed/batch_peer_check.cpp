@@ -149,7 +149,7 @@ void CompletionCheck(const std::string &name) {
  */
 void ExerciseRelease(ProcessGroup &group, const fs::path &root, const std::string &mode, size_t target,
                      const std::vector<ExecutorCommand> &plans) {
-    const bool paired = mode == "overlap" || mode == "reserved";
+    const bool paired = mode == "overlap" || mode == "reserved" || mode == "pairretry";
     auto window = std::make_shared<ReleaseBatchWindow>(std::make_shared<SchedulerWake>());
     ExecutorCommand end{ExecutorOp::EndRequest, {{3}, 7}};
     if (mode == "preempt") {
@@ -173,14 +173,14 @@ void ExerciseRelease(ProcessGroup &group, const fs::path &root, const std::strin
     if (mode == "miss") read.key = end.key;
     auto query = group.QueryWorkerAsync(fast, read);
     Require(query.wait_until(deadline) == std::future_status::ready, "query blocked by pending release");
-    if (mode == "badquery") {
+    if (mode == "badquery" || mode == "wrongretry") {
         for (auto *pending : {&query, &returned}) {
             try {
                 pending->get();
                 Require(false, "accepted wrong query sequence");
             } catch (const std::runtime_error &error) {
-                Require(std::string(error.what()).find("session/sequence mismatch") != std::string::npos,
-                        "lost query error");
+                const auto reason = mode == "badquery" ? "session/sequence mismatch" : "unmatched control reply sequence";
+                Require(std::string(error.what()).find(reason) != std::string::npos, "lost query error");
             }
         }
         Require(group.State() == ProcessGroupState::Failed, "missing isolation");
@@ -292,16 +292,18 @@ void ExerciseHeartbeat(ProcessGroup &group, const fs::path &root, const std::str
 void Exercise(const fs::path &root, const std::string &name) {
     const auto mode = name.substr(0, name.find('_'));
     const uint32_t target = name.back() == '1' ? 1 : 0;
-    const bool diagnostic = mode == "query" || mode == "split";
+    const bool split = mode == "split" || mode == "splitretry";
+    const bool diagnostic = mode == "query" || mode == "batchretry" || split;
     const bool healthy = mode == "ok" || diagnostic;
     ProcessGroupOptions options;
     options.workerPath = (root / "worker").string();
     options.devices = {0, 1};
     options.heartbeatIntervalMs = mode == "beatauto" ? 1500 : 30000;
-    if (mode == "beatretry") options.queryRetry = {100, 1};
+    if (mode == "beatretry" || mode == "queryretry" || mode == "pairretry" || mode == "batchretry" ||
+        mode == "wrongretry" || mode == "splitretry") options.queryRetry = {100, 1};
     options.startupTimeoutMs = 10000;
     if (mode == "tail") options.releaseRetry = {30, 1};
-    if (mode == "reserved") options.releaseRetry = {8000, 1};
+    if (mode == "reserved" || mode == "pairretry") options.releaseRetry = {8000, 1};
     ProcessGroup group;
     group.Start(options);
     auto workers = group.Workers();
@@ -331,7 +333,8 @@ void Exercise(const fs::path &root, const std::string &name) {
         return;
     }
     if (mode == "return" || mode == "overlap" || mode == "reserved" || mode == "preempt" ||
-        mode == "tail" || mode == "miss" || mode == "badquery") {
+        mode == "tail" || mode == "miss" || mode == "badquery" || mode == "queryretry" ||
+        mode == "pairretry" || mode == "wrongretry") {
         ExerciseRelease(group, root, mode, target, plans);
         checkStopped();
         return;
@@ -351,7 +354,7 @@ void Exercise(const fs::path &root, const std::string &name) {
         const size_t fast = 1 - target;
         if (diagnostic) {
             query = group.QueryWorkerAsync(fast, ExecutorCommand{ExecutorOp::QueryState}, receipt);
-            if (mode == "split") {
+            if (split) {
                 while (!fs::exists(root / "partial_query")) {
                     Require(std::chrono::steady_clock::now() < deadline, "query blocked by slow peer");
                     std::this_thread::sleep_for(2ms);
@@ -367,7 +370,7 @@ void Exercise(const fs::path &root, const std::string &name) {
         const auto rows = first.get();
         Require(rows.size() == 2 && rows[0].token == 5 && rows[1].token == 6 &&
                 rows[0].HasUsageFrom(2) && rows[1].HasUsageFrom(2), "wrong healthy results");
-        if (mode == "split") {
+        if (split) {
             Require(query.wait_for(0s) == std::future_status::timeout, "published partial query");
             Require(fs::create_directory(root / "finish_query"), "stale query gate");
         }

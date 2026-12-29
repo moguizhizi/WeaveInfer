@@ -4,6 +4,8 @@
 #include "distributed/qwen35_moe_shard_loader.h"
 #include <cuda_runtime_api.h>
 
+namespace weaveinfer::hicache { struct Runtime; }
+
 namespace weaveinfer::distributed::qwen35_moe {
 
 /** 本卡某请求的一层 KV 页映射。指针借用公共页池，页号序列仅在该请求持有期间有效。 */
@@ -44,11 +46,46 @@ public:
           uint32_t slots, uint64_t budget);
     ~Cache();
 
+    /** 仅在加载期间预热全部结束、没有请求时替换物理池。外部的批次索引仍绑定同一个缓存对象。 */
+    void Expand(const Qwen35MoeText &config, int device, uint32_t pages, uint64_t budget);
+
     /** 逐层核算设备容量。非法参数或字节溢出时抛异常。 */
     static CacheStorage Storage(const Qwen35MoeText &config, uint32_t pageTokens, uint32_t pages, uint32_t slots);
-    /** 领取一个新槽，返回实例内不会重复分配的非零句柄。首次写入前清理旧线性状态。 */
-    ContextRef Acquire(const RequestKey &key, uint32_t capacity);
-    /** 按各池的独立页号预检。缺页或目标页受传输保护时返回假，所有槽和页表保持原样。 */
+    /**
+     * 领取独立请求槽，绑定本代前缀访问记录。首次前向负责清理未恢复的状态。
+     * @param key 请求标识和资源代次。
+     * @param capacity 本代最大位置数。
+     * @param prompt 原始提示长度，排除重算时追加的已接受输出。未启用主机层时可省略。
+     * @return 实例内唯一的非零句柄，分配失败抛出异常。
+     */
+    ContextRef Acquire(const RequestKey &key, uint32_t capacity, uint32_t prompt = 0);
+    /** 预热和扩池结束后，在最终物理池上建立本加载实例独占的分层目录。 */
+    void EnableHost(const hicache::Runtime &runtime);
+    static constexpr uint32_t snapshotLimit = 8; ///< 单卡每个模型实例预留的混合状态快照数。
+    /** 加载时启用本卡 GPU 前缀索引，预分配不可变快照。间隔使用实际位置数，零表示默认策略。 */
+    void EnablePrefixes(uint32_t tokens, uint32_t pages);
+    /** 在新槽内引用匹配的完整页，复制对应状态并回报实际恢复位置、共享来源和容量。 */
+    void Restore(BeginInfo &info, const RestorePlan &plan, const std::vector<uint32_t> &input, cudaStream_t stream);
+    /**
+     * 仅在主模型确认进度后记入真实输入，按完整页冻结共享引用并复制当前线性状态。
+     * @param item 原始批次项，验证时保留完整候选数，必须已完成接受或回退。
+     * @param input 本代原始输入，仅在 Prefill 时使用。
+     * @param stream 当前槽绑定的前向流，快照复制完成后才能复用该槽。
+     * @param candidates 本轮全部候选，只发布已保留位置覆盖的连续前缀，不含下一次输入。
+     */
+    void Publish(const BatchItem &item, const std::vector<uint32_t> &input, cudaStream_t stream,
+                 const std::vector<uint32_t> &candidates = std::vector<uint32_t>());
+    /** 按本代冻结范围区分解除引用和归还私有页，核对仍由其他活动请求使用的页数。 */
+    void DescribeRelease(ReleaseInfo &info, ContextRef context, const char *pool) const;
+    /** 返回所有池中立即可用、安全回收后可用的最小页数，仅用于已启用前缀的实例。 */
+    std::pair<uint32_t, uint32_t> PageRoom() const;
+    /** 清除本卡全部索引和快照，保留活动请求已领取的引用。 */
+    size_t ClearPrefixes();
+    /** 返回当前 Prefill 到下一快照边界的长度，未启用或非 Prefill 时保留原长度。 */
+    uint32_t SegmentCount(const BatchItem &item) const;
+    /** 整批预检，在跨快照分段写入前一次确认所需容量并完成必要淘汰，不增加请求引用。 */
+    bool PrepareBatch(const std::vector<BatchItem> &items);
+    /** 未启用前缀时按各池独立页号预检，启用时同时检查共享页及安全淘汰顺序。 */
     bool TryReserve(const std::vector<BatchItem> &items);
     /** 整个批次先检查再领页，未提交前允许撤销。每个请求只出现一次。 */
     void Reserve(const std::vector<BatchItem> &items);
@@ -60,6 +97,13 @@ public:
     void Record(const BatchItem &item);
     /** 事件完成后才能确认进度。失败时冻结该代次，仍可安全收尾。 */
     bool Complete(const BatchItem &item, bool success);
+    /**
+     * 等待设备确认后，按主模型接受长度选择线性状态快照并归还多余的整页。
+     * @param item 完成验证的原始请求，必须匹配身份、代次、起点和验证宽度。
+     * @param end 首个未保留的绝对位置，至少保留输入 X。
+     * @return 各主模型 KV 池在本请求下实际持有的页数，重复确认抛异常。
+     */
+    uint32_t Retain(const BatchItem &item, uint32_t end);
     /** 只在没有在途设备访问时归还本代次所持的槽和页面。 */
     void Release(const RequestKey &key, ContextRef context);
     /**
@@ -94,7 +138,7 @@ private:
 
 /** 展平的 Token 位置。所有全注意力层共享逻辑映射，实际 K、V 页按层独立解析。 */
 struct Position {
-    uint32_t pageBase;  ///< 该请求的逻辑零号页在一层映射中的起始下标。
+    uint32_t pageBase;  ///< 本请求首个逻辑页下标，UINT32_MAX 为图补齐行，禁止访问 KV。
     uint32_t position;  ///< 请求内绝对位置，用于因果掩码和位置编码。
     uint32_t id;        ///< 主机输入 ID，有本卡采样引用时忽略。
     uint32_t sample;    ///< 本行应输出的分数行号，无采样时为 UINT32_MAX。
@@ -111,17 +155,20 @@ struct Page {
 struct Span {
     LinearView state;  ///< 借用当前请求所属槽的卷积历史和递归矩阵。
     uint32_t offset;   ///< 首个有效行的零起始下标。
-    uint32_t count;    ///< 连续追加的行数，大于零。
+    uint32_t count;    ///< 真实请求连续追加的行数。零为单行图补齐，状态指针均为空。
+    uint32_t bank;     ///< 起始状态所在的快照编号，全接受时原地更新该份。
+    uint32_t banks;    ///< 仅验证时非零，包含活动状态和所有可回退快照。
+    size_t stride;     ///< 同一槽相邻快照的 FP16 元素间距，跨过全部线性层。
 };
 
 /**
  * 一份在途批次的本卡位置映射。调用方保留缓存和本对象直到批次完成，才能重用或销毁。
- * 设备侧按有效行打包，不为 EP 其他卡的填充行分配位置或借用请求状态。
+ * EP 只打包本卡有效行。单卡 Decode 图的补齐行仅占映射和工作区，不持有请求、页面或状态。
  */
 class BatchIndex {
 public:
     /** 绑定本卡缓存，预先分配主机锁页缓冲区和同容量的设备区。 */
-    BatchIndex(const Cache &cache, uint32_t maxRows);
+    BatchIndex(const Cache &cache, uint32_t maxRows, bool graph = false);
     ~BatchIndex();
     BatchIndex(const BatchIndex &) = delete;
     BatchIndex &operator=(const BatchIndex &) = delete;
@@ -131,9 +178,10 @@ public:
      * @param items 实际参与的请求，零行卡传空数组。
      * @param stream 本批次所有投影和专家通信使用的本卡流。
      * @param tokens 每行一个输入编号，设备采样位置保留占位。为空仅用于已有激活的单层调用。
+     * @param graphRequests 捕获时的请求数，零表示 Eager。仅普通 Decode 可多于实际请求数。
      */
     void Prepare(const std::vector<BatchItem> &items, cudaStream_t stream,
-                 const std::vector<uint32_t> *tokens = nullptr);
+                 const std::vector<uint32_t> *tokens = nullptr, uint32_t graphRequests = 0);
     uint32_t Samples() const { return samples; }
     bool HasInput() const { return hasInput; }
     /** 在读写前核对层数、每页宽度和线性状态字节，防止不兼容的缓存布局越界。 */
@@ -151,13 +199,15 @@ private:
     const Cache &cache;             ///< 只借用本实例的页和槽，禁止跨模型复用。
     uint32_t capacity;              ///< 本卡最大有效 Token 行数。
     uint32_t pageSize;              ///< 单页 Token 容量，由创建页池时的设置确定。
+    uint32_t mapStride = 0;        ///< 图使用每层固定跨度，Eager 使用本批实际页数。
+    uint32_t mapCapacity;           ///< 每层逻辑页对数上限，同一物理前缀可出现在多条请求映射中。
     size_t bytes;                   ///< 两端各自持有的最大字节数。
     uint8_t *host = nullptr;        ///< 锁页主机映射，提交后直到批次完成保持不变。
     uint8_t *device = nullptr;      ///< 本卡映射，依次为位置、分层 KV 页对和线性区间。
-    uint32_t rows = 0;              ///< 已提交的有效行数，空闲卡为零。
-    uint32_t samples = 0;           ///< 批内产生分数的请求数，按请求顺序紧凑排列。
+    uint32_t rows = 0;              ///< 本次前向的物理行数，含图补齐行，空闲卡为零。
+    uint32_t samples = 0;           ///< 工作区分数行数，图的补齐行位于尾部，不交付采样。
     bool hasInput = false;          ///< 仅显式附带逐行输入时允许整模型前向。
-    uint32_t requests = 0;          ///< 已提交的请求数，每个请求每层只有一个区间。
+    uint32_t requests = 0;          ///< 每层区间表跨度，图回放含没有状态的补齐区间。
     uint32_t pages = 0;             ///< 每层已提交的页对数，包含历史页。
     cudaStream_t stream = nullptr;  ///< 唯一消费映射的流，准备失败时为空。
 };

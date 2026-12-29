@@ -83,6 +83,20 @@ def adapt(name, root, shapes):
             if name in ("duplicate", "orphan"):
                 shapes[experts + ("0" if name == "duplicate" else "7") + ".down_proj.weight"] = [8, 3]
 
+    if "mtp" in name:
+        text["mtp_num_hidden_layers"] = 1
+        shapes.update({"mtp.fc.weight": [8, 16], "mtp.norm.weight": [8],
+                       "mtp.pre_fc_norm_embedding.weight": [8], "mtp.pre_fc_norm_hidden.weight": [8]})
+        # 预测层有独立源数据，结构沿用第二个全注意力稀疏层。
+        full = PREFIX + "layers.1."
+        shapes.update({"mtp.layers.0." + k[len(full):]: v for k, v in shapes.items() if k.startswith(full)})
+        if name == "mtp_bad_shape":
+            shapes["mtp.fc.weight"] = [16, 8]
+        elif name == "mtp_no_gate":
+            del shapes["mtp.layers.0.mlp.gate.weight"]
+        elif name == "mtp_conflict":
+            root["mtp_num_hidden_layers"] = 2
+
     if name == "flat":
         del text["layer_types"]
         text["full_attention_interval"] = 2

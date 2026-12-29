@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """EP 输入上限、归属卡增长与故障换组。入口证据检查和 C++ 主机调度分开验收。"""
-from run_expert_group import probe
+from run_expert_group import probe as group_probe
+from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 from weaveinfer.qwen3_process_session import _capacity_evidence, _check_kv_growth, _check_kv_rejection
 from weaveinfer.tp_load import validate_load
@@ -9,10 +10,34 @@ HOST = tuple("budget_input_" + name for name in ("single", "chunk", "reject", "w
 HOST += tuple("budget_peer_" + name for name in ("full", "reverse", "tail", "bound", "busy", "cancel", "length"))
 HOST += tuple("budget_guard_" + name for name in (
     "before", "boundary", "full", "best", "peer", "conflict", "cancel", "retry", "tp"))
+OWNER = ("owner_plain", "owner_retry")
+OWNER_FIXTURES = (*OWNER, "owner_wrong", "owner_early")
+HOST += tuple("budget_release_" + name for name in ("ok", "other", "stale", "twice", "early")) + OWNER
 REJECT = ("reject_max", "reject_min", "reject_sum", "reject_equal", "reject_tp", "reject_new_group")
 GROW = ("grow_large", "grow_small", "grow_swapped", "grow_bad", "grow_negative", "grow_missing", "grow_bool",
         "grow_tp", "grow_tp_forged", "grow_wrong_error", "grow_new_group")
 VALID = {"reject_max", "reject_tp", "reject_new_group", "grow_large", "grow_small", "grow_tp", "grow_new_group"}
+
+
+def verify_owner(name, report):
+    """/** 检查定向归还的物理编号、重取次数与最终可用页，不能用进度充当最终结果。 */"""
+    retry = int(name == "owner_retry")
+    expected = dict(rank=1, draining=1, sends=1 + retry, rechecks=retry, ready_pages=18)
+    if (name not in OWNER or not isinstance(report, dict) or report.get("status") != "PASS" or
+            report.get("backend") != "process/release-progress" or
+            any(type(report.get(key)) is not int or report[key] != value for key, value in expected.items())):
+        raise ValueError("invalid owner release evidence")
+
+
+def probe(args, directory, row, *, peer=False):
+    """/** 复用原有调度检查器。定向连接用例单独调用主机归还协议检查器。 */"""
+    name = row["case"]
+    if name not in OWNER:
+        return group_probe(args, directory, row, peer=peer)
+    program = args.build.resolve() / "weaveinfer_release_progress_check"
+    row["native"] = run_case(name, [str(program), name], directory, 10)
+    verify_owner(name, row["native"])
+    return (name,)
 
 
 def fixture(directory, name, row):
@@ -22,6 +47,25 @@ def fixture(directory, name, row):
      * @param name 决定超限证据、请求长度和参与卡编号。
      * @param row 保存原始输入、回执和实际检测到的故障。
      */"""
+    if name in OWNER_FIXTURES:
+        retry = int(name != "owner_plain")
+        report = row["response"] = dict(status="PASS", backend="process/release-progress", rank=1,
+                                       sends=1 + retry, rechecks=retry, draining=1, ready_pages=18)
+        if name == "owner_wrong":
+            report["rank"] = 0
+        if name == "owner_early":
+            del report["ready_pages"]
+        try:
+            verify_owner("owner_retry" if retry else name, report)
+        except ValueError as error:
+            if name in OWNER:
+                raise
+            row["detected"] = str(error)
+        else:
+            if name not in OWNER:
+                raise AssertionError("incorrect release evidence accepted")
+        return
+
     expert = name not in ("reject_tp", "grow_tp", "grow_tp_forged")
     workers = [dict(rank=i, total_pages=n, free_pages=n) for i, n in enumerate((16, 18))]
     load = validate_load(dict(workers=workers, kv_cache_usage=0), 2, idle=True,
@@ -67,7 +111,7 @@ def fixture(directory, name, row):
         result["request"] = request
     try:
         _check_kv_rejection(result, request, capacity)
-        _check_kv_growth(result, request, capacity)
+        _check_kv_growth(result, request, capacity, vocab_size=16)
     except RuntimeError as error:
         if name in VALID or str(error) != reason:
             raise
@@ -78,5 +122,5 @@ def fixture(directory, name, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("专家组输入容量与归属卡增长", REJECT + GROW, HOST, (), fixture, None,
+    raise SystemExit(run_suite("专家组输入容量、增长与定向归还", REJECT + GROW + OWNER_FIXTURES, HOST, (), fixture, None,
                                probe=probe, model_free=True))

@@ -22,7 +22,8 @@ from weaveinfer.process_dp import ReplicaUnavailable
 from weaveinfer.qwen3_process_session import GenerationCancelled
 from weaveinfer.util import make_normal_llm_model
 
-CASES = tuple(f"{kind}_{policy}" for policy in POLICIES for kind in ("idle", "pending", "json", "sse")) + (
+CASES = tuple(f"{kind}_{policy}" for policy in POLICIES for kind in ("idle", "pending", "json", "sse", "rotation")) + (
+    "reserved_round_robin", "reserved_prefix",
     "idle_tp2", "pending_all_down", "cache_disconnect", "disconnect", "all_down", "pending_timeout", "pending_cancel", "normal_close", "both_active", "busy_exit")
 
 
@@ -37,6 +38,40 @@ def terminate(model, rank=0):
     """/** 仅关闭本用例在独立进程组创建的模拟协调器。 */"""
     session = model.replicas[rank].session
     os.kill(session._process.pid, signal.SIGKILL)
+
+
+def rotation_case(model, request, reserved, row):
+    """/**
+     * 在 DP4 中排除首个副本，检查剩余三个副本的两轮实际生成结果。
+     * @param model 已启动的普通 DP 模拟服务，路由和预约使用正式实现。
+     * @param request 固定请求模板，单 Token 输入确保可复用前缀均为零。
+     * @param reserved 为真时保留首个预约，否则终止首个模拟协调器。
+     * @param row 记录分配顺序和每次选择时的隔离集合。
+     */"""
+    prompt = dict(request, token_ids=[1])
+    ticket = None
+    if reserved:
+        ticket = model._reserve(request=prompt)
+    else:
+        terminate(model)
+        wait_for(lambda: model.replicas[0].session.process_group_reaped, "failed group not reaped")
+
+    try:
+        if reserved:
+            require(ticket["rank"] == 0, "unexpected reservation")
+        ranks = row["ranks"] = []
+        isolated = row["isolated"] = []
+        for _ in range(6):
+            result = model.generate(prompt)
+            ranks.append(result["dp_rank"])
+            isolated.append(result["dp_routing"]["isolated_ranks"])
+            require(result["token_ids"] == [1], "wrong generated token")
+        expected = [] if reserved else [0]
+        require(all(values == expected for values in isolated), "wrong isolation scope")
+        require(ranks == [1, 2, 3, 1, 2, 3], f"uneven replica rotation: {ranks}")
+    finally:
+        if ticket is not None:
+            model._withdraw(ticket)
 
 
 def queued_case(model, request, kind, row):
@@ -137,14 +172,18 @@ def fixture(directory, name, row):
         if policy not in POLICIES:
             kind, policy = name, "load"
         flags = ["--dp-routing", policy, "--tp-output", str(directory / "output")]
+        if kind in ("rotation", "reserved"):
+            flags.extend(["--dp", "4"])
         if kind == "idle_tp2":
             flags.extend(["--tp", "2"])
         if policy == "prefix":
             flags.extend(["--prefix-cache", "true"])
         with make_normal_llm_model(template.args(*flags)) as model:
-            failed, healthy = (r.session for r in model.replicas)
+            failed, healthy = (r.session for r in model.replicas[:2])
             row["workers"] = model.ready["workers"]
-            if kind in ("json", "sse", "both_active", "all_down"):
+            if kind in ("rotation", "reserved"):
+                rotation_case(model, template.request, kind == "reserved", row)
+            elif kind in ("json", "sse", "both_active", "all_down"):
                 http_case(model, template.model, kind, row)
             elif kind == "pending_all_down":
                 ticket = model._reserve(request=template.request)

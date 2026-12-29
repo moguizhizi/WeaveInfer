@@ -16,11 +16,31 @@ void Check(const std::string &directory, const std::string &mode) {
     cmd.modelDir = directory;
     cmd.prefillLimit = 2;
     cmd.requestSlots = 2;
-    Qwen35MoeShardLoader loader(directory, 0, 1);
+    if (mode.rfind("mtp_", 0) == 0 || mode == "split_mtp") cmd.mtp = 7;
+    if (mode == "mtp_prefix") cmd.prefix = PrefixOptions{128, 0};
+    if (mode == "mtp_bad_shape" || mode == "mtp_no_gate" || mode == "mtp_conflict") {
+        const std::string expected = mode == "mtp_conflict" ? "conflicting MoE parameter: mtp_num_hidden_layers" :
+            mode == "mtp_no_gate" ? "missing MoE tensor: mtp.layers.0.mlp.gate.weight" :
+                                    "unexpected MoE shape: mtp.fc.weight";
+        try {
+            Qwen35MoeShardLoader invalid(directory, 0, 1, cmd.mtp);
+        } catch (const std::runtime_error &error) {
+            if (std::string(error.what()).find(expected) == std::string::npos) throw;
+            std::cout << "REJECTED " << mode << " 0\n";
+            return;
+        }
+        throw std::logic_error("malformed prediction weights accepted");
+    }
+    Qwen35MoeShardLoader loader(directory, 0, 1, cmd.mtp);
     ExecutorReply reply{loader.Plan().vocab};
     reply.enabled = {"text", "greedy", "chunked_prefill", "preempt_release", "gpu_sampling"};
+    if (cmd.prefix) reply.enabled.push_back("prefix_cache");
+    if (cmd.mtp) {
+        reply.enabled.push_back("mtp");
+        reply.enabled.push_back(mode == "mtp_wrong_limit" ? "mtp_max_7" : "mtp_max_4");
+    }
     reply.kvPages = 16;
-    if (mode == "valid") reply.rankKVPools = {{{1, 16, 16}}};
+    if (mode == "valid" || cmd.mtp) reply.rankKVPools = {{{1, 16, 16}}};
     reply.prefill = PrefillLimits{};
     reply.weights = loader.WeightReport();
     const auto first = std::find_if(reply.weights.begin(), reply.weights.end(), [](const auto &slice) {
@@ -53,7 +73,9 @@ void Check(const std::string &directory, const std::string &mode) {
     } else if (mode == "prefill") {
         reply.prefill.reset();
         expected = "invalid MoE cache";
-    } else if (mode != "valid") {
+    } else if (mode == "mtp_wrong_limit") {
+        expected = "unexpected MoE prediction limit";
+    } else if (mode != "valid" && mode != "mtp_packed" && mode != "split_mtp" && mode != "mtp_prefix") {
         throw std::invalid_argument("unknown case");
     }
 

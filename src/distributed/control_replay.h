@@ -32,6 +32,31 @@ inline std::vector<uint8_t> WrapControl(uint64_t first, const std::vector<uint8_
 }
 
 /**
+ * 在原归还事务的最后一次异常核实中，仅向缺少确认的卡查询本代归还记录。
+ * @param request 首发 RTY1 帧体，包含原序号、EndRequest、请求键及原因。
+ * @return RTY1 下的 QueryState 扩展。保留原操作号、请求键和原因，禁止作为普通请求进度查询执行。
+ */
+inline std::vector<uint8_t> ReleaseQuery(const std::vector<uint8_t> &request) {
+    if (request.size() != 44 || Get32(request, 0) != kRetryControl || !Get64(request, 4))
+        throw std::invalid_argument("expected wrapped release");
+    const auto original = DecodeCommand(std::vector<uint8_t>(request.begin() + 12, request.end()));
+    if (original.op != ExecutorOp::EndRequest) throw std::invalid_argument("expected release command");
+
+    std::vector<uint8_t> query(request.begin(), request.begin() + 12);
+    Put32(query, uint32_t(ExecutorOp::QueryState));
+    PutKey(query, original.key);
+    Put32(query, 0x314c4552); // REL1，普通归还记录
+    Put32(query, uint32_t(original.reason));
+    return query;
+}
+
+/** 只用于选择核实路径，完整消息随后须和本连接的首次归还逐字节比对。 */
+inline bool IsReleaseQuery(const Message &message) {
+    return message.kind == Kind::ExecutorCommand && message.payload.size() == 48 &&
+           Get32(message.payload, 0) == kRetryControl && Get32(message.payload, 12) == uint32_t(ExecutorOp::QueryState);
+}
+
+/**
  * Worker 控制连接独占的最近一次可重试操作。通信线程按连接顺序提交，同卡新事务
  * 意味着此前的补发已全部送达或不再发送。这里只缓存小型协议结果，不持有请求或设备资源。
  */
@@ -46,6 +71,23 @@ public:
         if (origin.session != session || origin.sequence != first || origin.payload != request ||
             !response.empty() || bytes.empty()) throw std::runtime_error("invalid deferred control response");
         response = bytes;
+    }
+
+    /**
+     * 只读核实本代归还。传输层缓存仅用于核对首发身份和当时的页数，不替代执行器的持有记录。
+     * @param message 单独分配指令序号的查询，必须属于本连接上尚可核实的原事务。
+     * @param lookup 从模型回收历史和 Worker 活动表核实本代状态，禁止再次调用 EndRequest。
+     * @return 原回执的精确副本。记录缺失、换代、页数冲突均按核实失败处理。
+     */
+    template<class Lookup>
+    std::vector<uint8_t> QueryRelease(const Message &message, Lookup lookup) const {
+        if (!IsReleaseQuery(message) || !first || message.sequence <= first || message.session != session ||
+            response.empty() || message.payload != ReleaseQuery(request))
+            throw std::runtime_error("unmatched release query");
+
+        auto result = lookup(DecodeCommand(std::vector<uint8_t>(request.begin() + 12, request.end())));
+        if (result != response) throw std::runtime_error("conflicting release history");
+        return result;
     }
 
     /** 同卡开始其他操作，释放上一条事务的应答副本。执行器独立维护资源代次记录。 */
@@ -113,7 +155,9 @@ public:
 
     /** 归并首发的在途补发，禁止启动其他归还或混入另一代次。 */
     void Join(const Message &retry) {
-        if (!wrapped || retry.kind != first.kind || retry.session != first.session || retry.payload != first.payload ||
+        // 进度帧和核实查询可能在途交错。仍在回收时，查询只订阅本次操作经核验的最终回执。
+        if (!wrapped || retry.kind != first.kind || retry.session != first.session ||
+            (retry.payload != first.payload && (!IsReleaseQuery(retry) || retry.payload != ReleaseQuery(first.payload))) ||
             retry.sequence <= (duplicates.empty() ? first.sequence : duplicates.back()))
             throw std::runtime_error("conflicting pending release");
         duplicates.push_back(retry.sequence);
@@ -165,9 +209,10 @@ struct ControlTail {
 
 /**
  * 通信线程的定向诊断入口，只借用当前事务的逐卡监听位、就绪事件和截止时间。
- * 传入零事件时返回需要附加监听的描述符，未启用时留空。
+ * 传入零事件时返回附加监听的描述符，允许将本次唤醒时刻提前到查询补发时刻。
+ * 不改变外层事务的截止时间。未启用时留空。
  */
-using QueryMonitor = std::function<int(const std::vector<pollfd> &, short, Deadline)>;
+using QueryMonitor = std::function<int(const std::vector<pollfd> &, short, Deadline &)>;
 
 /**
  * 接收归还进度和最终回执，可选用独立序号重取尚未确认的查询或归还结果。
@@ -178,7 +223,8 @@ using QueryMonitor = std::function<int(const std::vector<pollfd> &, short, Deadl
  * @param policy 本次操作的重试配置。普通归还允许关闭。
  * @param body 与首次操作完全一致的原始控制消息体。
  * @param target 只读查询或 EP 独立归还的目标卡。普通 TP 归还传空，覆盖所有参与卡。
- * @param progress 可选的本次归还凭据。仅交付已核实的非末卡回执，查询不发布进度。
+ * @param progress 可选的本次归还凭据。普通及定向归还均以物理 Rank 报告重取和在途。
+ *                 仅普通 TP 可单独报告非末卡归还，查询不发布进度。
  * @param monitor 仅普通整组归还可在本卡最终确认后处理单卡查询。
  * @return 按 Rank 排列的确认消息，定向查询只返回一条。无法核实安全时抛出异常。
  */
@@ -191,7 +237,7 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
  * 通信线程在本卡确认归还或报告在途后下发独立计划。各批分别汇总，不补发计算。
  * @param watch 借用本组各卡连接与退出句柄。
  * @param sequence 全组最新预留或使用的序号，包含追加批次。
- * @param timeoutMs 归还和独立计算的总时限，毫秒，追加后不延长。
+ * @param timeoutMs 归还和各批计算分别从首次下发起算的时限，毫秒。追加时保持原归还截止时间。
  * @param policy 仅适用于原归还指令的重试规则。
  * @param end 正在收尾的唯一请求。
  * @param plans 独立于该请求的首批计算。

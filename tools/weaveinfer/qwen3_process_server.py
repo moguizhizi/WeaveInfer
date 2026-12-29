@@ -27,7 +27,9 @@ from . import process_admission
 from .process_dp import ReplicaUnavailable
 from .worker_recovery import RequestRecoveryFailed, WorkerUnavailable
 from .qwen3_limits import MAX_CONTEXT_TOKENS
-from .qwen3_process_chat import ROOT, QWEN35_EXECUTORS, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request
+from .qwen3_process_chat import (ROOT, QWEN35_EXECUTORS, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend,
+                                 compat_batch_family, compat_batch_options, model_identity,
+                                 prepare_request, valid_repeat_penalty, visible_tokens)
 from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationInterrupted, GenerationObserverError,
                                     GenerationRejected, GenerationTimedOut, Qwen3ProcessSession)
 
@@ -55,11 +57,16 @@ def validate_payload(payload, model_name):
     if not isinstance(payload, dict):
         raise HTTPError(400, "request must be a JSON object")
     fields = {"model", "messages", "max_tokens", "temperature", "top_p", "top_k", "seed", "stream", "stream_options",
-              "priority"}
+              "priority", "stop_token_ids", "repeat_penalty"}
     if set(payload) - fields:
         raise HTTPError(400, "unsupported fields: " + ", ".join(sorted(set(payload) - fields)))
     if payload.get("model") != model_name:
         raise HTTPError(404, "unknown model")
+    if not valid_repeat_penalty(payload.get("repeat_penalty", 1.0)):
+        raise HTTPError(400, "invalid repeat_penalty")
+    stops = payload.get("stop_token_ids", [])
+    if not isinstance(stops, list) or any(type(t) is not int or not 0 <= t <= 4294967295 for t in stops):
+        raise HTTPError(400, "stop_token_ids must be a list of nonnegative integer IDs")
     if type(payload.get("priority", 0)) is not int:
         raise HTTPError(400, "priority must be an integer")
     if type(payload.get("stream", False)) is not bool:
@@ -241,7 +248,9 @@ class ChatService:
         # 服务存活期间累计，仅显式启用后采集事件。所有计数由调度条件锁保护。
         self._metrics = {} if getattr(session, "enable_metrics", False) else None
         self._created = time.monotonic() if self._metrics is not None else None
-        self._tokenizer_lock = threading.Lock()
+        # HTTP 与模型文本接口可能共用一个实例。独立传入的分词器不占用模型侧的锁。
+        shared = getattr(session, "_text_lock", None) if getattr(session, "hf_tokenizer", None) is tokenizer else None
+        self._tokenizer_lock = shared if shared is not None else threading.Lock()
         self._stopping = False
         self.failure = None
         self._threads = []
@@ -306,6 +315,9 @@ class ChatService:
                 identity = dict(_uuid=job.internal_uuid) if self._dp_identity else {}
                 try:
                     job.reservation = self.session._reserve(job.cancel, job.deadline, **identity)
+                except TimeoutError as error:
+                    # 尚未登记请求。将选卡超时交付给客户端，避免连接层将它当作读写超时直接断开。
+                    raise HTTPError(504, "request deadline exceeded before DP admission") from error
                 except ReplicaUnavailable as error:
                     raise HTTPError(503, "no available DP replica") from error
                 job.dp_rank, job.dp_request_id = job.reservation['rank'], job.reservation['id']
@@ -443,6 +455,7 @@ class ChatService:
             request = prepare_request(self.model, self.tokenizer, None, messages=payload["messages"],
                 max_new_tokens=payload.get("max_tokens", 32), temperature=payload.get("temperature", 0.0),
                 top_k=payload.get("top_k", 0), top_p=payload.get("top_p", 1.0), seed=payload.get("seed", 0),
+                stop_token_ids=payload.get("stop_token_ids"), repeat_penalty=payload.get("repeat_penalty", 1.0),
                 coordinator_length_check=self._direct and (self._dp_identity or "kv_capacity" in self.session.ready))
         if job.cancel.is_set() or time.monotonic() >= job.deadline:
             raise HTTPError(job.cancel_status if job.cancel.is_set() else 504,
@@ -466,7 +479,7 @@ class ChatService:
                     for suffix, delta in (("_ns", int(elapsed * 1e9)), ("_count", 1)):
                         self._metrics[key + suffix] = self._metrics.get(key + suffix, 0) + delta
                 last_token = now
-            if decoder is None:
+            if decoder is None or token in request.get("stop_token_ids", ()):
                 return
             with self._tokenizer_lock:
                 text = decoder.push(token)
@@ -479,8 +492,10 @@ class ChatService:
             timer.start()
         try:
             if self._dp_identity and job.reservation is None:
-                job.reservation = self.session._reserve_accepted(job.cancel, job.deadline, request, job.internal_uuid)
-            identified = (self._direct or self._dp_identity or getattr(self.session, "_dense_qwen35", False)
+                job.reservation = self.session._reserve(job.cancel, job.deadline, request,
+                                                        _uuid=job.internal_uuid, _accepted=True)
+            identified = (self._direct or self._dp_identity or getattr(self.session, "accepts_round_uuid", False) is True
+                          or getattr(self.session, "_dense_qwen35", False)
                           or getattr(self.session, "backend", None) in QWEN35_EXECUTORS)
             extra = {"_uuid": job.internal_uuid} if identified else {}
             if job.payload.get("priority", 0):
@@ -519,10 +534,11 @@ class ChatService:
                 raise HTTPError(job.cancel_status, job.cancel_reason)
         else:
             with self._tokenizer_lock:
-                text = self.tokenizer.decode(report["token_ids"], skip_special_tokens=True, clean_up_tokenization_spaces=False)
+                text = self.tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True,
+                                             clean_up_tokenization_spaces=False)
         return dict(id="chatcmpl-" + job.id, object="chat.completion", created=job.created, model=self.model_name,
                     choices=[dict(index=0, message=dict(role="assistant", content=text),
-                                  finish_reason="stop" if report["finish_reason"] == "eos" else "length")],
+                                  finish_reason="stop" if report["finish_reason"] in ("eos", "stop") else "length")],
                     usage=dict(prompt_tokens=len(request["token_ids"]), completion_tokens=len(report["token_ids"]),
                                total_tokens=len(request["token_ids"]) + len(report["token_ids"])))
 
@@ -562,8 +578,10 @@ class ChatService:
         except Exception as error:
             self.failure = str(error)
             status, response = 503, error_body("generation failed; inspect server logs")
+
         with self._condition:
-            if (self._direct or self._load_routing) and status == 200:
+            # 原生成功到文本交付之间仍可能收到取消或到达时限。所有入口在同一把锁内复核并收尾。
+            if status == 200:
                 if job.cancel.is_set():
                     status, response = job.cancel_status, error_body(job.cancel_reason)
                 elif time.monotonic() >= job.deadline:
@@ -706,12 +724,20 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self._sse_data(chunk(dict(role="assistant", content="")))
 
+        def stopped():
+            # 原生超时可能先于 HTTP 定时线程完成。已按时成功收尾的请求仍须排空有效文本。
+            if not job.done.is_set() and not job.cancel.is_set() and time.monotonic() >= job.deadline:
+                service.cancel(job.id, 504, "request deadline exceeded", expected_job=job)
+            return job.cancel.is_set() or (job.done.is_set() and job.status in (499, 504))
+
         while True:
             if self._disconnected():
                 service.cancel(job.id, 499, "client disconnected", expected_job=job)
                 return
-            if time.monotonic() >= job.deadline and not job.done.is_set():
-                service.cancel(job.id, 504, "request deadline exceeded", expected_job=job)
+            if stopped():
+                if job.done.wait(0.05):
+                    break
+                continue
             try:
                 text = job.events.get(timeout=0.05)
             except queue.Empty:
@@ -727,9 +753,14 @@ class ChatHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                         heartbeat = time.monotonic()
                     continue
+            # 取队列和写响应头均可能阻塞。取消后不再启动新流或发送尚未交付的增量。
+            if stopped():
+                continue
             if not started:
                 start()
                 started = True
+                if stopped():
+                    continue
             self._sse_data(chunk(dict(content=text)))
 
         if job.status != 200:
@@ -942,6 +973,32 @@ def serve_model(session, tokenizer, model_path, model_name, output, *, host, por
             signal.signal(signum, handler)
 
 
+def _supervised_model(args, output):
+    """/**
+     * 将独立 HTTP 入口适配至公共副本监督流程。模型、执行参数和逻辑卡顺序在首次启动前固定。
+     * @param args 本次命令行解析结果，重建次数及间隔由副本池统一校验。
+     * @param output 本次服务的日志目录，每个协调进程会话使用独立子目录。
+     * @return 已完成就绪握手的单副本池，由服务在退出时关闭。
+     */"""
+    from .process_dp import ProcessDPModel
+    from .util import make_normal_parser
+
+    devices = [int(value) for value in args.devices.split(",")]
+    options = make_normal_parser("HTTP").parse_args([str(args.model), "--tp-backend", "process",
+                                                     "--tp", str(len(devices))])
+    options.command = "serve"
+    options.tp_compat_batch = getattr(args, "tp_compat_batch", False)
+    options.tp_binary, options.tp_worker = str(args.binary), str(args.worker)
+    options.tp_output, options.tp_timeout = str(output), args.session_timeout
+    options.tp_queue_size, options.tp_request_timeout = args.queue_size, args.request_timeout
+    options.gpu_mem_ratio = args.gpu_memory_utilization
+    options.dp_restart_limit, options.dp_restart_interval_ms = args.dp_restart_limit, args.dp_restart_interval_ms
+    options.cuda_graph, options.cuda_graph_padding, options.mtp = args.cuda_graph, args.cuda_graph_padding, args.mtp
+    options.max_batch, options.max_batched_tokens = args.max_batch, args.max_batched_tokens
+    vars(options).update(process_admission.options(args))
+    return ProcessDPModel(options, _single_devices=devices)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
@@ -952,6 +1009,7 @@ def main():
     parser.add_argument("--no-cuda-graph-padding", dest="cuda_graph_padding", action="store_false",
                         help="仅按实际批次精确选图")
     parser.add_argument("--cuda-graph", action="store_true", help="显式启用普通 Decode 图，Qwen3.5 稠密模型按 TP 组共同规格执行")
+    parser.add_argument("--tp-compat-batch", action="store_true", help="稠密 Qwen3 或 Qwen2 MoE 普通进程 TP 常驻组批")
     parser.add_argument("--devices", help="逻辑设备列表，Qwen3.5 稠密模型需显式指定")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
@@ -963,9 +1021,13 @@ def main():
     parser.add_argument("--max-inflight-requests", type=int, help="服务进程未结束请求总数上限，省略时不限")
     parser.add_argument("--request-timeout", type=float, default=120)
     parser.add_argument("--session-timeout", type=float, default=180)
+    parser.add_argument("--dp-restart-limit", type=int, help="本次服务中协调器重建次数上限，须与间隔同时指定")
+    parser.add_argument("--dp-restart-interval-ms", type=int, help="旧组回收确认至下一次重建的等待毫秒数")
     parser.add_argument("--output", type=Path, default=ROOT / "test/distributed/results/http-server")
     args = parser.parse_args()
     if args.devices is None:
+        if args.tp_compat_batch:
+            parser.error("--tp-compat-batch requires explicit --devices")
         if model_backend(args.model.resolve()) in QWEN35_EXECUTORS:
             parser.error("Qwen3.5 requires explicit --devices")
         args.devices = "0,1"
@@ -979,12 +1041,20 @@ def main():
     (output / "command.txt").write_text(shlex.join([sys.executable, *sys.argv]) + "\n")
     try:
         os.environ["USE_TORCH"] = "0"
+        if args.dp_restart_limit is not None or args.dp_restart_interval_ms is not None:
+            with _supervised_model(args, output) as model:
+                return serve_model(model, model.hf_tokenizer, model.model_path, args.model_name, output,
+                                   host=args.host, port=args.port, queue_size=args.queue_size,
+                                   request_timeout=args.request_timeout, max_inflight_requests=args.max_inflight_requests)
+
+        compat = compat_batch_family(model_identity(args.model.resolve())[1]) if args.tp_compat_batch else None
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
         with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
                                 timeout=args.session_timeout, utilization=args.gpu_memory_utilization, cuda_graph=args.cuda_graph,
                                 online=True, max_batch=args.max_batch, mtp=args.mtp, cuda_graph_padding=args.cuda_graph_padding,
-                                max_batched_tokens=args.max_batched_tokens, **process_admission.options(args)) as session:
+                                max_batched_tokens=args.max_batched_tokens, **compat_batch_options(compat),
+                                **process_admission.options(args)) as session:
             return serve_model(session, tokenizer, args.model.resolve(), args.model_name, output,
                                host=args.host, port=args.port, queue_size=args.queue_size,
                                request_timeout=args.request_timeout, max_inflight_requests=args.max_inflight_requests)

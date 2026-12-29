@@ -4105,7 +4105,7 @@ Worker 跟踪输入、分数及其所有消费者的最后一次访问。前向�
 
 普通 TP 需要统一下一步的输入 Token。通过一致性验证时，各卡可分别采样。无法保证一致时，由 Rank 0 采样并广播。两种方式都允许下一轮直接使用设备端的结果。
 
-[C++ 公共采样模块](../../src/distributed/process_sampling.cpp)负责参数检查与 CPU 参考计算。Qwen3 普通 TP、MoE 和两条 PD 路径共用分数处理规则。普通 TP 的主机采样和稠密 PD 已接入[请求级抽样序列](IMPLEMENTATION_PLAN.md#sampling-request-stream)。各兼容入口保留原有随机流，相同种子在不同随机数引擎下可能产生不同样本。Qwen3.5 稠密 TP1 由 [Worker 在 GPU 上完成贪心或随机采样](IMPLEMENTATION_PLAN.md#sampling-device-random)。正温度请求的抽样序列在 Worker 内按请求维护，设备根据本步随机数选择 Token。只有显式开启采样诊断才用相同分数和抽样值做 [CPU 对照](IMPLEMENTATION_PLAN.md#sampling-cpu-reference)。
+[C++ 公共采样模块](../../src/distributed/process_sampling.cpp)负责参数检查与 CPU 参考计算。Qwen3 普通 TP、MoE 和两条 PD 路径共用分数处理规则。Qwen3 和 Qwen2 MoE 普通 TP 的单请求生成已按全组加载能力接入[设备采样和结果槽](IMPLEMENTATION_PLAN.md#compat-device-sampling)，待编译及实机验证。普通 TP 的主机采样和稠密 PD 已接入[请求级抽样序列](IMPLEMENTATION_PLAN.md#sampling-request-stream)。各兼容入口保留原有随机流，相同种子在不同随机数引擎下可能产生不同样本。Qwen3.5 稠密 TP1 由 [Worker 在 GPU 上完成贪心或随机采样](IMPLEMENTATION_PLAN.md#sampling-device-random)。正温度请求的抽样序列在 Worker 内按请求维护，设备根据本步随机数选择 Token。只有显式开启采样诊断才用相同分数和抽样值做 [CPU 对照](IMPLEMENTATION_PLAN.md#sampling-cpu-reference)。
 
 <a id="sampling-placement"></a>
 
@@ -5820,18 +5820,18 @@ flowchart TD
 
 **每个请求本轮预测多少个 Token**
 
-- 复用 [`--mtp` 配置入口 util.py:565](../../tools/weaveinfer/util.py#L565)。默认值 0 表示关闭，正整数表示每个请求每轮的候选数量上限。见 [TP-04AN1](../../project/TODO.md#tp-04an1)。
-- 执行器上报当前执行路径实际支持的最大预测数量。现有 Qwen3.5 线程后端允许配置至 8，批量验证快速路径最多支持 5 个候选，见 [qwen3_5.cpp:127](../../src/models/qwen3_5.cpp#L127-L132) 和 [qwen3_5.cpp:15492](../../src/models/qwen3_5.cpp#L15492-L15497)。这两个数值仅适用于相应实现。见 [TP-04AN2](../../project/TODO.md#tp-04an2)。
+- 复用 [`--mtp` 配置入口 util.py:577](../../tools/weaveinfer/util.py#L577)。默认值 0 表示关闭，正整数表示每个请求每轮的候选数量上限。见 [TP-04AN1](../../project/TODO.md#tp-04an1)。
+- 执行器上报当前执行路径实际支持的最大预测数量。现有 Qwen3.5 线程后端允许配置至 8，批量验证快速路径最多支持 5 个候选，见 [qwen3_5.cpp:132](../../src/models/qwen3_5.cpp#L132-L137) 和 [qwen3_5.cpp:16378](../../src/models/qwen3_5.cpp#L16378-L16384)。这两个数值仅适用于相应实现。见 [TP-04AN2](../../project/TODO.md#tp-04an2)。
 - C++ 请求调度器取配置上限与执行器上限的较小值，再根据本轮可用资源按请求缩小预测数量。例如配置上限为 8，执行器最多支持 5，本轮资源只够预测 4 个，就安排 4 个。见 [TP-04AN3](../../project/TODO.md#tp-04an3)。
 
 **预测、验证与接受**
 
-1. **预测候选。** Qwen3.5 执行器从已确认的最后一个 Token 和相关隐藏状态开始，依次预测后续候选，每一步都使用上一步的预测结果。其他模型由各自执行器决定预测方式。见[线程后端的链式预测 qwen3_5.cpp:14119](../../src/models/qwen3_5.cpp#L14119-L14146) 和 [TP-04AN4](../../project/TODO.md#tp-04an4)。
-2. **一次前向验证。** 将上轮已输出、尚未写入主模型缓存的 Token `X` 与本轮的 K 个候选按顺序送入主模型。由于候选已经给出，主模型可以并行计算 K+1 个位置的词表分数。因果约束保证每个位置只使用截至该位置的前缀。前 K 行分别验证下一个候选，最后一行供全部接受时生成额外 Token。见[输入组织 qwen3_5.cpp:14113](../../src/models/qwen3_5.cpp#L14113-L14118)、[批量验证 qwen3_5.cpp:16009](../../src/models/qwen3_5.cpp#L16009-L16020) 和 [TP-04AN5](../../project/TODO.md#tp-04an5)。
-3. **只接受连续前缀。** 贪心采样逐个比较候选与主模型选出的 Token，严格相同才接受。首个不匹配位置采用主模型的结果，丢弃其余候选及基于错误前缀的后续结果。全部匹配时追加最后一行选出的 Token。见 [qwen3_5.cpp:14035](../../src/models/qwen3_5.cpp#L14035-L14063) 和 [TP-04AN6](../../project/TODO.md#tp-04an6)。
-4. **逐个检查停止条件。** 按顺序处理每个待提交 Token，遇到 EOS、指定停止 Token、输出长度或上下文长度限制时，沿用普通生成的停止规则，不再提交后续 Token。`X` 已在上一轮输出，本轮不重复提交。见 [qwen3_5.cpp:18435](../../src/models/qwen3_5.cpp#L18435-L18483) 和 [TP-04AN7](../../project/TODO.md#tp-04an7)。
+1. **预测候选。** Qwen3.5 执行器从已确认的最后一个 Token 和相关隐藏状态开始，依次预测后续候选，每一步都使用上一步的预测结果。其他模型由各自执行器决定预测方式。见[线程后端的链式预测 qwen3_5.cpp:14997](../../src/models/qwen3_5.cpp#L14997-L15033) 和 [TP-04AN4](../../project/TODO.md#tp-04an4)。
+2. **一次前向验证。** 将上轮已输出、尚未写入主模型缓存的 Token `X` 与本轮的 K 个候选按顺序送入主模型。由于候选已经给出，主模型可以并行计算 K+1 个位置的词表分数。因果约束保证每个位置只使用截至该位置的前缀。前 K 行分别验证下一个候选，最后一行供全部接受时生成额外 Token。见[输入组织 qwen3_5.cpp:14991](../../src/models/qwen3_5.cpp#L14991-L14996)、[批量验证 qwen3_5.cpp:16119](../../src/models/qwen3_5.cpp#L16119-L16121) 和 [TP-04AN5](../../project/TODO.md#tp-04an5)。
+3. **只接受连续前缀。** 贪心采样逐个比较候选与主模型选出的 Token，严格相同才接受。首个不匹配位置采用主模型的结果，丢弃其余候选及基于错误前缀的后续结果。全部匹配时追加最后一行选出的 Token。见 [qwen3_5.cpp:14913](../../src/models/qwen3_5.cpp#L14913-L14942) 和 [TP-04AN6](../../project/TODO.md#tp-04an6)。
+4. **逐个检查停止条件。** 按顺序处理每个待提交 Token，遇到 EOS、指定停止 Token、输出长度或上下文长度限制时，沿用普通生成的停止规则，不再提交后续 Token。`X` 已在上一轮输出，本轮不重复提交。见 [qwen3_5.cpp:19313](../../src/models/qwen3_5.cpp#L19313-L19354) 和 [TP-04AN7](../../project/TODO.md#tp-04an7)。
 
-**随机采样单独处理。** 候选接受规则与拒绝后的补采样算法须共同保证输出符合主模型在相同采样参数下的目标分布。现有线程后端对非贪心采样使用 Typical Acceptance，见 [qwen3_5.cpp:16068](../../src/models/qwen3_5.cpp#L16068-L16080)。具体算法及其分布验证方法仍需评估，见 [TP-04AN8](../../project/TODO.md#tp-04an8)。
+**随机采样单独处理。** 候选接受规则与拒绝后的补采样算法须共同保证输出符合主模型在相同采样参数下的目标分布。现有线程后端对非贪心采样使用 Typical Acceptance，见 [qwen3_5.cpp:14915](../../src/models/qwen3_5.cpp#L14915-L14941) 和 [fastllm-cuda.cu:13858](../../src/devices/cuda/fastllm-cuda.cu#L13858-L13869)。进程后端的[候选方案与验证方法](IMPLEMENTATION_PLAN.md#mtp-random-review)待确认，见 [TP-04AN8](../../project/TODO.md#tp-04an8)。
 
 <a id="fig-mtp-verification"></a>
 

@@ -1,3 +1,4 @@
+#include "distributed/executor_batch.h"
 #include "distributed/executor_protocol.h"
 #include "distributed/process_generation.h"
 
@@ -83,6 +84,39 @@ GenerationBackend Host(size_t world, uint32_t restored) {
 }
 
 /**
+ * 两个入口都必须在首次前向前隔离只满足整页、却不满足显式保存间隔的恢复回执。
+ * @param session 已配置显式间隔的主机会话，回执中的错误位置由检查器注入。
+ * @param direct 为真走同步生成，否则走常驻调度。
+ */
+void RejectOffInterval(ProcessGeneration &session, bool direct) {
+    const std::vector<uint32_t> prompt(1152, 5);
+    const std::string uuid = "20112233445546778899aabbccddeeff";
+    GenerationOptions options;
+    options.maxNewTokens = 1;
+    try {
+        if (direct) {
+            session.Generate(prompt, options, uuid, false, {}, {});
+        } else {
+            GenerationEvents events;
+            events.done = [](uint32_t, const GenerationResult &, const std::string &) {
+                throw std::runtime_error("unexpected delivery after invalid restore");
+            };
+            session.Enqueue(2, uuid, prompt, options);
+            session.Advance(events);
+        }
+    } catch (const std::runtime_error &error) {
+        if (std::string(error.what()) != "restored prefix outside snapshot interval") throw;
+        try {
+            session.RequireIdle();
+        } catch (const std::runtime_error &) {
+            std::cout << "ISOLATED " << error.what() << '\n';
+            return;
+        }
+    }
+    throw std::runtime_error("invalid snapshot interval accepted");
+}
+
+/**
  * 用一轮完成一个生成请求，同时记录首块的预算变化和真正交付的结果。
  * @param session 正式生成会话。设备路径与预热共用同一批 Worker。
  * @param warm 只填充首个共享页，后续输入从第二页起不同。
@@ -131,14 +165,17 @@ void Request(ProcessGeneration &session, bool warm, bool device, bool cancel) {
  * 两个请求各占 8 个整页，在下一次追加时由调度器选择一个请求抢占。
  * @param restored 第二代实际可恢复的前缀长度，单位 Token。
  * @param released 记录旧代归还，生命周期覆盖整个会话。
+ * @param rejection 测试模式。指定拒绝时模拟新代全卡未分配或一张卡已定向归还。
  * @return 逐卡编解码正式回执的主机适配层，不模拟 GPU 缓存内容。
  */
-GenerationBackend ReentryHost(uint32_t restored, bool &released) {
+GenerationBackend ReentryHost(uint32_t restored, bool &released, const std::string &rejection) {
     GenerationBackend backend;
     backend.ranks = 2;
     backend.residentPageTokens = 128;
     backend.validate = [](const auto &, const auto &, uint32_t) {};
-    backend.submit = [restored, &released](const ExecutorCommand &cmd, const GenerationInput &) {
+    // 只镜像第二代的首次绑定。设备结果值由 TP2 设备用例另外核对。
+    auto active = std::make_shared<sync_worker::ActiveRequests>();
+    backend.submit = [restored, &released, active, rejection](const ExecutorCommand &cmd, const GenerationInput &) {
         ExecutorReply row{32};
         if (cmd.op == ExecutorOp::LoadModel) {
             row.kvPages = 16;
@@ -159,11 +196,36 @@ GenerationBackend ReentryHost(uint32_t restored, bool &released) {
                     cmd.restorePages != 8 || !std::all_of(cmd.prompt.begin(), cmd.prompt.end() - 1,
                                                          [](uint32_t token) { return token == 6; }))
                     throw std::runtime_error("wrong generation history or restore budget");
-                row.computed = restored;
-                row.usage.pages = restored / 128;
+                if (!rejection.empty()) {
+                    std::vector<uint8_t> returned;
+                    if (rejection == "reenter_host_rollback") returned = {0, 1};
+                    throw BeginRejected(cmd.key, ExecutorCode::RESOURCE_EXHAUSTED, "registration refused",
+                                        2, ResourceUsage{}, std::move(returned));
+                }
+                ModelInfo model{};
+                model.vocabSize = 32;
+                model.capacity.slots = 1;
+                auto begin = cmd;
+                auto input = std::make_shared<const std::vector<uint32_t>>(std::move(begin.prompt));
+                BeginInfo info{cmd.key, 3, restored, {restored / 128, 1, 0}, false, "reentry"};
+                if (restored == 896) {
+                    // 本卡先命中全部历史，另一张卡拒绝该快照。共同恢复缩短一页后不能沿用旧槽输入。
+                    BeginInfo full{cmd.key, 2, 1024, {8, 1, 0}, false, "reentry"};
+                    sync_worker::FinishBegin(*active, model, begin, 0, full, false, {}, input);
+                    if (active->at(cmd.key.uuid).restoredToken != 17)
+                        throw std::runtime_error("missing initial restored input");
+                    row.declinedPrefix = 1024;
+                    row = protocol::CompletePrefixRestore(cmd, row, [&](ExecutorCommand retry) {
+                        return sync_worker::FinishBegin(*active, model, retry, 0, info, false);
+                    });
+                } else {
+                    row = sync_worker::FinishBegin(*active, model, begin, 0, info, false, {}, input);
+                }
             }
         } else if (cmd.op != ExecutorOp::EndRequest && cmd.op != ExecutorOp::UnloadModel) {
             throw std::runtime_error("unexpected reentry control");
+        } else if (!rejection.empty() && cmd.op == ExecutorOp::EndRequest && cmd.key.generation == 2) {
+            throw std::runtime_error("duplicate release of rejected generation");
         }
 
         std::vector<protocol::Message> frames(2);
@@ -171,9 +233,22 @@ GenerationBackend ReentryHost(uint32_t restored, bool &released) {
             frames[rank].payload = protocol::EncodeReply(cmd, row, rank);
         return protocol::DecodeGroupControlReply(cmd, frames, frames.size());
     };
-    backend.batch = [](const std::vector<ExecutorCommand> &plans) {
+    backend.batch = [active, restored](const std::vector<ExecutorCommand> &plans) {
         std::vector<ExecutorReply> rows;
         for (const auto &cmd : plans) {
+            if (cmd.key.generation == 2 && cmd.start == restored) {
+                float slot = -1;
+                sync_worker::SampleBindings bindings;
+                const auto batch = sync_worker::PrepareBatch({cmd}, *active, &slot, 1, 0, &bindings);
+                bindings.Check(batch, *active, &slot, 1);
+                const auto &item = batch.items.at(0);
+                const auto &owner = active->at(cmd.key.uuid);
+                if (owner.accepted != 1 || owner.sample || (restored == 1024
+                        ? item.phase != Phase::Decode || item.decodeId != 17 || item.decodeToken != &slot ||
+                          item.sampleStep != 2 || item.count != 1
+                        : item.phase != Phase::Prefill || item.decodeId || item.decodeToken || owner.restoredToken))
+                    throw std::runtime_error("wrong reentry input binding");
+            }
             ExecutorReply row{32};
             row.computed = cmd.start + cmd.count;
             row.usage = {(row.computed + 127) / 128, 1, 0};
@@ -193,8 +268,9 @@ GenerationBackend ReentryHost(uint32_t restored, bool &released) {
  * @param session 容量为 16 个公共逻辑页的 TP2 会话。
  * @param device 设备模式用每一步实际返回的完整词表复核贪心采样。
  * @param expected 第二个请求重新准入时应恢复的位置。
+ * @param rejected 第二代初始化失败时只保留第一代已经交付的 Token。
  */
-void Reentry(ProcessGeneration &session, bool device, uint32_t expected) {
+void Reentry(ProcessGeneration &session, bool device, uint32_t expected, bool rejected = false) {
     GenerationOptions options;
     options.maxNewTokens = 2;
     std::vector<std::vector<uint32_t>> delivered(3);
@@ -209,6 +285,14 @@ void Reentry(ProcessGeneration &session, bool device, uint32_t expected) {
         delivered[id].push_back(token);
     };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        if (rejected && id == 2) {
+            if (done[id] || !result.admitted || error != "registration refused" || result.finishReason != "error" ||
+                delivered[id] != std::vector<uint32_t>{17} || result.tokenIds != delivered[id] || result.restoredTokens)
+                throw std::runtime_error("lost earlier delivery on allocation failure");
+            done[id] = true;
+            std::cout << "REFUSED 2 17\n";
+            return;
+        }
         if (!id || id > 2 || done[id] || !error.empty() || result.finishReason != "length" ||
             delivered[id].size() != 2 || result.tokenIds != delivered[id] ||
             result.restoredTokens != (id == 2 ? expected : 0))
@@ -240,7 +324,8 @@ int main(int argc, char **argv) {
         const uint32_t restored = std::stoul(argv[3]);
         const bool cancel = std::string(argv[4]) == "1";
         const bool reenter = std::string(argv[1]).rfind("reenter_", 0) == 0;
-        if (reenter && (world != 2 || cancel || restored % 128 || restored > 1024))
+        // 主机回执固定模拟双卡。实机用同一正式调度路径，允许四卡各自恢复不同数量的页。
+        if (reenter && ((world != 2 && !(argc == 7 && world == 4)) || cancel || restored % 128 || restored > 1024))
             throw std::invalid_argument("invalid reentry arguments");
         if (argc == 7) {
             ProcessGroupOptions options;
@@ -255,6 +340,12 @@ int main(int argc, char **argv) {
                                       {2, reenter ? 256u : 2048u}, {}, PrefixOptions{reenter ? 1024u : 128u, 0});
             if (reenter) {
                 Reentry(session, true, restored);
+                // 验收结束后逐卡核对请求占用。允许缓存继续持有前缀，不在正式调度路径增加查询。
+                for (size_t rank = 0; rank < world; ++rank) {
+                    const auto state = group.QueryWorker(rank, {ExecutorOp::QueryState});
+                    if (state.usage.slots || state.usage.pages || state.usage.bytes)
+                        throw std::runtime_error("unreleased reentry request on rank " + std::to_string(rank));
+                }
             } else {
                 std::cout << "POOL " << session.ResidentLimit().pages << '\n';
                 Request(session, true, true, false);
@@ -266,16 +357,26 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("unclean shutdown");
         } else if (reenter) {
             bool released = false;
-            ProcessGeneration session(ReentryHost(restored, released), "host", "text", 128, 0.9,
-                                      {2, 256}, {}, PrefixOptions{1024, 0});
-            Reentry(session, false, restored);
+            const std::string mode = argv[1];
+            const bool reject = mode == "reenter_host_refused" || mode == "reenter_host_rollback";
+            // 主机要分别构造恢复 128、896 和 1024 的有效快照，按每页保存。设备用例仍按 1024 保存。
+            ProcessGeneration session(ReentryHost(restored, released, reject ? mode : ""), "host", "text", 128, 0.9,
+                                      {2, 256}, {}, PrefixOptions{128, 0});
+            Reentry(session, false, restored, reject);
             if (!released) throw std::runtime_error("missing preemption");
             session.Unload();
         } else {
-            ProcessGeneration session(Host(world, restored), "host", "text", 2048, 0.9, {2, 2048}, {},
-                                      PrefixOptions{128, 0});
-            Request(session, false, false, cancel);
-            session.Unload();
+            const std::string mode = argv[1];
+            const bool invalid = mode == "interval_direct" || mode == "interval_batch";
+            const auto policy = mode == "first_page" ? PrefixOptions{0, 8} :
+                                PrefixOptions{invalid || mode == "longest" ? 1024u : 128u, 0};
+            ProcessGeneration session(Host(world, restored), "host", "text", 2048, 0.9, {2, 2048}, {}, policy);
+            if (invalid) {
+                RejectOffInterval(session, mode == "interval_direct");
+            } else {
+                Request(session, false, false, cancel);
+                session.Unload();
+            }
         }
         std::cout << "CHECKED " << argv[1] << ' ' << world << '\n';
     } catch (const std::exception &e) {

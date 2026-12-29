@@ -965,6 +965,9 @@ if (BUILD_PROCESS_TP)
     add_executable(weaveinfer_qwen35_moe_report_check EXCLUDE_FROM_ALL test/distributed/qwen35_moe_report_check.cpp)
     target_include_directories(weaveinfer_qwen35_moe_report_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_qwen35_moe_report_check PRIVATE weaveinfer_process_tp)
+    add_executable(weaveinfer_compat_batch_check EXCLUDE_FROM_ALL test/distributed/compat_batch_check.cpp)
+    target_include_directories(weaveinfer_compat_batch_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_compat_batch_check PRIVATE weaveinfer_process_tp)
     add_executable(weaveinfer_qwen35_validation_check EXCLUDE_FROM_ALL test/distributed/qwen35_validation.cpp)
     target_include_directories(weaveinfer_qwen35_validation_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_qwen35_validation_check PRIVATE weaveinfer_process_tp)
@@ -995,7 +998,9 @@ if (BUILD_PROCESS_TP)
             ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUDART})
         add_library(weaveinfer_tp_layer STATIC src/distributed/qwen3_layer.cu
             src/distributed/executor_worker.cpp src/distributed/executor_sampling.cu src/distributed/vocabulary_embedding.cu
-            src/distributed/qwen3_executor.cpp src/distributed/qwen35_executor.cpp src/distributed/qwen35_weights.cpp
+            src/distributed/qwen3_executor.cpp src/distributed/compat_batch_executor.cpp
+            src/distributed/qwen3_batch_executor.cpp src/distributed/qwen2_moe_batch_executor.cpp
+            src/distributed/qwen35_executor.cpp src/distributed/qwen35_weights.cpp
             src/distributed/qwen35_paged_kv.cpp src/distributed/qwen35_conv_history.cpp
             src/distributed/qwen35_moe_model.cpp src/distributed/qwen35_moe_cache.cpp
             src/distributed/qwen35_moe_block.cu src/distributed/qwen35_moe_full.cu

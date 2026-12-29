@@ -7,6 +7,10 @@ class WorkerUnavailable(RuntimeError):
     """/** 当前 TP 组正在隔离，尚未提交的新请求可由服务入口返回暂时不可用。 */"""
 
 
+class SubmissionUnavailable(WorkerUnavailable):
+    """/** 仅在生成指令尚未登记或尝试写入时抛出。服务可保留原预约，发送中断及在途失败不得使用。 */"""
+
+
 class RequestRecoveryFailed(WorkerUnavailable):
     """/** 故障组终止时交付给一个提交的错误。原记录用于审计，不能作为生成成功或资源已归还的证明。 */"""
 
@@ -25,13 +29,25 @@ class GroupFailure(RuntimeError):
 
 
 def options(args):
-    """/** 仅转交显式指定的重建参数，不为旧会话注入默认值。 */"""
+    """/** 分别校验显式配置的组重建和本代归还重试参数，旧会话继续使用原协议。 */"""
+    result = {}
     limit = getattr(args, 'worker_restart_limit', None)
     interval = getattr(args, 'worker_restart_interval_ms', None)
-    if limit is None and interval is None:
-        return {}
-    validate(limit, interval)
-    return dict(worker_restart_limit=limit, worker_restart_interval_ms=interval)
+    if limit is not None or interval is not None:
+        validate(limit, interval)
+        result.update(worker_restart_limit=limit, worker_restart_interval_ms=interval)
+    retries = getattr(args, 'release_retry_limit', None)
+    spacing = getattr(args, 'release_retry_interval_ms', None)
+    if retries is not None or spacing is not None:
+        validate_release(retries, spacing)
+        result.update(release_retry_limit=retries, release_retry_interval_ms=spacing)
+    return result
+
+
+def validate_release(limit, interval):
+    """/** 常驻协调器使用 30 秒操作时限。间隔与次数均为正整数，最后一次查询须留出应答时间。 */"""
+    if type(limit) is not int or type(interval) is not int or min(limit, interval) < 1 or limit * interval >= 30000:
+        raise ValueError('set --release-retry-limit and --release-retry-interval-ms together below 30000 ms')
 
 
 def validate(limit, interval):
@@ -155,7 +171,8 @@ def failures(error, pending):
                 (reason == "length" and count != ticket.limit) or
                 (ticket.streaming and count != ticket.steps) or (count and kind in ("waiting", "prefill")) or
                 (kind != "cleanup" and reason != "error") or
-                reason not in ("eos", "length", "stop", "cancelled", "timeout", "error")):
+                reason not in ("eos", "length", "stop", "cancelled", "timeout", "error") or
+                not ticket.matches_finish(kind, count, reason)):
             raise RuntimeError("invalid worker failure progress")
         matched[row["id"]] = row
 
@@ -211,6 +228,6 @@ def check_outcome(frame, epoch):
                 frame.get("status") != "FAIL" or frame.get("cancelled") is not False):
             raise RuntimeError("invalid interruption reason")
     elif (info["kind"] != "cleanup" or frame.get("error") == INTERRUPTED or
-          frame.get("finish_reason") not in ("length", "eos", "error", "cancelled", "timeout") or
-          (frame.get("status") == "PASS") != (frame["finish_reason"] in ("eos", "length"))):
+          frame.get("finish_reason") not in ("length", "eos", "stop", "error", "cancelled", "timeout") or
+          (frame.get("status") == "PASS") != (frame["finish_reason"] in ("eos", "stop", "length"))):
         raise RuntimeError("invalid cleanup recovery reason")

@@ -18,7 +18,7 @@ BAD = {
     "missing_dir": "disk-dir", "relative": "disk-dir", "unknown": "disk-dir", "nul": "disk-dir",
     "missing_bytes": "disk-bytes", "negative": "disk-bytes", "zero": "disk-bytes", "overflow": "disk-bytes",
     "boolean": "disk-bytes", "disabled": "write-through", "write_back": "write-through",
-    "off": "requires prefix", "too_small": "all local workers", "unsupported": "dense Qwen3.5",
+    "off": "requires prefix", "too_small": "all local workers", "unsupported": "Qwen3.5 dense TP or single-GPU MoE",
 }
 HOST = ("roundtrip", "collision", "position", "missing", "state", "layout", "wrapped", "oversize",
         "short_read", "corrupt", "clear", "pinned", "released", "quota", "zero_host", "invalid_path")

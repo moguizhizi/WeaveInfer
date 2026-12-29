@@ -3,6 +3,7 @@
 #include "distributed/batch_invariant.h"
 #include "tp_graph_report.h"
 #include "tp_session_json.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -81,11 +82,10 @@ public:
 
 /**
  * 返回真实请求及设备状态，额外报告持久 KV 预留，不能把预留冒充活动请求。
- * @param group 已就绪的进程组。
+ * @param states 已经核实的同一时点的逐卡状态，既可来自轮次回执，也可来自管理查询。
  * @return 每个 Attention rank 的 KV、Graph 和分页目录证据。
  */
-Json::array States(ProcessGroup &group) {
-    auto states = group.Qwen3Requests();
+Json::array States(const std::vector<Qwen3RequestInfo> &states) {
     auto graph = GraphState(states);
     for (size_t i = 0; i < states.size(); ++i) {
         auto item = graph[i].object_items();
@@ -109,6 +109,11 @@ Json::array States(ProcessGroup &group) {
     return graph;
 }
 
+/** 启动、清理、卸载和显式 P/D 检查沿用独立的状态查询。 */
+Json::array States(ProcessGroup &group) {
+    return States(group.Qwen3Requests());
+}
+
 #include "pd_moe.h"
 
 /**
@@ -120,8 +125,12 @@ Json::array States(ProcessGroup &group) {
  * @param timeout 每轮包含全部 worker 的截止毫秒数。
  */
 void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int timeout) {
+    QwenMoeRoundState progress;
     std::vector<GenerationOptions> sampling(world);
-    std::vector<std::mt19937> random(world);
+    std::vector<RequestId> active(world); // 与本地 Attention 槽同寿命，整轮应答核实后再发布。
+    std::vector<RepeatHistory> histories(world); // 每个独立 Attention 槽位仅在本请求内累积。
+    std::vector<std::mt19937> random(world); // 仅旧主机帧使用。设备帧按同一原始种子在请求所属卡取数。
+    std::vector<uint32_t> completed(world); // 上轮已核实的设备生成步，旧帧和收尾后均为零。
     std::map<std::string, std::mt19937> pdRandom;
     Json message;
     uint32_t expected = 1;
@@ -130,6 +139,8 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
         if (id != expected++) throw std::runtime_error("MoE round ID mismatch");
         auto op = message["op"].string_value();
         if (op == "pd") {
+            if (std::any_of(active.begin(), active.end(), [](const RequestId &key) { return key != RequestId{}; }))
+                throw std::runtime_error("PD cannot use active MoE request slots");
             if (!message["requests"].is_array() || message["requests"].array_items().size() != world)
                 throw std::runtime_error("MoE PD requires one command slot per rank");
             auto results = MoePDExecute(group, message["requests"].array_items(), graph, timeout, pdRandom);
@@ -153,11 +164,39 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
         if (op != "step" || !message["steps"].is_array() || message["steps"].array_items().size() != world ||
             !message["trace"].is_bool()) throw std::runtime_error("invalid MoE round operation");
         std::vector<QwenMoeStep> steps(world);
+        std::vector<RequestId> next(world);
+        Json::array identities, sampleSteps;
+        bool device = false, host = false;
+        bool identified = false, anonymous = false;
         bool useGraph = graph, hasDecode = false;
         for (size_t rank = 0; rank < world; ++rank) {
             const auto &input = message["steps"][rank];
             auto &step = steps[rank];
             step.action = static_cast<QwenMoeAction>(Integer(input["action"]));
+            if (input.object_items().count("uuid")) {
+                step.uuid = ParseRequestUuid(input["uuid"].string_value());
+                identities.push_back(input["uuid"]);
+                identified = true;
+            } else {
+                identities.emplace_back();
+                anonymous = anonymous || step.action != QwenMoeAction::Idle;
+            }
+            next[rank] = NextMoeIdentity(active[rank], step);
+            if (input.object_items().count("sample_step")) {
+                step.sampleStep = Integer(input["sample_step"]);
+                if (!step.sampleStep || step.sampleStep != completed[rank] + 1 ||
+                    (step.action == QwenMoeAction::Decode && !completed[rank]))
+                    throw std::runtime_error("invalid MoE sample sequence");
+                step.trace = message["trace"].bool_value();
+                device = true;
+            } else if (step.action == QwenMoeAction::Begin || step.action == QwenMoeAction::Decode) {
+                if (completed[rank]) throw std::runtime_error("missing MoE device step");
+                host = true;
+            }
+            if (input.object_items().count("teacher_forced")) {
+                if (!input["teacher_forced"].bool_value()) throw std::runtime_error("invalid forced MoE input");
+                step.forced = true;
+            }
             if (!input["token_ids"].is_array()) throw std::runtime_error("missing MoE token array");
             for (const auto &token : input["token_ids"].array_items()) step.tokenIds.push_back(Integer(token));
             if (step.action == QwenMoeAction::Begin) {
@@ -168,32 +207,53 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
                 auto &s = sampling[rank];
                 s.topK = Integer(params["top_k"]);
                 s.seed = Integer(params["seed"]);
+                s.repeatPenalty = params.object_items().count("repeat_penalty") ? params["repeat_penalty"].number_value() : 1;
+                histories[rank] = {};
                 if (!params["temperature"].is_number() || !params["top_p"].is_number()) throw std::runtime_error("invalid sampling types");
                 s.temperature = params["temperature"].number_value();
                 s.topP = params["top_p"].number_value();
                 if (!ValidSamplingParameters(s)) {
                     throw std::runtime_error("invalid MoE sampling");
                 }
-                random[rank].seed(s.seed);
+                if (step.sampleStep) step.sampling = s.Sampling();
+                else random[rank].seed(s.seed);
             }
             hasDecode = hasDecode || step.action == QwenMoeAction::Decode;
         }
+        if (identified && anonymous) throw std::runtime_error("mixed MoE request identity modes");
+        if (device && host) throw std::runtime_error("mixed MoE sampling modes");
         useGraph = useGraph && hasDecode;
         const auto start = std::chrono::steady_clock::now();
-        auto logits = group.StepQwenMoe(steps, useGraph, timeout);
+        auto rows = group.RunQwenMoeRound(steps, useGraph, timeout, &progress);
         const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         Json::array tokens, traces;
         for (size_t rank = 0; rank < world; ++rank) {
-            if (logits[rank].empty()) { tokens.push_back(Json()); traces.push_back(Json::array{}); continue; }
-            const double uniform = double(random[rank]()) / 4294967296.0;
-            tokens.push_back(static_cast<long long>(SampleCpuReference(logits[rank], sampling[rank], uniform)));
+            const auto &row = rows[rank];
+            const auto &step = steps[rank];
+            completed[rank] = step.sampleStep;
+            sampleSteps.emplace_back(static_cast<long long>(step.sampleStep));
+            if (step.sampleStep) {
+                tokens.emplace_back(static_cast<long long>(row.token.value()));
+            } else if (!row.logits.empty()) {
+                const double uniform = double(random[rank]()) / 4294967296.0;
+                const auto token = SampleCpuReference(row.logits, sampling[rank], uniform, histories[rank]);
+                if (sampling[rank].Sampling().Penalizes()) histories[rank].Push(token);
+                tokens.emplace_back(static_cast<long long>(token));
+            } else {
+                tokens.emplace_back();
+            }
             Json::array values;
-            if (message["trace"].bool_value()) for (float x : logits[rank]) values.push_back(x);
+            if (message["trace"].bool_value()) for (float x : row.logits) values.push_back(x);
             traces.push_back(values);
         }
-        channel.Write(Json::object{{"id", static_cast<long long>(id)}, {"status", "PASS"},
-            {"token_ids", tokens}, {"logits", traces}, {"states", States(group)},
-            {"execution", useGraph ? "decode_cuda_graph" : "eager"}, {"round_ms", elapsed}});
+        Json::object reply{{"id", static_cast<long long>(id)}, {"status", "PASS"},
+            {"token_ids", tokens}, {"logits", traces}, {"states", States(progress.ranks)},
+            {"state_source", progress.inlineReply ? "inline" : "query"},
+            {"execution", useGraph ? "decode_cuda_graph" : "eager"}, {"round_ms", elapsed}};
+        active.swap(next);
+        if (identified) reply["request_uuids"] = std::move(identities);
+        if (device) reply["sample_steps"] = std::move(sampleSteps);
+        channel.Write(reply);
     }
     group.EndQwen3Request();
     group.UnloadQwen3();
@@ -231,6 +291,7 @@ int main(int argc, char **argv) {
         const int timeout = parse("--timeout-ms");
         if (timeout <= 0) throw std::runtime_error("invalid MoE timeout");
         options.operationTimeoutMs = timeout;
+        options.reportCompatFeatures = true;
         auto devices = args.at("--devices");
         if (devices.empty() || devices.back() == ',') throw std::runtime_error("invalid MoE devices");
         std::istringstream input(devices);
@@ -257,10 +318,15 @@ int main(int argc, char **argv) {
         Json mode = Json::object{{"requested", options.batchInvariant}, {"effective", loaded.front().batchInvariant},
             {"backend", loaded.front().batchInvariant ? kMoeBatchInvariantBackend : "legacy"},
             {"scope", "moe_experts"}, {"config", config}, {"full_model_validated", false}};
-        channel.Write(Json::object{{"event", "ready"}, {"status", "PASS"}, {"protocol", 1},
+        Json::object ready{{"event", "ready"}, {"status", "PASS"}, {"protocol", 1},
             {"backend", "qwen_moe_attention_dp_ep"}, {"model_load_count", 1}, {"workers", workers},
-            {"batch_invariant", mode},
-            {"cancellation", "round_boundary"}, {"token_events", true}, {"pd_storage_protocol", 1}, {"states", States(group)}});
+            {"batch_invariant", mode}, {"round_request_identity", 1},
+            {"cancellation", "round_boundary"}, {"token_events", true}, {"pd_storage_protocol", 1}, {"states", States(group)}};
+        const auto &features = loaded.front().enabled;
+        const bool gpu = std::find(features.begin(), features.end(), "gpu_sampling") != features.end();
+        ready["round_sampling_backend"] = gpu ? "gpu" : "cpu_reference";
+        if (gpu) ready["round_device_sampling"] = 1;
+        channel.Write(ready);
         Serve(group, channel, options.devices.size(), options.cudaGraph, timeout);
         return 0;
     } catch (const std::exception &error) {

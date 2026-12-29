@@ -204,15 +204,18 @@ Counts SafeRound(const std::string &mode) {
 /**
  * 四卡模拟回执经过正式编解码与生成调度，首个请求结束时形成不同的空闲量。
  * @param mode 正常、单请求入口、整组旧帧、清缓存或逐卡错误。
- * @return 第二个请求逐轮真实提交的长度序列，异常路径只返回拒绝前提交次数。
+ * @return 第二个请求逐轮真实提交的长度序列。单请求异常返回计算、交付、归还次数及隔离标记。
  */
 Counts Drive(const std::string &mode) {
     constexpr size_t world = 4;
     const bool legacy = mode == "legacy";
+    const bool direct = mode == "direct" || mode.rfind("direct_", 0) == 0;
     Counts chunks;
     bool seed = true;
+    uint64_t batches = 0, delivered = 0, releases = 0;
     auto batch = [&](const std::vector<ExecutorCommand> &commands) {
         if (commands.size() != 1) throw std::runtime_error("unexpected batch size");
+        ++batches;
         const auto &cmd = commands.front();
         if (!seed) chunks.push_back(cmd.count);
         if (chunks.size() > 9) throw std::runtime_error("request made no progress");
@@ -223,9 +226,19 @@ Counts Drive(const std::string &mode) {
             row.usage = {(row.computed + 127) / 128, 1, 0};
             if (cmd.step) row.token = 8 + cmd.step;
             if (!legacy && (seed || mode != "lost")) row.readyPages = 0;
+            // 首次计算占满 16 页。仅最后一张卡多报余量，整组最小值仍为零。
+            if (seed && mode == "direct_over" && rank == 3) row.readyPages = 1;
+            if (seed && mode == "direct_safe_over") row.safePages = rank == 3 ? 1 : 0;
             messages[rank].payload = protocol::EncodePlanReplies(commands, {row}, rank);
         }
-        return protocol::DecodeGroupPlanReplies(commands, messages, world);
+        auto results = protocol::DecodeGroupPlanReplies(commands, messages, world);
+        // 在传输校验后注入错误，独立验证单请求生成入口对后端回执的复核。
+        if (seed && mode == "direct_usage") {
+            auto &row = results.front();
+            --row.usage.pages;
+            for (auto &usage : row.rankUsage) --usage.pages;
+        }
+        return results;
     };
 
     GenerationBackend backend;
@@ -241,6 +254,7 @@ Counts Drive(const std::string &mode) {
             return reply;
         }
         if (cmd.op == ExecutorOp::ExecuteBatch) return batch({cmd}).front();
+        if (cmd.op == ExecutorOp::EndRequest) ++releases;
         std::vector<protocol::Message> messages(world);
         for (size_t rank = 0; rank < world; ++rank) {
             ExecutorReply row{32};
@@ -256,6 +270,7 @@ Counts Drive(const std::string &mode) {
             if (!legacy && cmd.op == ExecutorOp::EndRequest && !(mode == "missing" && rank == 3)) {
                 row.readyPages = rank == 2 ? (mode == "empty" ? 0 : 2) : 7;
                 if (mode == "over" && rank == 3) row.readyPages = 17;
+                if (seed && mode == "direct_shared") row.sharedPages = 1;
             }
             messages[rank].payload = protocol::EncodeReply(cmd, row, rank);
         }
@@ -268,8 +283,9 @@ Counts Drive(const std::string &mode) {
         options.maxNewTokens = seq;
         const std::vector<uint32_t> prompt(length, 5);
         const std::vector<uint32_t> expected = seq == 1 ? std::vector<uint32_t>{9} : std::vector<uint32_t>{9, 10};
-        if (mode == "direct") {
-            const auto result = session.Generate(prompt, options, uuid, false, {}, {});
+        if (direct) {
+            const auto result = session.Generate(prompt, options, uuid, false,
+                [&](uint32_t, const std::vector<float> &) { ++delivered; }, {});
             if (result.tokenIds != expected || result.finishReason != "length")
                 throw std::runtime_error("unexpected direct output");
             return;
@@ -296,6 +312,17 @@ Counts Drive(const std::string &mode) {
         return chunks;
     } catch (const std::runtime_error &error) {
         const std::string reason = error.what();
+        if (seed && (((mode == "direct_over" || mode == "direct_safe_over") && reason == "worker KV capacity exceeded") ||
+                     (mode == "direct_usage" && reason == "invalid single request KV usage") ||
+                     (mode == "direct_shared" && reason == "unexpected shared pages for single request"))) {
+            try {
+                session.RequireIdle();
+            } catch (const std::runtime_error &failure) {
+                if (std::string(failure.what()) != "unconfirmed or active request resources") throw;
+                return {batches, delivered, releases, 1};
+            }
+            throw std::runtime_error("unsafe direct session reused");
+        }
         if ((mode == "over" && reason == "worker KV capacity exceeded") ||
             (mode == "missing" && reason == "rank=3 incomplete TP available KV pages") ||
             (mode == "lost" && reason == "missing available KV pages")) return {chunks.size()};
@@ -314,6 +341,7 @@ int main(int argc, char **argv) {
         else if (mode == "short" || mode == "duplicate" || mode == "shared" || mode == "safe_short" ||
                  mode == "safe_order" || mode == "safe_pair") data = Receipt(mode);
         else if (mode == "flow" || mode == "empty" || mode == "clear" || mode == "direct" ||
+                 mode == "direct_over" || mode == "direct_safe_over" || mode == "direct_usage" || mode == "direct_shared" ||
                  mode == "over" || mode == "missing" || mode == "lost" || mode == "legacy" || mode == "reload") data = Drive(mode);
         else data = Measure(mode);
         std::cout << R"({"backend":"scheduler/host","status":"PASS","scenario":")" << mode << R"(","observed":[)";

@@ -362,6 +362,14 @@ class Suite:
                         # 相同请求再跑，验证缓存与Graph跨请求生命周期。
                         warm = batch(session, requests, baseline)
                         for i, report in enumerate(reports + warm):
+                            require(len(report['steps']) == report['request']['max_new_tokens'],
+                                    f'{name}/request{i}: incomplete MoE sampling')
+                            for pos, item in enumerate(report['steps'], 1):
+                                source = ('prompt' if pos == 1 else 'device_slot'
+                                          if report['teacher_forced_tokens'] is None else 'teacher_forced')
+                                require(item.get('sampling_backend') == 'gpu' and item.get('sample_step') == pos and
+                                        item.get('input_source') == source,
+                                        f'{name}/request{i}: unexpected sampling/input path at {pos}')
                             compare_trace(report, reference, metrics, .05 if real else .008, .01 if real else .008, f'{name}/request{i}')
                         token_mismatches = sum(a != b for report, expected in zip(reports + warm, baseline * 2)
                                                for a, b in zip(report['token_ids'], expected))

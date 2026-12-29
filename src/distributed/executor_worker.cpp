@@ -3,11 +3,11 @@
 #include "continuation_trace.h"
 #include "expert_batch.h"
 #include "distributed/process_sampling.h"
+#include "compat_batch_executor.h"
 #include "qwen35_executor.h"
 #include "qwen35_moe_executor.h"
 #include "worker_collective.h"
 #include "worker_cuda.h"
-#include "sampling_agreement.h"
 #include <cuda_runtime_api.h>
 #include <cstdio>
 #include <cstdlib>
@@ -18,13 +18,16 @@ using sync_worker::Require;
 
 /** 仅本卡 Worker 持有的执行器预读任务，通信层不解读模型布局。 */
 struct ExecutorWorker::Startup {
+    std::optional<BatchSource> full; ///< 由相应模型适配器核对的本卡全注意力 TP 资源，注册后移交。
     std::shared_ptr<qwen35_moe::Prepared> moe; ///< MoE 独立读取索引，仅交给同目录和相同并行身份的加载。
     qwen35::DenseReader dense; ///< Qwen3.5 稠密文本的单次读取器，其他架构不得借用。
 };
 
 std::shared_ptr<ExecutorWorker::Startup> ExecutorWorker::Prepare(const LoadParams &hint) {
     auto startup = std::make_shared<Startup>();
-    if (hint.modelType == "qwen3_5") startup->dense = qwen35::PrepareDense(hint);
+    if (hint.modelType == "qwen3") startup->full = PrepareQwen3Batch(hint);
+    else if (hint.modelType == "qwen2_moe") startup->full = PrepareQwen2MoeBatch(hint);
+    else if (hint.modelType == "qwen3_5") startup->dense = qwen35::PrepareDense(hint);
     else if (hint.modelType == "qwen3_5_moe") startup->moe = qwen35_moe::Prepare(hint);
     else throw std::invalid_argument("unsupported startup model type");
     return startup;
@@ -32,23 +35,33 @@ std::shared_ptr<ExecutorWorker::Startup> ExecutorWorker::Prepare(const LoadParam
 
 ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host,
                                std::shared_ptr<Startup> startup, bool graph, bool padding, bool expertParallel,
-                               bool auditSampling)
+                               bool auditSampling, ProcessAllReduce *reduce, SamplingBenchmark benchmark)
     : parallel(parallel), comm(comm), expertParallel(expertParallel),
       vocabularyGroup(expertParallel ? ParallelConfig{parallel.device, 0, 1} : parallel),
       graphRequested(graph), graphPadding(padding), auditSampling(auditSampling),
-      group(vocabularyGroup, expertParallel ? nullptr : comm, auditSampling),
+      benchmark(benchmark),
+      group(vocabularyGroup, expertParallel ? nullptr : comm,
+            auditSampling || benchmark == SamplingBenchmark::Independent, benchmark == SamplingBenchmark::Cpu),
       memory(CudaMemoryDriver(parallel.device)) {
+    if (benchmark != SamplingBenchmark::Disabled &&
+        (auditSampling || (parallel.world != 2 && parallel.world != 4) || graph || expertParallel || host))
+        throw std::invalid_argument("invalid sampling comparison");
     if (auditSampling && (parallel.world < 2 || graph || expertParallel))
         throw std::invalid_argument("invalid independent sampling audit");
     if (expertParallel) {
-        if (host || graph || parallel.world < 2 || !startup || !startup->moe ||
+        if (graph || parallel.world < 2 || !startup || !startup->moe ||
             !WorkerCollective(parallel.device, parallel.rank, parallel.world, comm))
             throw std::invalid_argument("invalid expert worker configuration");
-        qwen35_moe::Register(registry, std::move(startup->moe), comm);
+        // 本卡独立保存和回载 Attention 状态，专家通信组不接管主机页和临时磁盘文件。
+        qwen35_moe::Register(registry, std::move(startup->moe), comm, host);
+    } else if (startup && startup->full) {
+        if (!reduce || host || graph || auditSampling || benchmark != SamplingBenchmark::Disabled)
+            throw std::invalid_argument("unsupported scheduled TP features");
+        RegisterFullAttentionBatch(registry, comm, *reduce, std::move(*startup->full));
     } else {
         RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
-        if (!host && !graph && parallel.world == 1)
-            qwen35_moe::Register(registry, startup ? std::move(startup->moe) : nullptr);
+        if (parallel.world == 1)
+            qwen35_moe::Register(registry, startup ? std::move(startup->moe) : nullptr, nullptr, host);
     }
     if (const auto *slots = std::getenv("WEAVEINFER_TRACE_DECODE_SLOTS"))
         traceDecodeSlots = slots[0] == '1' && !slots[1];
@@ -100,6 +113,7 @@ static void TraceVocabulary(const std::string &dir, uint32_t rank, const BatchIt
  * @param token 本行实际采样结果。
  * @param scores 本行连续 FP32 有效词表，与采样共用一次设备完成确认。
  * @param sampling 当前请求初始化时保存的固定采样参数。
+ * @param history 本行实际采样前的已接受输出，包含同轮已匹配候选。
  * @param uniform 本步已使用的随机数，贪心时为零。复核不能再次推进随机流。
  * @param source 本次 Decode 借用的设备位置，Prefill 记为 -1。
  * @param slot 本步实际写入的设备位置，不记录设备地址。
@@ -107,7 +121,7 @@ static void TraceVocabulary(const std::string &dir, uint32_t rank, const BatchIt
  */
 static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t token,
                         const std::vector<float> &scores, const SamplingParameters &sampling,
-                        double uniform, int source, uint32_t slot, std::optional<uint32_t> expertRank) {
+                        const RepeatHistory &history, double uniform, int source, uint32_t slot, std::optional<uint32_t> expertRank) {
     const auto prefix = expertRank ? "rank" + std::to_string(*expertRank) + "_" : std::string{};
     const auto stem = prefix + std::to_string(item.context) + "_" + std::to_string(item.key.generation) + "_" +
                       std::to_string(*item.sampleStep);
@@ -131,6 +145,7 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
     protocol::Put64(record, item.context);
     protocol::Put64(record, *item.sampleStep);
     protocol::PutSamplingValues(record, sampling);
+    if (sampling.repeatPenalty != 1) protocol::PutSamplingDouble(record, sampling.repeatPenalty);
     const auto params = dir + "/sampling_" + stem + ".bin";
     file.reset(std::fopen(params.c_str(), "wbx"));
     if (!file || std::fwrite(record.data(), 1, record.size(), file.get()) != record.size() ||
@@ -151,7 +166,7 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
             throw std::runtime_error("cannot record worker sampling draw");
     }
 
-    const auto reference = SampleCpuRow(scores, sampling, uniform);
+    const auto reference = SampleCpuRow(scores, sampling, uniform, history);
     const auto cpu = dir + "/reference_" + stem + ".bin";
     file.reset(std::fopen(cpu.c_str(), "wbx"));
     if (!file || std::fwrite(item.key.uuid.data(), 1, item.key.uuid.size(), file.get()) != item.key.uuid.size() ||
@@ -335,14 +350,26 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
             auto *trace = !vocabularyGroup.rank && plans[index].trace ? &reply.logits :
                           (sampleTraceDir.empty() ? nullptr : &local);
             const double uniform = request.random ? request.random->Draw(*item.sampleStep) : 0.0;
+            // 验证行只借用本轮已匹配的前缀。任何一行失败都不能将暂存的历史写回其他请求。
+            auto history = request.history;
+            if (request.sampling.Penalizes() && reply.verified)
+                for (auto accepted : reply.verified->prefix) history.Push(accepted);
+            const bool needsScratch = group.Samples() && (request.random || history.count);
             const auto token = SampleDeviceRow(group, single, results + slot, request.sampling, uniform,
-                                               sampling, request.random ? memory.Address(scratch) : nullptr, trace);
-            if (auditSampling) {
+                                               sampling, needsScratch ? memory.Address(scratch) : nullptr, trace, history);
+
+            auto verifyRow = [&] {
                 // 采样已同步读取本行所有分数。仅诊断组可在下一行汇总前短时复用该工作区。
                 const uint64_t draw = request.random ? uint64_t(uniform * 9007199254740992.0) : UINT64_MAX;
                 CheckSamplingAgreement(comm, parallel, memory.Address(gathered), vocabulary->Bytes(),
                                        item.key, *item.sampleStep, draw, token);
-            }
+            };
+            if (auditSampling) verifyRow();
+            if (benchmark == SamplingBenchmark::Independent &&
+                !warmup.Check(item.key, *item.sampleStep, token, verifyRow))
+                throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Group,
+                                       "sampling comparison differs from verified warmup", item.key});
+
             if (traceDecodeSlots && !item.draftCount) {
                 // 前向实际消费的 ID 由执行器在覆盖设备槽前另行取证。这里记录已校验的源槽和预期 ID。
                 const auto id = RequestIdText(item.key.uuid);
@@ -362,7 +389,7 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
                 const int source = item.decodeToken ? int(item.decodeToken - results) : -1;
                 auto sampled = item;
                 sampled.sampleStep = view.rows[row].step;
-                TraceSample(sampleTraceDir, sampled, token, *trace, request.sampling, uniform, source, slot,
+                TraceSample(sampleTraceDir, sampled, token, *trace, request.sampling, history, uniform, source, slot,
                             expertParallel ? std::optional<uint32_t>{parallel.rank} : std::nullopt);
             }
             return token;
@@ -385,6 +412,29 @@ std::optional<std::vector<uint8_t>> ExecutorWorker::PollRelease() {
 }
 
 /**
+ * 读取普通归还的独立证据。活动记录仍在、代次不符或模型无法确认时不返回成功。
+ * @param original 本连接首发且已经过通信层匹配的归还命令。
+ * @return 依据本代历史生成的回执，调用者还要逐字节核对首发结果。失败交给进程组隔离。
+ */
+std::vector<uint8_t> ExecutorWorker::QueryRelease(const ExecutorCommand &original) const {
+    const auto &key = original.key;
+    if (!executor || original.op != ExecutorOp::EndRequest || releasing || active.count(key.uuid))
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "release still active", key});
+
+    const auto state = Require(executor->QueryState({QueryScope::Release, key.uuid, key.generation}));
+    if (!state.loaded || state.request || !state.usage || state.usage->slots || state.usage->pages || state.usage->bytes ||
+        !state.released || !(state.released->key == key) || state.released->returned.empty() ||
+        !state.released->DistinctResources())
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "unverified release", key});
+
+    ExecutorReply reply{model.vocabSize};
+    reply.sharedPages = state.released->sharedPages;
+    reply.readyPages = state.released->readyPages;
+    reply.safePages = state.released->safePages;
+    return protocol::EncodeReply(original, reply);
+}
+
+/**
  * 在本卡通信区对候选位置原地求交。采样结果与候选协商按指令顺序独占此区。
  * @param flags 主机端连续的 0/1 候选标记，返回时为全组交集。
  * @param count 固定标记数，单位字节。
@@ -400,6 +450,11 @@ void ExecutorWorker::IntersectPrefix(uint8_t *flags, size_t count) {
  * @return 编码后的回执，空表示等待后续设备完成。明确拒绝交给外层完成必要的前缀协商。
  */
 std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
+    if (benchmark == SamplingBenchmark::Independent) {
+        if (!active.empty() || cmd.step || cmd.retryPrefix || cmd.restoreLimit)
+            throw std::invalid_argument("sampling comparison requires isolated fresh requests");
+        warmup.Begin(cmd.key, cmd.prompt, cmd.sampling);
+    }
     const auto current = active.find(cmd.key.uuid);
     uint32_t slot = 0;
     if (cmd.retryPrefix) {
@@ -408,7 +463,7 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
                                    "stale worker prefix retry", cmd.key});
         if (current->second.outputInvalid)
             throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request,
-                                   "cannot retry after sampling failure", cmd.key});
+                                   "cannot retry with invalid request state", cmd.key});
         if (!(current->second.begin.key == cmd.key))
             throw ExecutorFailure({ExecutorCode::GENERATION_MISMATCH, ErrorScope::Request,
                                    "stale worker prefix retry", cmd.key});
@@ -422,8 +477,7 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
         slot = current->second.resultSlot;
     } else {
         if (current != active.end()) {
-            const auto code = current->second.begin.key == cmd.key ? ExecutorCode::REQUEST_EXISTS :
-                                                                    ExecutorCode::GENERATION_MISMATCH;
+            const auto code = BeginConflict(current->second.begin.key, cmd.key);
             if (cmd.key.generation == 1) throw BeginRejected(cmd.key, code, "busy worker request slot");
             throw ExecutorFailure({code, ErrorScope::Request, "busy worker request slot", cmd.key});
         }
@@ -448,13 +502,23 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
     }
 
     const auto key = cmd.key;
-    const bool initial = !cmd.retryPrefix && key.generation == 1;
+    const bool newAllocation = !cmd.retryPrefix && key.generation;
+    // 重新准入时 prompt 末尾的 step 项才是已接受输出。只取窗口内的部分，与恢复页数无关。
+    RepeatHistory history;
+    if (!cmd.retryPrefix && cmd.sampling.Penalizes() && cmd.step) {
+        if (cmd.step >= cmd.prompt.size()) throw std::runtime_error("invalid replay history size");
+        const auto count = std::min<uint64_t>(cmd.step, RepeatHistory::window);
+        for (size_t i = cmd.prompt.size() - count; i < cmd.prompt.size(); ++i) {
+            if (cmd.prompt[i] >= model.vocabSize) throw std::runtime_error("replay history outside vocabulary");
+            history.Push(cmd.prompt[i]);
+        }
+    }
     BeginParams params{key, {}, 0, cmd.capacity, std::nullopt};
     if (!cmd.retryPrefix) {
         try {
             params.input = std::make_shared<const std::vector<uint32_t>>(std::move(cmd.prompt));
         } catch (const std::bad_alloc &) {
-            if (!initial) throw;
+            if (!newAllocation) throw;
             throw BeginRejected(key, ExecutorCode::RESOURCE_EXHAUSTED, "request input allocation failed",
                                 0, ResourceUsage{});
         }
@@ -462,13 +526,24 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
     params.retryPrefix = cmd.retryPrefix;
     params.accepted = cmd.step;
     if (cmd.restoreLimit) params.restore = RestorePlan{cmd.restoreLimit, {}, cmd.restorePages};
+    const auto replay = cmd.step && cmd.restoreLimit ? params.input : TokenBufferRef{};
     auto begin = executor->BeginRequest(std::move(params));
-    return pending.Start(std::move(begin), [this, cmd = std::move(cmd), slot](BeginInfo info) mutable {
+    return pending.Start(std::move(begin), [this, cmd = std::move(cmd), slot, history, replay](BeginInfo info) mutable {
         prefixVote.Confirm();
         auto response = sync_worker::FinishBegin(active, model, cmd, slot, std::move(info),
-                                                  group.NeedsDraw(cmd.sampling));
+                                                  group.NeedsDraw(cmd.sampling), history, replay);
+        if (const auto token = active.at(cmd.key.uuid).restoredToken) {
+            // 只为完整恢复写入新代次的独占槽。先确认本卡拷贝完成，再允许任意模型流读取。
+            auto *results = static_cast<float *>(memory.Address(output));
+            if (!results) throw std::runtime_error("missing restored sample storage");
+            const float value = static_cast<float>(*token);
+            const auto stream = cudaStreamPerThread;
+            RequireWorkerCuda(cudaMemcpyAsync(results + slot, &value, sizeof(value), cudaMemcpyHostToDevice, stream),
+                              "restore accepted decode input");
+            RequireWorkerCuda(cudaStreamSynchronize(stream), "confirm restored decode input");
+        }
         return protocol::EncodeReply(cmd, response);
-    }, nullptr, initial ? &key : nullptr);
+    }, nullptr, newAllocation ? &key : nullptr);
 }
 
 /**
@@ -540,9 +615,10 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         case ExecutorOp::LoadModel: {
             if (!active.empty())
                 throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "orphaned worker requests"});
-            if (expertParallel && (cmd.mtp || cmd.prefix))
+            if (expertParallel && cmd.mtp)
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Group, "unsupported expert features"});
-            if (auditSampling && (cmd.modelType != "qwen3_5" || cmd.mtp || cmd.prefix))
+            if ((auditSampling || benchmark != SamplingBenchmark::Disabled) &&
+                (cmd.modelType != "qwen3_5" || cmd.mtp || cmd.prefix))
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Group, "unsupported sampling audit"});
             auto candidate = Require(registry.Create(cmd.modelType));
             const auto device = parallel.device;
@@ -576,7 +652,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 params.options.snapshotTokens = cmd.prefix->tokens;
                 params.options.snapshotPages = cmd.prefix->pages;
                 params.required.push_back("prefix_cache");
-                if (parallel.world > 1) {
+                if (vocabularyGroup.world > 1) {
                     // 只捕获长寿命的 Worker。初始化与逐行采样串行，采样返回前已完成通信区消费。
                     params.options.intersectPrefixes = [this](uint8_t *flags, size_t count) {
                         prefixVote.Submit(flags, count, [this](uint8_t *bits, size_t size) {
@@ -641,11 +717,14 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 output = memory.AllocateForLoad(startup, missing, resultBytes);
                 if (sampling.Bytes()) scratch = memory.AllocateForLoad(startup, missing, sampling.Bytes());
                 if (vocabulary->Bytes()) gathered = memory.AllocateForLoad(startup, missing, vocabulary->Bytes());
-                const bool collectivePrefix = cmd.prefix && parallel.world > 1;
+                const bool collectivePrefix = cmd.prefix && vocabularyGroup.world > 1;
                 if (collectivePrefix != bool(next.prefixPositions) || next.prefixPositions > vocabulary->Bytes())
                     throw std::runtime_error("invalid TP prefix width");
                 prefixVote = PrefixParticipation(next.prefixPositions);
                 const auto ready = memory.ConfirmLoad(startup, missing);
+                if (benchmark != SamplingBenchmark::Disabled)
+                    std::fprintf(stderr, "WORKER_SAMPLING_BENCHMARK %u %u %u %u\n", parallel.rank,
+                                 unsigned(benchmark), unsigned(group.CpuReference()), unsigned(group.Broadcasts()));
                 // 显式性能对照只在加载时输出本卡实际采样角色，不在生成计时区内写逐步日志。
                 if (const auto *profile = std::getenv("WEAVEINFER_SAMPLING_PROFILE");
                     profile && profile[0] == '1' && !profile[1]) {
@@ -700,7 +779,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             break;
         }
         case ExecutorOp::BeginRequest: {
-            const bool participating = cmd.restoreLimit && parallel.world > 1;
+            // EP 的 Attention 组只有本卡，其他专家卡不会收到此请求的初始化。
+            const bool participating = cmd.restoreLimit && vocabularyGroup.world > 1;
             prefixVote.Begin(participating);
             return prefixVote.Guard([&] { return Begin(std::move(cmd)); },
                                     [this](uint8_t *flags, size_t count) { IntersectPrefix(flags, count); });
@@ -789,6 +869,7 @@ void ExecutorWorker::Unload() {
     if (memory.AllocatedBytes())
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "outstanding worker memory"});
     executor.reset();
+    warmup = {};
     model = {};
     prefixVote = PrefixParticipation();
     graphs = {};

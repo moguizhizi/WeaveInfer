@@ -1,4 +1,5 @@
 #include "distributed/qwen35_moe_executor.h"
+#include "distributed/decode_graph_plan.h"
 #include "qwen35_moe_group.h"
 #include <cuda_runtime_api.h>
 #include <algorithm>
@@ -80,13 +81,102 @@ uint64_t Receipt(const ReleaseInfo &receipt, RequestKey key) {
 }
 
 /**
+ * 通过公共选图和真实执行器验证 8 → 5 → 6 → 7 → 8 行解码，逐轮换序并检查暂停请求的进度。
+ * @param directory 用例模型及全词表 FP32 输出的独立目录。
+ * @param padding 关闭时中间三轮必须在提交前选用 Eager，直接指定补齐规格应被拒绝。
+ */
+void RunWide(const std::string &directory, bool padding) {
+    Check(cudaSetDevice(0) == cudaSuccess, "GPU unavailable");
+    std::ofstream output(directory + "/executor.logits", std::ios::binary);
+    ExecutorRegistry registry;
+    LoadParams params{directory + "/model", "qwen3_5_moe", {0, 0, 1}, {16, 8, 0}, {},
+                      {"text", "greedy", "chunked_prefill", "preempt_release"}};
+    params.options.prefillLimit = 4;
+    params.options.graph = true;
+    params.options.graphPadding = padding;
+    WarmupMemory memory{};
+    params.options.recordWarmup = [&](const WarmupMemory &sample) { memory = sample; };
+    params.options.kvBudget = [](uint64_t, uint64_t, uint64_t existing) { return 2 * existing; };
+    qwen35_moe::Register(registry, qwen35_moe::Prepare(params), nullptr);
+    auto model = Take(registry.Create(params.modelType));
+    const auto info = Take(model->LoadModel(params));
+    Check(info.capacity.slots == 8 && info.capacity.pages == 32, "bad graph budget");
+    const auto graphs = DecodeGraphs::Read(info.enabled, info.capacity.slots);
+    Check(graphs.Supports(8, 8) && graphs.Supports(5, 8) == padding && !graphs.Supports(9, 8),
+          "bad MoE graph padding capability");
+
+    BatchInput initial;
+    std::vector<uint32_t> lengths(8, 1);
+    for (uint32_t i = 0; i < 8; ++i) {
+        const RequestKey key{{uint8_t(1 + i)}, 1};
+        auto tokens = std::make_shared<const std::vector<uint32_t>>(1, i + 1);
+        const auto req = Finish(model->BeginRequest({key, tokens, 0, 16, {}}));
+        initial.items.push_back({key, req.context, Phase::Prefill, i, 1, 0, 1});
+    }
+    Execute(*model, initial, output);
+    float *device = nullptr;
+    float ids[8]{};
+    Check(cudaMalloc(reinterpret_cast<void **>(&device), sizeof(ids)) == cudaSuccess, "no graph inputs");
+    uint32_t round = 0;
+    for (const uint32_t count : {8u, 5u, 6u, 7u, 8u}) {
+        BatchInput decode;
+        std::vector<ExecutorCommand> plans(count);
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto index = (i + round) % 8;
+            const auto &req = initial.items[index];
+            const auto start = lengths[index]++;
+            ids[i] = float((index + round + 3) % 16);
+            decode.items.push_back({req.key, req.context, Phase::Decode, i, 1, start, start + 1});
+            decode.items.back().decodeToken = device + i;
+            auto &cmd = plans[i];
+            cmd.op = ExecutorOp::ExecuteBatch;
+            cmd.key = req.key;
+            cmd.phase = Phase::Decode;
+            cmd.count = 1;
+            cmd.start = start;
+            cmd.step = start + 1;
+        }
+        Check(cudaMemcpy(device, ids, sizeof(ids), cudaMemcpyHostToDevice) == cudaSuccess, "graph inputs");
+        decode.graphRows = graphs.Select(plans);
+        Check(decode.graphRows == ((padding || count == 8) ? 8u : 0u), "incorrect MoE graph choice");
+        if (count == 5) {
+            auto invalid = decode;
+            invalid.graphRows = 8;
+            if (!padding) Rejected(model->ExecuteBatch(invalid), ExecutorCode::INVALID_ARGUMENT);
+            invalid.items.front().phase = Phase::Prefill;
+            Rejected(model->ExecuteBatch(invalid), ExecutorCode::INVALID_ARGUMENT);
+        }
+        Execute(*model, decode, output);
+        for (size_t i = 0; i < lengths.size(); ++i) {
+            const auto state = Take(model->QueryState({QueryScope::Request, initial.items[i].key.uuid}));
+            Check(state.usage && state.usage->pages == 1 && state.request && state.request->tokens == lengths[i],
+                  "padding changed an inactive request");
+        }
+        ++round;
+    }
+
+    Check(cudaFree(device) == cudaSuccess, "free graph inputs");
+    for (const auto &req : initial.items)
+        Check(Receipt(Finish(model->EndRequest({req.key, FinishReason::LENGTH})), req.key) == req.context,
+              "wrong graph retirement");
+    const auto final = Take(model->QueryState({QueryScope::Resources}));
+    Check(final.usage && !final.usage->pages && !final.usage->slots, "graph padding leaked resources");
+    Take(model->UnloadModel());
+    output.close();
+    Check(bool(output), "truncated graph scores");
+    std::cout << "MOE_EXECUTOR_OK " << memory.samples << " " << info.capacity.pages << " "
+              << final.usage->pages << " " << final.usage->slots << "\n";
+}
+
+/**
  * 验证本卡执行器的加载、混排、空闲、抢占恢复和卸载，保存原始 FP32 分数。
  * @param directory 独立用例的目录，各卡只写自己对应的输出文件。
  * @param rank 当前逻辑卡编号，也是测试进程可见的设备号。
  * @param world 测试进程数，单卡只执行三轮。
  * @param comm 多卡时借用的专家组，单卡传空。
+ * @param graph 仅在单卡扩池后额外检查换序回放、单行回放与失配拒绝。
  */
-void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
+void Run(const std::string &directory, int rank, int world, ncclComm_t comm, bool graph = false) {
     Check(cudaSetDevice(rank) == cudaSuccess, "GPU unavailable");
     const auto file = comm ? std::to_string(rank) : std::string("executor");
     std::ofstream output(directory + "/" + file + ".logits", std::ios::binary);
@@ -95,6 +185,7 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
                       {"text", "greedy", "chunked_prefill", "preempt_release"}};
     if (comm) params.required.push_back("expert_parallel");
     params.options.prefillLimit = 4;
+    params.options.graph = graph;
     WarmupMemory memory{};
     params.options.recordWarmup = [&](const WarmupMemory &sample) {
         Check(!memory.samples && sample.samples >= 3 && sample.states && sample.activeState == sample.states &&
@@ -110,14 +201,20 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
     Rejected(registry.Create("qwen3_5"), ExecutorCode::MODEL_NOT_REGISTERED);
     auto model = Take(registry.Create(params.modelType));
     auto unsupported = params;
-    unsupported.options.graph = true;
+    if (comm) unsupported.options.graph = true;
+    else unsupported.options.precision = "int8";
     Rejected(model->LoadModel(unsupported), ExecutorCode::UNSUPPORTED);
 
     const auto info = Take(model->LoadModel(params));
+    auto expected = params.required;
+    if (graph) {
+        expected.push_back("decode_graph_1");
+        expected.push_back("decode_graph_2");
+    }
     Check(info.kvPools.size() == 1 && info.kvPools.front().layer == 1 && info.kvPools.front().keys == 32 &&
           info.kvPools.front().values == 32, "MoE pool report predates KV expansion");
     Check(info.capacity.pages == 32 && info.weightBytes == memory.weights && !info.weights.empty() &&
-          info.vocabCount == 16 && info.enabled == params.required, "bad MoE load receipt");
+          info.vocabCount == 16 && info.enabled == expected, "bad MoE load receipt");
     const RequestKey first{{1}, 1}, second{{2}, 1}, next{{1}, 2};
     auto prompt = [](std::initializer_list<uint32_t> tokens) {
         return std::make_shared<const std::vector<uint32_t>>(tokens);
@@ -181,7 +278,7 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
         resumed.items.front().decodeToken = device;
         Execute(*model, resumed, output);
     }
-    Check(cudaFree(device) == cudaSuccess, "free decode input");
+    if (!graph) Check(cudaFree(device) == cudaSuccess, "free decode input");
 
     BatchInput release;
     release.release = AllocationRelease{first, {3, 0}};
@@ -197,6 +294,8 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
               Receipt(*report.release, first) == one.context, "wrong preemption receipt");
     };
     replay();
+    auto retired = model->BeginRequest(a);
+    Rejected(Await(retired), ExecutorCode::GENERATION_MISMATCH);
     BeginParams again{next, prompt({2, 5, 7, 3}), 0, 16, {}};
     again.accepted = 1;
     auto three = Finish(model->BeginRequest(again));
@@ -206,7 +305,46 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
     BatchInput restored;
     restored.items = {{next, three.context, Phase::Prefill, 0, 4, 0, 2}};
     restored.expertRows = comm ? 4 : 0;
+    auto stale = restored;
+    stale.items.front().key = first;
+    const auto refused = model->ExecuteBatch(stale);
+    Rejected(refused, ExecutorCode::GENERATION_MISMATCH);
+    const auto &failure = std::get<ExecutorError>(refused);
+    Check(failure.scope == ErrorScope::Request && failure.key && *failure.key == first && !failure.usage,
+          "stale MoE batch attributed to current allocation");
+    auto late = model->BeginRequest(a);
+    Rejected(Await(late), ExecutorCode::GENERATION_MISMATCH);
+    const auto live = Take(model->QueryState({QueryScope::Request, next.uuid, next.generation}));
+    Check(live.request && live.request->key == next && !live.request->tokens &&
+          live.usage && live.usage->slots == 1 && !live.usage->pages, "stale command changed new MoE state");
     Execute(*model, restored, output);
+
+    if (graph) {
+        // 混排和重算都走普通前向。图只运行已经填好本代映射的 Decode。
+        BatchInput decode;
+        decode.items = {{second, two.context, Phase::Decode, 0, 1, 2, 3},
+                        {next, three.context, Phase::Decode, 1, 1, 4, 3}};
+        for (auto &item : decode.items) item.decodeToken = device;
+        decode.graphRows = 1;
+        Rejected(model->ExecuteBatch(decode), ExecutorCode::INVALID_ARGUMENT);
+        decode.graphRows = 2;
+        Execute(*model, decode, output);
+        std::swap(decode.items[0], decode.items[1]);
+        for (uint32_t i = 0; i < 2; ++i) {
+            decode.items[i].offset = i;
+            ++decode.items[i].start;
+            ++*decode.items[i].sampleStep;
+        }
+        const float updated = 6.f;
+        Check(cudaMemcpy(device, &updated, sizeof(float), cudaMemcpyHostToDevice) == cudaSuccess, "graph input");
+        Execute(*model, decode, output);
+        decode.graphRows = 1;
+        decode.items.resize(1);
+        ++decode.items[0].start;
+        ++*decode.items[0].sampleStep;
+        Execute(*model, decode, output);
+        Check(cudaFree(device) == cudaSuccess, "free graph input");
+    }
 
     for (const auto &req : {two, three, two}) {
         auto info = Finish(model->EndRequest({req.key, FinishReason::LENGTH}));
@@ -217,6 +355,31 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
           !final.usage->pages && !final.usage->slots, "MoE resource leak");
     Take(model->UnloadModel());
     Check(!Take(model->QueryState({QueryScope::Model})).loaded, "still loaded");
+    if (comm) {
+        // 先用成功预热的实际字节数收紧末卡上限，其他卡仍能完成准备。
+        // 每轮都必须在首次前向之前拒绝，不能留下半加载模型或混入下一轮集合通信。
+        for (int scenario = 0; scenario < 3; ++scenario) {
+            auto limited = params;
+            const auto base = memory.weights + memory.states + memory.kv;
+            const auto workspace = base + params.limits.slots * info.vocabCount * sizeof(float) + sizeof(uint32_t);
+            if (rank == world - 1) limited.options.modelStorageLimit = scenario == 1 ? workspace : base - 1;
+            if (scenario == 2 && rank == 0) limited.options.modelStorageLimit = workspace;
+            const auto result = model->LoadModel(limited);
+            Rejected(result, scenario == 1 ? ExecutorCode::WARMUP_CAPACITY : ExecutorCode::SLOT_CAPACITY);
+            const auto &error = std::get<ExecutorError>(result);
+            Check(error.scope == ErrorScope::Worker &&
+                  error.message.find("expert rank " + std::to_string(world - 1) + ":") != std::string::npos,
+                  "wrong MoE preflight rank");
+            Check(!Take(model->QueryState({QueryScope::Model})).loaded, "partial EP model published");
+        }
+        const auto previous = memory;
+        memory = {};
+        const auto retry = Take(model->LoadModel(params));
+        Check(retry.capacity.pages == info.capacity.pages && memory.samples && previous.kv == memory.kv,
+              "EP warmup did not recover with sufficient capacity");
+        Take(model->UnloadModel());
+        std::cout << "MOE_PREFLIGHT " << rank << " " << world - 1 << " slots workspace slots ready\n";
+    }
     output.close();
     Check(bool(output), "MoE output truncated");
     std::cout << "MOE_EXECUTOR_OK " << memory.samples << " " << info.capacity.pages << " "
@@ -227,8 +390,12 @@ void Run(const std::string &directory, int rank, int world, ncclComm_t comm) {
 int main(int argc, char **argv) {
     ncclComm_t comm = nullptr;
     try {
-        if (argc == 2) {
-            Run(argv[1], 0, 1, nullptr);
+        if (argc == 3 && (std::string(argv[2]) == "--padded" || std::string(argv[2]) == "--exact")) {
+            RunWide(argv[1], std::string(argv[2]) == "--padded");
+            return 0;
+        }
+        if (argc == 2 || (argc == 3 && std::string(argv[2]) == "--graph")) {
+            Run(argv[1], 0, 1, nullptr, argc == 3);
             return 0;
         }
         Check(argc == 4, "expect case directory or rank, world, rounds");

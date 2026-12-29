@@ -24,19 +24,33 @@ bool ValidSamplingParameters(const GenerationOptions &options) {
     return options.Sampling().Valid();
 }
 
-uint32_t SampleCpuReference(const std::vector<float> &logits, const GenerationOptions &options, double uniform) {
-    return SampleCpuRow(logits, options.Sampling(), uniform);
+uint32_t SampleCpuReference(const std::vector<float> &logits, const GenerationOptions &options, double uniform,
+                            const RepeatHistory &history) {
+    return SampleCpuRow(logits, options.Sampling(), uniform, history);
 }
 
-uint32_t SampleCpuRow(const std::vector<float> &logits, const SamplingParameters &options, double uniform) {
+uint32_t SampleCpuRow(const std::vector<float> &raw, const SamplingParameters &options, double uniform,
+                      const RepeatHistory &history) {
     if (!options.Valid()) throw std::runtime_error("invalid sampling parameters");
-    if (logits.empty() || logits.size() > std::numeric_limits<uint32_t>::max() ||
+    if (raw.empty() || raw.size() > std::numeric_limits<uint32_t>::max() || history.count > RepeatHistory::window ||
         !std::isfinite(uniform) || uniform < 0 || uniform >= 1) {
         throw std::runtime_error("invalid sampling input");
     }
+
+    // 保留未修改的词表供诊断使用。对同一 ID 逐次乘除，避免合并为幂运算改变舍入。
+    std::vector<float> adjusted;
+    if (options.Penalizes() && history.count) {
+        adjusted = raw;
+        const float penalty = float(options.repeatPenalty);
+        for (uint32_t i = 0; i < history.count; ++i) {
+            auto &score = adjusted.at(history.ids[i]);
+            score = score < 0 ? score * penalty : score / penalty;
+        }
+    }
+    const auto &logits = adjusted.empty() ? raw : adjusted;
     for (float value : logits) {
         if (!std::isfinite(value)) {
-            throw std::runtime_error("nonfinite logits");
+            throw NonfiniteCpuLogits();
         }
     }
     if (options.temperature == 0) {

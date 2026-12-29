@@ -106,6 +106,8 @@ CPU Embedding 路径及权重共享模型需明确兼容或拒绝边界。
 3. **其余模型、平台与入口（暂不开发）。** 恢复后按[第 5 节](#process-entry-inventory)逐项补齐模型、格式、设备和服务能力。先确认所需模型能够执行，再打通调用它的入口。设备、输出、故障和性能分别取证。
 4. **默认切换和旧后端退出（暂不开发）。** 恢复时仅切换已通过验证的组合。保留回滚版本和构建配置，核对旧依赖已移除后再做干净构建、安装和回归。见 [TP-04J](../../project/TODO.md#tp-04j) 与 [TP-04AU1](../../project/TODO.md#tp-04au1)。
 
+2026-12-29 更新。下表的源码链接保留原清点版本。后续接入的 Qwen3.5 MoE 单卡能力见[贪心 MTP](IMPLEMENTATION_PLAN.md#moe-mtp)、[前缀缓存](IMPLEMENTATION_PLAN.md#moe-prefix)与[普通 Decode 图](IMPLEMENTATION_PLAN.md#moe-graph)，各自的编译和设备验收仍以[主表](../../project/TODO.md#tp-checklist)为准。
+
 ### 4.1 正式请求链路
 
 | 设计范围 | 已追踪的实现与职责 | 还需处理的边界 |

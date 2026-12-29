@@ -559,12 +559,17 @@ struct SessionPair {
         Require(send(fds[1], data.data(), data.size(), MSG_NOSIGNAL) == ssize_t(data.size()), "session short write");
     }
 
-    /** 读取一帧并核对实际内容，包括背压下的长响应。 */
-    void Expect(const json11::Json &message) {
-        const auto expected = Frame(message);
+    /** 按预期原始正文核对网络序长度和每个字节，包括背压下的长响应。 */
+    void ExpectBody(const std::string &body) {
+        const auto expected = RawFrame(body);
         std::string data(expected.size(), ' ');
         Require(recv(fds[1], data.data(), data.size(), MSG_WAITALL) == ssize_t(data.size()) && data == expected,
                 "session response truncated or reordered");
+    }
+
+    /** 普通事件沿用默认 JSON 编码作为独立对照。 */
+    void Expect(const json11::Json &message) {
+        ExpectBody(message.dump());
     }
 };
 
@@ -726,7 +731,8 @@ void RunRebuildCase(ProcessGroupOptions options, const std::string &name, json11
     Require(options.controlOnly && options.devices.size() == 2, "rebuild cases require control-only TP2");
     const bool abort = name == "rebuild_abort", exhaust = name == "rebuild_exhaust";
     const bool repeat = name == "rebuild_repeat", retry = name == "rebuild_retry";
-    Require(abort || exhaust || repeat || retry || name == "rebuild_ok" || name == "rebuild_healthy",
+    const bool unknown = name == "rebuild_missing_exit";
+    Require(unknown || abort || exhaust || repeat || retry || name == "rebuild_ok" || name == "rebuild_healthy",
             "unknown rebuild case");
     const auto fds = OpenFdCount();
     options.heartbeatIntervalMs = 60000;
@@ -757,7 +763,26 @@ void RunRebuildCase(ProcessGroupOptions options, const std::string &name, json11
         ++ready;
     };
 
-    if (name == "rebuild_healthy") {
+    if (unknown) {
+        // 仅在本用例的检查进程内模拟外部回收。pidfd 仍能证明退出，协调器拿不到 waitpid 终态。
+        const auto saved = signal(SIGCHLD, SIG_IGN);
+        Require(saved != SIG_ERR, "cannot configure automatic child reaping");
+        std::string error;
+        try {
+            CheckIdleFailure(group, members.at(1), SIGKILL, report);
+            try { attempt(); } catch (const std::runtime_error &failure) { error = failure.what(); }
+        } catch (...) {
+            signal(SIGCHLD, saved);
+            throw;
+        }
+        Require(signal(SIGCHLD, saved) != SIG_ERR, "cannot restore child signal disposition");
+        const auto stops = group.ForcedStops();
+        Require(error.find("missing worker exit status") != std::string::npos && stops.size() == members.size() &&
+                std::all_of(stops.begin(), stops.end(), [](const WorkerStopInfo &stop) {
+                    return stop.reaped && !stop.waitStatus && !stop.timedOut;
+                }) && !recovery.Attempts() && group.Workers().empty(), "rebuilt without worker exit evidence");
+        report["recovery_error"] = error;
+    } else if (name == "rebuild_healthy") {
         bool rejected = false;
         try { attempt(); } catch (const std::logic_error &) { rejected = true; }
         Require(rejected && group.State() == ProcessGroupState::Ready, "healthy group replaced");
@@ -1229,6 +1254,7 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
         stream.Put(SessionPair::Frame(a));
         Require(service.Read(command) && command == a, "missing first session command");
         std::string expected;
+        Json::object end{{"event", "result"}, {"id", 2}, {"uuid", "B"}};
         if (mode.rfind("session_json_", 0) == 0) {
             // 所有负例都在首个合法请求仍然活动时发送，不能误取消、登记或推进提交。
             const std::map<std::string, std::string> malformed{
@@ -1251,6 +1277,13 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
                 Require(service.Read(command) && command["uuid"].string_value() == "B" &&
                         command["items"][0]["k"].string_value() == "中:\"\\:" &&
                         command["items"][1]["k"].string_value() == "\xf0\x9f\x9a\x80", "lost escaped text");
+            } else if (name == "precision") {
+                stream.Put(SessionPair::RawFrame(
+                    R"({"op":"generate","id":2,"uuid":"B","request":{"temperature":1e-15,)"
+                    R"("top_p":0.3333333333333333,"repeat_penalty":1.0000000000000002,)"
+                    R"("seed":4294967295,"token_ids":[12,34]}})"));
+                Require(service.Read(command) && command["uuid"].string_value() == "B", "lost sampling command");
+                end["request"] = command["request"];
             } else {
                 stream.Put(SessionPair::RawFrame(malformed.at(name)));
                 if (name == "cancel") Require(shutdown(stream.fds[1], SHUT_WR) == 0, "end cancellation stream");
@@ -1258,6 +1291,25 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
                     "invalid session JSON value" : name == "badkey" ? "invalid session JSON key" :
                     "duplicate session JSON key";
             }
+        } else if (mode == "session_token_identity" || mode == "session_load_identity") {
+            stream.Put(second);
+            Require(service.Read(command) && command == b, "missing second session command");
+            const bool load = mode == "session_load_identity";
+            Json::object event{{"event", load ? "load" : "token"}, {"id", 1}};
+            if (!load) event["uuid"] = "B";
+            std::string error;
+            try {
+                service.Write(event);
+            } catch (const std::runtime_error &failure) {
+                error = failure.what();
+            }
+            Require(error == "unknown session event", "accepted mismatched generation event");
+            report["observed"] = error;
+            // 错帧不得出队或解除 A 的取消关联。正确的中间事件也不能提前结束 A。
+            event["uuid"] = "A";
+            service.Write(event);
+            stream.Expect(event);
+            Require(!service.Cancelled(1) && !service.Cancelled(2), "lost active session request");
         } else if (mode == "session_duplicate") {
             stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", 2}, {"uuid", "A"}}));
             expected = "duplicate active session UUID";
@@ -1282,7 +1334,8 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
                     "unknown session case");
             Json large;
             if (mode == "session_pressure") {
-                large = Json::object{{"event", "load"}, {"details", std::string(1 << 20, 'x')}};
+                large = Json::object{{"event", "load"}, {"id", 1}, {"uuid", "A"},
+                                     {"details", std::string(1 << 20, 'x')}};
                 service.Write(large);
                 pollfd readable{stream.fds[1], POLLIN, 0};
                 Require(poll(&readable, 1, 3000) == 1 && (readable.revents & POLLIN), "missing partial response");
@@ -1315,11 +1368,19 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
             stream.Put(SessionPair::Frame(Json::object{{"op", "cancel"}, {"id", 1}, {"uuid", "A"}}));
             stream.Put(SessionPair::Frame(Json::object{{"op", "shutdown"}, {"id", 3}}));
             Require(service.Read(command) && command["op"].string_value() == "shutdown", "late cancel changed sequence");
-            const Json end = Json::object{{"event", "result"}, {"id", 2}, {"uuid", "B"}};
             service.Write(end);
             service.Finish();
             stream.Expect(result);
-            stream.Expect(end);
+            if (mode == "session_json_precision") {
+                // 对照单次报告和常驻帧，保留原始正文给 Python 核对，避免报告再次格式化小数。
+                std::string body;
+                session::AppendSessionReport(end, body);
+                Require(session::ParseSessionObject(body) == Json(end), "changed sampling request");
+                stream.ExpectBody(body);
+                report["response_json"] = body;
+            } else {
+                stream.Expect(end);
+            }
         }
     }
     Require(OpenFdCount() == baseline, "service thread leaked descriptors");
@@ -1697,6 +1758,7 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
     json11::Json::array early, observed;
     const bool restart = !begin.restoreLimit;
     const bool retry = mode.rfind("tp_retry_", 0) == 0;
+    const bool zero = mode == "tp_retry_zero" || mode == "tp_retry_lost_room";
     const std::vector<int> order = restart ? std::vector<int>{0, 3, 1, 2} : std::vector<int>{2, 0, 1, 3};
     for (int rank : order) {
         const int fd = channels[rank]->fds[1];
@@ -1728,6 +1790,13 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
             if (plan.step) reply.token = uint32_t(plan.key.uuid[0] >> 4) * 8 + plan.step;
             completed.push_back(reply);
         }
+        // 独立请求先写一页，恢复重试尚未领取另外两页。此时 15 页余量仍是合法证据。
+        if (mode == "tp_retry_short") completed.back().readyPages = 15;
+        if (zero) {
+            // 独立请求占一页。除拒绝恢复的卡外，其余三卡仍各持有四页旧引用。
+            completed.back().readyPages = 11;
+            completed.back().safePages = rank == 1 ? 15 : 11;
+        }
         const uint64_t replySequence = rank == order.back() && stale ? 51 : 52;
         Send(fd, {Kind::ExecutorReply, watch.session, replySequence, EncodePlanReplies(plans, completed, rank)},
              deadline);
@@ -1754,10 +1823,11 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
     json11::Json::array limits;
     if (retry && !stale) {
         // 独立批次不能再次出现。每张卡仅接收带相同代次的缩短指令，第二次故障换一张卡。
-        const bool twice = mode == "tp_retry_cold";
+        const bool twice = mode == "tp_retry_cold" || zero;
+        const uint32_t second = zero ? 128 : 256;
         for (uint32_t i = 0; i < (twice ? 2u : 1u); ++i) {
             const uint64_t serial = 53 + i;
-            const uint32_t position = i ? 256 : 512;
+            const uint32_t position = i ? second : 512;
             for (int rank : order) {
                 const auto fd = channels[rank]->fds[1];
                 const auto frame = Receive(fd, deadline);
@@ -1772,12 +1842,17 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
                 }
 
                 ExecutorReply local{64};
-                local.computed = i ? 0 : 256;
+                local.computed = i ? 0 : second;
                 if (twice && !i && rank == 0) {
-                    local.declinedPrefix = 256;
+                    local.declinedPrefix = second;
                     local.computed = 0;
                 }
+                if (zero && !local.declinedPrefix) {
+                    local.readyPages = 11;
+                    if (!i || mode != "tp_retry_lost_room") local.safePages = i ? 15 : 14;
+                }
                 if (mode == "tp_retry_mismatch" && rank == order.back()) local.computed = 128;
+                if (mode == "tp_retry_short") local.readyPages = 13;
                 if (mode == "tp_retry_shared") {
                     // 独立批次恰好发布本次领取的两页。控制端须先验证该批，再接受共享来源。
                     local.sharedPages = 2;
@@ -1808,6 +1883,16 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
     }
     drained();
     Require(result.retried == retry, "incorrect retry marker");
+    if (zero) {
+        Require(result.batch.size() == 1 && result.batch.back().safePages == 11 &&
+                result.initialization.readyPages == 11,
+                "incorrect independent or rollback page evidence");
+        if (mode == "tp_retry_zero") {
+            Require(result.initialization.safePages == 15, "missing final rollback page capacity");
+            report["retry_safe_pages"] = json11::Json::array{
+                int(*result.batch.back().safePages), int(*result.initialization.safePages)};
+        }
+    }
     return result;
 }
 
@@ -1824,11 +1909,13 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
     const bool split = mode == "tp_recompute_split" || mode == "tp_recompute_split_cancel";
     const bool retry = mode.rfind("tp_retry_", 0) == 0;
     const bool shared = mode == "tp_retry_shared";
+    const bool lostRoom = mode == "tp_retry_lost_room";
+    const bool zero = mode == "tp_retry_zero" || lostRoom;
     const bool failedRetry = mode == "tp_retry_mismatch" || mode == "tp_retry_stale";
     const bool paired = retry || mode.rfind("deadline_restore_peer_", 0) == 0 || mode == "tp_recompute_peer";
     const uint32_t boundary = restart ? 1024 : 512;
     const uint32_t firstCount = split ? boundary - 1 : boundary + 1;
-    const auto restored = retry ? (mode == "tp_retry_cold" ? 0u : 256u) : boundary;
+    const auto restored = retry ? (mode == "tp_retry_cold" || zero ? 0u : 256u) : boundary;
     const bool cancelPeer = mode == "deadline_restore_peer_discard" || mode == "tp_retry_discard";
     const bool stale = mode == "deadline_restore_peer_stale" || mode == "tp_recompute_stale" ||
                        mode == "tp_retry_batch_stale";
@@ -1840,7 +1927,7 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
     Require(mode == "deadline_restore_ok" || mode == "deadline_restore_peer_ok" || cancel || timeout ||
             missing || mismatch || stale || cancelPeer || split || mode == "tp_recompute_ok" ||
             mode == "tp_recompute_peer" || mode == "tp_retry_short" || mode == "tp_retry_cold" ||
-            shared || failedRetry, "unknown restore case");
+            shared || failedRetry || zero, "unknown restore case");
 
     std::map<uint32_t, uint64_t> allocations;
     std::map<uint32_t, GenerationResult> results;
@@ -1875,6 +1962,8 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
             if (shared && (id == 2 || id == 7) && allocations.count(7) && allocations.count(2))
                 reply.sharedPages = 2;
             allocations.erase(id);
+            if (mode == "tp_retry_short" && acknowledged) reply.readyPages = 9;
+            if (zero && acknowledged) reply.safePages = reply.readyPages = 9;
         }
         return ReplicaControl(cmd, reply, world);
     };
@@ -1926,6 +2015,9 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
             if (cmd.step) reply.token = id * 8 + cmd.step;
             replies.push_back(reply);
         }
+        // 恢复完成后，目标请求最多五页，两条独立请求各一页。保守保留其余九页的反馈。
+        if (mode == "tp_retry_short" && acknowledged) replies.back().readyPages = 9;
+        if (zero && acknowledged) replies.back().safePages = replies.back().readyPages = 9;
         std::vector<protocol::Message> messages;
         for (size_t rank = 0; rank < world; ++rank)
             messages.push_back({protocol::Kind::ExecutorReply, 11, 9, protocol::EncodePlanReplies(plans, replies, rank)});
@@ -2043,17 +2135,20 @@ void CheckRestoreWait(const std::string &mode, json11::Json::object &report) {
     try {
         generation.Advance(events);
     } catch (const std::runtime_error &error) {
-        const std::string expected = stale && restart ? "rank 2: process TP session/sequence mismatch" :
+        const std::string expected = lostRoom ? "missing post-retry KV capacity" :
+                                     stale && restart ? "rank 2: process TP session/sequence mismatch" :
                                      (stale || mode == "tp_retry_stale") ? "rank 3: process TP session/sequence mismatch" :
                                      missing ? "incomplete TP control replies" :
                                                "rank=3 inconsistent TP control progress";
-        Require((missing || mismatch || stale || failedRetry) && error.what() == expected && interrupted && !acknowledged &&
+        Require((missing || mismatch || stale || failedRetry || lostRoom) && error.what() == expected &&
+                interrupted && acknowledged == lostRoom &&
                 !resumed && allocations.count(2) && !results.count(2) && !results.count(7), "unsafe partial recovery");
         report["failure"] = error.what();
         return;
     }
-    Require(!missing && !mismatch && !stale && !failedRetry && interrupted && acknowledged && budgetChecked && results.count(4) &&
-            generation.NextWaiting() == 5 && !results.count(5), "unexpected admission during restore");
+    Require(!missing && !mismatch && !stale && !failedRetry && !lostRoom && interrupted && acknowledged &&
+            budgetChecked && results.count(4) && generation.NextWaiting() == 5 && !results.count(5),
+            "unexpected admission during restore");
     if (paired) {
         const auto &peer = results.at(7);
         Require(cancelPeer ? (peer.tokenIds.empty() && peer.finishReason == "cancelled") :

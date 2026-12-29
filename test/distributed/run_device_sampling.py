@@ -20,6 +20,7 @@ from weaveinfer.qwen3_process_chat import prepare_request, text_config
 
 DRAW = struct.Struct("<16sQQQQ")
 DEVICE = {
+    "penalty": ((0, 0, 1, 0), (0.8, 32, 0.875, 42), (1.5, 0, 1, 0)),
     "mixed_sampling": ((0, 0, 1, 0), (0.8, 32, 0.875, 42), (1.5, 0, 1, 0)),
     "full_sampling": ((0.5, 1, 1, 1), (1, 2**32 - 1, 0.97, 2**32 - 1), (2, 257, 0.75, 42)),
     "same_seed": ((0.75, 128, 1, 42), (0.75, 128, 1, 42), (1.5, 0, 0.5, 42)),
@@ -64,9 +65,18 @@ def draws(seed, count):
         yield y >> 11
 
 
-def choose(scores, params, bits):
-    """/** 按原始 FP32 行独立排序，先 Top-K 再 Top-P。返回所选 ID 和自由生成对照所需的原始前五项。 */"""
+def choose(scores, params, bits, history=()):
+    """/** 按已接受输出修正 FP32 行，再依次应用 Top-K 和 Top-P，返回选择和对应的前五项。 */"""
     require(len(scores) >= 5 and all(map(math.isfinite, scores)), "invalid scores")
+    fp32 = struct.Struct("<f")
+    penalty, = fp32.unpack(fp32.pack(params.get("repeat_penalty", 1.0)))
+    if abs(penalty - 1) > 1e-6:
+        scores = list(scores)
+        for previous in history[-64:]:
+            value = scores[previous]
+            scores[previous], = fp32.unpack(fp32.pack(value * penalty if value < 0 else value / penalty))
+            require(math.isfinite(scores[previous]), "invalid adjusted score")
+
     order = sorted(range(len(scores)), key=lambda i: -scores[i])
     peak = scores[order[0]]
     token = order[0]
@@ -136,8 +146,10 @@ def audit_rows(directory, vocab, outputs, row, *, allocations=None):
             ctx, generation, token, path = samples.pop((uuid, i))
             stem = f"{ctx}_{generation}_{i}"
             require(path.name == f"sample_{stem}.bin" and token == value, "misdirected output")
-            params.append((f"sampling_{stem}.bin", RECORD.pack(uuid, generation, ctx, i, req["temperature"],
-                                                               req["top_k"], req["top_p"], req["seed"])))
+            record = RECORD.pack(uuid, generation, ctx, i, req["temperature"], req["top_k"], req["top_p"], req["seed"])
+            if req.get("repeat_penalty", 1) != 1:
+                record += struct.pack("<d", req["repeat_penalty"])
+            params.append((f"sampling_{stem}.bin", record))
             name = f"mapping_{stem}.txt"
             source, slot = map(int, (directory / name).read_text().split())
             if allocations is not None:
@@ -154,7 +166,7 @@ def audit_rows(directory, vocab, outputs, row, *, allocations=None):
                 require((directory / name).read_bytes() == DRAW.pack(uuid, generation, ctx, i, bits), "random stream")
                 expected.add(name)
             scores = struct.unpack_from(f"={vocab}f", path.read_bytes(), SAMPLE.size)
-            selected, evidence = choose(scores, req, bits)
+            selected, evidence = choose(scores, req, bits, output["token_ids"][max(0, i - 65):i - 1])
             details.append(dict(uuid=uuid.hex(), context=ctx, generation=generation, slot=slot, source=source,
                                 step=i, bits=bits, actual=token, expected=selected))
             require(token == selected, "device selection")
@@ -310,6 +322,9 @@ def probe(args, directory, row, *, peer=False):
         native(args, directory, row)
         return text_config(json.loads((args.model / "config.json").read_text())), None
     sampling = [dict(temperature=t, top_k=k, top_p=p, seed=s) for t, k, p, s in DEVICE[row["case"]]]
+    if row["case"] == "penalty":
+        sampling[0]["repeat_penalty"] = 1.125
+        sampling[1]["repeat_penalty"] = 1.25
     vocab, tokenizer = collect_device(args, directory, row, sampling=sampling)
     config = text_config(json.loads((args.model / "config.json").read_text()))
     require(vocab == config["vocab_size"], "vocabulary mismatch")

@@ -4,9 +4,12 @@
 #include "distributed/request_lifecycle.h"
 #include "distributed/qwen35_checkpoint.h"
 #include "distributed/qwen3_compat.h"
+#include <chrono>
+#include <future>
 #include <initializer_list>
 #include <iostream>
 #include <random>
+#include <thread>
 #include <sys/eventfd.h>
 #include <unistd.h>
 
@@ -191,7 +194,8 @@ public:
     }
 
     Completion<BeginInfo> BeginRequest(BeginParams p) override {
-        Require(!live && p.positionBegin == 7 && p.capacityTokens == 8 && p.input && p.input->size() == 5 &&
+        const bool identified = test == "qwen3_lifecycle" || (test == "qwen3_cancel_reuse" && !p.cancelled);
+        Require(!live && p.positionBegin == (identified ? 0u : 7u) && p.capacityTokens == 8 && p.input && p.input->size() == 5 &&
                 p.restore && p.restore->tokens == 4 && p.restore->sources.empty());
         key = p.key;
         live = true;
@@ -220,7 +224,10 @@ public:
         Require(item.key == key && item.context == 42 && item.offset == 0 && item.start == progress &&
                 item.count == 1 && item.sampleStep == (prefill ? 1u : 2u) &&
                 item.phase == (prefill ? Phase::Prefill : Phase::Decode));
-        if (prefill) Require(!input.localTokens);
+        Require(input.deviceScoresOnly == (test == "qwen3_cancel_reuse"));
+        if (prefill) Require(!input.localTokens && !item.decodeToken && !item.decodeId);
+        else if (input.deviceScoresOnly)
+            Require(!input.localTokens && item.decodeToken && *item.decodeToken == 0.0f && item.decodeId == 0u);
         else Require(input.localTokens && *input.localTokens == std::vector<uint32_t>{6});
         calls.push_back(prefill ? "prefill" : "decode");
         if (test == "qwen3_failed_batch") {
@@ -233,13 +240,16 @@ public:
         if (test == "qwen3_stale_batch") ++result.items.front().first.generation;
         DeviceBuffer sentinel{std::make_shared<RequestKey>(key), 4 * sizeof(float), {}};
         LogitsView view{std::move(sentinel), 4, 4, 4, {{key, *item.sampleStep}}, {1, 2, 3, 4}};
+        if (input.deviceScoresOnly) view.hostCopy.clear();
         if (test == "qwen3_wrong_shard") view.vocabBegin = 0;
         if (test == "qwen3_stale_sample") ++view.rows.front().step;
         return BatchSubmission{std::move(view), Completion<BatchReport>(std::move(result))};
     }
 
     Completion<ReleaseInfo> EndRequest(EndParams p) override {
-        Require(live && p.key == key && p.reason == (cancelled ? FinishReason::CANCELLED : FinishReason::STOP));
+        const auto expected = test == "qwen3_lifecycle" ? FinishReason::LENGTH :
+                              cancelled ? FinishReason::CANCELLED : FinishReason::STOP;
+        Require(live && p.key == key && p.reason == expected);
         calls.push_back(cancelled ? "cancel" : "end");
         live = false;
         if (test == "qwen3_stale_release") ++p.key.generation;
@@ -286,13 +296,59 @@ void CheckQwen3(const std::string &name) {
     };
 
     if (name == "qwen3_lifecycle") {
-        Require(begin(1, false) == std::vector<float>({1, 2, 3, 4}));
-        Require(worker.Query().value().tokens == 5);
+        const RequestKey key{{13, 6, 71}, 9};
+        ExecutorCommand first{ExecutorOp::ExecuteBatch, key};
+        first.prompt = {1, 2, 3, 4, 5};
+        first.capacity = 8;
+        first.count = 5;
+        first.step = 1;
+        auto wire = EncodeQwen3Plan(first, std::nullopt, 300000);
+        Require(Get32(wire, 4) == 300000);
+        Reject([&] { worker.ExecutePlan(wire, false); });
+        auto truncated = wire;
+        truncated.pop_back();
+        Reject([&] { worker.ExecutePlan(truncated, true); });
+        auto extra = wire;
+        extra.push_back(0);
+        Reject([&] { worker.ExecutePlan(extra, true); });
+        Require(worker.ExecutePlan(wire, true) == std::vector<float>({1, 2, 3, 4}));
+        const auto started = worker.Query().value();
+        Require(started.key == key && started.tokens == 5);
         worker.Clear(1);
-        Require(worker.Decode(6) == std::vector<float>({1, 2, 3, 4}));
+
+        ExecutorCommand decode{ExecutorOp::ExecuteBatch, key};
+        decode.phase = Phase::Decode;
+        decode.start = 5;
+        decode.step = 2;
+        decode.count = 1;
+        auto run = [&](const ExecutorCommand &plan) {
+            return worker.ExecutePlan(EncodeQwen3Plan(plan, 6, 300000), false);
+        };
+        auto stale = decode;
+        --stale.key.generation;
+        Reject([&] { run(stale); });
+        stale = decode;
+        ++stale.key.uuid[0];
+        Reject([&] { run(stale); });
+        stale = decode;
+        ++stale.start;
+        Reject([&] { run(stale); });
+        Reject([&] { worker.Decode(6); });
+        Require(run(decode) == std::vector<float>({1, 2, 3, 4}));
+        ++decode.start;
+        Reject([&] { run(decode); });
         Require(worker.Query().value().tokens == 6 && worker.Usage(true).freePages == 5);
-        worker.End();
-        worker.End();
+
+        ExecutorCommand end{ExecutorOp::EndRequest, key};
+        end.reason = FinishReason::LENGTH;
+        Reject([&] { worker.End(); });
+        --end.key.generation;
+        Reject([&] { worker.End(EncodeCommand(end)); });
+        end.key = key;
+        worker.End(EncodeCommand(end));
+        worker.End(EncodeCommand(end));
+        end.reason = FinishReason::STOP;
+        Reject([&] { worker.End(EncodeCommand(end)); });
         worker.Clear(-1);
         worker.Unload();
         Require(calls == std::vector<std::string>({"load", "begin", "prefill", "query", "layer", "decode",
@@ -317,11 +373,46 @@ void CheckQwen3(const std::string &name) {
         } catch (const Qwen3GenerationCancelled &) {}
         Reject([&] { worker.Decode(6); });
         worker.End();
-        begin(2, false);
-        Require(worker.Query().value().key == Qwen3Compat::Key(12, 2));
+        // 取消旧主机请求后，在相同执行器上用新代次验证设备计划。主机标量模拟本卡地址，不执行 CUDA。
+        const auto key = Qwen3Compat::Key(12, 2);
+        ExecutorCommand first{ExecutorOp::ExecuteBatch, key};
+        first.prompt = {1, 2, 3, 4, 5};
+        first.capacity = 8;
+        first.count = 5;
+        first.step = 1;
+        SamplingParameters sampling{0.5, 3, 0.75, 99, 1.25};
+        std::optional<uint32_t> host = 6;
+        auto wire = EncodeQwen3Plan(first, std::nullopt, 300000, &sampling);
+        auto plan = DecodeQwen3Plan(wire, true, host, true);
+        Require(!host && plan.sampling.temperature == 0.5 && plan.sampling.topK == 3 &&
+                plan.sampling.topP == 0.75 && plan.sampling.seed == 99 && plan.sampling.repeatPenalty == 1.25);
+        Require(worker.ExecuteDevice(plan, nullptr, std::nullopt, {}).hostCopy.empty());
+        Require(worker.Query().value().key == key);
+
+        ExecutorReply row{8, 5, 0, {2, 0, 0}};
+        std::vector<Message> replies{{Kind::PrefillLogits, 12, 2, EncodeReply(first, row)},
+                                     {Kind::PrefillLogits, 12, 2, EncodeReply(first, row, 1)}};
+        auto result = DecodeCompatSamples(first, replies, 2, 4);
+        Require(result.token == 0 && result.logits.empty() && result.rankUsage.size() == 2);
+        Reject([&] { DecodeCompatSamples(first, replies, 2, 128); });
+        ExecutorCommand next{ExecutorOp::ExecuteBatch, key};
+        next.phase = Phase::Decode;
+        next.start = 5;
+        next.step = 2;
+        next.count = 1;
+        Reject([&] { EncodeQwen3Plan(next, 0, 300000, &sampling); });
+        auto bytes = EncodeQwen3Plan(next, std::nullopt, 300000, &sampling);
+        auto decode = DecodeQwen3Plan(bytes, false, host, true);
+        Require(!host && decode.sampling.IsDefault());
+        float slot = float(result.token);
+        Require(worker.ExecuteDevice(decode, &slot, result.token, {}).hostCopy.empty());
+        Reject([&] { worker.ExecuteDevice(decode, &slot, result.token, {}); });
+        ExecutorCommand finish{ExecutorOp::EndRequest, key};
+        finish.reason = FinishReason::STOP;
+        worker.End(EncodeCommand(finish));
         worker.Unload();
         Require(calls == std::vector<std::string>({"load", "begin", "cancel", "begin", "prefill", "query",
-                                                   "end", "unload"}));
+                                                   "decode", "end", "unload"}));
         return;
     }
 
@@ -644,6 +735,34 @@ void CheckFinish(const std::string &name) {
         {"finish_timeout", Reason::TIMEOUT}, {"finish_eos", Reason::EOS},
         {"finish_stop", Reason::STOP}, {"finish_length", Reason::LENGTH}};
     const auto selected = expected.at(name);
+    // 独立试算记录不得收到原请求的后续发布。读取期间原请求地址保持稳定。
+    const auto original = request;
+    std::promise<void> observing, finishing;
+    auto started = observing.get_future();
+    auto confirmed = finishing.get_future();
+    auto reader = std::async(std::launch::async, [&] {
+        const auto before = request.ReadOutcome();
+        observing.set_value();
+        Require(before.state == State::Running && before.reason == Reason::NONE);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        bool seen = false;
+        while (std::chrono::steady_clock::now() < deadline) {
+            const auto value = request.ReadOutcome();
+            if (value.state == State::Running) {
+                Require(!seen && value.reason == Reason::NONE);
+            } else {
+                Require(value.reason == selected);
+                if (value.state == State::Finished) return seen;
+                Require(value.state == State::Finishing);
+                if (!seen) finishing.set_value();
+                seen = true;
+            }
+            std::this_thread::yield();
+        }
+        return false;
+    });
+    started.wait();
+
     bool changed = false;
     if (name == "finish_error")
         changed = request.FinishIfNeeded({Reason::CANCELLED, Reason::ERROR, Reason::TIMEOUT});
@@ -659,11 +778,15 @@ void CheckFinish(const std::string &name) {
         changed = request.FinishIfNeeded({Reason::NONE, Reason::LENGTH});
 
     Require(changed && request.Status() == State::Finishing && request.Reason() == selected);
+    Require(confirmed.wait_for(std::chrono::seconds(5)) == std::future_status::ready);
     Require(!request.CurrentPhase() && !request.FinishIfNeeded({Reason::ERROR}));
     request.Quiescent(key, 0);
     request.Released(key, 0);
     request.Finish(Reason::CANCELLED);
     Require(request.Status() == State::Finished && request.Reason() == selected);
+    Require(reader.get());
+    const auto copy = original.ReadOutcome();
+    Require(copy.state == State::Running && copy.reason == Reason::NONE);
 }
 
 /**

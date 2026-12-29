@@ -163,7 +163,9 @@ Split-K 将同一个输出块的 K 维交给多个线程块计算部分结果，
   每 rank 预留 2048 Token KV；活动请求字节数和预留字节数分别报告。
 - KV、前缀快照、工作区各有 512 MiB 上限；工作区预算包括 Graph 与临时缓冲的总和。
   前缀按 rank 独立存储，最多 8 条，LRU 淘汰。缓存清理暂停准入并等待活动请求结束。
-- 原生采样保留种子、temperature、top-k/top-p 语义。EOS、取消与超时在轮次边界释放 rank。
+- [本卡设备采样](../../docs/tp/IMPLEMENTATION_PLAN.md#moe-round-sampling)使用 C++ 管理请求级随机流，
+  CUDA C++ 在所属卡选择结果，普通 Decode 使用本卡设备槽，Python 核对逐步回执。
+  原生采样保留种子、temperature、top-k/top-p 语义。EOS、取消与超时在轮次边界释放 rank。
   每请求 token 队列上限 64；消费者落后导致该请求取消，不阻塞其他 rank。
 - 任意 worker 故障使全组不可复用，回收整个进程树；不自动重试已执行请求。
 - MoE专家输出与路由权重相乘后先转FP16，每个Top-K槽位单独保存，通过一次FP16

@@ -33,7 +33,8 @@ def is_attention_ep(args):
         return True
     if getattr(args, 'attention_dp', 1) > 1 or getattr(args, 'ep', 1) > 1:
         return True
-    if getattr(args, 'tp_backend', 'thread') != 'process':
+    # 仅在 auto 且未指定多卡专家组时，由显式普通 TP 组批入口覆盖 Qwen2 MoE 的自动 EP 选择。
+    if getattr(args, 'tp_compat_batch', False) or getattr(args, 'tp_backend', 'thread') != 'process':
         return False
     model = getattr(args, 'path', '') or getattr(args, 'model', '')
     if not model:
@@ -133,6 +134,9 @@ def validate_parallel_options(args, *, planning=False):
     backend = getattr(args, 'tp_backend', 'thread')
     if backend not in ('thread', 'process'):
         raise ValueError('tp_backend must be thread or process')
+    compat = getattr(args, 'tp_compat_batch', False)
+    if type(compat) is not bool or (compat and (backend != 'process' or attention_ep)):
+        raise ValueError('--tp-compat-batch requires ordinary process TP and a boolean switch')
     routing = resolve_dp_routing(args)
     if type(routing) is not str or routing not in ('round_robin', 'prefix', 'load'):
         raise ValueError('--dp-routing must be round_robin, prefix or load')
@@ -140,19 +144,31 @@ def validate_parallel_options(args, *, planning=False):
         raise ValueError('--dp-routing load requires DP>1 or Attention DP/EP with process backend')
     if routing == 'prefix' and ((dp <= 1 and not attention_ep) or backend != 'process' or getattr(args, 'prefix_cache', '') != 'true'):
         raise ValueError('--dp-routing prefix requires DP>1 or Attention DP/EP, --tp-backend process and --prefix-cache true')
-    if getattr(args, 'worker_restart_limit', None) is not None or getattr(args, 'worker_restart_interval_ms', None) is not None:
+    release_retry = (getattr(args, 'release_retry_limit', None) is not None or
+                     getattr(args, 'release_retry_interval_ms', None) is not None)
+    if release_retry and backend != 'process':
+        raise ValueError('release retry requires process backend')
+    if (release_retry or getattr(args, 'worker_restart_limit', None) is not None or
+            getattr(args, 'worker_restart_interval_ms', None) is not None):
         from .worker_recovery import options as worker_options
-        if backend != 'process' or attention_ep:
-            raise ValueError('worker restart requires ordinary process backend')
+        if backend != 'process':
+            raise ValueError('worker restart requires process backend')
         worker_options(args)
     attempts = getattr(args, 'dp_restart_limit', None)
     interval = getattr(args, 'dp_restart_interval_ms', None)
     if attempts is not None or interval is not None:
-        if backend != 'process' or dp <= 1 or attention_ep:
-            raise ValueError('coordinator restart requires ordinary DP>1 with process backend')
+        if (backend != 'process' or (dp == 1 and getattr(args, 'command', None) not in ('serve', 'server'))):
+            raise ValueError('coordinator restart requires ordinary process DP or a single-replica HTTP service')
         if (type(attempts) is not int or attempts <= 0 or type(interval) is not int or
                 not 0 <= interval <= 2147483647):
             raise ValueError('set positive --dp-restart-limit and nonnegative int32 --dp-restart-interval-ms together')
+    if attention_ep and (attempts is not None or getattr(args, 'worker_restart_limit', None) is not None):
+        # 两级重建都要求常驻执行器和完整的组握手。旧联合轮次协议不接受任一重建参数。
+        from .qwen3_process_chat import QWEN35_MOE_BACKEND, model_backend
+        path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
+        if getattr(args, 'ep', 1) not in (2, 4) or model_backend(path) != QWEN35_MOE_BACKEND:
+            level = 'coordinator' if attempts is not None else 'worker'
+            raise ValueError(f'expert {level} restart requires Qwen3.5 MoE EP2 or EP4')
     request_log = getattr(args, 'tp_request_log', 'on')
     if request_log not in ('on', 'off'):
         raise ValueError('--tp-request-log must be on or off')
@@ -222,14 +238,19 @@ def _single_replica_ids(args, available):
     raise ValueError('--parallel-plan supports unweighted --tp counts, lists or auto; normal DP=1 execution is unchanged')
 
 
-def build_parallel_plan(args):
+def build_parallel_plan(args, *, single_devices=None):
     """/**
      * 按 CUDA 可见顺序生成副本设备分配，仅返回计划，不加载或执行模型。
      * @param args 已展开配置文件的参数；DP>1 时每副本卡数相同且设备互斥。
+     * @param single_devices 独立 HTTP 命令已解析的逻辑卡号列表。单个值也表示设备号，不能按卡数展开。
      * @return 包含 DP/TP 大小、逻辑编号、UUID、驱动信息的 JSON 可序列化字典。
      *         卡数不足、重复身份或不支持的配置直接报错，不静默裁剪或回退。
      */"""
     dp = validate_parallel_options(args, planning=True)
+    if single_devices is not None and (dp != 1 or is_attention_ep(args) or
+                                       not 1 <= len(single_devices) <= 64 or
+                                       any(type(i) is not int for i in single_devices)):
+        raise ValueError('explicit device IDs require one ordinary replica')
     visible = os.environ.get('CUDA_VISIBLE_DEVICES')
     if visible is not None:
         entries = [item.strip() for item in visible.split(',')]
@@ -273,7 +294,7 @@ def build_parallel_plan(args):
             raise ValueError(f'not enough visible CUDA devices: DP={dp} * TP={tp} needs {needed}, found {available}')
         assignments = [list(range(rank * tp, (rank + 1) * tp)) for rank in range(dp)]
     else:
-        selected = _single_replica_ids(args, available)
+        selected = _single_replica_ids(args, available) if single_devices is None else list(single_devices)
         if not selected or len(set(selected)) != len(selected):
             raise ValueError('TP devices must be nonempty and distinct')
         if any(device < 0 or device >= available for device in selected):

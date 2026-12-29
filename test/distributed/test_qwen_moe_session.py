@@ -34,7 +34,7 @@ class FakeTransport:
                                               cache_layout='paged', attention_backend='native_paged'))
                        for _ in self.devices]
         self.ready = dict(backend=moe.BACKEND, states=self.states, workers=[],
-                          cancellation='round_boundary', token_events=True)
+                          cancellation='round_boundary', token_events=True, round_request_identity=1)
         self.current = [0] * len(self.devices)
 
     def __enter__(self):
@@ -78,7 +78,9 @@ class FakeTransport:
                 state['replays'] += 1
                 state['captures'] = 1
             tokens.append(self.current[i] if action in (1, 2) else None)
-        return dict(states=copy.deepcopy(self.states), token_ids=tokens,
+        identity = (dict(request_uuids=[step.get('uuid') for step in steps])
+                    if self.ready.get('round_request_identity') else {})
+        return dict(states=copy.deepcopy(self.states), token_ids=tokens, **identity,
                     logits=[[float(j) for j in range(13)] for _ in steps], round_ms=0.1,
                     execution='decode_cuda_graph' if graph else 'eager')
 
@@ -404,6 +406,9 @@ class MoeSessionTests(unittest.TestCase):
                     self.assertTrue(job.done.wait(3))
                     self.assertEqual(job.status, 200)
                     self.assertEqual(job.response['choices'][0]['message']['content'], '答'*4)
+                    submitted = [step['action'] for batch in model.session._transport.history
+                                 for step in batch if step.get('uuid') == job.internal_uuid]
+                    self.assertEqual(submitted, [1, 2, 2, 2, 3])
 
                     server = ChatHTTPServer(('127.0.0.1', 0), service)
                     thread = threading.Thread(target=server.serve_forever, kwargs=dict(poll_interval=0.02))

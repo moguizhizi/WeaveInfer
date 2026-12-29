@@ -4,6 +4,8 @@
 #include "distributed/batch_invariant.h"
 #include "process_protocol.h"
 #include "executor_protocol.h"
+#include "qwen3_request_protocol.h"
+#include "moe_round_protocol.h"
 #include "executor_failure.h"
 #include "control_replay.h"
 #include "executor_window.h"
@@ -457,24 +459,6 @@ struct PendingFrame {
     std::vector<uint8_t> header = std::vector<uint8_t>(kHeaderBytes); ///< 定长控制头，解析后清空。
     size_t received{}; ///< 当前段累计已读字节数，切换到消息体时归零。
 
-    /**
-     * 由原通信线程收齐定向查询的只读回执。批次先完成时沿用此前保留的偏移。
-     * @param fd 已核对的同一连接。
-     * @param result 保留已收到的正文和信封，完成后交付原查询。
-     * @param deadline 本次查询发出时确定的时限。
-     * @param watch 仅监听组内退出，禁止递归读写其他事务。
-     */
-    void Finish(int fd, Message &result, Deadline deadline, const WaitContext &watch) {
-        if (!header.empty()) {
-            Transfer(fd, header.data() + received, header.size() - received, false, deadline, &watch);
-            result = ParseHeader(header);
-            received = 0;
-            header.clear();
-        }
-        if (received < result.payload.size())
-            Transfer(fd, result.payload.data() + received, result.payload.size() - received, false, deadline, &watch);
-    }
-
     /** 已消费帧头或进入正文时必须用本对象续读，不可重新从帧头开始。 */
     bool Started() const { return received != 0 || header.empty(); }
 
@@ -503,6 +487,12 @@ struct PendingFrame {
     }
 };
 
+/** 定向查询独占的一帧。外层批次先结束时将半帧交还原查询，不重置读偏移。 */
+struct QueryFrame {
+    PendingFrame reader; ///< 已收的帧头和正文偏移，迟到副本逐帧核销后重置。
+    Message response{};  ///< 当前连接的应答，只有完整帧通过验证后才能交付。
+};
+
 /**
  * 单次控制操作的跟踪记录，仅由连接所属的通信线程读写。
  * 每次补发都覆盖当时仍未确认的连接，已确认卡只保留其确认时已发出的序号。
@@ -513,13 +503,16 @@ struct ControlAttempts {
     std::optional<size_t> target; ///< 定向查询和 EP 独立归还只激活一条连接，其余卡仍监听进程退出。
     std::vector<uint8_t> body; ///< 首次指令号和不可变的原始消息体。
     std::vector<uint64_t> sent; ///< 首发和各次补发的序号，按发送顺序记录。
-    Deadline next; ///< 本轮允许补发的最早时刻，没有剩余次数时取总截止时刻。
+    Deadline next; ///< 本轮允许补发的最早时刻。机会耗尽取总截止时刻，全组归还已确认但仍等计算时取最大值。
 
     std::vector<size_t> frozen; ///< 各卡反馈进行中时已发出的序号个数，零表示仍允许补发。
 
     bool release = true; ///< 仅归还可接收一次进行中反馈，查询须直接给出最终状态。
+    std::function<void(size_t)> onRecheck{}; ///< 普通归还首次补发前通知该卡结果未明，不代表已回收。
     std::function<void(size_t)> onDraining{}; ///< 仅普通归还设置，在首发身份核实后通知所属事务。
     const std::vector<uint8_t> *owners{}; ///< 部分初始化回滚期间借用已核实的持有卡位图，首发和重发使用同一范围。
+    uint64_t lookup{}; ///< 仅最后一次重试改为只读核实时设置。序号仍来自原事务的预算。
+    QueryFrame *partial{}; ///< 仅交错查询转回独立收包时临时借用，接收循环接管后立即清空。
 
     /** 接受本卡对首发归还的一次进度通知。后续继续监视这张卡的最终回执。 */
     void Progress(size_t rank, const Message &reply, uint64_t session) {
@@ -545,7 +538,11 @@ struct ControlAttempts {
         const auto limit = sent.begin() + count;
         const auto accepted = std::find(sent.begin(), limit, reply.sequence);
         if (accepted == limit) throw std::runtime_error("unmatched control reply sequence");
-        ValidateExecution(reply, watch.session, *accepted, uint32_t(watch.workers[rank].rank), cmd);
+        const auto worker = uint32_t(watch.workers[rank].rank);
+        if (lookup && *accepted == lookup)
+            ValidateExecution(reply, watch.session, *accepted, worker, ExecutorCommand{ExecutorOp::QueryState, cmd.key});
+        else
+            ValidateExecution(reply, watch.session, *accepted, worker, cmd);
         // 未命中的查询交给调用方按原类型处理。归还则逐卡立即验证身份和零占用。
         uint32_t vocab = 0;
         if (release) {
@@ -563,23 +560,39 @@ struct ControlAttempts {
         return vocab;
     }
 
-    /** 补发只针对未确认且未报告进行中的卡，绝不重置总时限。 */
-    void SendPending(WaitContext &watch, Deadline end, const std::vector<pollfd> &fds) {
+    /**
+     * 首发或补发未确认的操作。查询仅使用指定连接，归还按本轮未确认位图选择。
+     * @param watch 当前会话及原连接，查询期间仍监听整组进程退出。
+     * @param end 本操作固定截止时刻。
+     * @param fds 外层监听位。查询借用已空闲的卡，其外层监听位已经关闭。
+     * @param writeBy 交错发送还须遵守外层事务时限，不能借此重置查询计时。
+     */
+    void SendPending(WaitContext &watch, Deadline end, const std::vector<pollfd> &fds,
+                     Deadline writeBy = Deadline::max()) {
         const auto now = Clock::now();
         if (now < next || now >= end) return;
+        const auto eligible = [&](size_t i) {
+            return release ? fds[i].fd >= 0 && !frozen[i] : target == i;
+        };
         size_t rank = 0;
-        while (rank < frozen.size() && (fds[rank].fd < 0 || frozen[rank])) ++rank;
+        while (rank < frozen.size() && !eligible(rank)) ++rank;
         if (rank == frozen.size()) {
             next = end;
             return;
         }
         if (sequence == UINT64_MAX) throw std::overflow_error("control retry sequence exhausted");
+        // 首发和首次幂等补发均无反馈时，用最后一次机会查模型回收记录。仍受原操作总时限约束。
+        // 部分初始化回滚仅有已分配卡参与，继续沿用原回滚凭证检查。
+        const bool query = release && !owners && sent.size() >= 2 && sent.size() == policy.retries;
         sent.push_back(++sequence);
+        if (query) lookup = sequence;
         watch.sequence = sequence;
         next = sent.size() > policy.retries ? end : std::min(end, now + std::chrono::milliseconds(policy.intervalMs));
+        const Message message{Kind::ExecutorCommand, watch.session, sequence, query ? ReleaseQuery(body) : body};
         for (size_t i = 0; i < watch.workers.size(); ++i) {
-            if (fds[i].fd < 0 || frozen[i]) continue;
-            Send(fds[i].fd, {Kind::ExecutorCommand, watch.session, sequence, body}, end, &watch);
+            if (!eligible(i)) continue;
+            if (sent.size() == 2 && onRecheck) onRecheck(i);
+            Send(watch.workers[i].fd, message, std::min(end, writeBy), &watch);
         }
     }
 };
@@ -676,6 +689,10 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
         }
     }
     if (attempts && attempts->target) {
+        if (auto *partial = std::exchange(attempts->partial, nullptr)) {
+            pending.at(*attempts->target) = std::move(partial->reader);
+            messages.at(*attempts->target) = std::move(partial->response);
+        }
         remaining = 1;
         for (size_t i = 0; i < size; ++i)
             if (i != *attempts->target) fds[i].fd = -1;
@@ -705,10 +722,11 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
             if (!remaining) break;
         }
         const auto wake = heartbeat ? heartbeat(fds, false, deadline) : deadline;
-        if (query) fds.back().fd = query(fds, 0, deadline);
+        auto queryWake = deadline;
+        if (query) fds.back().fd = query(fds, 0, queryWake);
         const auto now = Clock::now();
         if (now >= deadline) throw std::runtime_error("process TP control timeout");
-        auto until = attempts ? attempts->next : wake;
+        auto until = std::min(queryWake, attempts ? attempts->next : wake);
         if (probe && probe->rank < size && now < probe->resume) {
             // 仍计入 remaining，下一轮由 waiting 恢复监听。只缩短本次 poll，不改变原始超时。
             fds[probe->rank].fd = -1;
@@ -721,7 +739,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
         if (Clock::now() >= deadline) throw std::runtime_error("process TP control timeout");
         if (heartbeat) heartbeat(fds, true, deadline);
         if (query && fds.back().revents) {
-            query(fds, fds.back().revents, deadline);
+            query(fds, fds.back().revents, queryWake);
         } else if (fds.back().revents) {
             if (fds.back().revents & (POLLERR | POLLHUP | POLLNVAL))
                 throw std::runtime_error("process TP cancellation channel failed");
@@ -819,7 +837,7 @@ bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> 
  * 未反馈的卡可继续补发，已经收到批次的卡绝不会再收到较小的指令号。
  * @param watch 同组有序连接和退出监听，通信线程独占。
  * @param sequence 当前指令号，成功后推进到统一的独立批次号。
- * @param timeoutMs 从开始发送归还起计算的总时限，毫秒。
+ * @param timeoutMs 每条指令从首次发送起计算的时限，毫秒。续算、进度反馈和重试均不延长归还时限。
  * @param policy 归还的重试策略，不重放独立批次。
  * @param end 只针对正在退出的请求。
  * @param plans 已扣除原请求占用的独立计算计划。
@@ -850,11 +868,17 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
     ControlAttempts attempts{releaseSequence, policy, std::nullopt,
                              policy.retries ? WrapControl(releaseSequence + 1, body) : body,
                              {}, Clock::now(), std::vector<size_t>(size)};
+    attempts.onRecheck = [&](size_t rank) {
+        // 尚未收到该卡首条反馈，独立批次尚未向它下发，首个凭据仍有效。
+        window.first->PublishRelease({end.key, rank, 0, RankRelease::Stage::Rechecking});
+    };
     attempts.onDraining = [&](size_t rank) {
         // 本卡报告在途或归还后才会下发独立计算，故此时两个操作都尚未收齐整组回执。
         window.first->PublishRelease({end.key, rank, 0, RankRelease::Stage::Draining});
     };
-    const auto deadline = attempts.next + std::chrono::milliseconds(timeoutMs);
+    const auto timeout = std::chrono::milliseconds(timeoutMs);
+    auto deadline = attempts.next + timeout;
+    Deadline batchDeadline{};
     std::vector<ExecutorCommand> additional;
     std::optional<RankBatchReplies<ExecutorReply>> arrivals(std::in_place, plans, size);
     std::shared_ptr<ReleaseBatchWindow::Step> offered, active;
@@ -862,6 +886,12 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
     std::vector<Message> releases(size), results(size);
     size_t released = 0, computed = 0;
     window.batchLast.resize(size);
+
+    // 归还仍在途时，它的截止时间一定更早。末卡确认后仅等待当前批次，不能从确认时重新计时。
+    auto startBatch = [&] {
+        batchDeadline = Clock::now() + timeout;
+        if (released == size) deadline = batchDeadline;
+    };
 
     // 归还先完成时也必须原子取走已经受理的计划。封口后到达的计划保留给普通调度。
     auto takeNext = [&] {
@@ -884,11 +914,12 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
         computed = 0;
         results.assign(size, Message{});
         arrivals.emplace(additional, size);
+        startBatch();
         for (const auto &worker : watch.workers) Send(worker.fd, batch, deadline, &watch);
     };
 
     // 同一监听位只交接一种事件。已有诊断正在收帧时保留其读者，不重开该连接。
-    auto listen = [&](const std::vector<pollfd> &fds, short events, Deadline endTime) {
+    auto listen = [&](const std::vector<pollfd> &fds, short events, Deadline &endTime) {
         if (offered) {
             if (!events) return offered->SignalFd();
             takeNext();
@@ -939,6 +970,9 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
             if (++released == size) {
                 window.released = DecodeGroupControlReply(end, releases, size);
                 CheckWorkerExits(watch);
+                // 已无可补发的归还。停用原重试唤醒，避免后到的计算继续被归还时限截断。
+                attempts.next = Deadline::max();
+                if (computed < size && batchDeadline != Deadline{}) deadline = batchDeadline;
                 window.Publish(ReleaseBatchWindow::First::Release);
                 if (offered) takeNext();
                 if (active && computed < size) {
@@ -953,6 +987,7 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
         }
 
         if (!sent) {
+            if (batchDeadline == Deadline{}) startBatch();
             attempts.frozen[rank] = attempts.sent.size();
             Send(watch.workers[rank].fd, batch, deadline, &watch);
         }
@@ -978,7 +1013,10 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
     ControlAttempts attempts{sequence, policy, target, policy.retries ? WrapControl(sequence + 1, body) : body,
                              {}, Clock::now(), std::vector<size_t>(watch.workers.size())};
     attempts.release = cmd.op == ExecutorOp::EndRequest;
-    if (!target && progress) {
+    if (progress && attempts.release) {
+        attempts.onRecheck = [&](size_t rank) {
+            progress->PublishRelease({cmd.key, rank, 0, RankRelease::Stage::Rechecking});
+        };
         attempts.onDraining = [&](size_t rank) {
             progress->PublishRelease({cmd.key, rank, 0, RankRelease::Stage::Draining});
         };
@@ -997,7 +1035,7 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
 }
 
 /**
- * 普通 TP 首次初始化部分成功时，仅向已确认分配的卡归还本代上下文。
+ * 普通 TP 本代首次申请部分成功时，仅向已确认分配的卡归还本代上下文。
  * 收齐初始化回执且逐卡验证后才允许发出归还。未确认的前缀、身份冲突、缺失或损坏的回执均交给组隔离。
  * @param watch 通信线程借用本次初始化的会话与按 Rank 排列的连接。
  * @param sequence 入口为原初始化指令号，归还首发及补发各自递增。
@@ -1011,7 +1049,7 @@ static BeginRejected RollbackPartialBegin(WaitContext watch, uint64_t &sequence,
                                            ControlRetryPolicy policy, const ExecutorCommand &begin,
                                            const std::vector<Message> &replies) {
     const auto world = watch.workers.size();
-    if (begin.op != ExecutorOp::BeginRequest || begin.key.generation != 1 || begin.retryPrefix ||
+    if (begin.op != ExecutorOp::BeginRequest || !begin.key.generation || begin.retryPrefix ||
         world < 2 || world > INT_MAX || replies.size() != world ||
         !watch.session || watch.sequence != sequence || !policy.Valid(timeoutMs) ||
         sequence >= UINT64_MAX - policy.retries)
@@ -1273,10 +1311,9 @@ struct ProcessGroup::Impl {
     struct WorkerQuery {
         size_t rank{};                  ///< 当前副本的连接下标，初始化以后不变。
         std::vector<uint8_t> payload;   ///< 原查询编码，只有实际下发时才分配指令号。
-        uint64_t sequence{};            ///< 首次发送时登记，非零时禁止通过普通路径再发送。
         Deadline deadline{};            ///< 发送时固定，无论批次先后均不得重置。
-        PendingFrame reader;            ///< 已收的帧头和当前段位置，直到完整回执或组隔离。
-        Message response{};             ///< 当前连接的唯一查询应答，不作为批次回执。
+        std::optional<ControlAttempts> attempts; ///< 首发前建立。借用通信线程的序号计数器，交接后沿用已发送序号。
+        QueryFrame frame;               ///< 独占本卡收包位置，批次和查询分别推进。
         bool complete{};                ///< 收齐一帧时置位，仍须核对会话、序号和查询目标。
     };
 
@@ -1299,6 +1336,10 @@ struct ProcessGroup::Impl {
     std::vector<WorkerStopInfo> visibleStops; ///< 强制回收结束或超时后整体发布，下一次启动清空。
     std::shared_ptr<WorkerReceipt> failureWatch; ///< 交接锁内登记，发布故障时取走，正常停止时丢弃。
     bool reapTimedOut = false;                ///< 仅通信线程和加入线程后的生命周期所有者写，下一次显式启动时清除。
+    bool rebuilding = false;                 ///< 仅 StopForRebuild 交接的自动启动须复核上次成功建组的设备。
+    bool checkingDevices = false;            ///< 在生命周期锁内借用子进程表检查设备，不向服务发布这些临时进程。
+    std::string unsafeReason;                ///< 缺少退出凭据或设备检查失败时禁止自动重试，普通停止时清除。
+    std::vector<std::pair<uint64_t, uint64_t>> deviceIds; ///< 按 Rank 保留首次成功握手的 16 字节 CUDA UUID，重建期间只读。
     int wakeFd = -1;                         ///< 当前会话的 eventfd，线程退出后才可关闭。
     std::thread io;                          ///< 本副本唯一的控制连接读写线程，兼管心跳和退出监听。
     inline static thread_local Impl *owner = nullptr; ///< 回调期间防止同步等待本线程自己的任务。
@@ -1316,6 +1357,8 @@ struct ProcessGroup::Impl {
     std::vector<Child> children;              ///< 按 Rank 排列，回收未确认时保留所有权。
     uint64_t session = 0;                    ///< 每次启动生成非零会话号，整组共用。
     uint64_t sequence = 0;                   ///< 仅在实际下发事务前递增，重启清零。
+    bool moeStateReplies{}; ///< 当前加载的所有 EP 卡均支持随轮返回状态时启用，卸载或组重建后清零。
+    uint32_t moeSamplingVocab = 0; ///< 联合 EP 全组加载核对后的完整词表宽度，卸载或组重建后清零。
     bool moeModel = false;                   ///< 成功加载 MoE 后置位，卸载或重新启动时清除。
 
     ~Impl() {
@@ -1492,8 +1535,11 @@ struct ProcessGroup::Impl {
                 complete = Reap(child) && complete;
             }
             if (complete) {
-                if (force) PublishStops();
+                if (force && !checkingDevices) PublishStops();
                 for (auto &child : children) {
+                    // pidfd 可读且 waitpid 返回 ECHILD 只说明无需再次回收，缺少本组的退出状态。
+                    if (!child.exitStatus && unsafeReason.empty())
+                        unsafeReason = "missing worker exit status at rank " + std::to_string(child.info.rank);
                     if (!force && child.exitStatus.value_or(0) != 0 && error.empty()) {
                         error = "rank " + std::to_string(child.info.rank) + " exited abnormally after shutdown";
                     }
@@ -1511,7 +1557,7 @@ struct ProcessGroup::Impl {
         } while (Clock::now() < deadline);
         if (force) {
             reapTimedOut = true;
-            PublishStops();
+            if (!checkingDevices) PublishStops();
         }
         return false;
     }
@@ -1558,15 +1604,30 @@ struct ProcessGroup::Impl {
     }
 
     /**
+     * 在通信线程中建立定向查询事务。交错和独立收包共用同一首发身份与重试预算。
+     * @param q 已核对目标卡的只读查询，任何重试均不可重建此事务。
+     */
+    void StartQuery(WorkerQuery &q) {
+        const auto policy = options.queryRetry;
+        if (q.attempts || sequence >= UINT64_MAX - policy.retries)
+            throw std::overflow_error("worker query sequence exhausted");
+        const auto start = Clock::now();
+        q.deadline = start + std::chrono::milliseconds(options.operationTimeoutMs);
+        q.attempts.emplace(ControlAttempts{sequence, policy, q.rank,
+            policy.retries ? WrapControl(sequence + 1, q.payload) : std::move(q.payload),
+            {}, start, std::vector<size_t>(children.size()), false});
+    }
+
+    /**
      * 只在队首查询的目标已交付本轮回执时借用该连接，不越过其他控制操作。
      * 批次和查询各用自己的指令号及截止时间，任一半帧仅由原读者继续读取。
      * @param fds 前段为原批次的逐卡监听位，负值代表该卡已完成校验。
      * @param events 零表示选择监听目标，非零表示上次指定的描述符已就绪。
-     * @param batchDeadline 提前发送不得延长原批次的操作时限。
+     * @param wake 传入本轮原操作时限，仅为下一次补发提前唤醒本次监听。
      * @param inspect 信箱为空时只监听唤醒事件，避免逐段收包时反复获取交接锁。
      * @return 下次应监听的描述符，负值表示本次不监听。通信故障交给原批次隔离。
      */
-    int MonitorQuery(const std::vector<pollfd> &fds, short events, Deadline batchDeadline, bool &inspect) {
+    int MonitorQuery(const std::vector<pollfd> &fds, short events, Deadline &wake, bool &inspect) {
         if (events) {
             if (!activeQuery.run) {
                 DrainWake();
@@ -1577,9 +1638,9 @@ struct ProcessGroup::Impl {
             auto &child = children[q.rank];
             try {
                 if (Clock::now() >= q.deadline) throw std::runtime_error("worker query timeout");
-                if (!q.reader.Read(child.fd, q.response)) return -1;
-                if (child.tail.Consume(q.response)) {
-                    q.reader = PendingFrame{};
+                if (!q.frame.reader.Read(child.fd, q.frame.response)) return -1;
+                if (child.tail.Consume(q.frame.response)) {
+                    q.frame = QueryFrame{};
                     return -1;
                 }
             } catch (const std::exception &err) {
@@ -1593,9 +1654,8 @@ struct ProcessGroup::Impl {
             return -1;
         }
 
-        if (activeQuery.run) return children[activeQuery.query->rank].fd;
-        if (!inspect) return wakeFd;
-        {
+        if (!activeQuery.run) {
+            if (!inspect) return wakeFd;
             std::lock_guard<std::mutex> lock(mailbox);
             if (closing) return -1;
             if (pending.empty()) {
@@ -1604,7 +1664,6 @@ struct ProcessGroup::Impl {
             }
             // 心跳可能恰好在本轮探测检查之后入队，保留这次信箱通知。
             if (pending.front().ping) return wakeFd;
-            if (options.queryRetry.retries) return -1;
             const auto &candidate = pending.front().query;
             if (!candidate || candidate->rank >= children.size() || fds[candidate->rank].fd >= 0) return -1;
             activeQuery = std::move(pending.front());
@@ -1612,14 +1671,15 @@ struct ProcessGroup::Impl {
         }
 
         auto &q = *activeQuery.query;
-        if (sequence == UINT64_MAX) throw std::overflow_error("worker query sequence exhausted");
-        q.sequence = ++sequence;
-        q.deadline = Clock::now() + std::chrono::milliseconds(options.operationTimeoutMs);
-        auto watch = WatchWorkers();
-        const auto fd = children[q.rank].fd;
-        Send(fd, {Kind::ExecutorCommand, session, q.sequence, q.payload},
-             std::min(batchDeadline, q.deadline), &watch);
-        return fd;
+        if (!q.attempts) StartQuery(q);
+        if (fds.at(q.rank).fd >= 0) throw std::logic_error("worker query lost exclusive reader");
+        if (Clock::now() >= q.attempts->next) {
+            if (Clock::now() >= q.deadline) throw std::runtime_error("worker query timeout");
+            auto watch = WatchWorkers();
+            q.attempts->SendPending(watch, q.deadline, fds, wake);
+        }
+        wake = std::min(wake, q.attempts->next);
+        return children[q.rank].fd;
     }
 
     /**
@@ -1680,9 +1740,9 @@ struct ProcessGroup::Impl {
     }
 
     /** 普通多卡复用信箱唤醒。已开始全组探测时不插入更高序号的查询。 */
-    QueryMonitor Queries(bool allowPing = false) {
-        if (children.size() < 2 || options.expertParallel || (!allowPing && options.queryRetry.retries)) return {};
-        return [this, inspect = true](const auto &fds, short events, Deadline deadline) mutable {
+    QueryMonitor Queries() {
+        if (children.size() < 2 || options.expertParallel) return {};
+        return [this, inspect = true](const auto &fds, short events, Deadline &deadline) mutable {
             if (probe) return -1;
             return MonitorQuery(fds, events, deadline, inspect);
         };
@@ -1701,7 +1761,7 @@ struct ProcessGroup::Impl {
      * @param forwarded 本次是否已转发取消，仅可取消 Begin 提供。
      * @param onValidated 多卡应答通过信封校验后在通信线程内同步调用，回调自行校验消息体。
      * @param allowQuery 普通多卡执行批次或抢占归还允许已回复的连接交错处理只读查询和心跳。
-     * @param partialBegin 仅首次申请允许收齐不同类型的应答，随后必须逐卡核实和回滚。
+     * @param partialBegin 仅本代独立申请允许收齐不同类型的应答，随后必须逐卡核实和回滚。
      * @return 按 rank 排列的响应；失败包含 rank 信息并抛异常。
      */
     std::vector<Message> Exchange(Kind kind, Kind reply, const std::vector<uint8_t> &payload,
@@ -1745,9 +1805,9 @@ struct ProcessGroup::Impl {
                 if (!message.payload.empty()) throw std::runtime_error("invalid reload cancellation payload");
             } else if (reply == Kind::ExecutorReply && message.kind == Kind::ExecutorRejected) {
                 const auto original = DecodeCommand(payload);
-                const bool initial = original.op == ExecutorOp::BeginRequest && original.key.generation == 1 &&
-                                     !original.retryPrefix;
-                if (!initial && original.op != ExecutorOp::LoadModel && original.op != ExecutorOp::UnloadModel)
+                const bool newAllocation = original.op == ExecutorOp::BeginRequest && original.key.generation &&
+                                           !original.retryPrefix;
+                if (!newAllocation && original.op != ExecutorOp::LoadModel && original.op != ExecutorOp::UnloadModel)
                     throw std::runtime_error("unexpected executor rejection");
                 Validate(message, Kind::ExecutorRejected, session, originalSequence);
             } else if (reply == Kind::ExecutorReply) {
@@ -1769,7 +1829,7 @@ struct ProcessGroup::Impl {
             return ReceiveGroup(context, deadline, [&](size_t i, const Message &message) {
                 validate(uint32_t(context.workers[i].rank), message);
                 if (onValidated) onValidated(i, message);
-            }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown, nullptr, allowQuery ? Queries(true) : QueryMonitor{}, monitor);
+            }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown, nullptr, allowQuery ? Queries() : QueryMonitor{}, monitor);
         }
 
         // 单连接仍须先核对重试尾帧。
@@ -1845,8 +1905,168 @@ struct ProcessGroup::Impl {
         }).get();
     }
 
+    /**
+     * 统一核对独立查询和联合轮次中的逐卡 KV、前缀、通信与图状态，不发送额外指令。
+     * @param replies 按本组连接顺序排列的完整状态帧。
+     * @param end 是否要求所有请求都已结束。
+     * @param clearAll 是否要求前缀目录已经清空。
+     * @return 已核实的逐卡状态。普通 TP 还须对前缀目录求交集。
+     */
+    std::vector<Qwen3RequestInfo> DecodeRequestStates(const std::vector<Message> &replies,
+                                                      bool end, bool clearAll) const {
+        if (replies.size() != children.size()) throw std::runtime_error("incomplete worker states");
+        std::vector<Qwen3RequestInfo> result;
+        for (const auto &reply : replies) {
+            const auto &bytes = reply.payload;
+            if (bytes.size() < 184 || (Get32(bytes, 176) != 1 && Get32(bytes, 176) != 2) || Get32(bytes, 0) > 1 || Get32(bytes, 104) > 1 ||
+                Get32(bytes, 24) > 1 || Get32(bytes, 28) > 1 ||
+                Get32(bytes, 72) > 1 || Get32(bytes, 76) > 1) {
+                throw std::runtime_error("invalid Qwen3 request state header; rebuild coordinator and worker together");
+            }
+            Qwen3RequestInfo info{Get32(bytes, 0) != 0, Get32(bytes, 4), Get32(bytes, 8),
+                                  Get32(bytes, 12), Get64(bytes, 16)};
+            info.graph = {Get32(bytes, 24) != 0, Get32(bytes, 28) != 0,
+                Get64(bytes, 32), Get64(bytes, 40), Get64(bytes, 48), Get64(bytes, 56), Get64(bytes, 64)};
+            info.allReduce = {Get32(bytes, 72) != 0, Get32(bytes, 76) != 0,
+                Get64(bytes, 80), Get64(bytes, 88), Get64(bytes, 96)};
+            info.prefix = {Get32(bytes, 104) != 0, Get32(bytes, 108), Get64(bytes, 112),
+                Get64(bytes, 120), Get64(bytes, 128), Get64(bytes, 136), Get64(bytes, 144),
+                Get64(bytes, 152), Get64(bytes, 160), Get64(bytes, 168)};
+            info.prefix.directoryVersion = Get32(bytes, 176);
+            const bool paged = info.prefix.directoryVersion == 2;
+            if (moeModel && !paged)
+                throw std::runtime_error("Attention DP/EP requires paged workers; rebuild worker and coordinator");
+            const uint32_t entries = Get32(bytes, 180);
+            if ((!paged && entries > 8) || entries > (bytes.size() - 184) / 12 || entries != info.prefix.entries) {
+                throw std::runtime_error("invalid Qwen3 prefix directory count");
+            }
+            size_t offset = 184;
+            for (uint32_t i = 0; i < entries; ++i) {
+                const uint32_t position = Get32(bytes, offset), length = Get32(bytes, offset + 4);
+                offset += 8;
+                if (!length || length > kQwen3MaxPromptTokens || position > 1048576 || length - 1 > 1048576 - position ||
+                    offset > bytes.size() || length > (bytes.size() - offset) / 4) {
+                    throw std::runtime_error("invalid Qwen3 prefix directory entry");
+                }
+                std::vector<uint32_t> ids;
+                for (uint32_t j = 0; j < length; ++j, offset += 4) ids.push_back(Get32(bytes, offset));
+                auto snapshot = std::make_pair(position, ids);
+                if (std::find(info.prefix.snapshots.begin(), info.prefix.snapshots.end(), snapshot) != info.prefix.snapshots.end()) {
+                    throw std::runtime_error("duplicate Qwen3 prefix directory entry");
+                }
+                info.prefix.snapshots.push_back(std::move(snapshot));
+            }
+            info.reservedKVBytes = Get64(bytes, offset);
+            offset += 8;
+            if (paged) {
+                info.prefix.pageLen = Get32(bytes, offset); info.prefix.maxPages = Get32(bytes, offset + 4);
+                info.prefix.poolBytes = Get64(bytes, offset + 8); info.prefix.activePages = Get64(bytes, offset + 16);
+                info.prefix.cachedPages = Get64(bytes, offset + 24);
+                auto length = Get32(bytes, offset + 32); offset += 36;
+                if (length > bytes.size() - offset) throw std::runtime_error("invalid paged backend name");
+                info.prefix.backend.assign(bytes.begin() + offset, bytes.begin() + offset + length); offset += length;
+                if (moeModel) {
+                    info.freePages = Get32(bytes, offset);
+                    info.contextLimit = Get32(bytes, offset + 4);
+                    offset += 8;
+                    if (info.freePages > info.prefix.maxPages || !info.contextLimit ||
+                        info.contextLimit > kQwen3MaxContextTokens ||
+                        info.contextLimit > uint64_t(info.prefix.maxPages) * info.prefix.pageLen ||
+                        info.capacity > info.contextLimit || !info.prefix.poolBytes ||
+                        info.reservedKVBytes != info.prefix.poolBytes)
+                        throw std::runtime_error("invalid Attention DP paged capacity");
+                }
+                if (!info.prefix.pageLen || !info.prefix.maxPages || info.prefix.deviceBytes > info.prefix.poolBytes ||
+                    info.deviceBytes > info.prefix.poolBytes) throw std::runtime_error("invalid FT paged resources");
+            }
+            if (options.batchInvariant) {
+                info.expertGemmSubmissions = Get64(bytes, offset);
+                offset += 8;
+            }
+            if (offset != bytes.size()) throw std::runtime_error("trailing Qwen3 prefix directory bytes");
+            const auto &prefix = info.prefix;
+            const auto &ar = info.allReduce;
+            const auto &g = info.graph;
+            bool invalid = info.active ?
+                (end || !info.capacity || info.tokens > info.capacity || info.capacity > kQwen3MaxContextTokens ||
+                 info.positionBegin > 1048576 || info.capacity - 1 > 1048576 - info.positionBegin ||
+                 (info.tokens && !info.deviceBytes) || (!paged && info.deviceBytes > (moeModel ? 512ULL : 256ULL) * 1024 * 1024)) :
+                (info.tokens || info.capacity || info.positionBegin || info.deviceBytes);
+            invalid = invalid || ar.enabled != options.customAllReduce || ar.active != ar.enabled ||
+                !ar.workspaceBytes || ar.workspaceBytes > 3ULL * 1024 * 1024 ||
+                (!ar.enabled && ar.customCalls) || g.enabled != options.cudaGraph ||
+                g.captures != g.warmups || g.replays < g.captures ||
+                g.active != (g.workspaceBytes != 0) || g.workspaceBytes > (moeModel ? 512ULL : 256ULL) * 1024 * 1024 ||
+                (g.active && ((!moeModel && !info.active) || !g.captures)) ||
+                (g.enabled ? (!moeModel && g.eagerDecodes != 0) : (g.active || g.captures || g.replays || g.warmups)) ||
+                (!moeModel && info.reservedKVBytes);
+            invalid = invalid || prefix.enabled != options.prefixCache || (!paged && (prefix.entries > 8 ||
+                prefix.deviceBytes > (moeModel ? 512ULL : 64ULL) * 1024 * 1024 || bool(prefix.entries) != bool(prefix.deviceBytes))) ||
+                prefix.hits > prefix.lookups || prefix.reusedTokens < prefix.hits ||
+                prefix.lastReusedTokens >= kQwen3MaxPromptTokens || prefix.lastComputedTokens > kQwen3MaxPromptTokens ||
+                prefix.lastReusedTokens + prefix.lastComputedTokens > kQwen3MaxPromptTokens ||
+                (prefix.lookups && !prefix.lastComputedTokens) ||
+                (clearAll && (prefix.entries || prefix.deviceBytes)) ||
+                (!prefix.enabled && (prefix.entries || prefix.deviceBytes || prefix.lookups || prefix.hits ||
+                    prefix.reusedTokens || prefix.lastReusedTokens || prefix.lastComputedTokens || prefix.evictions || prefix.clears));
+            if (moeModel && !result.empty()) {
+                const auto &first = result.front().graph;
+                invalid = invalid || prefix.pageLen != result.front().prefix.pageLen ||
+                          prefix.maxPages != result.front().prefix.maxPages ||
+                          info.contextLimit != result.front().contextLimit;
+                invalid = invalid || g.active != first.active || g.captures != first.captures ||
+                    g.replays != first.replays || g.warmups != first.warmups;
+            }
+            if (!moeModel && !result.empty()) {
+                const auto &first = result.front();
+                invalid = invalid || info.active != first.active || info.tokens != first.tokens ||
+                          info.capacity != first.capacity || info.positionBegin != first.positionBegin ||
+                          g.active != first.graph.active || g.captures != first.graph.captures ||
+                          g.replays != first.graph.replays || g.warmups != first.graph.warmups ||
+                          g.eagerDecodes != first.graph.eagerDecodes ||
+                          ar.customCalls != first.allReduce.customCalls || ar.ncclCalls != first.allReduce.ncclCalls ||
+                          ar.workspaceBytes != first.allReduce.workspaceBytes;
+                const auto &f = first.prefix;
+                invalid = invalid || (!paged && prefix.entries != f.entries) || prefix.lookups != f.lookups ||
+                    prefix.hits != f.hits || prefix.reusedTokens != f.reusedTokens ||
+                    prefix.lastReusedTokens != f.lastReusedTokens || prefix.lastComputedTokens != f.lastComputedTokens ||
+                    (!paged && (prefix.clears != f.clears || prefix.evictions != f.evictions || prefix.snapshots != f.snapshots)) ||
+                    prefix.directoryVersion != f.directoryVersion || prefix.pageLen != f.pageLen || prefix.maxPages != f.maxPages;
+            }
+            if (invalid) {
+                throw std::runtime_error("invalid/inconsistent Qwen3 request state");
+            }
+            result.push_back(info);
+        }
+        // 路由目录必须是整个TP组的交集；各rank的物理页和淘汰计数可不同。
+        if (!moeModel && !result.empty() && result.front().prefix.directoryVersion == 2) {
+            std::vector<std::pair<uint32_t, std::vector<uint32_t>>> common;
+            const auto page = result.front().prefix.pageLen;
+            for (auto entry : result.front().prefix.snapshots) {
+                size_t length = entry.second.size();
+                for (const auto &rank : result) {
+                    size_t best = 0;
+                    for (const auto &candidate : rank.prefix.snapshots) {
+                        if (candidate.first != entry.first) continue;
+                        size_t matched = 0;
+                        while (matched < length && matched < candidate.second.size() &&
+                               entry.second[matched] == candidate.second[matched]) ++matched;
+                        best = std::max(best, matched / page * page);
+                    }
+                    length = std::min(length, best);
+                }
+                if (length) { entry.second.resize(length); common.push_back(std::move(entry)); }
+            }
+            std::sort(common.begin(), common.end());
+            common.erase(std::unique(common.begin(), common.end()), common.end());
+            for (auto &rank : result) { rank.prefix.snapshots = common; rank.prefix.entries = common.size(); }
+        }
+        return result;
+    }
+
     /** 查询或释放请求缓存；验证各 rank 的活动状态、长度和容量一致。 */
-    std::vector<Qwen3RequestInfo> RequestStates(bool end, bool clearPrefix = false, int clearRank = -1, int clearLayer = -1) {
+    std::vector<Qwen3RequestInfo> RequestStates(bool end, bool clearPrefix = false, int clearRank = -1,
+                                                 int clearLayer = -1, const ExecutorCommand *finish = nullptr) {
         return Submit([&]() -> std::vector<Qwen3RequestInfo> {
             if (state != ProcessGroupState::Ready || options.controlOnly) {
                 throw std::runtime_error("Qwen3 request requires a ready CUDA process TP group");
@@ -1854,159 +2074,21 @@ struct ProcessGroup::Impl {
             if (clearRank < -1 || clearRank >= int(options.devices.size()) || clearLayer < -1 ||
                 (moeModel && (clearRank >= 0 || clearLayer >= 0))) throw std::invalid_argument("invalid selective prefix clear");
             const bool clearAll = clearPrefix && clearRank < 0 && clearLayer < 0;
-            std::vector<uint8_t> clearPayload;
-            if (clearPrefix && !clearAll) { Put32(clearPayload, uint32_t(clearRank)); Put32(clearPayload, uint32_t(clearLayer)); }
+            std::vector<uint8_t> payload;
+            if (finish) {
+                if (!end || clearPrefix || finish->op != ExecutorOp::EndRequest || finish->reason == FinishReason::NONE ||
+                    finish->reason > FinishReason::ERROR || !finish->key.generation || finish->key.uuid == RequestId{})
+                    throw std::invalid_argument("invalid Qwen3 finish command");
+                payload = EncodeCommand(*finish);
+            } else if (clearPrefix && !clearAll) {
+                Put32(payload, uint32_t(clearRank));
+                Put32(payload, uint32_t(clearLayer));
+            }
             try {
                 auto replies = Exchange(clearPrefix ? Kind::ClearQwen3Prefix : end ? Kind::EndQwen3Request : Kind::QueryQwen3Request,
-                    clearPrefix ? Kind::Qwen3PrefixCleared : end ? Kind::Qwen3RequestEnded : Kind::Qwen3RequestState, clearPayload,
+                    clearPrefix ? Kind::Qwen3PrefixCleared : end ? Kind::Qwen3RequestEnded : Kind::Qwen3RequestState, payload,
                     Clock::now() + std::chrono::milliseconds(options.operationTimeoutMs));
-                std::vector<Qwen3RequestInfo> result;
-                for (const auto &reply : replies) {
-                    const auto &bytes = reply.payload;
-                    if (bytes.size() < 184 || (Get32(bytes, 176) != 1 && Get32(bytes, 176) != 2) || Get32(bytes, 0) > 1 || Get32(bytes, 104) > 1 ||
-                        Get32(bytes, 24) > 1 || Get32(bytes, 28) > 1 ||
-                        Get32(bytes, 72) > 1 || Get32(bytes, 76) > 1) {
-                        throw std::runtime_error("invalid Qwen3 request state header; rebuild coordinator and worker together");
-                    }
-                    Qwen3RequestInfo info{Get32(bytes, 0) != 0, Get32(bytes, 4), Get32(bytes, 8),
-                                          Get32(bytes, 12), Get64(bytes, 16)};
-                    info.graph = {Get32(bytes, 24) != 0, Get32(bytes, 28) != 0,
-                        Get64(bytes, 32), Get64(bytes, 40), Get64(bytes, 48), Get64(bytes, 56), Get64(bytes, 64)};
-                    info.allReduce = {Get32(bytes, 72) != 0, Get32(bytes, 76) != 0,
-                        Get64(bytes, 80), Get64(bytes, 88), Get64(bytes, 96)};
-                    info.prefix = {Get32(bytes, 104) != 0, Get32(bytes, 108), Get64(bytes, 112),
-                        Get64(bytes, 120), Get64(bytes, 128), Get64(bytes, 136), Get64(bytes, 144),
-                        Get64(bytes, 152), Get64(bytes, 160), Get64(bytes, 168)};
-                    info.prefix.directoryVersion = Get32(bytes, 176);
-                    const bool paged = info.prefix.directoryVersion == 2;
-                    if (moeModel && !paged)
-                        throw std::runtime_error("Attention DP/EP requires paged workers; rebuild worker and coordinator");
-                    const uint32_t entries = Get32(bytes, 180);
-                    if ((!paged && entries > 8) || entries > (bytes.size() - 184) / 12 || entries != info.prefix.entries) {
-                        throw std::runtime_error("invalid Qwen3 prefix directory count");
-                    }
-                    size_t offset = 184;
-                    for (uint32_t i = 0; i < entries; ++i) {
-                        const uint32_t position = Get32(bytes, offset), length = Get32(bytes, offset + 4);
-                        offset += 8;
-                        if (!length || length > kQwen3MaxPromptTokens || position > 1048576 || length - 1 > 1048576 - position ||
-                            offset > bytes.size() || length > (bytes.size() - offset) / 4) {
-                            throw std::runtime_error("invalid Qwen3 prefix directory entry");
-                        }
-                        std::vector<uint32_t> ids;
-                        for (uint32_t j = 0; j < length; ++j, offset += 4) ids.push_back(Get32(bytes, offset));
-                        auto snapshot = std::make_pair(position, ids);
-                        if (std::find(info.prefix.snapshots.begin(), info.prefix.snapshots.end(), snapshot) != info.prefix.snapshots.end()) {
-                            throw std::runtime_error("duplicate Qwen3 prefix directory entry");
-                        }
-                        info.prefix.snapshots.push_back(std::move(snapshot));
-                    }
-                    info.reservedKVBytes = Get64(bytes, offset);
-                    offset += 8;
-                    if (paged) {
-                        info.prefix.pageLen = Get32(bytes, offset); info.prefix.maxPages = Get32(bytes, offset + 4);
-                        info.prefix.poolBytes = Get64(bytes, offset + 8); info.prefix.activePages = Get64(bytes, offset + 16);
-                        info.prefix.cachedPages = Get64(bytes, offset + 24);
-                        auto length = Get32(bytes, offset + 32); offset += 36;
-                        if (length > bytes.size() - offset) throw std::runtime_error("invalid paged backend name");
-                        info.prefix.backend.assign(bytes.begin() + offset, bytes.begin() + offset + length); offset += length;
-                        if (moeModel) {
-                            info.freePages = Get32(bytes, offset);
-                            info.contextLimit = Get32(bytes, offset + 4);
-                            offset += 8;
-                            if (info.freePages > info.prefix.maxPages || !info.contextLimit ||
-                                info.contextLimit > kQwen3MaxContextTokens ||
-                                info.contextLimit > uint64_t(info.prefix.maxPages) * info.prefix.pageLen ||
-                                info.capacity > info.contextLimit || !info.prefix.poolBytes ||
-                                info.reservedKVBytes != info.prefix.poolBytes)
-                                throw std::runtime_error("invalid Attention DP paged capacity");
-                        }
-                        if (!info.prefix.pageLen || !info.prefix.maxPages || info.prefix.deviceBytes > info.prefix.poolBytes ||
-                            info.deviceBytes > info.prefix.poolBytes) throw std::runtime_error("invalid FT paged resources");
-                    }
-                    if (options.batchInvariant) {
-                        info.expertGemmSubmissions = Get64(bytes, offset);
-                        offset += 8;
-                    }
-                    if (offset != bytes.size()) throw std::runtime_error("trailing Qwen3 prefix directory bytes");
-                    const auto &prefix = info.prefix;
-                    const auto &ar = info.allReduce;
-                    const auto &g = info.graph;
-                    bool invalid = info.active ?
-                        (end || !info.capacity || info.tokens > info.capacity || info.capacity > kQwen3MaxContextTokens ||
-                         info.positionBegin > 1048576 || info.capacity - 1 > 1048576 - info.positionBegin ||
-                         (info.tokens && !info.deviceBytes) || (!paged && info.deviceBytes > (moeModel ? 512ULL : 256ULL) * 1024 * 1024)) :
-                        (info.tokens || info.capacity || info.positionBegin || info.deviceBytes);
-                    invalid = invalid || ar.enabled != options.customAllReduce || ar.active != ar.enabled ||
-                        !ar.workspaceBytes || ar.workspaceBytes > 3ULL * 1024 * 1024 ||
-                        (!ar.enabled && ar.customCalls) || g.enabled != options.cudaGraph ||
-                        g.captures != g.warmups || g.replays < g.captures ||
-                        g.active != (g.workspaceBytes != 0) || g.workspaceBytes > (moeModel ? 512ULL : 256ULL) * 1024 * 1024 ||
-                        (g.active && ((!moeModel && !info.active) || !g.captures)) ||
-                        (g.enabled ? (!moeModel && g.eagerDecodes != 0) : (g.active || g.captures || g.replays || g.warmups)) ||
-                        (!moeModel && info.reservedKVBytes);
-                    invalid = invalid || prefix.enabled != options.prefixCache || (!paged && (prefix.entries > 8 ||
-                        prefix.deviceBytes > (moeModel ? 512ULL : 64ULL) * 1024 * 1024 || bool(prefix.entries) != bool(prefix.deviceBytes))) ||
-                        prefix.hits > prefix.lookups || prefix.reusedTokens < prefix.hits ||
-                        prefix.lastReusedTokens >= kQwen3MaxPromptTokens || prefix.lastComputedTokens > kQwen3MaxPromptTokens ||
-                        prefix.lastReusedTokens + prefix.lastComputedTokens > kQwen3MaxPromptTokens ||
-                        (prefix.lookups && !prefix.lastComputedTokens) ||
-                        (clearAll && (prefix.entries || prefix.deviceBytes)) ||
-                        (!prefix.enabled && (prefix.entries || prefix.deviceBytes || prefix.lookups || prefix.hits ||
-                            prefix.reusedTokens || prefix.lastReusedTokens || prefix.lastComputedTokens || prefix.evictions || prefix.clears));
-                    if (moeModel && !result.empty()) {
-                        const auto &first = result.front().graph;
-                        invalid = invalid || prefix.pageLen != result.front().prefix.pageLen ||
-                                  prefix.maxPages != result.front().prefix.maxPages ||
-                                  info.contextLimit != result.front().contextLimit;
-                        invalid = invalid || g.active != first.active || g.captures != first.captures ||
-                            g.replays != first.replays || g.warmups != first.warmups;
-                    }
-                    if (!moeModel && !result.empty()) {
-                        const auto &first = result.front();
-                        invalid = invalid || info.active != first.active || info.tokens != first.tokens ||
-                                  info.capacity != first.capacity || info.positionBegin != first.positionBegin ||
-                                  g.active != first.graph.active || g.captures != first.graph.captures ||
-                                  g.replays != first.graph.replays || g.warmups != first.graph.warmups ||
-                                  g.eagerDecodes != first.graph.eagerDecodes ||
-                                  ar.customCalls != first.allReduce.customCalls || ar.ncclCalls != first.allReduce.ncclCalls ||
-                                  ar.workspaceBytes != first.allReduce.workspaceBytes;
-                        const auto &f = first.prefix;
-                        invalid = invalid || (!paged && prefix.entries != f.entries) || prefix.lookups != f.lookups ||
-                            prefix.hits != f.hits || prefix.reusedTokens != f.reusedTokens ||
-                            prefix.lastReusedTokens != f.lastReusedTokens || prefix.lastComputedTokens != f.lastComputedTokens ||
-                            (!paged && (prefix.clears != f.clears || prefix.evictions != f.evictions || prefix.snapshots != f.snapshots)) ||
-                            prefix.directoryVersion != f.directoryVersion || prefix.pageLen != f.pageLen || prefix.maxPages != f.maxPages;
-                    }
-                    if (invalid) {
-                        throw std::runtime_error("invalid/inconsistent Qwen3 request state");
-                    }
-                    result.push_back(info);
-                }
-                // 路由目录必须是整个TP组的交集；各rank的物理页和淘汰计数可不同。
-                if (!moeModel && !result.empty() && result.front().prefix.directoryVersion == 2) {
-                    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> common;
-                    const auto page = result.front().prefix.pageLen;
-                    for (auto entry : result.front().prefix.snapshots) {
-                        size_t length = entry.second.size();
-                        for (const auto &rank : result) {
-                            size_t best = 0;
-                            for (const auto &candidate : rank.prefix.snapshots) {
-                                if (candidate.first != entry.first) continue;
-                                size_t matched = 0;
-                                while (matched < length && matched < candidate.second.size() &&
-                                       entry.second[matched] == candidate.second[matched]) ++matched;
-                                best = std::max(best, matched / page * page);
-                            }
-                            length = std::min(length, best);
-                        }
-                        if (length) { entry.second.resize(length); common.push_back(std::move(entry)); }
-                    }
-                    std::sort(common.begin(), common.end());
-                    common.erase(std::unique(common.begin(), common.end()), common.end());
-                    for (auto &rank : result) { rank.prefix.snapshots = common; rank.prefix.entries = common.size(); }
-                }
-                return result;
+                return DecodeRequestStates(replies, end, clearAll);
             } catch (const std::exception &failure) {
                 Fail(failure.what());
                 throw std::runtime_error(error);
@@ -2038,8 +2120,15 @@ struct ProcessGroup::Impl {
             "--cuda-graph", options.cudaGraph ? "1" : "0",
             "--custom-allreduce", options.customAllReduce ? "1" : "0",
             "--prefix-cache", options.prefixCache ? "1" : "0"};
+        if (checkingDevices) {
+            const auto &id = deviceIds.at(rank);
+            args.insert(args.end(), {"--check-device-low", std::to_string(id.first),
+                                     "--check-device-high", std::to_string(id.second)});
+        }
         if (options.expertParallel) args.insert(args.end(), {"--executor-ep", "1"});
         if (options.auditSampling) args.insert(args.end(), {"--audit-tp-sampling", "1"});
+        if (options.samplingBenchmark != SamplingBenchmark::Disabled)
+            args.insert(args.end(), {"--sampling-benchmark", std::to_string(uint32_t(options.samplingBenchmark))});
         if (!options.startupModelType.empty()) {
             args.insert(args.end(), {"--startup-model-type", options.startupModelType,
                                      "--startup-model-dir", options.startupModelDir});
@@ -2101,6 +2190,56 @@ struct ProcessGroup::Impl {
             throw std::runtime_error("pidfd_open failed; process TP requires Linux 5.3+ and pidfd permission");
         }
         return {{rank, options.devices[rank], static_cast<int>(pid)}, sockets[0], pidfd, false};
+    }
+
+    /**
+     * 旧组已回收后，逐卡并行检查原设备，临时进程不加入通信组、不加载模型。
+     * 在原启动期限内收齐本次检查的成功退出码，才允许创建替代组。失败先回收所有检查进程，
+     * 无法收齐时保留句柄供后续停止处理。协调进程不持有 CUDA 上下文。
+     * @param next 待重建配置，必须与原组使用相同的设备顺序和 Worker 程序。
+     */
+    void CheckRebuildDevices(const ProcessGroupOptions &next) {
+        if (!unsafeReason.empty() || reapTimedOut)
+            throw std::runtime_error("automatic rebuild blocked: " + unsafeReason);
+        if (options.controlOnly != next.controlOnly || options.devices != next.devices ||
+            options.workerPath != next.workerPath || (!options.controlOnly && deviceIds.size() != options.devices.size())) {
+            unsafeReason = "changed or unknown worker device mapping";
+            throw std::runtime_error(unsafeReason);
+        }
+        if (options.controlOnly) return;
+
+        checkingDevices = true;
+        try {
+            const auto deadline = Clock::now() + std::chrono::milliseconds(options.startupTimeoutMs);
+            children.reserve(deviceIds.size());
+            for (size_t rank = 0; rank < deviceIds.size(); ++rank) {
+                const auto &id = deviceIds[rank];
+                if (!id.first && !id.second) throw std::runtime_error("missing original CUDA device UUID");
+                children.push_back(Spawn(int(rank)));
+            }
+            for (;;) {
+                bool complete = true;
+                for (auto &child : children) {
+                    if (!Reap(child)) {
+                        complete = false;
+                        continue;
+                    }
+                    if (!child.exitStatus || !WIFEXITED(*child.exitStatus) || WEXITSTATUS(*child.exitStatus) != 0)
+                        throw std::runtime_error("device check failed at rank " + std::to_string(child.info.rank));
+                }
+                if (Clock::now() >= deadline) throw std::runtime_error("device check timeout");
+                if (complete) break;
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            ReapAll(false); // 已收齐退出码，仅关闭临时连接和 pidfd。
+            checkingDevices = false;
+            std::fprintf(stderr, "WEAVEINFER_REBUILD_DEVICES %llu %zu\n",
+                         static_cast<unsigned long long>(session), deviceIds.size());
+        } catch (const std::exception &failure) {
+            unsafeReason = failure.what();
+            if (ReapAll(true)) checkingDevices = false;
+            throw;
+        }
     }
 
     /**
@@ -2215,15 +2354,18 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
         options.shutdownTimeoutMs <= 0 || options.heartbeatIntervalMs <= 0 ||
         !options.releaseRetry.Valid(options.operationTimeoutMs) || !options.queryRetry.Valid(options.operationTimeoutMs) ||
         (options.expertRoundRobin && !options.expertParallel) ||
-        (options.auditSampling && (options.devices.size() < 2 || options.controlOnly || options.cudaGraph ||
+        (options.samplingBenchmark != SamplingBenchmark::Disabled &&
+            (options.auditSampling || (options.devices.size() != 2 && options.devices.size() != 4) ||
+             (options.samplingBenchmark != SamplingBenchmark::Cpu && options.samplingBenchmark != SamplingBenchmark::Independent))) ||
+        ((options.auditSampling || options.samplingBenchmark != SamplingBenchmark::Disabled) &&
+            (options.devices.size() < 2 || options.controlOnly || options.cudaGraph ||
             options.expertParallel || options.customAllReduce || options.batchInvariant || options.prefixCache ||
             options.startupModelType != "qwen3_5")) ||
         (options.expertParallel && (options.controlOnly || options.cudaGraph || options.prefixCache ||
             options.customAllReduce || options.batchInvariant || options.devices.size() < 2 ||
             options.startupModelType != "qwen3_5_moe" || (options.pageSize && options.pageSize != 128) ||
             (options.cacheTokens && options.cacheTokens != 2048))) ||
-        (options.reportCompatFeatures && (options.controlOnly || options.batchInvariant ||
-            !options.startupModelType.empty())) ||
+        (options.reportCompatFeatures && (options.controlOnly || !options.startupModelType.empty())) ||
         options.startupModelType.empty() != options.startupModelDir.empty() ||
         (!options.startupModelDir.empty() && options.startupModelDir.front() != '/') ||
         options.startupModelDir.find('\0') != std::string::npos ||
@@ -2234,6 +2376,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
         (options.customAllReduce && options.devices.size() != 2)) {
         throw std::invalid_argument("invalid process TP worker path, devices or timeout");
     }
+    if (impl->rebuilding) impl->CheckRebuildDevices(options);
     impl->options = options;
     impl->graphs = {};
     impl->sampling = {};
@@ -2245,6 +2388,8 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
     impl->error.clear();
     impl->sequence = 0;
     impl->moeModel = false;
+    impl->moeSamplingVocab = 0;
+    impl->moeStateReplies = false;
     impl->Publish();
 
     std::promise<void> started;
@@ -2286,6 +2431,7 @@ void ProcessGroup::Impl::Connect() {
     }
     auto startupWatch = WatchWorkers();
     std::set<std::vector<uint8_t>> deviceUuids;
+    std::vector<std::pair<uint64_t, uint64_t>> identities(children.size());
     // 先就绪的连接先核验。慢卡的半帧不能遮住另一张卡的身份错误或初始化失败。
     ReceiveGroup(startupWatch, deadline, [&](size_t index, const Message &hello) {
         auto &child = children.at(index);
@@ -2303,11 +2449,17 @@ void ProcessGroup::Impl::Connect() {
         child.info.deviceName.assign(hello.payload.begin() + (options.reportDeviceMemory ? 52 : 40),
                                      hello.payload.end());
         std::vector<uint8_t> uuid(hello.payload.begin() + 24, hello.payload.begin() + 40);
+        identities[index] = {Get64(hello.payload, 24), Get64(hello.payload, 32)};
+        if (rebuilding && !options.controlOnly && identities[index] != deviceIds.at(index)) {
+            unsafeReason = "CUDA device changed at rank " + std::to_string(index);
+            throw std::runtime_error(unsafeReason);
+        }
         if (!options.controlOnly && !deviceUuids.insert(uuid).second) {
             throw std::runtime_error("multiple process TP ranks refer to the same CUDA device UUID");
         }
     }, nullptr, nullptr, 4096); // Hello 最长 512 字节，启动失败时的错误诊断最长 4096 字节。
 
+    if (!rebuilding) deviceIds = std::move(identities);
     std::vector<uint8_t> id;
     if (!options.controlOnly) {
         ++sequence;
@@ -2388,8 +2540,8 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
         if (impl->options.expertParallel && !impl->expertOwners.empty())
             throw ModelBusy("expert requests in use");
         if (impl->options.expertParallel && command.op != ExecutorOp::UnloadModel &&
-            (command.op != ExecutorOp::LoadModel || command.modelType != impl->options.startupModelType ||
-             command.mtp || command.prefix))
+            command.op != ExecutorOp::ClearCache && (command.op != ExecutorOp::LoadModel ||
+            command.modelType != impl->options.startupModelType || command.mtp))
             throw std::invalid_argument("expert requests must target their owner");
         // BeginRequest 的停止条件随同一代上下文发往所有 TP 卡，供提前续算和 MTP 接受判断使用。
         // 只读查询仍应明确指定目标连接，不能将某张卡的应答当作整组状态。
@@ -2423,7 +2575,7 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
 
             if (!impl->graphs.Empty() && DecodeGraphs::Eligible(command))
                 payload = protocol::EncodeScheduledPlans({command}, impl->graphs);
-            const bool partialBegin = command.op == ExecutorOp::BeginRequest && command.key.generation == 1 &&
+            const bool partialBegin = command.op == ExecutorOp::BeginRequest && command.key.generation &&
                                       !command.retryPrefix && impl->children.size() > 1;
             auto messages = (command.op == ExecutorOp::EndRequest || policy.retries) ?
                 protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout, policy, payload,
@@ -2525,10 +2677,11 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
     const bool begin = command.op == ExecutorOp::BeginRequest;
     if ((!begin && command.op != ExecutorOp::EndRequest &&
          !(command.op == ExecutorOp::ExecuteBatch && command.release)) ||
-        command.retryPrefix || command.restoreLimit || command.restorePages)
+        command.retryPrefix || (!begin && (command.restoreLimit || command.restorePages ||
+                                           !command.expertRestorePages.empty())))
         throw std::invalid_argument("expected request-local expert control");
-    auto body = protocol::EncodeCommand(command);
-    return impl->Submit([this, target, begin, cmd = std::move(command), body = std::move(body)] {
+    const auto progress = receipt;
+    return impl->Submit([this, target, begin, cmd = std::move(command), progress]() mutable {
         const auto world = impl->children.size();
         if (impl->state != ProcessGroupState::Ready || !impl->options.expertParallel || !impl->expertVocab ||
             world < 2 || (target && *target >= world) || impl->sequence == UINT64_MAX)
@@ -2560,12 +2713,22 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
             throw std::invalid_argument("incorrect expert request owner or generation");
         }
 
+        // 选卡后才编码本卡可领取页数，禁止从其他卡借用余量。低层定向操作由调用方给出本卡上限。
+        if (!cmd.expertRestorePages.empty()) {
+            if (target || !cmd.restoreLimit || cmd.expertRestorePages.size() != world ||
+                cmd.expertRestorePages[rank] > cmd.restorePages)
+                throw std::invalid_argument("invalid expert prefix allowance");
+            cmd.restorePages = cmd.expertRestorePages[rank];
+        } else if (cmd.restoreLimit && !target) {
+            throw std::invalid_argument("missing expert prefix allowances");
+        }
+        const auto body = protocol::EncodeCommand(cmd);
         try {
             const auto timeout = impl->options.operationTimeoutMs;
             Message reply{};
             if (cmd.op == ExecutorOp::EndRequest) {
                 auto results = protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence, timeout,
-                                                              impl->options.releaseRetry, body, rank);
+                                                              impl->options.releaseRetry, body, rank, progress.get());
                 reply = std::move(results.front());
             } else {
                 const auto deadline = Clock::now() + std::chrono::milliseconds(timeout);
@@ -2582,8 +2745,8 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
 
             auto result = protocol::DecodeReply(cmd, reply.payload, rank);
             if (result.vocab != impl->expertVocab) throw std::runtime_error("expert vocabulary mismatch");
+            result.expertOwner = rank;
             if (begin) {
-                result.expertOwner = rank;
                 impl->expertOwners.emplace(cmd.key.uuid, std::make_pair(rank, cmd.key.generation));
                 if (!target) impl->expertCursor = (rank + 1) % world;
             } else {
@@ -2637,9 +2800,11 @@ std::vector<std::vector<ExecutorReply>> ProcessGroup::Impl::ExpertRound(
             ValidateExecution(message, session, nextSequence, uint32_t(rank), frames[rank].payload);
             replies[rank] = protocol::DecodeExpertReplies({uint32_t(rank), world, width}, plans[rank],
                                                          message.payload);
-            for (const auto &reply : replies[rank])
+            for (auto &reply : replies[rank]) {
                 if (reply.vocab != expertVocab || reply.nextDraftLimit)
                     throw std::runtime_error("unexpected expert execution capability");
+                reply.expertOwner = rank;
+            }
         });
         // 整批通过校验后按原卡号记录，空闲卡也要有该轮专家通信的完成证据。
         if (TraceExpertProgress()) {
@@ -2707,32 +2872,24 @@ std::future<ExecutorReply> ProcessGroup::QueryWorkerAsync(
     return impl->Submit([this, rank, query = std::move(query), ticket]() -> ExecutorReply {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || rank >= impl->children.size())
             throw std::invalid_argument("invalid query worker or group state");
-        auto &child = impl->children[rank];
         try {
-            if (impl->options.queryRetry.retries) {
-                auto replies = protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence,
-                    impl->options.operationTimeoutMs, impl->options.queryRetry, ticket->payload, rank);
-                return protocol::DecodeReply(query, replies.front().payload, rank);
-            }
-            if (!ticket->sequence) {
-                if (impl->sequence == UINT64_MAX) throw std::overflow_error("worker query sequence exhausted");
-                ticket->sequence = ++impl->sequence;
-                ticket->deadline = Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs);
-                auto watch = impl->WatchWorkers();
-                Send(child.fd, {Kind::ExecutorCommand, impl->session, ticket->sequence, ticket->payload},
-                     ticket->deadline, &watch);
+            if (!ticket->attempts) impl->StartQuery(*ticket);
+            auto &attempts = *ticket->attempts;
+            auto watch = impl->WatchWorkers();
+            const auto confirm = [&](size_t source, const Message &message) {
+                if (attempts.policy.retries) attempts.Confirm(watch, source, query, message);
+                else ValidateExecution(message, watch.session, attempts.sent.at(0), uint32_t(source), query);
+            };
+            if (ticket->complete) {
+                confirm(rank, ticket->frame.response);
+                CheckWorkerExits(watch);
+                return protocol::DecodeReply(query, ticket->frame.response.payload, rank);
             }
 
-            auto watch = impl->WatchWorkers();
-            watch.sequence = ticket->sequence;
-            if (!ticket->complete) {
-                ticket->reader.Finish(child.fd, ticket->response, ticket->deadline, watch);
-                if (child.tail.Consume(ticket->response))
-                    ticket->response = Receive(child.fd, ticket->deadline, &watch);
-            }
-            ValidateExecution(ticket->response, impl->session, ticket->sequence, uint32_t(rank), query);
-            CheckWorkerExits(watch);
-            return protocol::DecodeReply(query, ticket->response.payload, rank);
+            // 可能已读到首帧的一部分。沿用原读者及剩余补发次数，不重发首个指令。
+            attempts.partial = &ticket->frame;
+            auto messages = ReceiveGroup(watch, ticket->deadline, confirm, &attempts);
+            return protocol::DecodeReply(query, messages[rank].payload, rank);
         } catch (const RequestQueryError &) {
             throw;
         } catch (const ExecutorFailure &error) {
@@ -2925,16 +3082,24 @@ std::vector<ProcessModelInfo> ProcessGroup::LoadModel(const std::string &directo
             auto replies = impl->Exchange(moe ? Kind::LoadQwenMoe : Kind::LoadQwen3, Kind::ModelLoaded, payload,
                                           Clock::now() + std::chrono::milliseconds(timeoutMs));
             const bool features = impl->options.reportCompatFeatures && !moe;
+            const bool epSampling = impl->options.reportCompatFeatures && moe;
+            uint32_t moeVocab = 0;
+            bool withState = epSampling;
             std::vector<ProcessModelInfo> results;
             for (const auto &reply : replies) {
                 const auto expectedConfig = MoeBatchInvariantConfig();
                 const size_t expectedSize = impl->options.batchInvariant ? 24 + 4 * expectedConfig.size() : 20;
-                if ((features ? reply.payload.size() <= expectedSize : reply.payload.size() != expectedSize) ||
+                if (epSampling) {
+                    moeVocab = ConfirmMoeSampling(reply.payload, expectedSize, moeVocab);
+                    withState = withState && Get32(reply.payload, expectedSize) == kMoeRoundDeviceV2;
+                }
+                if ((features ? reply.payload.size() <= expectedSize : reply.payload.size() != expectedSize + (epSampling ? 8 : 0)) ||
                     !Get32(reply.payload, 0) || (!Get64(reply.payload, 4) &&
                     (!std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") || !Get64(reply.payload, 12)))) {
                     throw std::runtime_error("invalid Qwen3 loading result");
                 }
                 results.push_back({Get32(reply.payload, 0), Get64(reply.payload, 4), Get64(reply.payload, 12)});
+                if (epSampling && moeVocab <= 250000) results.back().enabled = {"gpu_sampling", "random_sampling"};
                 if (features) {
                     try {
                         auto local = ReadCompatFeatures(reply.payload, impl->options.cudaGraph, impl->options.prefixCache);
@@ -2960,6 +3125,8 @@ std::vector<ProcessModelInfo> ProcessGroup::LoadModel(const std::string &directo
                 }
             }
             impl->moeModel = moe;
+            impl->moeSamplingVocab = moeVocab;
+            impl->moeStateReplies = withState;
             return results;
         } catch (const std::exception &e) {
             impl->Fail(e.what());
@@ -3013,6 +3180,8 @@ void ProcessGroup::UnloadQwen3() {
                 }
             }
             impl->moeModel = false;
+            impl->moeSamplingVocab = 0;
+            impl->moeStateReplies = false;
         } catch (const std::exception &e) {
             impl->Fail(e.what());
             throw std::runtime_error(impl->error);
@@ -3145,55 +3314,94 @@ std::vector<QwenMoeLayerResult> ProcessGroup::ForwardQwenMoeLayer(uint32_t layer
 
 std::vector<std::vector<float>> ProcessGroup::StepQwenMoe(const std::vector<QwenMoeStep> &steps,
                                                        bool graph, int timeoutMs) {
-    return impl->Submit([&]() -> std::vector<std::vector<float>> {
+    for (const auto &step : steps)
+        if (step.sampleStep) throw std::invalid_argument("device samples require a typed MoE round result");
+    auto replies = RunQwenMoeRound(steps, graph, timeoutMs);
+    std::vector<std::vector<float>> scores;
+    for (auto &reply : replies) scores.push_back(std::move(reply.logits));
+    return scores;
+}
+
+std::vector<QwenMoeResult> ProcessGroup::RunQwenMoeRound(const std::vector<QwenMoeStep> &steps,
+                                                         bool graph, int timeoutMs, QwenMoeRoundState *states) {
+    return impl->Submit([&]() -> std::vector<QwenMoeResult> {
         if (impl->state != ProcessGroupState::Ready || !impl->moeModel || steps.size() != impl->children.size() ||
             timeoutMs <= 0 || (graph && !impl->options.cudaGraph)) {
             throw std::invalid_argument("invalid joint MoE round state");
         }
         std::vector<uint8_t> payload;
+        if (states && ((!states->ranks.empty() && states->ranks.size() != steps.size()) ||
+                       std::any_of(steps.begin(), steps.end(), [](const auto &step) {
+                           return step.action == QwenMoeAction::Hold || step.action == QwenMoeAction::Prepared;
+                       })))
+            throw std::invalid_argument("invalid MoE state tracking context");
+        // 兼容路径可能回传完整词表和 16 字节 UUID，先确保结果本身放得下追加的长度标记。
+        const bool withState = states && impl->moeStateReplies &&
+            impl->moeSamplingVocab <= (kMaxPayload - 20 - kMoeStateTail) / 4;
         Put32(payload, steps.size());
-        Put32(payload, graph);
+        Put32(payload, uint32_t(graph) | (withState ? kMoeWithState : 0u));
         Put32(payload, timeoutMs);
+        std::set<RequestId> roundIds;
         for (const auto &step : steps) {
-            const bool begin = step.action == QwenMoeAction::Begin, decode = step.action == QwenMoeAction::Decode;
-            const bool prepared = step.action == QwenMoeAction::Prepared;
-            if (uint32_t(step.action) > 5 || step.tokenIds.size() > kQwen3MaxPromptTokens ||
-                (begin && (graph || step.tokenIds.empty() || !step.capacity || step.capacity > kQwen3MaxContextTokens ||
-                           step.tokenIds.size() > step.capacity || step.positionBegin > 1048576 ||
-                           step.capacity - 1 > 1048576 - step.positionBegin)) ||
-                (decode && step.tokenIds.size() != 1) || (!begin && !decode && !prepared && !step.tokenIds.empty()) ||
-                (!begin && (step.capacity || step.positionBegin)) ||
-                (prepared && (graph || step.tokenIds.empty() || !step.transferKey || step.notifyPath.empty() || step.notifyPath.size() > 107)) ||
-                (!prepared && (step.transferKey || !step.notifyPath.empty()))) {
-                throw std::invalid_argument("invalid joint MoE rank operation");
-            }
-            for (uint32_t value : {uint32_t(step.action), step.capacity, step.positionBegin, uint32_t(step.tokenIds.size())}) Put32(payload, value);
+            ValidateMoeStep(step, graph);
+            if (step.sampleStep && (!impl->moeSamplingVocab || impl->moeSamplingVocab > 250000))
+                throw std::runtime_error("missing MoE sampling capability");
+            const bool identified = step.uuid != RequestId{};
+            if (identified && !roundIds.insert(step.uuid).second) throw std::invalid_argument("duplicate MoE request UUID");
+            Put32(payload, uint32_t(step.action) | (identified ? kMoeStepUuid : 0u) |
+                           (step.sampleStep ? kMoeStepSample : 0u));
+            for (uint32_t value : {step.capacity, step.positionBegin, uint32_t(step.tokenIds.size())}) Put32(payload, value);
             for (auto id : step.tokenIds) Put32(payload, id);
             Put64(payload, step.transferKey);
             Put32(payload, step.notifyPath.size());
             payload.insert(payload.end(), step.notifyPath.begin(), step.notifyPath.end());
+            if (identified) payload.insert(payload.end(), step.uuid.begin(), step.uuid.end());
+            PutMoeSampling(payload, step);
         }
         if (payload.size() > kMaxPayload) throw std::invalid_argument("MoE round exceeds protocol limit");
         try {
-            auto replies = impl->Exchange(Kind::StepMoe, Kind::MoeLogits, payload,
-                Clock::now() + std::chrono::milliseconds(timeoutMs));
-            std::vector<std::vector<float>> result;
+            const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+            auto replies = impl->Exchange(Kind::StepMoe, Kind::MoeLogits, payload, deadline);
+            std::vector<uint32_t> sizes;
+            bool complete = withState;
+            std::vector<QwenMoeResult> result;
             uint32_t vocabulary = 0;
+            if (replies.size() != steps.size()) throw std::runtime_error("incomplete MoE round");
             for (size_t rank = 0; rank < replies.size(); ++rank) {
-                const auto &bytes = replies[rank].payload;
-                const uint32_t count = Get32(bytes, 0);
-                const bool active = steps[rank].action == QwenMoeAction::Begin || steps[rank].action == QwenMoeAction::Decode ||
-                                    steps[rank].action == QwenMoeAction::Prepared;
-                if (bool(count) != active || count > (kMaxPayload - 4)/4 || bytes.size() != 4ULL + count*4ULL ||
-                    (count && vocabulary && vocabulary != count)) throw std::runtime_error("invalid MoE logits response");
-                if (count) vocabulary = count;
-                std::vector<float> logits(count);
-                for (size_t i = 0; i < count; ++i) {
-                    uint32_t bits = Get32(bytes, 4 + i*4);
-                    memcpy(&logits[i], &bits, sizeof(bits));
-                    if (!std::isfinite(logits[i])) throw std::runtime_error("nonfinite joint MoE logits");
+                auto &frame = replies[rank].payload;
+                std::vector<uint8_t> state;
+                if (withState) {
+                    sizes.push_back(TakeMoeState(frame, state));
+                    if (state.empty()) complete = false;
                 }
-                result.push_back(std::move(logits));
+                auto row = DecodeMoeResult(steps[rank], frame);
+                frame.swap(state);
+                if (row.vocab && ((vocabulary && row.vocab != vocabulary) ||
+                                  (impl->moeSamplingVocab && row.vocab != impl->moeSamplingVocab)))
+                    throw std::runtime_error("inconsistent MoE vocabulary");
+                if (row.vocab) vocabulary = row.vocab;
+                result.push_back(std::move(row));
+            }
+
+            if (states) {
+                // 旧版连接和确实超出单帧的目录仍按原查询核对。保持同一次通信任务和绝对截止时间。
+                if (!complete) {
+                    auto queried = impl->Exchange(Kind::QueryQwen3Request, Kind::Qwen3RequestState, {}, deadline);
+                    if (queried.size() != steps.size()) throw std::runtime_error("incomplete MoE states");
+                    for (size_t rank = 0; rank < sizes.size(); ++rank) {
+                        const auto &attached = replies[rank].payload;
+                        if (queried[rank].payload.size() != sizes[rank] ||
+                            (!attached.empty() && attached != queried[rank].payload))
+                            throw std::runtime_error("changed MoE round state");
+                    }
+                    replies.swap(queried);
+                }
+                auto current = impl->DecodeRequestStates(replies, false, false);
+                const Qwen3RequestInfo empty{};
+                for (size_t rank = 0; rank < current.size(); ++rank)
+                    CheckMoeProgress(steps[rank], states->ranks.empty() ? empty : states->ranks[rank], current[rank]);
+                states->ranks.swap(current);
+                states->inlineReply = complete;
             }
             return result;
         } catch (const std::exception &error) {
@@ -3234,6 +3442,41 @@ std::vector<float> ProcessGroup::BeginQwen3Request(const std::vector<uint32_t> &
         Put32(payload, id);
     }
     return impl->Logits(Kind::BeginQwen3Request, payload, timeoutMs, cancelFd, cancelled);
+}
+
+std::optional<ExecutorReply> ProcessGroup::SampleCompatPlan(const ExecutorCommand &plan,
+        const SamplingParameters &sampling, int cancelFd, const std::function<bool()> &cancelled) {
+    constexpr int timeoutMs = 300000;
+    auto payload = EncodeQwen3Plan(plan, std::nullopt, timeoutMs, &sampling);
+    return impl->Submit([&]() -> std::optional<ExecutorReply> {
+        if (impl->state != ProcessGroupState::Ready || !impl->options.reportCompatFeatures || impl->moeModel)
+            throw std::runtime_error("device sampling requires a ready compatibility group");
+        const bool begin = plan.phase == Phase::Prefill;
+        auto kind = begin ? Kind::BeginQwen3Request : Kind::DecodeQwen3;
+        if (begin && impl->options.prefixCache && cancelFd >= 0 && cancelled) kind = Kind::BeginCancellable;
+        try {
+            bool forwarded = false;
+            auto responses = impl->Exchange(kind, Kind::PrefillLogits, payload,
+                Clock::now() + std::chrono::milliseconds(timeoutMs), cancelFd, cancelled, &forwarded);
+            if (!responses.empty() && responses.front().kind == Kind::ReloadCancelled) return std::nullopt;
+            auto reply = DecodeCompatSamples(plan, responses, impl->children.size(), impl->options.pageSize);
+            // 取消可能晚于回载表决。先核实各卡结果，再丢弃本次输出并由上层发起收尾。
+            if (forwarded) return std::nullopt;
+            return reply;
+        } catch (const std::exception &failure) {
+            impl->Fail(failure.what());
+            throw std::runtime_error(impl->error);
+        }
+    }).get();
+}
+
+std::vector<float> ProcessGroup::ExecuteQwen3Plan(const ExecutorCommand &plan, std::optional<uint32_t> previous,
+                                                   int cancelFd, const std::function<bool()> &cancelled) {
+    constexpr int timeoutMs = 300000;
+    auto payload = EncodeQwen3Plan(plan, previous, timeoutMs);
+    if (plan.phase == Phase::Prefill)
+        return impl->Logits(Kind::BeginQwen3Request, payload, timeoutMs, cancelFd, cancelled);
+    return impl->Logits(Kind::DecodeQwen3, payload, timeoutMs);
 }
 
 std::vector<float> ProcessGroup::DecodeQwen3(uint32_t tokenId, int timeoutMs) {
@@ -3295,6 +3538,10 @@ void ProcessGroup::EndQwen3Request() {
 
 std::vector<Qwen3RequestInfo> ProcessGroup::EndQwen3RequestWithState() {
     return impl->RequestStates(true);
+}
+
+std::vector<Qwen3RequestInfo> ProcessGroup::EndQwen3RequestWithState(const ExecutorCommand &end) {
+    return impl->RequestStates(true, false, -1, -1, &end);
 }
 
 void ProcessGroup::ClearQwen3PrefixCache(int rank, int layer) {
@@ -3370,8 +3617,17 @@ void ProcessGroup::StopSession(bool rebuilding) {
     }
     impl->state = ProcessGroupState::Stopped;
     impl->Publish();
-    if (rebuilding && impl->reapTimedOut)
+    impl->checkingDevices = false;
+    impl->rebuilding = rebuilding;
+    if (!rebuilding) {
+        impl->deviceIds.clear();
+        impl->unsafeReason.clear();
+        return;
+    }
+    if (impl->reapTimedOut)
         throw std::runtime_error("automatic rebuild blocked by worker reap timeout: " + impl->error);
+    if (!impl->unsafeReason.empty())
+        throw std::runtime_error("automatic rebuild blocked: " + impl->unsafeReason);
 }
 
 ProcessGroupState ProcessGroup::State() const {

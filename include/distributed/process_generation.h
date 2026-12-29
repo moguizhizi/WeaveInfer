@@ -63,7 +63,7 @@ inline ContinuationMode ParseContinuationMode(const char *value) {
 
 /** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
 struct GenerationEvents {
-    /** 整批占页进度更新后按提交序号通知，仅用于可选负载反馈，不能据此交付生成结果。 */
+    /** 整批占页更新后仅通知实际执行的请求。预检拒绝行只在归还后报告完成，不触发运行负载。 */
     std::function<void(uint32_t)> resident;
     std::function<bool(uint32_t)> cancelled; ///< 从通信线程读取本次提交的取消标记。
     std::function<bool(uint32_t)> trace;     ///< 是否需要额外回传完整词表供本请求诊断。
@@ -161,6 +161,7 @@ struct GenerationInput {
     std::optional<uint32_t> previous; ///< 主机采样路径上一步选中的 ID，首轮为空。
     int cancelFd = -1;               ///< 当前会话的取消通知句柄，负值禁用回载中断。
     std::function<bool()> cancelled; ///< 借用本次请求的取消探针，适配层不得跨提交保存。
+    SamplingParameters sampling{};   ///< 合并首批的设备采样参数，独立初始化路径仍随 BeginRequest 下发。
 };
 
 /**
@@ -174,8 +175,8 @@ struct GenerationBackend {
     std::function<std::optional<ExecutorReply>(const ExecutorCommand &, const GenerationInput &)> submit;
     /** 提交前检查长度、采样参数及可用的词表信息。旧协议首次计算前词表大小为零。 */
     std::function<void(const std::vector<uint32_t> &, const GenerationOptions &, uint32_t)> validate;
-    /** 可选的主机采样函数，接收完整 FP32 词表和本步均匀随机数。空时沿用 Worker 采样 ID。 */
-    std::function<uint32_t(const std::vector<float> &, const GenerationOptions &, double)> sample;
+    /** 可选的主机采样函数，接收完整 FP32 词表、本步均匀随机数和当前请求的历史。空时沿用 Worker 采样 ID。 */
+    std::function<uint32_t(const std::vector<float> &, const GenerationOptions &, double, const RepeatHistory &)> sample;
     uint32_t residentPageTokens{}; ///< 已知完整历史常驻协议的页长，单位 Token。旧协议无上报时为零。
     /** 一次提交同一副本的一轮计划。传输层按 UUID、代次和步号核对并按原顺序返回。 */
     std::function<std::vector<ExecutorReply>(const std::vector<ExecutorCommand> &)> batch;
@@ -266,6 +267,13 @@ public:
      * @return 尚可恢复的最近请求时限，未指定时返回最大时刻。
      */
     AdmissionTicket::Clock::time_point PollRecovery(const GenerationEvents &events);
+    /**
+     * 核对新组能否沿用旧组的输入、采样和分块约束。只使用加载时已确认的信息。
+     * @param old 故障组原会话。空闲重建和带队列恢复都须在宣布就绪前检查。
+     * @return 执行约束相同时为真。允许页数变化，调用方仍须检查启动保障并复查等待请求。
+     */
+    bool MatchesExecution(const ProcessGeneration &old) const;
+
     /**
      * 在旧组回收和新组加载全部通过后接收原控制线程保管的请求，不重发旧批次。
      * @param old 已完成故障分类的旧会话。转交一次后不可再使用。
@@ -370,6 +378,22 @@ private:
     std::optional<uint32_t> safePages; ///< 最近完整回执中各卡安全回收后余量最小值，缺少新版证据时为空。
     std::vector<uint32_t> rankSafePages; ///< 与上项同一快照，按卡保留供抢占试算。仅多卡新版回执使用。
     PrefixReferences prefixRefs; ///< 前缀启用时，按卡跟踪本副本活动代次共享的整页，随归还回执移除。
+    /** TP=1 的专家组仅在归属卡复用前缀。由调度控制线程维护，清缓存或重建组时丢弃快照。 */
+    struct ExpertPrefix {
+        PrefixReferences refs; ///< 本卡每个活动代次的完整页来源，编号空间仅含本卡。
+        uint64_t shared{}; ///< 本卡多个上下文引用同一页产生的重复占用，确认归还后再扣减。
+        std::optional<uint32_t> ready; ///< 本卡最近回执中的空闲栈页数。未启用或未上报时为空。
+        std::optional<uint32_t> safe; ///< 同一回执中本卡空闲及可安全淘汰的总页数。
+    };
+    std::vector<ExpertPrefix> expertPrefixes; ///< 仅 EP 启用设备前缀时按物理 Rank 分开保存，不参与普通 TP 求交。
+    /**
+     * EP 在提交前限制单行至下一快照边界，避免某卡自行增加一次专家通信。
+     * @param start 已确认或试算的输入起点。
+     * @param end 本代 Prefill 终点。
+     * @param count 调度预算允许的输入长度。
+     * @return 分块后的输入长度。非 EP 前缀路径和 Decode 保持原值。
+     */
+    uint32_t ExpertChunk(uint32_t start, uint32_t end, uint32_t count) const;
     GenerationBackend backend;     ///< 绑定当前进程组的协议和采样方式，请求期间不可切换。
     uint32_t chunkSize;           ///< 每次执行的提示词 Token 数上限，末块按剩余长度缩小。
     std::optional<RequestLifecycle> last; ///< 同步入口在途对象或异常隔离记录，结果或异常就绪且确认归还后立即清除。
@@ -404,7 +428,7 @@ private:
     /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
     void Isolate(const RequestKey &key);
     /** 在允许更新空闲量的回执边界核对所有卡的本次证据。 */
-    void ObserveReadyPages(const ExecutorReply &reply, uint64_t restored = 0);
+    void ObserveReadyPages(const ExecutorReply &reply, uint64_t occupied = 0);
     /** 入队前和重建后复查的静态上限。普通 TP 取交集，EP 允许任一可独立容纳完整历史的卡。 */
     ResidentKVLimit InputLimit() const {
         auto limit = ResidentLimit();
@@ -416,8 +440,14 @@ private:
     /** 加载时各卡已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
         static const std::vector<uint64_t> noExperts;
-        return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize,
-                sharedPages, readyPages, prefill, safePages, backend.expertWorld ? pools.Capacities() : noExperts};
+        GenerationBudget room{ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize,
+                              sharedPages, readyPages, prefill, safePages,
+                              backend.expertWorld ? pools.Capacities() : noExperts};
+        for (size_t rank = 0; rank < expertPrefixes.size(); ++rank) {
+            const auto &local = expertPrefixes[rank];
+            room.ExpertRoom(rank, local.ready, local.safe, local.shared);
+        }
+        return room;
     }
     /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
     std::vector<uint64_t> ContinuationOrder(bool projected) const;
@@ -440,13 +470,17 @@ private:
     void DiagnoseKVBlockage(bool peersSelected);
     /** 在完整方案中执行第一项，归还确认后重建预算并复核是否还需要抢占。 */
     void PreemptOne(uint64_t order, const GenerationEvents &events);
+    /** 只在协调器区分两种停止事件，Worker 仅需知道哪些 Token 后不得续算。 */
+    static FinishReason TokenReason(const GenerationOptions &options, uint32_t token);
+    static std::vector<uint32_t> GuardTokens(const GenerationOptions &options);
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
-    static bool Stopped(Waiting &item, const GenerationEvents &events, bool eos = false, bool length = false);
-    /** 交接已确认的非末卡归还。多个独立批次共用一份归还记录，整组交付前必须排空。 */
-    void CollectReleases(const GenerationEvents &events, const WorkerReceipt &receipt, RequestLifecycle &request);
+    static bool Stopped(Waiting &item, const GenerationEvents &events,
+                        FinishReason reason = FinishReason::NONE, bool length = false);
+    /** 核对本代归还进度。EP 逐条核对物理归属后映射到唯一参与槽，TP 保留逐卡槽位。 */
+    void CollectReleases(const GenerationEvents &events, const WorkerReceipt &receipt, Waiting &item);
     /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */
     void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr,
-               RequestLifecycle *reclaiming = nullptr);
+               Waiting *reclaiming = nullptr);
     /** 提前一轮需复核整批身份、未决范围、各卡占用和副本预算。 */
     bool SubmitNext(const GenerationEvents &events, BatchWindow &window);
     /** 验证整批回执与提交计划一致，不推进请求也不交付 Token。 */
@@ -455,7 +489,7 @@ private:
     /** 核对全部已执行项后依次提交进度和输出，终止项仅排空回执。 */
     void AcceptRound(const GenerationEvents &events, const std::vector<ExecutorCommand> &plans,
                      const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
-                     bool split, bool ahead, bool ordinary = false);
+                     bool split, bool ahead, bool ordinary = false, uint64_t excludedPages = 0);
     /** 在控制线程交接安全点处理到期请求，收到服务事件或持有续算窗口时同时复核活动请求取消。 */
     AdmissionTicket::Clock::time_point RefreshDeadlines(const GenerationEvents &events, bool checkActive = false,
                                                         bool awaiting = false);
@@ -465,11 +499,20 @@ private:
     void Deliver(Requests &source, uint64_t order, const GenerationEvents *events);
     /** 按同一套资源条件检查初始化和归还，常驻服务等待期间可处理排队与取消。 */
     ExecutorReply Control(const ExecutorCommand &cmd, const GenerationEvents &events,
-                          RequestLifecycle *reclaiming = nullptr);
+                          Waiting *reclaiming = nullptr);
     /** 按已确认的本卡资源登记实际提交的计算范围。 */
     void SubmitRow(Waiting &item, const ExecutorCommand &cmd);
-    /** 校验整组控制回执，成功后才更新公共共享页数。 */
-    void ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply);
+    /**
+     * 显式 Token 间隔从首份快照起生效。按页配置允许首份快照只对齐整页。
+     * @param restored 本代实际恢复的位置数，零表示未命中。不能用尝试恢复的上限替代。
+     */
+    void CheckSnapshotInterval(uint32_t restored) const {
+        if (prefix && prefix->tokens && restored % prefix->tokens)
+            throw std::runtime_error("restored prefix outside snapshot interval");
+    }
+    /** 校验控制回执后才更新共享页数。交错窗口按控制帧产生时可确认的占用核对余量。 */
+    void ConfirmControl(const ExecutorCommand &cmd, const ExecutorReply &reply, const Waiting *reclaiming = nullptr,
+                        std::optional<uint64_t> priorPages = std::nullopt);
     /** 确认重新分配和可独立执行的首批，返回空值表示本轮已经提交了该请求的重算首块。 */
     std::optional<ExecutorReply> BeginRound(uint64_t order, const ExecutorCommand &begin, const GenerationEvents &events,
                                             std::vector<ExecutorCommand> &commands, std::vector<uint64_t> &orders,

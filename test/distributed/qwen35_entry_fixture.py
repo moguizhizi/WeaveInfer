@@ -188,6 +188,16 @@ def concurrent(channel, model, report, cache):
     if case.startswith("mux_round_deadline_") and case != "mux_round_deadline_legacy":
         ready["request_deadline"] = True if case.endswith("_capability") else "monotonic_ns"
     send(channel, ready)
+    if case in ("mux_round_qwen3_supervised", "mux_round_qwen2_moe_supervised"):
+        # 首个模拟协调器在就绪后按测试信号断开，子进程随上下文退出。重建组正常接单。
+        marker = model / "disconnect"
+        if not marker.exists():
+            deadline = time.monotonic() + 8
+            while not marker.exists():
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("no recovery trigger")
+                time.sleep(0.01)
+            return
     with channel.makefile("rb") as reader:
         def receive():
             size = struct.unpack("!I", reader.read(4))[0]
@@ -219,6 +229,62 @@ def concurrent(channel, model, report, cache):
                         token_ids=[token(data)["token_id"]], finish_reason="length",
                         reusable=True, cache_after_generate=cache)
 
+        if case.startswith("mux_round_reject_"):
+            mode = case.removeprefix("mux_round_reject_")
+            partial = mode in ("partial", "unadmitted_output")
+            answer = dict(report, event="result", id=2, uuid=b["uuid"], status="FAIL", reusable=True,
+                          admitted=mode != "waiting", cancelled=False, error=case, cache_after_error=cache,
+                          steps=[dict(token_id=4)] if partial else [])
+            if mode != "waiting":
+                answer.update(request=b["request"], finish_reason="error")
+            if mode == "no_error":
+                answer.pop("error")
+            elif mode == "missing_request":
+                answer.pop("request")
+            else:
+                answer.update({
+                    "unadmitted_output": dict(admitted=False), "wrong_request": dict(request=a["request"]),
+                    "conflict": dict(finish_reason="length"), "bad_flag": dict(admitted=1),
+                    "final_tokens": dict(token_ids=[4]), "double_cache": dict(cache_after_generate=cache),
+                    "bad_steps": dict(steps=[dict(token_id=True)]),
+                    "outside_vocab": dict(steps=[dict(token_id=16)]),
+                }.get(mode, {}))
+            if partial:
+                send(channel, token(b))
+            send(channel, answer)
+            if mode not in ("waiting", "active", "partial"):
+                reader.read(1)
+                return
+            send(channel, token(a))
+            send(channel, success(a))
+            if receive() != dict(op="shutdown", id=3):
+                raise ValueError("unexpected frame after rejection")
+            send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
+            return
+
+        if case in ("mux_vocab_stream", "mux_vocab_final"):
+            if b.get("stream_tokens"):
+                send(channel, dict(token(b), token_id=16))
+            send(channel, dict(success(b), token_ids=[16], admitted=True, steps=[dict(token_id=16)]))
+            reader.read(1)
+            return
+        if case == "mux_large_sampling":
+            # 模拟协调器按双精度解析 19 位采样参数，18 位整数仍原样回显。
+            b["request"]["repeat_penalty"] = float(b["request"]["repeat_penalty"])
+        if case == "mux_bool_echo":
+            send(channel, token(b))
+            send(channel, dict(success(b), request=dict(b["request"], max_new_tokens=True)))
+            reader.read(1)
+            return
+        if case in ("mux_bad_step", "mux_missing_step", "mux_not_admitted"):
+            send(channel, token(b))
+            answer = success(b)
+            answer["admitted"] = case != "mux_not_admitted"
+            if case != "mux_missing_step":
+                answer["steps"] = [dict(token_id=2 if case == "mux_bad_step" else 4)]
+            send(channel, answer)
+            reader.read(1)
+            return
         if case in ("mux_wrong_id", "mux_wrong_uuid", "mux_bad_index", "mux_bad_result"):
             bad = dict(mux_wrong_id=dict(id=3), mux_wrong_uuid=dict(uuid=a["uuid"]),
                        mux_bad_index=dict(index=1), mux_bad_result=dict(event="result", uuid=a["uuid"]))
@@ -252,6 +318,13 @@ def resident_load(report, active):
     """/** 模拟各卡有效单池上限不同、同一请求占用的活动页数相同。 */"""
     pages = report.get("kv_capacity", {}).get("rank_pages") or [16 + w["rank"] for w in report["workers"]]
     workers = [dict(rank=i, total_pages=n, free_pages=n - active) for i, n in enumerate(pages)]
+    if report.get("ep", 1) > 1:
+        # 单个 EP 请求只占归属卡的页。重建前后分别选最后和第一张卡，检验旧归属不会继续生效。
+        owner = 0 if report.get("worker_epoch") else len(pages) - 1
+        for worker in workers:
+            if worker["rank"] != owner:
+                worker["free_pages"] = worker["total_pages"]
+        return dict(workers=workers, kv_cache_usage=active / pages[owner])
     return dict(workers=workers, kv_cache_usage=active / min(pages))
 
 
@@ -260,10 +333,6 @@ def resident_events(channel, report, data, case):
     if not data.get("stream_load"):
         return
     first = resident_load(report, 2)
-    if case.startswith("resident_load_moe_ep_"):
-        for worker in first["workers"][:-1]:
-            worker["free_pages"] = worker["total_pages"]
-        first["kv_cache_usage"] = 2 / first["workers"][-1]["total_pages"]
     if case == "resident_load_unbalanced":
         first["workers"][1]["free_pages"] += 1
     if case == "resident_load_drift":
@@ -275,9 +344,12 @@ def resident_events(channel, report, data, case):
     event = dict(event="load", id=data["id"], uuid=data["uuid"], sequence=0, phase="running", **first)
     if case == "resident_load_sequence":
         event["sequence"] = 1
+    if case == "sync_load_missing":
+        del event["uuid"]
     send(channel, event)
     if data.get("stream_tokens"):
-        send(channel, dict(event="token", id=data["id"], uuid=data["uuid"], index=0, token_id=3))
+        key = "10112233445546778899aabbccddeeff" if case == "sync_load_wrong_token" else data["uuid"]
+        send(channel, dict(event="token", id=data["id"], uuid=key, index=0, token_id=3))
     if case != "resident_load_incomplete":
         final = resident_load(report, 1 if case == "resident_load_other" else 0)
         send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=1, phase="complete", **final))
@@ -341,9 +413,20 @@ def dp_pair(channel, reader, model, report, cache):
         send(channel, result)
 
 
+def recovery_mode(case):
+    """/** 让普通 TP 和专家组共用同一组故障与交接场景，过滤其他入口的相似名字。 */"""
+    for prefix in ("resident_load_dp_wr_", "resident_load_dp_moe_wr_", "resident_load_moe_ep_wr_"):
+        if case.startswith(prefix):
+            return case.removeprefix(prefix)
+    return None
+
+
 def replace_workers(channel, root, report, ready, children, stack, during=None):
     """/** 在同一模拟协调器内实际回收旧子进程并换新。父进程用标记文件控制故障和恢复时机。 */"""
-    mode = root.name.removeprefix("resident_load_dp_wr_")
+    mode = recovery_mode(root.name)
+    if mode == "supervised" and (root / "resume").exists():
+        # 只在初始协调器注入一次 Worker 故障。替换协调器必须从新组第零代开始。
+        return
     if report["workers"][0]["device"] and mode != "all":
         return
 
@@ -399,6 +482,8 @@ def replace_workers(channel, root, report, ready, children, stack, during=None):
         workers[0]["pid"] = pid
     report.update(workers=workers, worker_epoch={"epoch": 0, "skip": 2, "excess": 3, "bool": True}.get(mode, 1))
     fresh = dict(ready, event="worker_group_ready", **report)
+    if report.get("ep", 1) > 1 and not mode.startswith("resize_"):
+        fresh["kv_capacity"] = dict(ready["kv_capacity"], rank_pages=[w["total_pages"] for w in ready["load"]["workers"]])
     if mode == "capacity":
         fresh["kv_capacity"]["max_available_pages"] += 1
     if mode == "history":
@@ -409,7 +494,7 @@ def replace_workers(channel, root, report, ready, children, stack, during=None):
         fresh["load"]["workers"][1].update(total_pages=18, free_pages=18)
     if mode.startswith("resize_"):
         name = mode.removeprefix("resize_")
-        totals = [20, 18] if name in ("grow", "slow", "old_reject") else [19, 16]
+        totals = [20, 18] if name in ("grow", "slow", "old_reject") or name.startswith("growth_") else [19, 16]
         capacity = dict(page_tokens=128, max_available_pages=min(totals), rank_pages=totals)
         fresh.update(kv_capacity=capacity)
         fresh["load"] = resident_load(fresh, 0)
@@ -518,16 +603,28 @@ def stop_in_rebuild(channel, reader, root, report, ready, children, stack, cache
 def fail_group(channel, reader, mode):
     """/** 收齐指定提交后模拟单次组失败，覆盖准备、生成、收尾并保留错序回执。 */"""
     rows = []
-    kinds = ("waiting", "prefill", "interrupted", "cleanup") if mode in ("mixed", "duplicate") else ("waiting",)
+    kinds = ("waiting", "prefill", "interrupted", "cleanup") if mode in ("mixed", "duplicate", "bad_group") else ("waiting",)
+    # 故障帧只有步数和原因。流式调用另从故障前的实际 Token 事件取得末步证据。
+    finished = {
+        "end_eos": ("eos", [15]), "end_stop": ("stop", [3, 4]), "end_overlap": ("eos", [15]),
+        "end_silent": ("stop", [4]), "bad_no_eos": ("eos", []), "bad_no_stop": ("stop", []),
+        "bad_tail": ("eos", [3]), "bad_stop": ("stop", [3]), "bad_overlap": ("stop", [15]),
+        "bad_length": ("length", [3, 4]), "bad_silent": ("stop", [3]),
+        "bad_interrupted": ("error", [15]),
+        "end_eos_silent": ("eos", [15]), "bad_eos_silent": ("eos", [15]), "bad_overlap_silent": ("stop", [15]),
+    }
+    if mode in finished:
+        kinds = ("interrupted" if mode == "bad_interrupted" else "cleanup",)
     for kind in kinds:
         data = json.loads(reader.read(struct.unpack("!I", reader.read(4))[0]))
         key = dict(id=data["id"], uuid=data["uuid"])
         count = int(kind == "interrupted") + 2 * int(kind == "cleanup")
+        reason, ids = finished.get(mode, ("length" if kind == "cleanup" else "error", list(range(3, 3 + count))))
         if data.get("stream_tokens"):
-            for step in range(count):
-                send(channel, dict(key, event="token", index=step, token_id=3 + step))
-        rows.append(dict(key, generation="1", kind=kind, admitted=kind != "waiting", step_count=count,
-                         finish_reason="length" if kind == "cleanup" else "error"))
+            for step, token in enumerate(ids):
+                send(channel, dict(key, event="token", index=step, token_id=token))
+        rows.append(dict(key, generation="1", kind=kind, admitted=kind != "waiting", step_count=len(ids),
+                         finish_reason=reason))
     pid = os.getpid()
     send(channel, dict(event="worker_group_unavailable", coordinator_pid=pid, worker_epoch=0, reason="lost"))
     failed = dict(event="worker_group_failed", coordinator_pid=pid, worker_attempts=2, requests=rows,
@@ -538,6 +635,8 @@ def fail_group(channel, reader, mode):
         rows.reverse()
     if mode == "duplicate":
         rows[-1] = rows[0]
+    if mode == "bad_group":
+        rows[-1]["finish_reason"] = "eos"
     if mode == "unconfirmed":
         rows.clear()
     if mode == "bad_uuid":
@@ -558,11 +657,12 @@ def fail_group(channel, reader, mode):
 
 
 def handoff(channel, root, report, ready, children, stack, cache, data):
-    """/** 已有一次流式交付后重建，在同一请求标识上反馈中断或收尾。不为中断请求伪造最终 Token。 */"""
-    mode = root.name.removeprefix("resident_load_dp_wr_")
+    """/** 首步后重建，按原提交的流式选项反馈中断或收尾。中断只携带逐步记录。 */"""
+    mode = recovery_mode(root.name)
+    cleanup = mode == "cleanup" or mode.startswith("terminal_cleanup_")
     key = dict(id=data["id"], uuid=data["uuid"])
     send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(report, 2)))
-    if mode != "retry":
+    if mode != "retry" and data.get("stream_tokens"):
         send(channel, dict(key, event="token", index=0, token_id=3))
     replace_workers(channel, root, report, ready, children, stack)
     if mode == "retry":
@@ -574,9 +674,10 @@ def handoff(channel, root, report, ready, children, stack, cache, data):
                   admitted=True, reusable=True)
     if mode != "retry":
         result["worker_recovery"] = dict(generation="1", worker_epoch=1,
-                                         kind="cleanup" if mode == "cleanup" else "interrupted")
-    if mode in ("retry", "cleanup"):
-        result.update(token_ids=[3], finish_reason="length", cache_after_generate=cache)
+                                         kind="cleanup" if cleanup else "interrupted")
+    if mode == "retry" or cleanup:
+        reason = mode.removeprefix("terminal_cleanup_") if mode.startswith("terminal_cleanup_") else "length"
+        result.update(token_ids=[3], finish_reason=reason, cache_after_generate=cache)
     else:
         result.update(status="FAIL", cancelled=False, finish_reason="error", cache_after_error=cache,
                       error="generation interrupted by worker group failure")
@@ -714,22 +815,35 @@ def serve(args, report, children, stack):
         if case.startswith("kv_http_") and case != "kv_http_legacy":
             pages = 16.0 if case == "kv_http_bad_limit" else (48 if case == "kv_http_large" else 16)
             capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=pages))
+        if "--release-retry-limit" in args and not case.endswith("_retry_missing"):
+            report.update(release_retry_limit=int(args["--release-retry-limit"]),
+                          release_retry_interval_ms=int(args["--release-retry-interval-ms"]))
+            if case.endswith("_retry_bool"):
+                report["release_retry_limit"] = True
         if "--worker-restart-limit" in args and not case.endswith("_no_ack"):
             report.update(worker_epoch=0, worker_restart_limit=int(args["--worker-restart-limit"]),
                           worker_restart_interval_ms=int(args["--worker-restart-interval-ms"]),
                           initial_workers=report["workers"])
         ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
                      token_events=True, cancellation="request_id_datagram", **capability)
+        if case.startswith("sync_load_"):
+            ready.update(load_stats=1, load=resident_load(report, 0))
+        if case == "resident_load_protocol_bool":
+            ready["protocol"] = True
+        if case == "resident_load_count_float":
+            ready["model_load_count"] = 1.0
         resize = case.removeprefix("resident_load_dp_wr_resize_") if case.startswith("resident_load_dp_wr_resize_") else ""
         if resize in ("waiting", "retry", "leak", "stale", "unmarked"):
             ready["kv_capacity"]["max_available_pages"] = 18
             ready["load"] = resident_load({"kv_capacity": {"rank_pages": [18, 21]}, "workers": report["workers"]}, 0)
         send(channel, ready)
         stopping = case.startswith("resident_load_dp_wr_stop_")
-        midflight = stopping or case in {"resident_load_dp_wr_" + name for name in (
-            "retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")}
-        deferred = resize in ("waiting", "retry", "leak", "stale", "unmarked", "old_reject")
-        if (case.startswith("resident_load_dp_wr_") and not midflight and not deferred
+        restarting = recovery_mode(case)
+        midflight = (stopping or restarting in ("retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")
+                     or case.startswith("resident_load_dp_wr_terminal_"))
+        deferred = (resize in ("waiting", "retry", "leak", "stale", "unmarked", "old_reject")
+                    or resize.startswith("growth_cleanup"))
+        if (restarting and not midflight and not deferred
                 and not case.endswith(("_no_ack", "_slow", "_probe"))):
             replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
         with channel.makefile("rb") as reader:
@@ -764,6 +878,13 @@ def serve(args, report, children, stack):
                 if case.startswith("resident_"):
                     marker = f'dev{report["workers"][0]["device"]}-' if case.startswith("resident_load_dp_") else ""
                     (Path(args["--model"]) / f'{marker}frame-{data["id"]}.json').write_text(json.dumps(data))
+                    if case == "resident_load_moe_ep_supervise_busy":
+                        # 故障组只记录已接收的提交，替换组单独留证，检查失联请求没有被自动重发。
+                        root = Path(args["--model"])
+                        with (root / f"submitted-{os.getpid()}").open("a") as log:
+                            print(data["uuid"], file=log)
+                        if (root / "hold-submission").exists():
+                            time.sleep(20)
                     if case.startswith("resident_growth_") and data["id"] == 1:
                         growth_response(channel, case, report, cache, data)
                         continue
@@ -805,14 +926,38 @@ def serve(args, report, children, stack):
                 if midflight and data["id"] == 1:
                     handoff(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
                     continue
-                if case.startswith("resident_load_"):
+                if case.startswith(("resident_load_", "sync_load_")):
+                    if case == "resident_load_rejected" and data["id"] == 1:
+                        # 首块预检未通过，没有设备执行或占页。归还确认后只发布完成负载。
+                        send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=0,
+                                           phase="complete", **resident_load(report, 0)))
+                        send(channel, dict(report, event="result", id=data["id"], uuid=data["uuid"],
+                                           request=data["request"], status="FAIL", finish_reason="error",
+                                           reusable=True, steps=[], cancelled=False, admitted=True,
+                                           cache_after_error=cache, error="invalid prefill input range"))
+                        continue
+                    if resize.startswith("growth_") and data["id"] == 1:
+                        # 旧组先交付首个 Token，清理时故障。新组只补交原终态和当前空闲负载。
+                        key = dict(id=data["id"], uuid=data["uuid"])
+                        active = ready["kv_capacity"]["max_available_pages"]
+                        send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(ready, active)))
+                        send(channel, dict(key, event="token", index=0, token_id=7))
+                        if deferred:
+                            replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
+                        send(channel, dict(key, event="load", sequence=1, phase="complete", **resident_load(ready, 0)))
+                        receipt = dict(report)
+                        if deferred:
+                            receipt["worker_recovery"] = dict(kind="cleanup", generation="1", worker_epoch=1)
+                        growth_response(channel, case, receipt, cache, dict(data, stream_tokens=False))
+                        continue
                     if deferred and data["id"] == 1:
                         reject_resize(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
                         continue
-                    resident_events(channel, ready if resize else report, data, case)
-                if case.startswith(("resident_prefix_", "resident_load_dp_")) and data["op"] == "clear_prefix_cache":
+                    resident_events(channel, ready if resize or restarting == "resize_ep" else report, data, case)
+                if data["op"] == "clear_prefix_cache" and case.startswith((
+                        "resident_prefix_", "resident_load_dp_", "resident_moe_prefix", "resident_load_moe_ep_")):
                     send(channel, dict(event="prefix_cache_cleared", id=data["id"], status="PASS",
-                                       execution="eager", cache=cache))
+                                       execution=report["execution"], cache=cache))
                     continue
                 if data["op"] != "generate" or data["request"]["max_new_tokens"] != 1:
                     raise ValueError("unexpected test operation")
@@ -847,9 +992,15 @@ def serve(args, report, children, stack):
                               token_ids=[3], finish_reason="length", reusable=True, cache_after_generate=cache)
                 if case == "graph_changed_result":
                     result["execution"] = "eager"
-                if case == "resident_load_dp_cache":
+                if case in ("resident_load_dp_cache", "resident_load_dp_moe_cache"):
                     result.pop("prefix_cache", None)
                     result["restored_tokens"] = 0 if data["id"] == 1 else 128
+                if case.startswith("resident_load_moe_ep_") and "prefix_cache" in report:
+                    result.pop("prefix_cache")
+                    result["restored_tokens"] = 0
+                if case.startswith("resident_moe_prefix"):
+                    result.pop("prefix_cache", None)
+                    result["restored_tokens"] = 128 if data["id"] == 2 else 0
                 if case.startswith("resident_prefix_"):
                     result.pop("prefix_cache", None)
                     result["restored_tokens"] = {
@@ -859,25 +1010,48 @@ def serve(args, report, children, stack):
                     }.get(case, 256 if data["id"] == 2 else 0)
                     if case == "resident_prefix_absent":
                         result.pop("restored_tokens")
-                if case == "resident_load_dp_wr_probe" and data["request"].get("trace_top5"):
+                if restarting == "probe" and data["request"].get("trace_top5"):
                     top = dict(format="native_top5_v1", vocab_size=16, logits_max=5, log_sum_exp=0.5,
                                candidates=[dict(token_id=3 + i, logit=5 - i) for i in range(5)])
                     result["steps"] = [dict(token_id=3, top5=top)]
                 send(channel, result)
-                if (case in ("resident_load_dp_wr_slow", "resident_load_dp_wr_probe") or resize == "slow") and data["id"] == 1:
+                if (restarting in ("slow", "probe") or resize == "slow") and data["id"] == 1:
                     replace_workers(channel, Path(args["--model"]), report, ready, children, stack)
+
+
+def check_device(args):
+    """/** 按模拟设备清单核对原逻辑编号、父进程及 CUDA UUID 的两个小端片段。 */"""
+    if "WEAVEINFER_PRIORITY_API_KEY" in os.environ:
+        raise ValueError("unexpected service credential in device probe")
+    index = int(args["--device"])
+    identity = (4 - index).to_bytes(16, "big")
+    if (len(args) != 4 or int(args["--parent-pid"]) != os.getppid() or
+            int(args["--check-device-low"]) != int.from_bytes(identity[:8], "little") or
+            int(args["--check-device-high"]) != int.from_bytes(identity[8:], "little")):
+        raise SystemExit(1)
+    print("WEAVEINFER_DEVICE_READY", flush=True)
+    raise SystemExit(0)
 
 
 def main():
     """/** 核对入口下发的真实参数，使用继承进程组的子进程模拟 Worker。 */"""
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+    if "--check-device-low" in args:
+        check_device(args)
+    if "WEAVEINFER_PRIORITY_API_KEY" in os.environ:
+        raise ValueError("unexpected service credential in coordinator")
     devices = [int(d) for d in args["--devices"].split(",")]
     moe = Path(args["--model"]).name.startswith(
         ("resident_moe_", "resident_load_dp_moe_", "resident_load_dp_pair_moe_", "resident_load_moe_ep_"))
-    target = "qwen3_5_moe" if moe else "qwen3_5"
+    dense3 = Path(args["--model"]).name.startswith("mux_round_qwen3_")
+    moe2 = Path(args["--model"]).name.startswith("mux_round_qwen2_moe_")
+    target = "qwen2_moe" if moe2 else "qwen3" if dense3 else ("qwen3_5_moe" if moe else "qwen3_5")
+    model = Path(args["--model"])
+    compat = model.name.startswith(("compat_qwen3_", "compat_qwen2_moe_")) and "--request" in args
+    if compat:
+        target = None  # 单次兼容入口由加载器读取配置，不传显式组批执行器键。
     if args.get("--model-type") != target or len(devices) != len(set(devices)) or min(devices) < 0:
         raise ValueError("unexpected executor or devices")
-    model = Path(args["--model"])
     with ExitStack() as stack:
         children = [stack.enter_context(subprocess.Popen(
             [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE)) for _ in devices]
@@ -962,9 +1136,26 @@ def main():
             report["startup_attempts"] = [
                 dict(max_batch=min(16, batch), max_batched_tokens=tokens, prefill_limit=min(2048, tokens),
                      worker_pid=child.pid, status="ready")]
+        if dense3 or moe2:
+            names = ["text", "greedy", "chunked_prefill", "preempt_release", "gpu_sampling", "random_sampling"]
+            if moe2:
+                names.append("moe")
+            report.update(backend=f"{target}_batch_process_tp{len(devices)}_eager", model_type=target,
+                          model_features=dict(common=list(names), ranks=[list(names) for _ in devices]))
+            report["startup_attempts"][0]["worker_pids"] = [w["pid"] for w in workers]
+            if model.name.endswith("_legacy"):
+                report["model_features"]["ranks"][-1].append("single_request")
+            if model.name.endswith(("_sampling", "_expert")):
+                missing = "moe" if model.name.endswith("_expert") else "random_sampling"
+                report["model_features"]["ranks"][-1].remove(missing)
+                report["model_features"]["common"].remove(missing)
+            if model.name.endswith("_ep"):
+                report["model_features"]["ranks"][-1].append("expert_parallel")
+            if model.name.endswith("_missing"):
+                report.pop("model_features")
+            if model.name.endswith("_identity"):
+                report["model_type"] = "qwen3_5"
         if model.name.startswith("mux_round_policy"):
-            if "WEAVEINFER_PRIORITY_API_KEY" in os.environ:
-                raise ValueError("unexpected service credential in child")
             if model.name != "mux_round_policy_missing":
                 report["admission_policy"] = dict(policy=args["--scheduling-policy"],
                     lookahead=int(args["--admission-lookahead"]), protection_ms=int(args["--waiting-protection-ms"]))
@@ -982,11 +1173,44 @@ def main():
             if model.name == "resident_moe_budget" and os.getenv("WEAVEINFER_WORKER_WEIGHT_READERS") != "3":
                 raise ValueError("incorrect worker reader count")
             expert = model.name.startswith("resident_load_moe_ep_")
-            if ((not expert and len(devices) != 1) or args.get("--cuda-graph") == "1" or
-                    args.get("--prefix-cache") == "1"):
+            graph = args.get("--cuda-graph") == "1"
+            if (not expert and len(devices) != 1) or (expert and graph):
                 raise ValueError("unexpected MoE options")
             names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "preempt_release"]
+            if args.get("--prefix-cache") == "1":
+                report["prefix_cache"] = {
+                    "snapshot_" + unit: int(args.get("--prefix-cache-snapshot-interval-" + unit, 0))
+                    for unit in ("tokens", "pages")}
+                if model.name != "resident_moe_missing_prefix":
+                    names.append("prefix_cache")
+                if model.name.startswith(("resident_moe_prefix_tier_", "resident_load_moe_ep_tier_",
+                                          "resident_load_moe_ep_supervise_tier_")):
+                    cfg = json.loads(os.environ["WEAVEINFER_WORKER_HICACHE"])
+                    disk = "_disk" in model.name
+                    if (not cfg["enable_hierarchical_cache"] or cfg["enable_metrics"] or
+                            cfg["local_processes"] != len(devices) or cfg["prefix_cache_snapshot_interval_tokens"] != 128 or
+                            cfg["hicache_write_policy"] != ("write_through_selective" if "selective" in model.name
+                                                           else "write_through") or
+                            ("hicache_disk_dir" in cfg) != disk or
+                            (disk and (cfg["hicache_disk_dir"] != str(model.resolve()) or
+                                       cfg["hicache_disk_bytes"] != "1048576"))):
+                        raise ValueError("wrong MoE worker cache configuration")
+                    if not model.name.endswith("missing_host"):
+                        names.append("host_prefix")
+                    if disk and not model.name.endswith("missing_disk"):
+                        names.append("disk_prefix")
+            if "--mtp" in args:
+                if expert or args["--mtp"] != "7":
+                    raise ValueError("unexpected MoE prediction configuration")
+                names.extend(["mtp", "mtp_max_4"])
+                report.update(mtp=7, mtp_limit=3 if model.name == "resident_moe_bad_mtp" else 4)
             backend = "qwen35_moe_process_tp1_eager"
+            if graph:
+                backend = "qwen35_moe_process_tp1_decode_graph"
+                if model.name != "resident_moe_missing_graph":
+                    names.append("decode_graph_1")
+                if "--mtp" in args:
+                    names.append("mtp_graph_1_6" if model.name == "resident_moe_bad_graph_width" else "mtp_graph_1_5")
             if expert:
                 size = len(devices)
                 if any(args[k] != str(size) for k in ("--attention-dp", "--ep")):
@@ -1024,16 +1248,46 @@ def main():
             serve(args, report, children, stack)
         else:
             request = json.loads(Path(args["--request"]).read_text())
-            if moe or len(devices) > 1 or args.get("--cuda-graph") == "1":
-                report["cache_after_generate"] = [dict(active=False, tokens=0, capacity=0, device_bytes=0)
-                                                  for _ in devices]
-                report["cache_after_unload"] = [dict(item) for item in report["cache_after_generate"]]
-                if model.name == "graph_bad_release":
-                    report["cache_after_unload"][0]["active"] = True
-                if model.name == "tp_missing_release":
+            if model.name == "tp1_large_sampling":
+                request["temperature"] = float(request["temperature"])
+            if model.name == "tp1_echo_bool":
+                request["temperature"] = False
+            if model.name == "tp1_echo_float":
+                request["token_ids"][0] = 1.0
+            report["cache_after_generate"] = [dict(active=False, tokens=0, capacity=0, device_bytes=0)
+                                              for _ in devices]
+            report["cache_after_unload"] = [dict(item) for item in report["cache_after_generate"]]
+            if compat:
+                report = {k: report[k] for k in ("status", "workers", "cache_after_generate", "cache_after_unload")}
+                report["backend"] = "qwen3_process_generate_cublas_nccl"
+                # 旧协调器将字节数序列化为浮点数，其余三个字段仍为布尔和整数。
+                for entry in report["cache_after_generate"] + report["cache_after_unload"]:
+                    entry["device_bytes"] = 0.0
+                if model.name == "compat_qwen3_order":
+                    workers.reverse()
+                if model.name == "compat_qwen2_moe_duplicate":
+                    workers[1]["pid"] = workers[0]["pid"]
+                if model.name == "compat_qwen3_dirty":
+                    report["cache_after_generate"][1]["device_bytes"] = 128
+                if model.name == "compat_qwen2_moe_short":
                     report["cache_after_generate"].pop()
-                if model.name == "tp_bool_release":
-                    report["cache_after_unload"][-1]["tokens"] = False
+                if model.name == "compat_qwen3_unload":
+                    del report["cache_after_unload"]
+                if model.name == "compat_qwen2_moe_flag":
+                    report["cache_after_unload"][1]["active"] = 0
+                if model.name == "compat_qwen3_bytes":
+                    report["cache_after_generate"][1]["device_bytes"] = False
+            if model.name in ("graph_bad_release", "tp1_active"):
+                report["cache_after_unload"][0]["active"] = True
+            if model.name in ("tp_missing_release", "tp1_missing_release"):
+                report["cache_after_generate"].pop()
+            if model.name in ("tp_bool_release", "tp1_bool_release"):
+                report["cache_after_unload"][-1]["tokens"] = False
+            if model.name == "tp1_no_unload":
+                del report["cache_after_unload"]
+            if model.name != "tp1_no_steps":
+                steps = {"tp1_bad_token": [4], "tp1_bad_type": [3.0], "tp1_extra_step": [3, 3]}
+                report["steps"] = [dict(token_id=token) for token in steps.get(model.name, [3])]
             print(json.dumps(dict(report, request=request, token_ids=[3], finish_reason="length",
                                   shutdown_complete=True)))
 

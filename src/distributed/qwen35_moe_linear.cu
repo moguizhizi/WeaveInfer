@@ -5,6 +5,18 @@
 namespace weaveinfer::distributed::qwen35_moe {
 namespace {
 
+/**
+ * 中间前缀按槽内环形顺序存放，当前活动区只保留最后一行状态。
+ * @param base 活动区中本线程负责的通道或矩阵列。
+ * @param span 该请求本层的实际位置及快照布局。
+ * @param keep 本轮保留位置数，必须小于验证宽度。
+ * @return 当前线程在对应前缀快照中的写入起点。
+ */
+__device__ inline half *Snapshot(half *base, const Span &span, uint32_t keep) {
+    const auto bank = (span.bank + keep) % span.banks;
+    return base + (int64_t(bank) - span.bank) * int64_t(span.stride);
+}
+
 /** 一线程维护一条请求的一个通道，窗口从左到右保存最近的原始 QKV 投影，首轮左侧补零。 */
 __global__ void Convolve(const Span *spans, int requests, half *qkv, const float *weight, int width, int kernel,
                          uint32_t *failure) {
@@ -12,6 +24,10 @@ __global__ void Convolve(const Span *spans, int requests, half *qkv, const float
     if (i >= size_t(requests) * width) return;
     const auto span = spans[i / width];
     const size_t channel = i % width;
+    if (!span.count) {
+        qkv[size_t(span.offset) * width + channel] = __float2half_rn(0.f);
+        return;
+    }
     auto *window = static_cast<half *>(span.state.conv) + channel * kernel;
     const auto *w = weight + channel * kernel;
     for (uint32_t j = 0; j < span.count; ++j) {
@@ -22,6 +38,10 @@ __global__ void Convolve(const Span *spans, int requests, half *qkv, const float
             sum = fmaf(__half2float(window[d]), w[d], sum);
         }
         window[kernel - 1] = *row;
+        if (span.banks && j + 1 < span.count) {
+            auto *copy = Snapshot(window, span, j + 1);
+            for (int d = 0; d < kernel; ++d) copy[d] = window[d];
+        }
         sum = fmaf(__half2float(*row), w[kernel - 1], sum);
         *row = CheckedHalf(sum / (1.f + expf(-sum)), failure);
     }
@@ -76,6 +96,11 @@ __global__ void Recur(const Span *spans, int requests, const half *qkv, const fl
     const auto span = spans[i / (values * vd)];
     const int lane = threadIdx.x % 32;
     const int column = int(i % vd), head = int(i / vd % values);
+    if (!span.count) {
+        // 空区间只写工作区，构造状态地址前退出，不能使用真实请求的卷积历史或递归矩阵。
+        if (!lane) core[(size_t(span.offset) * values + head) * vd + column] = __float2half_rn(0.f);
+        return;
+    }
     const int key = head / (values / keys);
     auto *state = static_cast<half *>(span.state.state) + size_t(head) * kd * vd + column;
     float previous[8];
@@ -99,6 +124,10 @@ __global__ void Recur(const Span *spans, int requests, const half *qkv, const fl
             const float updated = fmaf(k[d], diff, previous[d / 32]);
             previous[d / 32] = __half2float(CheckedHalf(updated, failure));
             sum = fmaf(q[d], updated, sum);
+        }
+        if (span.banks && j + 1 < span.count) {
+            auto *copy = Snapshot(state, span, j + 1);
+            for (int d = lane; d < kd; d += 32) copy[size_t(d) * vd] = __float2half_rn(previous[d / 32]);
         }
         const float result = WarpSum(sum);
         if (!lane) core[id * vd + column] = CheckedHalf(result, failure);

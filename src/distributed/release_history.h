@@ -169,6 +169,28 @@ public:
         return Lease(index, it->second);
     }
 
+    /**
+     * 只读核实本模型的普通归还记录。请求查无记录、抢占释放和模型卸载都不能证明普通归还成功。
+     * @param query 明确指定本卡本次分配的 UUID 和非零代次，不接受存储统计。
+     * @return 返回已核实的回执副本和本代零占用。缺失或冲突时返回资源未知，不刷新保留期。
+     */
+    Result<StateSnapshot> QueryRelease(const StateQuery &query) const {
+        if (query.scope != QueryScope::Release || query.cacheStorage || !query.uuid ||
+            *query.uuid == RequestId{} || !query.generation || !*query.generation)
+            return ExecutorError{ExecutorCode::INVALID_ARGUMENT, ErrorScope::Operation, "invalid release query"};
+
+        const RequestKey key{*query.uuid, *query.generation};
+        const auto record = Find(key);
+        if (!record || record->preempt || record->info.returned.empty())
+            return ExecutorError{ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "no confirmed release", key};
+
+        StateSnapshot snapshot{};
+        snapshot.loaded = true;
+        snapshot.usage = ResourceUsage{};
+        snapshot.released = record->info;
+        return snapshot;
+    }
+
     /** 重新准入前检查是否已有同一 UUID 的同代或更高代次确认。 */
     bool AlreadyReleased(const RequestKey &key) const {
         std::lock_guard<std::mutex> lock(index->mutex);

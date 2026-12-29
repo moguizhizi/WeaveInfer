@@ -265,6 +265,8 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
         else if (cmd.op == ExecutorOp::BeginRequest) {
             const auto decoded = protocol::DecodeCommand(protocol::EncodeCommand(cmd));
             Check(cmd.guard && decoded.guard && decoded.guard->eos == cmd.guard->eos, "lost stop conditions");
+            if (mode == "ahead_eos" && (cmd.key.uuid[0] >> 4) == 1)
+                Check(decoded.guard->eos == std::vector<uint32_t>({1, 11}), "duplicate or missing EOS in guard");
             auto &entry = active[cmd.key.uuid];
             entry.guard = decoded.guard;
             entry.begin.key = decoded.key;
@@ -359,7 +361,12 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
     for (uint32_t id : {1u, 2u}) {
         GenerationOptions options;
         options.maxNewTokens = shortRun ? 1 : 2;
-        if (eos && (id == 1 || mode == "ahead_all_stop")) options.eosTokenIds = {id * 10 + 1};
+        if (mode == "ahead_eos" && id == 1) {
+            // JSON 中的重复数字能放进服务帧，直接写成 uint32 则连初始化帧头都放不下。
+            options.eosTokenIds.assign(protocol::kMaxPayload / sizeof(uint32_t), 1);
+            options.eosTokenIds.back() = 11;
+        } else if (eos && id == 1) options.eosTokenIds = {id * 10 + 1};
+        if (mode == "ahead_all_stop") options.stopTokenIds = {id * 10 + 1};
         session.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff", {id}, options,
                         RequestPriority{}, expired && id == 1 ? due : Clock::time_point::max());
     }
@@ -390,7 +397,8 @@ inline void Run(const std::string &mode, json11::Json::object &report) {
         if (!aborted && !stopped && !shortRun) expected.push_back(id * 10 + 2);
         Check(delivered[id] == expected && finished.at(id).tokenIds == expected, "delivered invalid token");
         const auto abortReason = expired ? FinishReason::TIMEOUT : FinishReason::CANCELLED;
-        Check(released.at(id) == (aborted ? abortReason : stopped ? FinishReason::EOS : FinishReason::LENGTH),
+        const auto stopReason = id == 1 ? FinishReason::EOS : FinishReason::STOP;
+        Check(released.at(id) == (aborted ? abortReason : stopped ? stopReason : FinishReason::LENGTH),
               "wrong end reason");
         report["tokens_" + std::to_string(id)] = json11::Json(std::vector<int>(expected.begin(), expected.end()));
     }

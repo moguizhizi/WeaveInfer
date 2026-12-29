@@ -4,6 +4,7 @@
 #include "distributed/process_group.h"
 #include "distributed/process_allreduce.h"
 #include "distributed/qwen3_device_weights.h"
+#include <functional>
 #include <nccl.h>
 #include "hicache_store.h"
 
@@ -23,8 +24,16 @@ public:
      * @param prefixCache 是否保留跨请求Prompt前缀；TP 和 EP 复用 FT 完整页，EP 按副本独立查询。
      * @param batchInvariant 固定 SM70 专家 GEMM；加载时验证支持条件，失败不回退。
      * @param cache 本进程的分层缓存配置，执行器不接管启动上下文。
+     * @param pages 公共批次执行器核定的每层 K/V 池页数，负数沿用兼容路径配置。
+     * @param workspaceLimit 批次路径扣除权重、常驻分数及页池后的本卡临时额度，单位字节。
+     *                       旧入口传零，沿用原有的固定工作区限制。
      */
-    Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm, ProcessAllReduce &allReduce, bool cudaGraph = false, bool prefixCache = false, bool batchInvariant = false, const hicache::Runtime *cache = nullptr);
+    Qwen3LayerExecutor(const Qwen3DeviceWeights &weights, cudaStream_t stream, ncclComm_t comm,
+                       ProcessAllReduce &allReduce, bool cudaGraph = false, bool prefixCache = false,
+                       bool batchInvariant = false, const hicache::Runtime *cache = nullptr,
+                       int pages = -1, size_t workspaceLimit = 0);
+    /** 联合 EP 加载时从本卡工作区上限中一次性扣除 Worker 持有的设备采样空间，单位字节。 */
+    void ReserveMoeSampling(size_t bytes);
     /** 返回本 Rank 的分层缓存统计，未开启指标时为空。 */
     std::map<std::string, uint64_t> CacheStats() const;
     ~Qwen3LayerExecutor();
@@ -65,9 +74,12 @@ public:
      * 执行完整 MoE 联合轮次；所有 rank 必须共同调用，包括空闲 rank。
      * @param step 本 rank 的准入、Decode、结束或空闲操作。
      * @param graph 使用整组固定地址 Graph，动态位置与活动掩码在设备更新。
-     * @return 活动请求的 FP32 完整 logits；空闲返回空，失败后必须终止 worker。
+     * @param scores 非空时移交本卡已就绪的设备 FP32 [vocab]，图输出在采样结束前不可覆盖。
+     * @param decodeToken 普通设备续算时借用本卡已确认的 FP32[1]，主机 ID 仅更新缓存历史。
+     * @return 兼容路径返回完整分数，设备采样及空闲时返回空，失败后必须终止 Worker。
      */
-    std::vector<float> StepMoe(const QwenMoeStep &step, bool graph);
+    std::vector<float> StepMoe(const QwenMoeStep &step, bool graph, std::shared_ptr<const void> *scores = nullptr,
+                               const float *decodeToken = nullptr);
 
     /**
      * 运行完整无 KV prefill，复用单层执行路径和同一 stream，仅读回本 rank 的末 token logits。
@@ -95,9 +107,10 @@ public:
     /**
      * 执行已初始化请求尚未复用的 Prompt 后缀，成功后才登记可共享的完整页。
      * @param scores 可选，接收本卡 FP32 [vocabCount] 设备输出的持有引用。
-     * @return 最后位置的本卡 FP32 词表分片。未初始化、已取消或重复提交均抛出异常。
+     * @param deviceOnly 仅交付设备引用，省略本卡分数回读，必须同时提供 scores。
+     * @return 最后位置的本卡 FP32 词表分片，设备模式返回空。未初始化、已取消或重复提交均抛出异常。
      */
-    std::vector<float> ExecutePrefill(std::shared_ptr<const void> *scores = nullptr);
+    std::vector<float> ExecutePrefill(std::shared_ptr<const void> *scores = nullptr, bool deviceOnly = false);
 
     /**
      * 兼容旧调用，一次完成请求准备和首个 Prefill。
@@ -115,9 +128,27 @@ public:
      * 为已完成预填充的请求追加一个位置。
      * @param tokenId 追加的合法 ID，请求必须有剩余容量。
      * @param scores 可选，接收本卡 FP32 [vocabCount] 设备输出。图回放前必须解除上次引用。
-     * @return 与设备输出一致的本卡分数，失败终止 Worker。
+     * @param decodeToken 非空时前向直接读取设备 FP32[1] 结果槽。tokenId 只用于本卡历史登记和边界校验。
+     * @return 主机路径返回本卡分数，设备路径仅写入 scores，失败终止 Worker。
      */
-    std::vector<float> Decode(uint32_t tokenId, std::shared_ptr<const void> *scores = nullptr);
+    std::vector<float> Decode(uint32_t tokenId, std::shared_ptr<const void> *scores = nullptr,
+                              const float *decodeToken = nullptr);
+
+    /** 为本卡常驻批次登记独立的空页表。编号仅在当前模型实例内解释。 */
+    void AddContext(uint64_t context);
+    /**
+     * 追加常驻批次的一行。复用本卡算子与工作区，同步完成后才允许下一行覆盖临时数据。
+     * @param context 本次代次持有的页表标识。
+     * @param start 本请求已经完成的位置数，须与所有层的页表一致。
+     * @param ids 本行连续输入，Decode 时为上次采样的本卡回执。
+     * @param token 非空时直接从本卡 FP32[1] 结果槽读取 Decode 输入。
+     * @param scores 设备端 FP32[local_vocab] 目标行，中间 Prefill 分块传空。
+     * @param observe 仅启动预热时采集工作区尚未释放的显存占用。
+     */
+    void AppendContext(uint64_t context, uint32_t start, const std::vector<uint32_t> &ids, const float *token,
+                       float *scores, const std::function<void()> &observe = nullptr);
+    /** 同步前向已结束后解除指定上下文的页引用。 */
+    void RemoveContext(uint64_t context);
 
     /** 同步解除请求页引用，普通 TP 销毁请求图，EP 保留跨请求图和工作区。 */
     void EndRequest();
@@ -149,17 +180,25 @@ private:
      * @param positionBegin 当前输入的 RoPE 起点，缓存模式必须紧接历史位置。
      * @param cached true 时读取并追加各层 FP16 KV；false 不接触活动请求缓存。
      * @param scores 非空时接管设备分数，临时工作区释放后仍可读取。
-     * @return 本 rank 的 FP32 词表分片，出现异常后必须终止 worker。
+     * @param deviceOnly 为真时不回读分数。
+     * @param decodeToken 可选本卡 FP32[1]，仅单步 Decode 使用，执行完成前不得改写。
+     * @param context 非零时按常驻批次的本卡上下文访问 KV。
+     * @param row 批次借用的分数行，非采样位置为空。
+     * @param observe 预热时的显存采样函数，调用结束即解绑。
+     * @return 本 rank 的 FP32 词表分片，设备路径为空，出现异常后必须终止 worker。
      */
     std::vector<float> RunTokens(const std::vector<uint32_t> &tokenIds, uint32_t positionBegin, bool cached,
-                                 std::shared_ptr<const void> *scores = nullptr);
+                                 std::shared_ptr<const void> *scores = nullptr, bool deviceOnly = false,
+                                 const float *decodeToken = nullptr, uint64_t context = 0, float *row = nullptr,
+                                 const std::function<void()> &observe = nullptr);
     /**
      * 使用请求内固定地址重放单 token Decode，成功后才提交 KV 长度。
      * @param tokenId 已验证范围的输入 ID；首次调用先预热同一位置，再捕获和重放。
      * @param scores 非空时借出固定输出地址，最后一个引用释放前禁止覆盖。
-     * @return FP32 本 rank 词表 logits；任何捕获、执行或检查失败均终止 worker，不回退。
+     * @param decodeToken 设备采样槽地址，非空时须在图销毁前保持稳定。
+     * @return 主机路径返回本卡分数，设备路径只交付引用。捕获、执行或检查失败均终止 worker。
      */
-    std::vector<float> DecodeGraph(uint32_t tokenId, std::shared_ptr<const void> *scores);
+    std::vector<float> DecodeGraph(uint32_t tokenId, std::shared_ptr<const void> *scores, const float *decodeToken);
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

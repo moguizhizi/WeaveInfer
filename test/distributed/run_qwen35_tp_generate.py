@@ -12,7 +12,7 @@ import traceback
 
 from generation_alignment import compare_generation_top5
 from run_process_tp import capture, save_report
-from weaveinfer.qwen3_process_chat import check_qwen35_process, prepare_request, qwen35_backend, run_native
+from weaveinfer.qwen3_process_chat import BACKEND, check_qwen35_process, prepare_request, qwen35_backend, run_native
 
 # 每项只破坏一个输入或一处回执。协调进程和 Worker 的原始身份来自真实的模拟子进程。
 FAULTS = {
@@ -26,9 +26,27 @@ FAULTS = {
 }
 
 
+OUTPUT_FAULTS = {
+    "compat_qwen3_order": "invalid session workers", "compat_qwen2_moe_duplicate": "invalid session workers",
+    "compat_qwen3_dirty": "per-worker release", "compat_qwen2_moe_short": "per-worker release",
+    "compat_qwen3_unload": "per-worker release", "compat_qwen2_moe_flag": "per-worker release",
+    "compat_qwen3_bytes": "per-worker release",
+    "tp_missing_release": "per-worker release", "tp_bool_release": "per-worker release",
+    "tp1_active": "per-worker release", "tp1_missing_release": "per-worker release",
+    "tp1_bool_release": "per-worker release", "tp1_no_unload": "per-worker release",
+    "tp1_no_steps": "generation steps", "tp1_bad_token": "generation steps",
+    "tp1_bad_type": "generation steps", "tp1_extra_step": "generation steps",
+    "tp1_outside_vocab": "invalid session generated output",
+    "tp1_echo_bool": "generation request mismatch", "tp1_echo_float": "generation request mismatch",
+}
+
+
 def simulate(name, folder, row):
     """核对正式单次入口、启动回执及退出检查。进程已回收后只核对身份数据。"""
-    devices = [1, 0] if name == "tp2" else [3, 1, 2, 0]
+    compat = name.startswith("compat_")
+    devices = [1, 0] if name == "tp2" or compat else [3, 1, 2, 0]
+    if name == "tp1" or name.startswith("tp1_"):
+        devices = [0]
     if name in FAULTS:
         data = deepcopy(json.loads((folder.parent / "tp4" / "started.json").read_text()))
         workers = data["workers"]
@@ -79,19 +97,32 @@ def simulate(name, folder, row):
         raise AssertionError("accepted " + name)
 
     fixture = Path(__file__).with_name("qwen35_entry_fixture.py").resolve()
-    (folder / "config.json").write_text(json.dumps(dict(model_type="qwen3_5", vocab_size=5000)))
+    # 模拟进程在逐步记录与最终序列中都返回 3。相同的 ID 在词表大小为 4 时合法，为 3 时越界。
+    vocab = {"tp1": 4, "tp1_outside_vocab": 3}.get(name, 5000)
+    model_type = "qwen3_5"
+    if compat:
+        model_type = "qwen3" if name.startswith("compat_qwen3_") else "qwen2_moe"
+    (folder / "config.json").write_text(json.dumps(dict(model_type=model_type, vocab_size=vocab)))
     request = dict(token_ids=[1, 2], max_new_tokens=1, temperature=0, top_k=0, top_p=1, seed=0, eos_token_ids=[])
-    invalid = name in ("tp_missing_release", "tp_bool_release")
+    if name == "tp1_large_sampling":
+        request.update(temperature=10**18 + 1, repeat_penalty=10**18 - 1)
+    invalid = OUTPUT_FAULTS.get(name)
     row.update(devices=devices, request=request)
     try:
         row["result"] = run_native(fixture, fixture, folder, request, ",".join(map(str, devices)), folder,
                                    max_batched_tokens=128 if name == "tp2" else -1)
     except RuntimeError as error:
-        if not invalid or "per-worker release" not in str(error):
+        if not invalid or invalid not in str(error):
             raise
         row["detected"] = str(error)
         return
-    if invalid or row["result"]["token_ids"] != [3] or row["result"]["backend"] != qwen35_backend(devices):
+    expected = BACKEND if compat else qwen35_backend(devices)
+    if name == "tp1_large_sampling":
+        wire = json.loads((folder / "request.json").read_text())
+        if (type(wire["temperature"]) is not float or wire["temperature"] != 1e18
+                or wire["repeat_penalty"] != 10**18 - 1 or request["temperature"] != 10**18 + 1):
+            raise AssertionError("changed input or inconsistent sampling precision")
+    if invalid or row["result"]["token_ids"] != [3] or row["result"]["backend"] != expected:
         raise RuntimeError("unexpected simulated generation")
 
 
@@ -171,7 +202,8 @@ def main():
     if args.fixtures_only:
         if args.devices or args.model or args.architecture or args.resident:
             parser.error("模拟不需要设备或模型配置")
-        cases = {name: [] for name in ("tp2", "tp4", "tp_missing_release", "tp_bool_release", *FAULTS)}
+        cases = {name: [] for name in ("tp1", "tp2", "tp4", "compat_qwen3_ok", "compat_qwen2_moe_ok",
+                                       "tp1_large_sampling", *OUTPUT_FAULTS, *FAULTS)}
     else:
         if not args.devices or not args.model or not args.architecture:
             parser.error("需要设备列表、模型目录和编译架构")

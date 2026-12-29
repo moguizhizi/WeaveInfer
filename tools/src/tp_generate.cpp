@@ -263,7 +263,10 @@ void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const
         report["finish_reason"] = result.finishReason;
         if (report.count("prefix_cache")) report["restored_tokens"] = int(result.restoredTokens);
         report["cache_after_generate"] = EmptyCache(executor, legacy);
-        if (legacy) report["graph"] = GraphState(legacy->States());
+        if (legacy) {
+            report["graph"] = GraphState(legacy->States());
+            report["gpu_sampling_steps"] = int(legacy->DeviceSteps());
+        }
     } catch (...) {
         report["steps"] = std::move(steps);
         ReportCleanup(executor, report);
@@ -697,7 +700,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
  * 从 token ID 文件或常驻控制通道执行真实生成；文本和聊天模板由 Python 前端负责。
  * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，旧入口 --devices 默认 0,1。
  *                 多卡 MoE 必须显式给出相同的 --attention-dp 和 --ep，--dp-routing 默认 load。
- *                 --model-type qwen3_5 或 qwen3_5_moe 显式指定 --devices，--chunked-prefill-size 指定分块上限。
+ *                 --model-type qwen3、qwen2_moe、qwen3_5 或 qwen3_5_moe 显式指定 --devices，--chunked-prefill-size 指定分块上限。
  *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
  *                 --schedule-mode 区分 online 服务与 offline 离线生成，省略时按离线处理。
  *                 --max-batch 和 --max-batched-tokens 限制并发数和每轮计算量，-1 为自动。
@@ -729,6 +732,7 @@ int main(int argc, char **argv) {
                 key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
                 key != "--max-batch" && key != "--max-batched-tokens" &&
                 key != "--worker-restart-limit" && key != "--worker-restart-interval-ms" &&
+                key != "--release-retry-limit" && key != "--release-retry-interval-ms" &&
                 key != "--scheduling-policy" && key != "--admission-lookahead" && key != "--waiting-protection-ms" &&
                 key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
                 !args.emplace(key, argv[i+1]).second) {
@@ -872,6 +876,18 @@ int main(int argc, char **argv) {
         report["execution"] = options.cudaGraph ? "decode_cuda_graph" : "eager";
         options.workerPath = fs::absolute(args.at("--worker")).string();
         options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
+        if (args.count("--release-retry-limit") || args.count("--release-retry-interval-ms")) {
+            if (!session || !args.count("--model-type") || !args.count("--release-retry-limit") ||
+                !args.count("--release-retry-interval-ms"))
+                throw std::invalid_argument("release retry requires a resident executor and both retry options");
+            readLimit("--release-retry-limit", 1, options.releaseRetry.retries);
+            readLimit("--release-retry-interval-ms", 1, options.releaseRetry.intervalMs);
+            if (!options.releaseRetry.Valid(options.operationTimeoutMs))
+                throw std::invalid_argument("release retry exceeds control deadline");
+            report["release_retry_limit"] = int(options.releaseRetry.retries);
+            report["release_retry_interval_ms"] = int(options.releaseRetry.intervalMs);
+        }
+
         auto devices = args.count("--devices") ? args.at("--devices") : "0,1";
         if (devices.empty() || devices.back() == ',') throw std::runtime_error("invalid devices");
         std::istringstream stream(devices);
@@ -897,15 +913,21 @@ int main(int argc, char **argv) {
             report["dp_routing"] = policy;
         }
         if (args.count("--model-type")) {
+            const bool dense3 = args.at("--model-type") == "qwen3";
+            const bool moe2 = args.at("--model-type") == "qwen2_moe";
             const bool moe = args.at("--model-type") == "qwen3_5_moe";
+            if ((dense3 || moe2) && (options.cudaGraph || options.prefixCache || options.expertParallel || mtp ||
+                           std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD")))
+                throw std::invalid_argument("scheduled Qwen3 or Qwen2 MoE requires resident Eager TP without prefix cache or MTP");
             if (moe && ((!options.expertParallel && options.devices.size() != 1) ||
-                        options.cudaGraph || options.prefixCache || mtp))
-                throw std::invalid_argument("Qwen3.5 MoE requires single GPU or explicit EP Eager without prefix cache or MTP");
-            if ((!moe && args.at("--model-type") != "qwen3_5") || !args.count("--devices") ||
+                        (options.expertParallel && (options.cudaGraph || mtp))))
+                throw std::invalid_argument("Qwen3.5 MoE requires single GPU or Eager EP without MTP");
+            if ((!dense3 && !moe2 && !moe && args.at("--model-type") != "qwen3_5") || !args.count("--devices") ||
                 options.customAllReduce || maxTensorBytes ||
                 (options.pageSize && options.pageSize != 128) || (options.cacheTokens && options.cacheTokens != 2048))
-                throw std::invalid_argument("expected Qwen3.5 FP16 with explicit devices, page size 128 and capacity 2048");
-            const char *path = options.expertParallel ? "qwen35_moe_process_ep" :
+                throw std::invalid_argument("expected a supported FP16 executor with explicit devices, page size 128 and capacity 2048");
+            const char *path = dense3 ? "qwen3_batch_process_tp" : moe2 ? "qwen2_moe_batch_process_tp" :
+                               options.expertParallel ? "qwen35_moe_process_ep" :
                                (moe ? "qwen35_moe_process_tp" : "qwen35_process_tp");
             report["backend"] = path +
                                 std::to_string(options.devices.size()) +
@@ -930,6 +952,22 @@ int main(int argc, char **argv) {
                 throw std::invalid_argument("sampling verification requires dense TP Eager diagnostic session");
             options.auditSampling = true;
             report["sampling_audit"] = "independent_checked";
+        }
+        if (const auto *trial = std::getenv("WEAVEINFER_BENCH_TP_SAMPLING")) {
+            const auto *profile = std::getenv("WEAVEINFER_SAMPLING_PROFILE");
+            const auto *traffic = std::getenv("WEAVEINFER_SAMPLING_TRAFFIC");
+            const bool timed = profile && std::string(profile) == "1";
+            const bool diagnostic = traffic && std::string(traffic) == "1";
+            if (options.auditSampling || !session || options.startupModelType != "qwen3_5" ||
+                (options.devices.size() != 2 && options.devices.size() != 4) || options.cudaGraph || prefix || mtp ||
+                timed == diagnostic)
+                throw std::invalid_argument("sampling comparison requires a dedicated dense TP2/TP4 Eager session");
+            if (std::string(trial) == "cpu")
+                options.samplingBenchmark = SamplingBenchmark::Cpu;
+            else if (std::string(trial) == "independent" && timed)
+                options.samplingBenchmark = SamplingBenchmark::Independent;
+            else throw std::invalid_argument("invalid TP sampling comparison mode");
+            report["sampling_benchmark"] = std::string(trial);
         }
         options.reportCompatFeatures = !args.count("--model-type");
         group.Start(options);
@@ -1073,8 +1111,8 @@ int main(int argc, char **argv) {
                     replacement = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
                         acceptedChunk, utilization, accepted, admission, prefix, mtp);
                     replacement->RequireIdle();
-                    if (replacement->RankFeatures() != resident->RankFeatures() ||
-                        replacement->ResidentLimit().pageTokens != resident->ResidentLimit().pageTokens)
+                    // 在重建重试范围内完成检查。发布就绪或移交旧队列后才发现不兼容已无法安全重试。
+                    if (!replacement->MatchesExecution(*resident))
                         throw std::runtime_error("replacement worker capabilities changed");
                     // 新组可用页数受启动时显存余量影响。逐卡核实最低保障，随后由新会话复查原队列。
                     for (size_t i = 0; i < next.size(); ++i)
@@ -1156,6 +1194,8 @@ int main(int argc, char **argv) {
     }
     ReportWorkerStops(group);
     if (!report.count("steps")) report["steps"] = Json::array{};
-    std::cout << Json(report).dump() << std::endl;
+    std::string response;
+    AppendSessionReport(Json(report), response);
+    std::cout << response << std::endl;
     return report["status"].string_value() == "PASS" ? 0 : 1;
 }

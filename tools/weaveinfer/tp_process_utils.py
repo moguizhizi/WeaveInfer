@@ -7,6 +7,20 @@ import signal
 import subprocess
 import time
 
+from .process_admission import PRIORITY_KEY
+
+
+def native_environment(environment=None):
+    """/**
+     * 构造协调进程和设备检查进程的独立环境，优先级凭据只由服务入口使用。
+     * @param environment 启动时冻结的设备与模型环境。未提供时复制当前环境，显式空环境保持为空。
+     * @return 不含服务凭据的新字典。保留 CUDA 设备顺序，不修改调用者或服务进程的环境。
+     */"""
+    child = dict(os.environ if environment is None else environment)
+    child.pop(PRIORITY_KEY, None)
+    child.pop(os.fsencode(PRIORITY_KEY), None)
+    return child
+
 
 def enable_child_subreaper():
     """接管协调器退出后的孤儿 worker；配置失败时拒绝启动，避免依赖容器 PID 1。"""
@@ -59,6 +73,7 @@ def cleanup_process_group(process, timeout=5):
 def isolated_process(command, **kwargs):
     """创建独立进程组；调用者须用 wait_case 保留组长 PID，退出时有界回收整组。"""
     enable_child_subreaper()
+    kwargs["env"] = native_environment(kwargs.get("env"))
     process = subprocess.Popen(command, start_new_session=True, **kwargs)
     try:
         yield process

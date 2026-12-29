@@ -49,6 +49,15 @@ def check_recovery(model, root, name, row):
     sessions = [r.session for r in model.replicas] if dp else [model.session]
     target = sessions[0]
     before = row["before"] = [s.ready for s in sessions]
+    if dp:
+        # 直接在通知时读取提交状态，避免监督线程较晚运行或健康查询补刷使竞态被掩盖。
+        changes = row["notifications"] = [[] for _ in sessions]
+        for rank, session in enumerate(sessions):
+            def observe(rank=rank, session=session, wake=session.worker_observer):
+                changes[rank].append((session.ready["worker_epoch"], session.generation_suspended))
+                wake()
+
+            session.worker_observer = observe
     if name == "slow":
         target.load_observer = lambda state: None
 
@@ -90,8 +99,15 @@ def check_recovery(model, root, name, row):
 
     epoch = 2 if name == "skip" else 1
     wait(lambda: all(s.ready["worker_epoch"] == (0 if i and name == "dp" else epoch) and
-                     not s.worker_recovering for i, s in enumerate(sessions)), "replacement ready")
+                     not s.generation_suspended for i, s in enumerate(sessions)), "replacement ready")
     after = row["after"] = [s.ready for s in sessions]
+    if dp:
+        changed = 1 if name == "dp" else len(sessions)
+        wait(lambda: all(len(events) >= 2 for events in changes[:changed]), "missing recovery notification")
+        require(changes == [[(0, True), (epoch, False)]] * changed + [[]] * (len(sessions) - changed),
+                "worker notification precedes admission state change")
+        # 不触发模型状态查询或生成。监督线程只能依靠原有唤醒主动更新已发布的身份。
+        wait(lambda: [r["ready"] for r in model.ready["replicas"]] == after, "stale idle replica identity")
     require(model.state == "ready", "service not restored")
     for i, (old, new) in enumerate(zip(before, after, strict=True)):
         if i and name == "dp":
@@ -270,7 +286,7 @@ def exercise(config, tp, dp, row, *, fixture_root=None):
     """/**
      * 通过正式模型入口执行故障前后相同输入。独立副本必须在故障组恢复前接单。
      * @param config 本用例专用的模型工厂参数，显式允许一次整组重建。
-     * @param tp 每个副本的卡数，TP2 使末卡退出。
+     * @param tp 每个副本的物理卡数，普通 TP 与专家组都使末卡退出。
      * @param dp 独立副本数，DP2 额外验证健康组及恢复后再次路由。
      * @param row 逐步保存进程身份、原始生成结果及退出记录。
      * @param fixture_root 模拟协调器的控制目录，设备路径为空。
@@ -285,8 +301,13 @@ def exercise(config, tp, dp, row, *, fixture_root=None):
         else:
             target.load_observer = lambda state: None
         before = row["before"] = [s.ready for s in sessions]
-        require(target.ready["backend"] == f"qwen35_process_tp{tp}_eager" and
+        expert = getattr(config, "ep", 1) > 1
+        expected = f"qwen35_moe_process_ep{tp}_eager" if expert else f"qwen35_process_tp{tp}_eager"
+        require(target.ready["backend"] == expected and
                 [w["device"] for w in target.ready["workers"]] == list(range(tp)), "wrong device path")
+        if expert:
+            require(dp == 1 and config.ep == tp == target.ready["ep"] == target.ready["attention_dp"],
+                    "wrong expert topology")
 
         def generate(label, rank):
             tokens = row[label + "_stream"] = []
@@ -316,7 +337,7 @@ def exercise(config, tp, dp, row, *, fixture_root=None):
 
         if fixture_root:
             (fixture_root / "resume").touch()
-        wait(lambda: not target.worker_recovering or target.coordinator_fault(), "reload", 600 if not fixture_root else 6)
+        wait(lambda: not target.generation_suspended or target.coordinator_fault(), "reload", 600 if not fixture_root else 6)
         require(model.state == "ready" and not target.coordinator_fault(), "recovery failed")
         require(json.loads((target.output / "ready.json").read_text()) == before[0], "overwritten startup evidence")
         after = row["after"] = [s.ready for s in sessions]
@@ -328,6 +349,15 @@ def exercise(config, tp, dp, row, *, fixture_root=None):
 
     row["forced_stops"] = [verify_stops(s.output, before[i]["workers"], row["victim"] if not i else None)
                            for i, s in enumerate(sessions)]
+    if not fixture_root:
+        # 将旧组退出与设备检查按故障会话关联，排除预热降档期间的其他组。
+        tag = "WEAVEINFER_REBUILD_DEVICES "
+        expected = row["forced_stops"][0][0]["session"]
+        checks = row["device_checks"] = [line[len(tag):].split() for line in
+                                           (target.output / "native.stderr.log").read_text(errors="replace").splitlines()
+                                           if line.startswith(tag)]
+        require([entry for entry in checks if entry and entry[0] == expected] == [[expected, str(tp)]],
+                "missing or incomplete pre-rebuild CUDA device checks")
     row["shutdown"] = [s.shutdown for s in sessions]
     require(all(r["shutdown_complete"] and r["workers"] == s.ready["workers"]
                 for s, r in zip(sessions, row["shutdown"], strict=True)), "missing shutdown evidence")

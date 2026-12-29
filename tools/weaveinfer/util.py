@@ -519,20 +519,26 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
                         help='Qwen2 MoE执行方式；tp选择普通DP×TP，ep选择Attention DP/EP；auto保留原有识别')
     parser.add_argument('--dp-routing', choices=['round_robin', 'prefix', 'load'], default=None,
                         help='普通进程DP默认load：按请求数和KV压力排队；其它模式默认round_robin；prefix要求前缀缓存')
+    parser.add_argument('--release-retry-limit', type=_positive_int, default=None,
+                        help='常驻进程执行器的资源归还重试次数，至少两次时最后一次只查回执，默认关闭')
+    parser.add_argument('--release-retry-interval-ms', type=_positive_int, default=None,
+                        help='归还重试间隔毫秒数，与次数一起指定，最后一次须早于 30 秒总时限')
     parser.add_argument('--worker-restart-limit', type=_positive_int, default=None,
                         help='常驻协调器会话内 Worker 整组重建的累计次数上限，与间隔一起指定')
     parser.add_argument('--worker-restart-interval-ms', type=int, default=None,
                         help='确认旧 Worker 全部退出至重建前的等待毫秒数，0 表示立即尝试')
     parser.add_argument('--dp-restart-limit', type=_positive_int, default=None,
-                        help='普通进程 DP 每个副本在本次服务内的协调器重建次数上限，与间隔一起指定')
+                        help='普通进程 DP 或单副本 HTTP 在本次服务内每副本的协调器重建次数上限，与间隔一起指定')
     parser.add_argument('--dp-restart-interval-ms', type=int, default=None,
-                        help='普通进程 DP 清理完成到下一次重建前的等待毫秒数，0 表示立即尝试')
+                        help='普通进程 DP 或单副本 HTTP 清理完成到下一次重建前的等待毫秒数，0 表示立即尝试')
     parser.add_argument('--parallel-plan', action='store_true',
                         help='仅输出DP/TP或Attention DP/EP的CUDA设备分配JSON，不加载模型或启动worker')
     parser.add_argument('--tp', type = str, default = "", help = '张量并行设备；裸数字X表示使用前X张卡，0表示0号卡，也可写 0,1 或 auto')
     from .weight_offload import ParallelBackendAction
     parser.add_argument('--tp_backend', '--tp-backend', action=ParallelBackendAction, choices = ['thread', 'process'], default = 'thread',
                         help = 'TP后端；默认thread。process支持Linux CUDA上的稠密Qwen3 FP16推理')
+    parser.add_argument('--tp-compat-batch', action='store_true',
+                        help='显式启用稠密 Qwen3 或 Qwen2 MoE 普通进程 TP 常驻组批，仅支持 FP16 Eager')
     parser.add_argument('--custom-allreduce', action='store_true', help='process TP2 CUDA IPC FP32 AllReduce')
     parser.add_argument('--cuda-graph', action='store_true', help='进程 TP 启用普通 Decode CUDA Graph')
     parser.add_argument('--no-cuda-graph-padding', dest='cuda_graph_padding', action='store_false',
@@ -660,7 +666,7 @@ def load_model_args(args):
                 aliases = (*OPTIONS, *hicache.OPTIONS, "prefix_cache_snapshot_interval_pages",
                            "max_batch", "max_batched_tokens", "scheduling_policy", "admission_lookahead",
                            "waiting_protection_ms")
-                for alias in ('tp-backend', 'parallel-plan', 'attention-dp', 'moe-parallel-mode', *(k.replace('_', '-') for k in aliases)):
+                for alias in ('tp-backend', 'tp-compat-batch', 'parallel-plan', 'attention-dp', 'moe-parallel-mode', *(k.replace('_', '-') for k in aliases)):
                     canonical = alias.replace('-', '_')
                     if alias in args_config:
                         if canonical in args_config:
@@ -690,6 +696,9 @@ def make_normal_llm_model(args, startup_progress = None):
         raise ValueError("tp_backend must be thread or process")
     if tp_backend == "process":
         from .parallel_config import is_attention_ep
+        if getattr(args, 'dp', 1) > 1 or getattr(args, 'dp_restart_limit', None) is not None:
+            from .process_dp import ProcessDPModel
+            return ProcessDPModel(args)
         if is_attention_ep(args):
             from .qwen3_process_chat import QWEN35_MOE_BACKEND, model_backend
             model_dir = os.path.expanduser(getattr(args, "path", "") or getattr(args, "model", "") or "")
@@ -698,9 +707,6 @@ def make_normal_llm_model(args, startup_progress = None):
                 return ProcessTPModel(args)
             from .process_moe import ProcessMoeModel
             return ProcessMoeModel(args)
-        if getattr(args, 'dp', 1) > 1:
-            from .process_dp import ProcessDPModel
-            return ProcessDPModel(args)
         from .process_tp import ProcessTPModel
         return ProcessTPModel(args)
 

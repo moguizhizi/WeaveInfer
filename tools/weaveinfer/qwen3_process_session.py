@@ -19,11 +19,14 @@ from . import process_admission
 from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
-from .tp_session_io import SessionResponses, decode_session_object, encode_session_frame
+from .tp_session_io import (SessionResponses, decode_session_object, encode_session_frame,
+                            generation_wire_request, matches_generation_request)
 from . import worker_recovery
-from .qwen3_process_chat import (BACKEND, QWEN35_EXECUTORS, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
-                                 check_qwen35_process, gpu_memory_utilization, model_identity, qwen35_backend,
-                                 check_compat_features,
+from .qwen3_process_chat import (BACKEND, SESSION_EXECUTORS, BATCH_EXECUTORS, QWEN3_BATCH_BACKEND,
+                                 QWEN2_MOE_BATCH_BACKEND, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
+                                 check_qwen35_process, gpu_memory_utilization, model_output_spec, qwen35_backend,
+                                 check_compat_features, check_workers, check_empty_cache,
+                                 check_generation_stop, token_finish,
                                  check_model_features, graph_arguments, mtp_arguments, schedule_arguments)
 
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
@@ -84,8 +87,8 @@ def _check_kv_rejection(result, request, capacity):
             or result.get("cancelled") is not False or result.get("steps") != [] or result.get("status") != "FAIL"
             or result.get("reusable") is not True or "request_cleanup" in result or "token_ids" in result
             or "cache_after_generate" in result or ("worker_recovery" in result and not restarted)
-            or ("request" in result and result["request"] != request)
-            or (restarted and (result.get("request") != request or result.get("finish_reason") != "error"))):
+            or ("request" in result and not matches_generation_request(request, result["request"]))
+            or (restarted and ("request" not in result or result.get("finish_reason") != "error"))):
         raise RuntimeError("invalid KV rejection result")
     tokens = len(request["token_ids"])
     size = capacity["page_tokens"]
@@ -119,37 +122,64 @@ def _check_cleanup(result, expected_uuid):
     raise GenerationCleanupError(result)
 
 
-def _valid_stopped_progress(result, request):
+def _valid_stopped_progress(result, request, vocab_size):
     """/**
      * 校验原生执行端已交付的有效前缀，禁止在终止回执中附带新的生成结果。
-     * @param result 已核对序号与 UUID 的取消或到期应答。
+     * 组故障只能中断尚可继续的生成。已经进入收尾的请求保留原裁决，包括同一步的取消和超时。
+     * @param result 已核对序号与 UUID 的终止应答。
      * @param request 原始生成参数，供核对步数上限和停止 Token。
+     * @param vocab_size 启动时读取的文本词表大小，已交付的每步均须使用有效全局 ID。
      * @return 仅允许已准入请求保留合法的逐步记录。
      */"""
     steps = result.get("steps")
+    if not isinstance(steps, list):
+        return False
+    interrupted = result.get("error") == worker_recovery.INTERRUPTED
+    limit = request.get("max_new_tokens", 32)
+    if interrupted and (type(limit) is not int or len(steps) >= limit):
+        return False
+
     return (result.get("status") == "FAIL" and type(result.get("admitted")) is bool
             and "token_ids" not in result and "kv_rejection" not in result and "cache_after_generate" not in result
-            and isinstance(steps, list) and (result["admitted"] or not steps)
-            and len(steps) <= request.get("max_new_tokens", 32)
+            and (result["admitted"] or not steps) and (not steps or len(steps) <= limit)
             and all(isinstance(step, dict) and type(step.get("token_id")) is int
-                    and 0 <= step["token_id"] <= 4294967295 for step in steps)
-            and not any(step["token_id"] in request.get("eos_token_ids", []) for step in steps[:-1]))
+                    and 0 <= step["token_id"] < vocab_size for step in steps)
+            and not any(token_finish(request, step["token_id"]) for step in (steps if interrupted else steps[:-1])))
 
 
-def _check_kv_growth(result, request, capacity):
+def _check_generation_rejection(result, request, vocab_size):
+    """/**
+     * 区分入队前拒绝与执行中失败，只有符合原提交的请求级错误才允许复用会话。
+     * @param result 连续批处理的可复用失败回执，容量拒绝、取消和超时已由专门规则核验。
+     * @param request 本次提交的原始参数。入队前可能因参数非法被拒绝，此时没有计算步骤。
+     * @param vocab_size 本会话固定的文本词表大小。
+     */"""
+    if ("kv_rejection" in result or result.get("cancelled") is True or result.get("finish_reason") == "timeout"):
+        return
+    before_queue = result.get("admitted") is False and "request" not in result and "finish_reason" not in result
+    error = result.get("error")
+    if (not isinstance(error, str) or not error.strip() or result.get("cancelled") is not False
+            or not _valid_stopped_progress(result, request, vocab_size)
+            or (not before_queue and (result.get("finish_reason") != "error"
+                                      or not matches_generation_request(request, result.get("request"))))):
+        raise RuntimeError("invalid generation rejection")
+
+
+def _check_kv_growth(result, request, capacity, vocab_size):
     """/**
      * 核对常驻页耗尽时已交付的采样步，禁止将临时缺页或首次拒绝当作已准入请求的增长错误。
      * @param result 已匹配身份和执行后端的回执，资源归还状态仍由公共会话核对。
      * @param request 原始请求，至少已交付一步且尚未命中停止条件。
      * @param capacity 就绪回执的单池上限，不使用当前空闲量或用户指定的最大生成量推算页数。
+     * @param vocab_size 本会话固定的文本词表大小。
      */"""
     if result.get("error") != "next generation step exceeds resident KV capacity":
         if "kv_growth_rank" in result:
             raise RuntimeError("unexpected KV growth owner")
         return
     if (not capacity or result.get("finish_reason") != "error" or result.get("admitted") is not True
-            or result.get("cancelled") is not False or result.get("request") != request
-            or not _valid_stopped_progress(result, request)):
+            or result.get("cancelled") is not False or not matches_generation_request(request, result.get("request"))
+            or not _valid_stopped_progress(result, request, vocab_size)):
         raise RuntimeError("invalid KV growth result")
     steps = result["steps"]
     maximum = capacity["max_available_pages"]
@@ -162,36 +192,38 @@ def _check_kv_growth(result, request, capacity):
         raise RuntimeError("unexpected KV growth owner")
     limit = capacity["page_tokens"] * maximum
     if (not steps or len(steps) >= request.get("max_new_tokens", 32)
-            or steps[-1]["token_id"] in request.get("eos_token_ids", [])
+            or token_finish(request, steps[-1]["token_id"])
             or len(request["token_ids"]) + len(steps) != limit + 1):
         raise RuntimeError("inconsistent KV growth evidence")
 
 
-def _check_cancelled(result, request, sent):
+def _check_cancelled(result, request, sent, vocab_size):
     """/**
      * 连续批处理仅接受本次提交实际发出的取消。旧版入队前回执可以省略原始请求和结束原因。
      * @param result 归还故障另行隔离，普通回执随后仍须检查资源已清空和流式记录一致。
      * @param request 当前调用的生成参数。
      * @param sent 当前序号和 UUID 的取消帧已成功写入，包含回调异常触发的取消。
+     * @param vocab_size 本会话固定的文本词表大小。
      */"""
     flag = result.get("cancelled", False)
     if (flag is False and result.get("finish_reason") != "cancelled"
             and result.get("error") not in ("generation cancelled", "request cancelled")):
         return
-    if (flag is not True or not sent or not _valid_stopped_progress(result, request)
+    if (flag is not True or not sent or not _valid_stopped_progress(result, request, vocab_size)
             or result.get("finish_reason", "cancelled") != "cancelled"
             or result.get("error") not in ("generation cancelled", "request cancelled")
             or ((result["admitted"] or "request" in result or "finish_reason" in result)
-                and result.get("request") != request)):
+                and not matches_generation_request(request, result.get("request")))):
         raise RuntimeError("invalid request cancellation receipt")
 
 
-def _check_timeout(result, request, deadline_ns):
+def _check_timeout(result, request, deadline_ns, vocab_size):
     """/**
      * 核对已关联请求的到期回执。缺失、提前或矛盾的证据会触发会话隔离。
      * @param result 已匹配通信序号和请求 UUID 的最终应答。资源归还证据另行校验。
      * @param request 本次生成输入，尚未准入的请求不能带计算结果。
      * @param deadline_ns 服务入口的绝对单调纳秒时限，None 表示没有发送。
+     * @param vocab_size 本会话固定的文本词表大小。
      */"""
     timed_out = result.get("finish_reason") == "timeout"
     error = result.get("error") == "request deadline exceeded"
@@ -199,7 +231,8 @@ def _check_timeout(result, request, deadline_ns):
         return
     if (not timed_out or not error or deadline_ns is None or result.get("deadline_ns") != str(deadline_ns)
             or time.monotonic_ns() < deadline_ns or result.get("cancelled") is not False
-            or result.get("request") != request or not _valid_stopped_progress(result, request)):
+            or not matches_generation_request(request, result.get("request"))
+            or not _valid_stopped_progress(result, request, vocab_size)):
         raise RuntimeError("invalid request deadline receipt")
 
 
@@ -220,7 +253,8 @@ class Qwen3ProcessSession:
                  max_batch=-1, max_batched_tokens=-1, scheduling_policy="fcfs", admission_lookahead=8,
                  waiting_protection_ms=5000, snapshot_tokens=None, snapshot_pages=-1,
                  worker_restart_limit=None, worker_restart_interval_ms=None, cuda_graph_padding=True, mtp=0,
-                 expert_routing=None):
+                 expert_routing=None, qwen3_batch=False, qwen2_moe_batch=False,
+                 release_retry_limit=None, release_retry_interval_ms=None):
         if not math.isfinite(timeout) or timeout <= 0:
             raise ValueError("session timeout must be finite and positive")
         device_ids = [int(value) for value in devices.split(",")]
@@ -228,16 +262,32 @@ class Qwen3ProcessSession:
             raise ValueError("devices must be distinct nonnegative indices")
         self.binary, self.worker, self.model = (Path(value).resolve() for value in (binary, worker, model))
         self.devices = device_ids
-        family, self._model_type = model_identity(self.model)  # 启动前固定兼容模型身份，供加载与卸载核对。
-        self._family = family  # 从模型配置固定，启动、重建和关停都要核对。
-        self._uses_executor = family in QWEN35_EXECUTORS  # 只决定公共消息格式，不选择模型内部计算。
+        # 启动前固定模型身份与全局词表上界，重建工作进程不得改变正在交付的 Token 编号范围。
+        family, self._model_type, self._vocab_size = model_output_spec(self.model)
+        if type(qwen3_batch) is not bool or (qwen3_batch and self._model_type != "qwen3"):
+            raise ValueError("qwen3_batch requires a dense Qwen3 model and a boolean switch")
+        if type(qwen2_moe_batch) is not bool or (qwen2_moe_batch and self._model_type != "qwen2_moe"):
+            raise ValueError("qwen2_moe_batch requires a Qwen2 MoE model and a boolean switch")
+        if qwen3_batch or qwen2_moe_batch:
+            if prefix_cache or cuda_graph or custom_allreduce or mtp:
+                raise ValueError("scheduled TP requires Eager without prefix cache, custom allreduce or MTP")
+            family = QWEN3_BATCH_BACKEND if qwen3_batch else QWEN2_MOE_BATCH_BACKEND
+        self._family = family  # 从模型配置及显式入口固定，启动、重建和关停都要核对。
+        self._uses_executor = family in SESSION_EXECUTORS  # 只决定公共消息格式，不选择模型内部计算。
         self._expert_routing = expert_routing  # 本次进程组的固定路由，None 表示普通单卡或 TP。
         if expert_routing is not None and family != QWEN35_MOE_BACKEND:
             raise ValueError("expert routing requires the Qwen3.5 MoE executor")
         self.backend = (qwen35_backend(device_ids, cuda_graph=cuda_graph, family=family,
                                        expert_routing=expert_routing) if self._uses_executor else family)
-        if family == QWEN35_MOE_BACKEND and prefix_cache:
-            raise ValueError("Qwen3.5 MoE does not support prefix cache")
+        if expert_routing is not None and mtp:
+            raise ValueError("Qwen3.5 MoE MTP requires a single GPU")
+        self._release_retry = {}  # 显式设置时保存原生握手必须回显的两个整数。空字典沿用首次归还协议。
+        if release_retry_limit is not None or release_retry_interval_ms is not None:
+            worker_recovery.validate_release(release_retry_limit, release_retry_interval_ms)
+            if not self._uses_executor:
+                raise ValueError("release retry requires a resident process executor")
+            self._release_retry.update(release_retry_limit=release_retry_limit,
+                                       release_retry_interval_ms=release_retry_interval_ms)
         if worker_restart_limit is not None or worker_restart_interval_ms is not None:
             worker_recovery.validate(worker_restart_limit, worker_restart_interval_ms)
             if not self._uses_executor:
@@ -265,7 +315,7 @@ class Qwen3ProcessSession:
         if self._uses_executor and (custom_allreduce or
                 page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
             raise ValueError("Qwen3.5 process requires FP16, page=128, tokens=2048 and no custom allreduce")
-        self._prefix_options = None  # 仅稠密进程协议使用，两个零表示默认保存策略。
+        self._prefix_options = None  # 进程执行器的前缀参数，两个零表示默认保存策略。
         if (type(snapshot_pages) is not int or
                 (snapshot_pages != -1 and not 1 <= snapshot_pages <= 2147483647 // 128) or
                 (snapshot_tokens is not None and (type(snapshot_tokens) is not int or
@@ -311,6 +361,7 @@ class Qwen3ProcessSession:
         self._graph_state = None
         self._resident_load_limit = None  # v2 负载协议各卡共同页容量，握手或重建确认后可用。
         self._capacity_evidence = None  # 对应当前组的静态容量快照，换组时整体替换，旧结果继续引用原快照。
+        self._retired_capacity = None  # 最近一次成功换组前的容量，仅供核实旧组已裁决、由新组交付的终态。
         self.timeout, self.trace = timeout, trace
         self.state = "new"
         # 只有隔离进程组退出且回收成功后才置位。会话不能重启，P/D 可据此清理失效的本地记录。
@@ -374,6 +425,9 @@ class Qwen3ProcessSession:
             result = self._read(deadline)
             if type(result.get("id")) is not int or result["id"] != message["id"]:
                 raise RuntimeError("session response ID mismatch")
+            # 同步会话也必须在更新负载、输出 Token 或交付终帧前核对本次提交。
+            if "uuid" in message and result.get("uuid") != message["uuid"]:
+                raise RuntimeError("executor response UUID mismatch")
             if result.get('event') == 'load':
                 if on_load is None:
                     raise RuntimeError('unexpected KV load event')
@@ -424,14 +478,19 @@ class Qwen3ProcessSession:
                 frame["nccl_libraries"] = [verify_process(w["pid"], w.get("nccl_version")) for w in frame["workers"]]
             self._workers = copy.deepcopy(frame["workers"])
             self._resident_load_limit = limit
+            self._retired_capacity = self._capacity_evidence
             self._capacity_evidence = _capacity_evidence(capacity, load, self._expert_routing is not None)
             self.load_state = load
             self.ready = dict(frame, event="ready")
             self.worker_recovering = False
         else:
             self.worker_recovering = True
-        if self.worker_observer is not None:
-            self.worker_observer()
+
+    def _notify_workers(self):
+        """/** 读者发布隔离或恢复状态后再唤醒监督器。副本池在握手完成后才登记回调。 */"""
+        notify = self.worker_observer
+        if notify is not None:
+            notify()
 
     def _observe_frame(self, result):
         """/** 按原生应答顺序核对副本级累计值，避免慢回调使计数看起来倒退。 */"""
@@ -441,9 +500,6 @@ class Qwen3ProcessSession:
         # 有重建时必须在线序上验证应答，调用者执行慢回调期间可能已经切换了进程组。
         if self.worker_recovering:
             worker_recovery.check_stop(result, self.ready.get("worker_epoch"))
-        if self._restart_limit is not None and result.get("event") in ("load", "result"):
-            # 在读者线程绑定收到此帧时的就绪记录。即使慢回调跨过重建，也只核对本帧对应的页池。
-            result["_received_capacity"] = self._capacity_evidence
         if result.get("event") == "result":
             if self._restart_limit is not None and not worker_recovery.same(result.get("workers"), self._workers):
                 raise RuntimeError("wrong worker generation in response")
@@ -453,6 +509,11 @@ class Qwen3ProcessSession:
                 detail = {key: result[key] for key in ("id", "uuid", "worker_recovery", "finish_reason")}
                 with (self.output / "worker-events.jsonl").open("a", encoding="utf-8") as log:
                     log.write(json.dumps(dict(detail, event="request_recovery")) + "\n")
+        if self._restart_limit is not None and result.get("event") in ("load", "result"):
+            # 旧组已裁决的终态在重建后补交，增长上限仍属旧组。负载和新组重新准入用当前页池。
+            # 唯一读者绑定快照，慢回调跨过后续换组也不会改变本帧证据。
+            retired = result["event"] == "result" and result.get("worker_recovery", {}).get("kind") == "cleanup"
+            result["_received_capacity"] = self._retired_capacity if retired else self._capacity_evidence
         if result.get("event") == "result" and result.get("reusable") is True:
             decodes = None
             if result.get("status") == "PASS":
@@ -484,11 +545,7 @@ class Qwen3ProcessSession:
             self._idle.notify_all()
 
     def _empty(self, cache):
-        if cache != [EMPTY for _ in self.devices]:
-            raise RuntimeError("session returned nonempty or invalid KV state")
-        if self.ready.get("continuous_batching") and any(
-                type(entry[key]) is not type(value) for entry in cache for key, value in EMPTY.items()):
-            raise RuntimeError("session returned nonempty or invalid KV state")
+        check_empty_cache(cache, len(self.devices), legacy=not self._uses_executor)
 
     def _check_features(self, report, *, reset):
         """/** 核对逐卡能力和有序交集。旧版协调器仅允许在未启用主机缓存时省略能力报告。 */"""
@@ -561,6 +618,11 @@ class Qwen3ProcessSession:
                 if after[key] - before[key] != decodes or after['captures'] - before['captures'] != captures:
                     raise RuntimeError("CUDA Graph decode count mismatch")
         self._graph_state = copy.deepcopy(states)
+
+    @property
+    def generation_suspended(self):
+        """/** 供入口在选择副本时读取。隔离帧已收到但尚未核验时也不得反复领取执行位。 */"""
+        return self.worker_recovering or (self._responses is not None and self._responses.suspended)
 
     def coordinator_fault(self):
         """/** 检查本地会话及组长状态，不提前回收组长，不发送探测指令。 */"""
@@ -639,13 +701,15 @@ class Qwen3ProcessSession:
                            "--devices", ",".join(map(str, self.devices)), "--session-fd", str(child.fileno()),
                            "--trace-logits", "1" if self.trace else "0", "--cancel-fd", str(cancel_child.fileno())]
                 if self._uses_executor:
-                    command += ["--model-type", QWEN35_EXECUTORS[self._family]]
+                    command += ["--model-type", SESSION_EXECUTORS[self._family]]
                     if self._expert_routing is not None:
                         count = str(len(self.devices))
                         command += ["--attention-dp", count, "--ep", count, "--dp-routing", self._expert_routing]
                     if self._restart_limit is not None:
                         command += ["--worker-restart-limit", str(self._restart_limit),
                                     "--worker-restart-interval-ms", str(self._restart_interval)]
+                    for name, value in self._release_retry.items():
+                        command += ["--" + name.replace("_", "-"), str(value)]
                     command += self._schedule_flags
                     if self.online:
                         command += ["--schedule-mode", "online"]
@@ -670,13 +734,20 @@ class Qwen3ProcessSession:
                 (self.output / "command.txt").write_text(shlex.join(command) + "\n")
                 stdout = self._stack.enter_context((self.output / "native.stdout.log").open("wb"))
                 stderr = self._stack.enter_context((self.output / "native.stderr.log").open("wb"))
+                # 先固定本次核对的配置，公共进程入口统一过滤服务凭据。
                 environment = dict(self.environment if self.environment is not None else os.environ)
-                environment.pop(process_admission.PRIORITY_KEY, None)
                 if self._uses_executor:
                     from .hicache import WORKER_CONFIG
                     native_config = json.loads(environment.get(WORKER_CONFIG, "{}"))
-                    if self._family == QWEN35_MOE_BACKEND and native_config:
-                        raise ValueError("Qwen3.5 MoE does not support HiCache")
+                    if self._family in BATCH_EXECUTORS and (native_config or
+                            "WEAVEINFER_WORKER_WEIGHT_OFFLOAD" in environment):
+                        raise ValueError("scheduled TP requires resident weights without HiCache")
+                    if self._family == QWEN35_MOE_BACKEND and native_config and (
+                            not self.prefix_cache or
+                            native_config.get("enable_hierarchical_cache") is not True or
+                            native_config.get("enable_metrics") or native_config.get("reload_experiment") or
+                            native_config.get("hicache_write_policy") not in ("write_through", "write_through_selective")):
+                        raise ValueError("MoE HiCache requires prefix caching and a write-through policy")
                     self._disk_prefix = "hicache_disk_dir" in native_config
                     self._host_prefix = native_config.get("enable_hierarchical_cache") is True
                 self._process = self._stack.enter_context(isolated_process(
@@ -701,11 +772,14 @@ class Qwen3ProcessSession:
             try:
                 self.ready = self._read(time.monotonic() + self.timeout)
                 if (self.ready.get("event") != "ready" or self.ready.get("status") != "PASS" or
-                    self.ready.get("protocol") != 1 or self.ready.get("backend") != self.backend or
-                    self.ready.get("model_load_count") != 1):
+                        self.ready.get("backend") != self.backend or
+                        not worker_recovery.same([self.ready.get("protocol"), self.ready.get("model_load_count")], [1, 1])):
                     raise RuntimeError("invalid session startup response")
                 if self._expert_routing is not None and self.ready.get("load_stats") != 2:
                     raise RuntimeError("expert group requires resident load telemetry")
+                if self._family in BATCH_EXECUTORS and (not self.ready.get("continuous_batching") or
+                        "kv_capacity" not in self.ready or not self.ready.get("session_multiplex")):
+                    raise RuntimeError(f"incomplete scheduled {self._model_type} session")
                 if self._family == QWEN35_MOE_BACKEND and (
                         not self.ready.get("continuous_batching") or "kv_capacity" not in self.ready or
                         not self.ready.get("session_multiplex")):
@@ -729,12 +803,8 @@ class Qwen3ProcessSession:
                                          utilization=self.utilization, online=self.online,
                                          chunked_prefill_size=self.chunked_prefill_size,
                                          max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
-                elif (len(workers) != len(self.devices) or
-                    any(w.get("rank") != rank or w.get("device") != device or
-                        type(w.get("pid")) is not int or w["pid"] <= 0
-                        for rank, (w, device) in enumerate(zip(workers, self.devices))) or
-                    len({w["pid"] for w in workers}) != len(workers)):
-                    raise RuntimeError("invalid session workers")
+                else:
+                    check_workers(workers, self.devices)
                 environment = self.environment if self.environment is not None else os.environ
                 v100 = any("V100" in str(w.get("gpu", "")) for w in workers)
                 if v100 and environment.get("WEAVEINFER_V100_NCCL_CHECK") == "1":
@@ -772,12 +842,16 @@ class Qwen3ProcessSession:
                         self.ready["request_deadline"] != "monotonic_ns" or not multiplex
                         or not self._uses_executor or "kv_capacity" not in self.ready):
                     raise RuntimeError("invalid request deadline capability")
+                receipt = {k: self.ready[k] for k in ("release_retry_limit", "release_retry_interval_ms") if k in self.ready}
+                if not worker_recovery.same(receipt, self._release_retry):
+                    raise RuntimeError("inconsistent release retry configuration")
                 worker_recovery.check_initial(self.ready, self._restart_limit, self._restart_interval)
                 if self._restart_limit is not None:
                     self._initial_workers = copy.deepcopy(self._workers)
                 (self.output / "ready.json").write_text(json.dumps(self.ready, ensure_ascii=False, indent=2))
                 if multiplex:
-                    self._responses = SessionResponses(self._socket, self.timeout, self._observe_frame)
+                    self._responses = SessionResponses(self._socket, self.timeout, self._observe_frame,
+                                                       worker_changed=self._notify_workers)
                     self._stack.callback(self._responses.stop)
                 self.state = "ready"
                 return self
@@ -797,10 +871,12 @@ class Qwen3ProcessSession:
         try:
             if not self._idle.wait_for(lambda: not self._barriers, timeout=self.timeout):
                 raise TimeoutError("session busy: management operation in progress")
+            if self.state == "failed":
+                raise worker_recovery.SubmissionUnavailable("session is failed")
             if self.state != "ready":
                 raise RuntimeError(f"session is {self.state}")
             if self.worker_recovering:
-                raise worker_recovery.WorkerUnavailable("worker group is recovering")
+                raise worker_recovery.SubmissionUnavailable("worker group is recovering")
             can_cancel = self._responses is not None or self.ready.get("cancellation") == "request_id_datagram"
             if cancel_event is not None and not can_cancel:
                 raise RuntimeError("native session does not support cancellation; rebuild weaveinfer_tp_generate")
@@ -808,7 +884,7 @@ class Qwen3ProcessSession:
                                         not can_cancel):
                 raise ValueError("token callback requires native token events and cancellation support")
             # 先检查本地序列化；尚未提交的非法输入不能破坏正在复用的会话。
-            request = decode_session_object(json.dumps(request, allow_nan=False))
+            request = generation_wire_request(decode_session_object(json.dumps(request, allow_nan=False)))
             message = dict(id=self._next_id, op="generate", request=request)
             if _deadline_ns is not None:
                 if (type(_deadline_ns) is not int or not 0 < _deadline_ns < 2**63 - 1
@@ -869,9 +945,9 @@ class Qwen3ProcessSession:
                     raise RuntimeError('token event outside running KV load phase')
                 token = event.get("token_id")
                 if (type(event.get("index")) is not int or event["index"] != len(tokens) or
-                        type(token) is not int or not 0 <= token <= 4294967295 or
+                        type(token) is not int or not 0 <= token < self._vocab_size or
                         len(tokens) >= request.get("max_new_tokens", 32) or len(tokens) >= 2048 or
-                        (tokens and tokens[-1] in request.get("eos_token_ids", []))):
+                        (tokens and token_finish(request, tokens[-1]))):
                     raise RuntimeError("invalid or out-of-order token event")
                 tokens.append(token)
                 if observer_error is None:
@@ -916,33 +992,34 @@ class Qwen3ProcessSession:
                 if self._uses_executor and result.get("uuid") != message["uuid"]:
                     raise RuntimeError("executor response UUID mismatch")
                 if (result.get("event") != "result" or result.get("backend") != self.backend or
-                        (self._restart_limit is None and result.get("workers") != self._workers) or
-                        (self._uses_executor and (self.cuda_graph or len(self.devices) > 1) and (
-                            result.get("execution") != ("decode_cuda_graph" if self.cuda_graph else "eager") or any(
-                                type(w[k]) is not int for w in result["workers"] for k in ("rank", "device", "pid"))))):
+                        (self._restart_limit is None and (result.get("workers") != self._workers or any(
+                            type(w[k]) is not int for w in result["workers"] for k in ("rank", "device", "pid")))) or
+                        (self._uses_executor and (self.cuda_graph or len(self.devices) > 1) and
+                            result.get("execution") != ("decode_cuda_graph" if self.cuda_graph else "eager"))):
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 _check_kv_rejection(result, request, capacity)
                 if "request_cleanup" in result:
                     _check_cleanup(result, message.get("uuid"))
                 if ("worker_recovery" in result and result.get("status") == "FAIL" and "kv_rejection" not in result and
-                        (result.get("request") != request or not _valid_stopped_progress(result, request))):
+                        (not matches_generation_request(request, result.get("request"))
+                         or not _valid_stopped_progress(result, request, self._vocab_size))):
                     raise RuntimeError("invalid interrupted generation progress")
-                _check_kv_growth(result, request, capacity)
-                _check_timeout(result, request, _deadline_ns)
+                _check_kv_growth(result, request, capacity, self._vocab_size)
+                _check_timeout(result, request, _deadline_ns, self._vocab_size)
                 if self.ready.get("continuous_batching"):
-                    _check_cancelled(result, request, ticket.cancel_sent)
+                    _check_cancelled(result, request, ticket.cancel_sent, self._vocab_size)
                 if result.get("reusable") is not True:
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 if result.get("status") == "FAIL":
+                    if self.ready.get("continuous_batching"):
+                        _check_generation_rejection(result, request, self._vocab_size)
                     self._empty(result.get("cache_after_error"))
                 elif result.get("status") == "PASS":
                     self._empty(result.get("cache_after_generate"))
                     ids = result.get("token_ids")
-                    if (result.get("request") != request or not isinstance(ids, list) or not ids or
-                        any(type(token) is not int or token < 0 for token in ids) or
-                        len(ids) > request.get("max_new_tokens", 32) or
-                        result.get("finish_reason") not in ("eos", "length")):
+                    if not matches_generation_request(request, result.get("request")):
                         raise RuntimeError("invalid session generated output")
+                    check_generation_stop(request, result, vocab_size=self._vocab_size)
                     if self._prefix_options is not None:
                         restored = result.get("restored_tokens")
                         # 抢占重入后，已提交的输出也可能成为输入，末尾仍须实际计算。
@@ -950,11 +1027,6 @@ class Qwen3ProcessSession:
                         if (type(restored) is not int or not 0 <= restored < limit or
                                 restored % (self._prefix_options["snapshot_tokens"] or 128)):
                             raise RuntimeError("invalid Qwen3.5 restored prefix length")
-                    eos = request.get("eos_token_ids", [])
-                    finish = "eos" if ids[-1] in eos else "length"
-                    if (result["finish_reason"] != finish or any(token in eos for token in ids[:-1]) or
-                        (finish == "length" and len(ids) != request.get("max_new_tokens", 32))):
-                        raise RuntimeError("invalid session stopping condition")
                 else:
                     raise RuntimeError("invalid session result status")
                 if responses is None:
@@ -964,6 +1036,12 @@ class Qwen3ProcessSession:
                     if (not isinstance(expected, list) or any(type(token) is not int for token in expected) or
                             tokens != expected):
                         raise RuntimeError("token events do not match final result")
+            except worker_recovery.SubmissionUnavailable as error:
+                # 登记前被隔离不影响其他在途请求。已经写入的调用绝不向上交付可改派信号。
+                if responses is not None and ticket is None:
+                    raise
+                self._dispose("failed")
+                raise RuntimeError("generation failed after submission") from error
             except worker_recovery.RequestRecoveryFailed as error:
                 # 组级故障已终止读者。只保存已交付的片段，不构造空闲负载或成功输出。
                 error.report["streamed_token_ids"] = tokens
@@ -1084,6 +1162,9 @@ class Qwen3ProcessSession:
                         raise RuntimeError("Qwen3.5 startup attempts changed during session")
                     if self.shutdown["workers"] != self._workers:
                         raise RuntimeError("Qwen3.5 worker changed during shutdown")
+                elif "workers" in self.shutdown and not worker_recovery.same(self.shutdown["workers"], self._workers):
+                    # 旧版兼容应答可省略名单。若提供，归还证据只能来自原工作进程。
+                    raise RuntimeError("session worker changed during shutdown")
                 self._empty(self.shutdown.get("cache_after_unload"))
                 self._check_graph(self.shutdown, reset=True)
                 if wait_case(self._process, min(30, self.timeout)) != 0:

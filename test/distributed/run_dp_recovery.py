@@ -2,6 +2,7 @@
 """普通 DP 故障后的分组重建。只运行正式 Python 工厂和本机模拟协调器。"""
 
 from contextlib import contextmanager
+import http.client
 import json
 from pathlib import Path
 import sys
@@ -23,6 +24,9 @@ INVALID = {
 }
 CASES = tuple(INVALID) + tuple(f"{kind}_{policy}" for policy in POLICIES
                                for kind in ("replace", "waiting", "cancel")) + (
+    "http_waiting", "http_booking", "booking_round_robin", "http_cancel", "http_timeout", "http_both_exhausted",
+    "http_busy", "http_completed",
+    "http_partial", "http_standalone", "http_bad_device", "http_probe_timeout", "http_probe_close",
     "replace_tp2", "startup_failure", "startup_retry", "changed_model", "limit", "both_exhausted",
     "lost_cleanup", "stop_handshake", "stop_interval", "creation_error", "bad_capability", "timeout", "completed", "independent", "busy", "empty_pool")
 
@@ -93,22 +97,40 @@ def replace_case(model, template, row):
 
 
 def wait_case(model, template, kind, row):
-    """/** 正式 HTTP 已接收的请求停在分词之前，模拟所有副本同时进入重建。 */"""
+    """/** 在 HTTP 接收后、分词或副本预约时模拟所有副本进入重建，核对原身份与时限。 */"""
     folder = template.model
     with serving(folder, model, 4, timeout=1 if kind == "timeout" else 8) as (service, server), hold_startup(folder):
-        with service._tokenizer_lock:
-            job = service.submit(payload(), "queued")
-            original = job.internal_uuid, job.deadline
-            terminate(model, 0)
-            terminate(model, 1)
-            wait_for(lambda: all((folder / f"launch-{d}.json").exists() for d in (0, 1)), "rebuild not started")
+        if kind == "booking":
+            reserve = model._reserve
+
+            def disconnect(*args, **kwargs):
+                # 已经分词，即将领取预约时所有组失联。只让第一次选卡碰到故障。
+                for rank in range(model.dp_size):
+                    terminate(model, rank)
+                wait_for(lambda: all(r.session.coordinator_fault() for r in model.replicas), "group not lost")
+                return reserve(*args, **kwargs)
+
+            with patch.object(model, "_reserve", disconnect):
+                job = service.submit(payload(), "queued")
+                original = job.internal_uuid, job.deadline
+                wait_for(lambda: all((folder / f"launch-{d}.json").exists() for d in range(model.dp_size)),
+                         "rebuild not started at reservation")
+            kind = "waiting"
+        else:
+            with service._tokenizer_lock:
+                job = service.submit(payload(), "queued")
+                original = job.internal_uuid, job.deadline
+                for rank in range(model.dp_size):
+                    terminate(model, rank)
+                wait_for(lambda: all((folder / f"launch-{d}.json").exists() for d in range(model.dp_size)),
+                         "rebuild not started")
         require(model.state == "recovering" and not job.done.is_set(), "entry prematurely ended")
         require(call(server, "health", method="GET")[0] == 503, "unready pool healthy")
         require(call(server, "new", payload())[0] == 503, "admission during full outage")
         if kind == "cancel":
             require(service.cancel_submission(job.id, job.internal_uuid)[0] == 202, "cancel failed")
         elif kind == "waiting":
-            (folder / "release-1").touch()
+            (folder / f"release-{model.dp_size - 1}").touch()
         elif kind == "both_exhausted":
             for d in (0, 1):
                 (folder / f"fail-{d}").touch()
@@ -118,7 +140,7 @@ def wait_case(model, template, kind, row):
         row["native"] = records(folder, "uuid-*.json")
         require(original == (job.internal_uuid, job.deadline), "deadline or identity reset")
         if kind == "waiting":
-            require(job.status == 200 and job.dp_rank == 1 and job.response["choices"][0]["message"]["content"] == "1",
+            require(job.status == 200 and job.dp_rank == model.dp_size - 1 and job.response["choices"][0]["message"]["content"] == "1",
                     "not sent when first healthy replica returned")
             require([m["uuid"] for m in row["native"]] == [job.internal_uuid], "wrong dispatch count or identity")
         else:
@@ -270,6 +292,44 @@ def extra_case(model, template, name, row):
             require(row["http"][0]["status"] == (503 if name == "busy" else 200), "terminal status changed")
 
 
+def interrupted_stream(model, template, row):
+    """/** 确认已交付首段文本后故障只产生一次流式错误，新会话不得重发原请求。 */"""
+    old = model.replicas[0]
+    with serving(template.model, model, 4) as (_, server):
+        conn = http.client.HTTPConnection(*server.server_address, timeout=6)
+        try:
+            conn.request("POST", "/v1/chat/completions", json.dumps(dict(payload(stream=True), max_tokens=128)),
+                         {"Content-Type": "application/json", "X-Request-ID": "partial"})
+            response = conn.getresponse()
+            beginning = row["initial"] = b"".join(response.readline() for _ in range(4)).decode()
+            frames = [json.loads(line[6:]) for line in beginning.splitlines() if line.startswith("data: ")]
+            require(response.status == 200 and [f["choices"][0]["delta"]["content"] for f in frames] == ["", "1"],
+                    "first Token missing")
+            terminate(model)
+            tail = row["tail"] = response.read().decode()
+            errors = [json.loads(line[6:]) for line in tail.splitlines() if line.startswith("data: ")]
+            require(len(errors) == 1 and errors[0]["error"]["code"] == 503 and "[DONE]" not in tail,
+                    "partial output repeated or silently closed")
+        finally:
+            conn.close()
+        wait_replacement(model, old)
+        require(len(records(template.model, "uuid-*.json")) == 1, "original request replayed")
+        require(call(server, "after", payload())[0] == 200, "new request failed")
+
+
+def standalone(template, directory):
+    """/** 复用独立 HTTP 启动适配，显式指定逻辑卡 1，确保不会按使用一张卡解析成卡 0。 */"""
+    from types import SimpleNamespace
+    from weaveinfer.qwen3_process_server import _supervised_model
+    from weaveinfer.qwen3_process_chat import DEFAULT_GPU_MEMORY_UTILIZATION
+    args = SimpleNamespace(model=template.model, binary=template.fixture.fixture.binary,
+                           worker=template.fixture.fixture.binary, devices="1", request_timeout=2,
+                           queue_size=4, session_timeout=5, gpu_memory_utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
+                           dp_restart_limit=1, dp_restart_interval_ms=0, cuda_graph=False, cuda_graph_padding=True,
+                           mtp=0, max_batch=-1, max_batched_tokens=-1)
+    return _supervised_model(args, directory)
+
+
 def fixture(directory, name, row):
     template = ProcessDPTests()
     try:
@@ -278,9 +338,13 @@ def fixture(directory, name, row):
             check_options(template, name, row)
             return
         template.rename_model("dp_routing_uuid")
+        single = name.startswith("http_")
+        name = name.removeprefix("http_")
         kind, _, policy = name.partition("_")
         if policy not in POLICIES:
             kind, policy = name, "load"
+        if single:
+            policy = "round_robin"
         flags = ["--dp-routing", policy, "--tp-output", str(directory / "output"),
                  "--dp-restart-limit", "2" if name.startswith("startup") else "1",
                  "--dp-restart-interval-ms", "60000" if name == "stop_interval" else "0"]
@@ -289,13 +353,49 @@ def fixture(directory, name, row):
         if name in ("replace_tp2", "startup_retry", "startup_failure"):
             flags.extend(["--tp", "2"])
         args = template.args(*flags)
-        model = make_normal_llm_model(args)
+        if single:
+            args.dp, args.command = 1, "serve"
+        model = standalone(template, directory) if name == "standalone" else make_normal_llm_model(args)
         row["old_workers"] = model.ready["workers"]
         args.tp_binary = "must-not-be-read-again"
         try:
-            if kind in ("replace", "replace_tp2"):
+            if name in ("probe_timeout", "probe_close"):
+                marker = template.root / "probe.pid"
+                slow = template.root / "slow-probe"
+                slow.write_text(f"#!{sys.executable}\nimport os,time,pathlib\n"
+                                f"pathlib.Path({str(marker)!r}).write_text(str(os.getpid()))\ntime.sleep(60)\n")
+                slow.chmod(0o700)
+                model.replicas[0].session.worker = slow
+                model.timeout = 1 if name == "probe_timeout" else 30
+                terminate(model)
+                wait_for(lambda: marker.exists() and marker.read_text(), "device check not started")
+                if name == "probe_close":
+                    model.close()
+                else:
+                    wait_for(lambda: 0 in model._recovery_errors and not model._recovering, "timeout ignored")
+                    require("timed out" in model._recovery_errors[0], "wrong isolation reason")
+                row["probe_pid"] = int(marker.read_text())
+                require(not Path(f"/proc/{row['probe_pid']}").exists() and not model._attempts[0],
+                        "probe survived or replacement was started")
+            elif name == "bad_device":
+                old = model.replicas[0]
+                model.plan["replicas"][0]["devices"][0]["uuid"] = "00000000-0000-0000-0000-000000000099"
+                terminate(model)
+                wait_for(lambda: 0 in model._recovery_errors and not model._recovering, "unsafe rebuild")
+                require("device check failed" in model._recovery_errors[0] and model.state == "failed" and
+                        old.session.process_group_reaped and model.replicas[0] is old and not model._attempts[0],
+                        "device identity mismatch did not isolate the replica")
+            elif name == "partial":
+                interrupted_stream(model, template, row)
+            elif name == "standalone":
+                old = model.replicas[0]
+                terminate(model)
+                wait_replacement(model, old)
+                require(old.session.devices == model.replicas[0].session.devices == [1], "changed device")
+                require(model.generate(template.request)["token_ids"] == [1], "lost coordinator")
+            elif kind in ("replace", "replace_tp2"):
                 replace_case(model, template, row)
-            elif kind in ("waiting", "cancel", "timeout", "both_exhausted"):
+            elif kind in ("waiting", "booking", "cancel", "timeout", "both_exhausted"):
                 wait_case(model, template, kind, row)
             elif name.startswith("startup"):
                 failure_case(model, template, name, row)
@@ -309,8 +409,9 @@ def fixture(directory, name, row):
         row["attempt_log"] = records(model.output, "recovery-*.json")
         require(len(row["attempt_log"]) == sum(model._attempts), "missing attempt evidence")
         for entry in row["attempt_log"]:
-            require(entry["old_group_reaped"] and (entry["installed"] or "pid" not in entry or
-                    entry.get("candidate_group_reaped")), "missing failed group cleanup")
+            require(entry["old_group_reaped"] and entry["devices_checked"] and
+                    (entry["installed"] or "pid" not in entry or entry.get("candidate_group_reaped")),
+                    "missing device check or failed group cleanup")
         require(not model._monitor.is_alive() and not model._reservations and not model._busy, "pool still active")
         require(all(not Path(f"/proc/{w['pid']}").exists() for w in row["old_workers"] + row["new_workers"]),
                 "process survived shutdown")

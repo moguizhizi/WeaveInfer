@@ -179,7 +179,7 @@ public:
      * @param count 协商选中的完整页数。
      * @param targets 请求持有的全新 K/V 描述符，顺序与页池一致。
      * @param prepare 已保护驻留段后复核每个池的回载与后续最小输入需求。仅为回载补缺，返回 false 时不淘汰。
-     * @return 容量不足返回 false，领取中途出现不一致则抛出异常，交给 Worker 隔离。
+     * @return 容量不足时解除本次页池绑定并返回 false，领取中途出现不一致则抛出异常，交给 Worker 隔离。
      */
     template<class Prepare>
     bool Claim(const Plan &plan, size_t count, const std::vector<Data *> &targets, Prepare prepare) const {
@@ -195,7 +195,14 @@ public:
             dst->pageIndex.reserve(count);
         }
         if (!prepare(reload)) {
-            for (auto *dst : targets) ReleasePagedCacheReferences(*dst, true);
+            // 即使驻留页为零，恢复也已绑定页池和形状。先按原池归还引用，再恢复空槽供缩短重试。
+            for (auto *dst : targets) {
+                ReleasePagedCacheReferences(*dst, true);
+                dst->strides.clear();
+                dst->expansionDims.clear();
+                dst->isPagedKVCache = false;
+                dst->pagedKVCacheData = nullptr;
+            }
             return false;
         }
 
@@ -207,6 +214,48 @@ public:
                 throw std::runtime_error("inconsistent worker host page order");
             dst.Resize({pool.dims[2], int(count * page), pool.dims[3]});
             dst.lastPageLen = pool.pageLen;
+        }
+        return true;
+    }
+
+    /**
+     * 供直接管理页号的执行器领取驻留段，并给缺失段分配同序目标页。各池仍独立持有引用。
+     * @param plan 本次查找保留的主机副本和驻留页。
+     * @param count 已核实快照布局的完整页数。
+     * @param targets 请求各层 K、V 的空页表。异常时已领取的引用仍归调用方清理。
+     * @param prepare 保护驻留页后复核回载和首块容量，拒绝时不触发淘汰。
+     * @return 容量不足时撤销所有驻留引用并返回假，页表不一致时抛出异常。
+     */
+    template<class Prepare>
+    bool ClaimPages(const Plan &plan, size_t count, std::vector<std::vector<int>> &targets, Prepare prepare) const {
+        if (!plan.Has(count) || targets.size() != pools.size() ||
+            std::any_of(targets.begin(), targets.end(), [](const auto &ids) { return !ids.empty(); }))
+            throw std::logic_error("invalid worker host page tables");
+
+        const auto reload = plan.ReloadPages(count);
+        std::vector<int> kept(plan.resident.begin(), plan.resident.begin() + (count - reload));
+        for (auto &ids : targets) ids.reserve(count);
+        if (!kept.empty()) {
+            for (size_t i = 0; i < pools.size(); ++i) {
+                pools[i]->Pick(kept);
+                targets[i].assign(kept.begin(), kept.end());
+            }
+        }
+        if (!prepare(reload)) {
+            for (size_t i = 0; i < pools.size(); ++i) {
+                auto &ids = targets[i];
+                while (!ids.empty()) {
+                    pools[i]->ReleasePageIndex(ids.back());
+                    ids.pop_back();
+                }
+            }
+            return false;
+        }
+
+        for (size_t i = 0; i < pools.size(); ++i) {
+            auto &ids = targets[i];
+            while (ids.size() < count) ids.push_back(pools[i]->GetUnusedPageIndex(true));
+            if (ids != targets.front()) throw std::runtime_error("inconsistent worker host page order");
         }
         return true;
     }

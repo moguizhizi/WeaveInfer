@@ -13,7 +13,7 @@ import uuid
 
 from .qwen3_limits import MAX_CONTEXT_TOKENS, MAX_PROMPT_TOKENS
 from .tp_process_utils import isolated_process, wait_case
-from .tp_session_io import decode_session_object
+from .tp_session_io import decode_session_object, generation_wire_request, matches_generation_request, token_finish
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = "qwen3_process_generate_cublas_nccl"
@@ -21,17 +21,39 @@ QWEN35_BACKEND = "qwen35_process_tp1_eager"
 QWEN35_MOE_BACKEND = "qwen35_moe_process_tp1_eager"
 # 仅表示公共进程协议和原生工厂键。前向、加载、缓存布局由各自的执行器负责。
 QWEN35_EXECUTORS = {QWEN35_BACKEND: "qwen3_5", QWEN35_MOE_BACKEND: "qwen3_5_moe"}
+# 兼容模型的常驻组批仅供显式选择。模型自动识别和单次兼容入口仍使用 BACKEND。
+QWEN3_BATCH_BACKEND = "qwen3_batch_process_tp1_eager"
+QWEN2_MOE_BATCH_BACKEND = "qwen2_moe_batch_process_tp1_eager"
+BATCH_EXECUTORS = {QWEN3_BATCH_BACKEND: "qwen3", QWEN2_MOE_BATCH_BACKEND: "qwen2_moe"}
+SESSION_EXECUTORS = {**QWEN35_EXECUTORS, **BATCH_EXECUTORS}
 MOE_TYPES = ("qwen3_5_moe", "qwen3_5_moe_text")
 DEFAULT_GPU_MEMORY_UTILIZATION = 0.9
+
+
+def compat_batch_family(model_type):
+    """/**
+     * 仅供显式组批入口选择普通 TP 执行器，保留原有模型识别和默认后端。
+     * @param model_type 从本地模型配置读取的架构标识。
+     * @return 常驻协议的后端标识，其他架构拒绝该开关。
+     */"""
+    for family, target in BATCH_EXECUTORS.items():
+        if target == model_type:
+            return family
+    raise ValueError("--tp-compat-batch requires dense Qwen3 or Qwen2 MoE")
+
+
+def compat_batch_options(family):
+    """/** 固定本次会话的模型身份，底层启动前再次核对磁盘配置。 */"""
+    if family in BATCH_EXECUTORS:
+        return {BATCH_EXECUTORS[family] + "_batch": True}
+    return {}
 
 
 def mtp_arguments(family, mtp):
     """/** 旧协议不能传递本轮候选上限。零值不改变启动参数，能力由加载时逐卡确认。 */"""
     if type(mtp) is not int or not 0 <= mtp <= 0xffffffff:
         raise ValueError("--mtp must be a nonnegative uint32")
-    if mtp and family == QWEN35_MOE_BACKEND:
-        raise ValueError("Qwen3.5 MoE does not support MTP")
-    if mtp and family != QWEN35_BACKEND:
+    if mtp and family not in QWEN35_EXECUTORS:
         raise ValueError("--mtp requires the public GPU executor")
     return ["--mtp", str(mtp)] if mtp else []
 
@@ -47,7 +69,7 @@ def graph_arguments(family, cuda_graph, padding):
      */"""
     if type(cuda_graph) is not bool or type(padding) is not bool:
         raise ValueError("cuda_graph and cuda_graph_padding must be boolean")
-    if not padding and (family != QWEN35_BACKEND or not cuda_graph):
+    if not padding and (family not in QWEN35_EXECUTORS or not cuda_graph):
         raise ValueError("--no-cuda-graph-padding requires executor Decode Graph")
     flags = ["--cuda-graph", "1"] if cuda_graph else []
     return flags if padding else flags + ["--cuda-graph-padding", "0"]
@@ -66,9 +88,13 @@ def qwen35_backend(devices, *, cuda_graph=False, family=QWEN35_BACKEND, expert_r
             raise ValueError("expected Qwen3.5 MoE Eager EP2/EP4 with load or round_robin")
         return f"qwen35_moe_process_ep{len(devices)}_eager"
     if family == QWEN35_MOE_BACKEND:
-        if len(devices) != 1 or cuda_graph:
-            raise ValueError("Qwen3.5 MoE requires single GPU Eager")
-        return QWEN35_MOE_BACKEND
+        if len(devices) != 1:
+            raise ValueError("Qwen3.5 MoE requires single GPU or explicit Eager EP")
+        return "qwen35_moe_process_tp1_decode_graph" if cuda_graph else QWEN35_MOE_BACKEND
+    if family in BATCH_EXECUTORS:
+        if cuda_graph:
+            raise ValueError("scheduled TP requires Eager")
+        return f"{BATCH_EXECUTORS[family]}_batch_process_tp{len(devices)}_eager"
     if family != QWEN35_BACKEND:
         raise ValueError("unsupported Qwen3.5 executor")
     return f"qwen35_process_tp{len(devices)}_" + ("decode_graph" if cuda_graph else "eager")
@@ -111,19 +137,65 @@ def model_backend(model):
 
 def model_identity(model):
     """/** 在启动前固定执行后端和本地模型类型，禁止用远端能力反推本地配置。 */"""
+    return model_output_spec(model)[:2]
+
+
+def model_output_spec(model):
+    """/**
+     * 从同一份本地配置确定执行器身份和生成 Token 的上界，不采用应答自报的词表大小。
+     * @param model 本次加载的模型目录。兼容入口缺少配置时仍由原生加载器报告加载错误。
+     * @return 后端、模型类型和不含端点的全词表上界。无词表的旧配置仅能核对协议的 uint32 范围。
+     */"""
     path = Path(model) / "config.json"
-    if path.is_file():
-        config = json.loads(path.read_text())
-        if not isinstance(config, dict):
-            raise ValueError("invalid model configuration")
-        if config.get("model_type") in MOE_TYPES:
-            text_config(config)
-            return QWEN35_MOE_BACKEND, config["model_type"]
-        if config.get("model_type") == "qwen3_5":
-            text_config(config)
-            return QWEN35_BACKEND, config["model_type"]
-        return BACKEND, config.get("model_type")
-    return BACKEND, None
+    config = json.loads(path.read_text()) if path.is_file() else {}
+    if not isinstance(config, dict):
+        raise ValueError("invalid model configuration")
+    model_type = config.get("model_type")
+    vocab_size = text_config(config).get("vocab_size", 1 << 32)
+    if type(vocab_size) is not int or not 0 < vocab_size <= 1 << 32:
+        raise ValueError("invalid model vocabulary size")
+
+    family = BACKEND
+    if model_type in MOE_TYPES:
+        family = QWEN35_MOE_BACKEND
+    elif model_type == "qwen3_5":
+        family = QWEN35_BACKEND
+    return family, model_type, vocab_size
+
+
+def check_workers(workers, devices, *, coordinator_pid=None):
+    """/**
+     * 按本次启动的设备顺序核实逐卡回执归属。单次生成读报告时进程已经退出。
+     * @param workers 协调器按 Rank 排列的工作进程信息，PID 必须逐卡唯一。
+     * @param devices 本地启动参数中的逻辑设备编号，允许非升序排列。
+     * @param coordinator_pid 统一执行器已核实的协调进程 PID，兼容协议未提供时省略。
+     */"""
+    if not isinstance(workers, list) or not devices or len(workers) != len(devices):
+        if coordinator_pid is not None:
+            raise RuntimeError("expected one Qwen3.5 worker per device")
+        raise RuntimeError("invalid session workers")
+    seen = {coordinator_pid, os.getpid()} if coordinator_pid is not None else set()
+    for rank, (worker, device) in enumerate(zip(workers, devices)):
+        if (not isinstance(worker, dict) or any(type(worker.get(k)) is not int for k in ("rank", "device", "pid"))
+                or worker["rank"] != rank or worker["device"] != device
+                or not 0 < worker["pid"] <= 2147483647 or worker["pid"] in seen):
+            raise RuntimeError("invalid Qwen3.5 worker identity" if coordinator_pid is not None else "invalid session workers")
+        seen.add(worker["pid"])
+
+
+def check_empty_cache(cache, world, *, legacy=False):
+    """/**
+     * 校验本请求的逐卡归还证据。布尔值、数字零及缺失字段不可互换。
+     * @param cache 按 Worker 顺序返回的本次请求占用，不涉及其他请求或可共享的前缀。
+     * @param world 启动时指定的参与卡数，不采用回执自报的长度。
+     * @param legacy 旧协议用 double 编码 device_bytes，仅这一项兼容浮点零。
+     */"""
+    empty = dict(active=False, tokens=0, capacity=0, device_bytes=0)
+    byte_types = (int, float) if legacy else (int,)
+    if cache != [empty] * world or any(
+            type(row["active"]) is not bool or type(row["tokens"]) is not int or
+            type(row["capacity"]) is not int or type(row["device_bytes"]) not in byte_types for row in cache):
+        raise RuntimeError("invalid per-worker release evidence: nonempty or invalid KV state")
 
 
 def check_compat_features(report, model_type, world, *, graph, prefix):
@@ -147,6 +219,12 @@ def check_compat_features(report, model_type, world, *, graph, prefix):
     expected = {"text", "single_request", "host_logits"}
     if model_type == "qwen2_moe":
         expected.add("moe")
+    root = info["ranks"][0]
+    if isinstance(root, list) and "gpu_sampling" in root:
+        # 设备采样需要带身份的结果槽和完整的随机采样工作区，各卡同时确认。
+        expected.update(("request_identity", "gpu_sampling", "random_sampling"))
+    elif model_type == "qwen3" and isinstance(root, list) and "request_identity" in root:
+        expected.add("request_identity")
     if graph:
         expected.add("legacy_decode_graph")
     if prefix:
@@ -164,7 +242,7 @@ def gpu_memory_utilization(backend, value):
     """/** 校验本次加载的显存比例。尚未接入本卡预算的旧协议拒绝非默认配置。 */"""
     if type(value) not in (float, int) or not 0 < value <= 1:
         raise ValueError("--gpu-memory-utilization must be in (0, 1]")
-    if backend not in QWEN35_EXECUTORS and value != DEFAULT_GPU_MEMORY_UTILIZATION:
+    if backend not in SESSION_EXECUTORS and value != DEFAULT_GPU_MEMORY_UTILIZATION:
         raise ValueError("custom --gpu-memory-utilization requires the Qwen3.5 process backend")
     return float(value)
 
@@ -186,7 +264,7 @@ def schedule_arguments(backend, max_batch, max_batched_tokens, *, session=False)
             flags.extend(["--" + key.replace("_", "-"), str(value)])
     if not session and max_batch > 1:
         raise ValueError("single-request generation requires --max_batch=1 or -1")
-    if flags and backend not in QWEN35_EXECUTORS:
+    if flags and backend not in SESSION_EXECUTORS:
         raise ValueError("schedule limits require the Qwen3.5 process backend")
     if max_batch > 16:
         raise ValueError("--max_batch exceeds replica request slot capacity (16)")
@@ -355,7 +433,9 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
     expected = "decode_cuda_graph" if cuda_graph else "eager"
     if (report.get("backend") != qwen35_backend(devices, cuda_graph=cuda_graph, family=family,
                                                   expert_routing=expert_routing)
-            or report.get("model_type") != QWEN35_EXECUTORS[family] or report.get("execution") != expected):
+            or report.get("model_type") != SESSION_EXECUTORS[family] or report.get("execution") != expected):
+        if family in BATCH_EXECUTORS:
+            raise RuntimeError(f"unexpected scheduled {BATCH_EXECUTORS[family]} executor or execution mode")
         raise RuntimeError("unexpected Qwen3.5 executor or execution mode")
     if cuda_graph:
         if report.get("cuda_graph_padding", True) is not cuda_graph_padding:
@@ -371,16 +451,9 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
         raise RuntimeError("invalid Qwen3.5 coordinator identity")
 
     workers = report.get("workers")
-    if not isinstance(workers, list) or len(workers) != len(devices):
-        raise RuntimeError("expected one Qwen3.5 worker per device")
-    seen = {pid, os.getpid()}
+    check_workers(workers, devices, coordinator_pid=pid)
     totals = []
-    for rank, (worker, device) in enumerate(zip(workers, devices)):
-        if (not isinstance(worker, dict) or any(type(worker.get(key)) is not int for key in ("rank", "device", "pid"))
-                or worker["rank"] != rank or worker["device"] != device
-                or not 0 < worker["pid"] <= 2147483647 or worker["pid"] in seen):
-            raise RuntimeError("invalid Qwen3.5 worker identity")
-        seen.add(worker["pid"])
+    for worker in workers:
         if len(devices) > 1:
             total = worker.get("device_total_bytes")
             if (not isinstance(total, str) or not 1 <= len(total) <= 20 or not total.isascii()
@@ -426,8 +499,11 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
             startup = report if initial_workers is None else dict(report, workers=initial_workers)
             check_startup_attempts(startup, chunked_prefill_size, max_batched_tokens, max_batch)
 
+    if family in BATCH_EXECUTORS and (continuous != 1 or "startup_attempts" not in report or
+            "model_features" not in report or "prefix_cache" in report or mtp):
+        raise RuntimeError(f"incomplete scheduled {BATCH_EXECUTORS[family]} startup report")
     if family == QWEN35_MOE_BACKEND and ("startup_attempts" not in report or "model_features" not in report or
-                                       "prefix_cache" in report or mtp):
+                                       (expert_routing is not None and mtp)):
         raise RuntimeError("incomplete or unsupported Qwen3.5 MoE startup report")
     if cuda_graph or mtp or "mtp" in report or "mtp_limit" in report or "model_features" in report:
         slots = report["startup_attempts"][-1]["max_batch"] if "startup_attempts" in report else 1
@@ -450,12 +526,21 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
             host = "host_prefix" in names
             disk = "disk_prefix" in names
             missing_release = slots > 1 and "preempt_release" not in names
-            if moe and (prefix or host or disk or missing_release):
+            if family in BATCH_EXECUTORS and (prefix or host or disk or "preempt_release" not in names or
+                    "random_sampling" not in names or "single_request" in names or "host_logits" in names or
+                    ("moe" in names) != (family == QWEN2_MOE_BATCH_BACKEND)):
+                raise RuntimeError(f"invalid scheduled {BATCH_EXECUTORS[family]} capability report at rank {rank}")
+            if moe and (prefix != ("prefix_cache" in report) or missing_release):
                 raise RuntimeError(f"invalid Qwen3.5 MoE capability report at rank {rank}")
             if (missing_release or (host and not prefix) or (disk and not host) or
                     (tiers is not None and (prefix, host, disk) != tiers)):
                 raise RuntimeError(f"invalid model features at rank {rank}")
             tiers = (prefix, host, disk)
+
+
+def valid_repeat_penalty(value):
+    """/** 请求使用 FP32 重复惩罚，排除布尔值、溢出及舍入后为零的值。 */"""
+    return type(value) in (int, float) and 2.0**-150 < value <= float.fromhex("0x1.fffffep+127")
 
 
 def validate_request(request, vocab, *, coordinator_length_check=False):
@@ -471,9 +556,14 @@ def validate_request(request, vocab, *, coordinator_length_check=False):
     if request["max_new_tokens"] < 1 or (not coordinator_length_check and
                                          len(ids) + request["max_new_tokens"] - 1 > MAX_CONTEXT_TOKENS):
         raise ValueError("max_new_tokens must be positive and prompt + max_new_tokens - 1 <= 2048")
-    for token in ids + request["eos_token_ids"]:
+    stops = request.get("stop_token_ids", [])
+    if not isinstance(stops, list):
+        raise ValueError("stop_token_ids must be a list")
+    for token in ids + request["eos_token_ids"] + stops:
         if type(token) is not int or not 0 <= token < vocab:
             raise ValueError(f"token ID outside model vocabulary: {token}")
+    if not valid_repeat_penalty(request.get("repeat_penalty", 1.0)):
+        raise ValueError("repeat_penalty must be a finite positive FP32 value")
     temperature, top_p = request["temperature"], request["top_p"]
     if (type(temperature) not in (float, int) or type(top_p) not in (float, int) or
             not 0 <= temperature <= sys.float_info.max or not 0 < top_p <= 1):
@@ -482,7 +572,7 @@ def validate_request(request, vocab, *, coordinator_length_check=False):
 
 def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_new_tokens=32,
                     temperature=0.0, top_k=0, top_p=1.0, seed=0, eos_ids=None, ignore_eos=False,
-                    messages=None, coordinator_length_check=False):
+                    messages=None, coordinator_length_check=False, stop_token_ids=None, repeat_penalty=1.0):
     """复用本地模型的聊天模板和 EOS 配置，保存实际送入模型的完整 token ID。"""
     config = json.loads((model / "config.json").read_text())
     if config.get("model_type") not in ('qwen3', 'qwen2_moe', 'qwen3_5', *MOE_TYPES):
@@ -527,8 +617,50 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
                 raise ValueError("model has no EOS ID; specify --eos-token-id or --ignore-eos")
     request = dict(token_ids=list(ids), max_new_tokens=max_new_tokens, temperature=temperature,
         top_k=top_k, top_p=top_p, seed=seed, eos_token_ids=list(dict.fromkeys(eos)))
+    if not valid_repeat_penalty(repeat_penalty):
+        raise ValueError("repeat_penalty must be a finite positive FP32 value")
+    if repeat_penalty != 1:
+        request["repeat_penalty"] = repeat_penalty
+    if stop_token_ids is not None:
+        if not isinstance(stop_token_ids, (tuple, list)):
+            raise ValueError("stop_token_ids must be a list")
+        request["stop_token_ids"] = list(stop_token_ids)
     validate_request(request, config["vocab_size"], coordinator_length_check=coordinator_length_check)
     return request
+
+
+def check_generation_stop(request, report, *, vocab_size, require_steps=False):
+    """/**
+     * 按原请求核对已接受序列和最终原因。不能将首个停止位置之后的 Token 当成有效输出。
+     * @param request 已提交的固定请求参数。
+     * @param report 单次或常驻会话的成功回执，原始序列保留触发停止的采样 ID。
+     * @param vocab_size 启动时确定的文本词表大小，所有 TP 分片共用全局 Token 编号。
+     * @param require_steps 单次 Qwen3.5 入口要求回传逐步记录。旧会话可同时省略准入标记和逐步记录。
+     */"""
+    ids = report.get("token_ids")
+    limit = request.get("max_new_tokens", 32)
+    if (not isinstance(ids, list) or not 1 <= len(ids) <= limit or
+            any(type(token) is not int or not 0 <= token < vocab_size for token in ids)):
+        raise RuntimeError("invalid session generated output")
+    reason = token_finish(request, ids[-1]) or "length"
+    if (report.get("finish_reason") != reason or (reason == "length" and len(ids) != limit)
+            or any(token_finish(request, token) for token in ids[:-1])):
+        raise RuntimeError("invalid session stopping condition")
+
+    if report.get("admitted", True) is not True:
+        raise RuntimeError("invalid generation admission")
+    if require_steps or "admitted" in report or "steps" in report:
+        steps = report.get("steps")
+        if (not isinstance(steps, list) or len(steps) != len(ids) or
+                any(not isinstance(step, dict) or type(step.get("token_id")) is not int or step["token_id"] != token
+                    for step, token in zip(steps, ids))):
+            raise RuntimeError("invalid generation steps")
+
+
+def visible_tokens(request, report):
+    """/** 仅在文本解码前去除指定停止符，原始结果、事件及用量仍包含这一步。 */"""
+    ids = report["token_ids"]
+    return ids[:-1] if ids and ids[-1] in request.get("stop_token_ids", ()) else ids
 
 
 def parse_report(text):
@@ -546,17 +678,18 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
                utilization=DEFAULT_GPU_MEMORY_UTILIZATION, max_batch=-1, max_batched_tokens=-1,
                cuda_graph=False, cuda_graph_padding=True, mtp=0):
     """运行同一个正式生成程序；文件记录输出，超时/中断终止整个进程组。"""
+    request = generation_wire_request(request)
     (output / "request.json").write_text(json.dumps(request, ensure_ascii=False, allow_nan=False))
     command = [str(binary), "--worker", str(worker), "--model", str(model),
                "--request", str(output / "request.json"), "--devices", devices]
-    family, model_type = model_identity(model)
+    family, model_type, vocab_size = model_output_spec(model)
     expected = family
     utilization = gpu_memory_utilization(family, utilization)
     command += schedule_arguments(family, max_batch, max_batched_tokens)
     command += graph_arguments(family, cuda_graph, cuda_graph_padding)
     command += mtp_arguments(family, mtp)
+    selected = list(map(int, devices.split(",")))
     if family in QWEN35_EXECUTORS:
-        selected = list(map(int, devices.split(",")))
         expected = qwen35_backend(selected, cuda_graph=cuda_graph, family=family)
         command += ["--model-type", QWEN35_EXECUTORS[family]]
         if utilization != DEFAULT_GPU_MEMORY_UTILIZATION:
@@ -572,24 +705,21 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
         check_qwen35_process(report, selected, process.pid, live=False, family=family, cuda_graph=cuda_graph,
                             cuda_graph_padding=cuda_graph_padding, mtp=mtp,
                             utilization=utilization, max_batch=max_batch, max_batched_tokens=max_batched_tokens)
-        if family == QWEN35_MOE_BACKEND or cuda_graph or len(selected) > 1:
-            empty = dict(active=False, tokens=0, capacity=0, device_bytes=0)
-            for key in ("cache_after_generate", "cache_after_unload"):
-                states = report.get(key)
-                if states != [empty] * len(selected) or any(
-                        type(row[k]) is not type(v) for row in states for k, v in empty.items()):
-                    raise RuntimeError("invalid Qwen3.5 per-worker release evidence")
     else:
-        check_compat_features(report, model_type, len(devices.split(",")), graph=cuda_graph, prefix=False)
+        check_workers(report.get("workers"), selected)
+        check_compat_features(report, model_type, len(selected), graph=cuda_graph, prefix=False)
+    # 兼容入口与统一执行器都要独立核实两次归还，不能用卸载成功覆盖生成结束时的占用。
+    for key in ("cache_after_generate", "cache_after_unload"):
+        check_empty_cache(report.get(key), len(selected), legacy=family not in QWEN35_EXECUTORS)
     if family not in QWEN35_EXECUTORS and cuda_graph:
         from .tp_graph import validate_graph
         if report.get("execution") != "decode_cuda_graph":
             raise RuntimeError("CUDA Graph execution mode mismatch")
-        world = len(devices.split(","))
-        validate_graph(report.get("graph"), world, True)
-        validate_graph(report.get("graph_after_unload"), world, True)
-    if report.get("request") != request or report.get("shutdown_complete") is not True:
+        validate_graph(report.get("graph"), len(selected), True)
+        validate_graph(report.get("graph_after_unload"), len(selected), True)
+    if not matches_generation_request(request, report.get("request")) or report.get("shutdown_complete") is not True:
         raise RuntimeError("generation request mismatch or incomplete shutdown")
+    check_generation_stop(request, report, vocab_size=vocab_size, require_steps=family in QWEN35_EXECUTORS)
     return report
 
 
@@ -612,9 +742,11 @@ def run_interactive(args, tokenizer, output):
                 request = prepare_request(args.model.resolve(), tokenizer, prompt, raw=args.raw,
                     thinking=args.thinking, max_new_tokens=args.max_new_tokens, temperature=args.temperature,
                     top_k=args.top_k, top_p=args.top_p, seed=args.seed, eos_ids=args.eos_token_id,
-                    ignore_eos=args.ignore_eos)
+                    ignore_eos=args.ignore_eos, stop_token_ids=getattr(args, "stop_token_id", None),
+                    repeat_penalty=getattr(args, "repeat_penalty", 1.0))
                 report = session.generate(request)
-                text = tokenizer.decode(report["token_ids"], skip_special_tokens=True, clean_up_tokenization_spaces=False)
+                text = tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True,
+                                        clean_up_tokenization_spaces=False)
                 item.update(status="PASS", text=text, native=report)
                 print(text, flush=True)
                 print(f"request={count}, finish={report['finish_reason']}, tokens={len(report['token_ids'])}", file=sys.stderr)
@@ -655,12 +787,14 @@ def main():
     parser.add_argument("--temperature", type=float, default=0.0)
     parser.add_argument("--top-k", type=int, default=0)
     parser.add_argument("--top-p", type=float, default=1.0)
+    parser.add_argument("--repeat-penalty", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--raw", action="store_true")
     parser.add_argument("--thinking", action="store_true")
     stop = parser.add_mutually_exclusive_group()
     stop.add_argument("--eos-token-id", type=int, action="append")
     stop.add_argument("--ignore-eos", action="store_true")
+    parser.add_argument("--stop-token-id", type=int, action="append", help="指定停止 ID，可重复传入，独立于模型 EOS")
     parser.add_argument("--output", type=Path, default=Path("generation-results"), help="日志根目录；每次创建独立子目录")
     args = parser.parse_args()
     output = args.output.resolve() / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8])
@@ -681,18 +815,15 @@ def main():
             return 0 if result["status"] == "PASS" else 1
         request = prepare_request(args.model.resolve(), tokenizer, args.prompt, raw=args.raw,
             thinking=args.thinking, max_new_tokens=args.max_new_tokens, temperature=args.temperature,
-            top_k=args.top_k, top_p=args.top_p, seed=args.seed, eos_ids=args.eos_token_id, ignore_eos=args.ignore_eos)
+            top_k=args.top_k, top_p=args.top_p, seed=args.seed, eos_ids=args.eos_token_id, ignore_eos=args.ignore_eos,
+            stop_token_ids=args.stop_token_id, repeat_penalty=args.repeat_penalty)
         report = run_native(args.binary.resolve(), args.worker.resolve(), args.model.resolve(), request, args.devices, output,
                             utilization=args.gpu_memory_utilization, max_batch=args.max_batch,
                             max_batched_tokens=args.max_batched_tokens, cuda_graph=args.cuda_graph,
                             cuda_graph_padding=args.cuda_graph_padding, mtp=args.mtp)
         ids = report["token_ids"]
-        if (not isinstance(ids, list) or not 1 <= len(ids) <= request["max_new_tokens"] or
-            any(type(token) is not int or token < 0 for token in ids)):
-            detail = repr(ids)[:256]
-            types = [type(token).__name__ for token in ids[:8]] if isinstance(ids, list) else type(ids).__name__
-            raise RuntimeError(f"invalid generated token IDs: values={detail}, types={types}")
-        text = tokenizer.decode(ids, skip_special_tokens=True, clean_up_tokenization_spaces=False)
+        text = tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True,
+                                clean_up_tokenization_spaces=False)
         result.update(status="PASS", text=text, native=report)
         print(text)
         print(f"finish={report['finish_reason']}, tokens={len(ids)}, logs={output}", file=sys.stderr)

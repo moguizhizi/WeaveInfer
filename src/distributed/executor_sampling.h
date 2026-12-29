@@ -41,12 +41,14 @@ uint32_t SelectDraftToken(const SamplingGroup &group, const float *scores, uint3
  * @param params 本代固定参数，禁止负温度和非法累计概率。
  * @param uniform 由本请求当前生成步取得的 [0,1) 双精度数，贪心和仅接收结果时传零。
  * @param plan 本卡加载时查询的布局。
- * @param scratch 按布局分配的本卡连续工作区，贪心和仅接收结果时不使用。
- * @param trace 非空时接收本行有效分数，仅诊断使用。
+ * @param scratch 按布局分配的本卡连续工作区，无惩罚的贪心与仅接收结果时不使用。
+ * @param trace 非空时接收惩罚前的原始行，仅诊断使用。
+ * @param history 进入当前生成步之前的已接受 ID，仅非默认惩罚时使用。
  * @return 同步确认后的整数 ID。非法分数或设备失败抛异常，不回退主机采样。
  */
 uint32_t SampleDeviceRow(const SamplingGroup &group, const LogitsView &view, float *output,
                          const SamplingParameters &params, double uniform,
-                         const SamplingWorkspace &plan, void *scratch, std::vector<float> *trace);
+                         const SamplingWorkspace &plan, void *scratch, std::vector<float> *trace,
+                         const RepeatHistory &history = RepeatHistory{});
 
 } // namespace weaveinfer::distributed

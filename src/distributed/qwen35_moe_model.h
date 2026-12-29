@@ -1,6 +1,7 @@
 #pragma once
 
 #include "qwen35_moe_block.h"
+#include <optional>
 #include <variant>
 
 namespace weaveinfer::distributed::qwen35_moe {
@@ -44,6 +45,15 @@ struct Layer {
     std::variant<LocalMlp, Block> feedForward; ///< 本地稠密投影或本层独立的稀疏执行入口。
 };
 
+/** 单卡预测层。所有设备参数由本卡权重对象持有，与主模型共用输入词表和输出头。 */
+struct Prediction {
+    const void *fusion;        ///< FP16 [H, 2H]，左半输入为词向量，右半为上一步隐藏态。
+    const float *embedding;    ///< FP32 [H]，融合前的词向量归一化增量。
+    const float *hidden;       ///< FP32 [H]，融合前的隐藏态归一化增量。
+    const float *norm;         ///< FP32 [H]，预测输出归一化增量。
+    Layer layer;               ///< 独立的全注意力、共享及路由专家，不加入主网络层序。
+};
+
 /** 单卡 Qwen3.5 MoE 文本模型。持有全部投影和层计划，EP 通信组由 Worker 提供并保持到卸载完成。 */
 class Model {
 public:
@@ -61,6 +71,7 @@ public:
 
     const Qwen35MoeText &Config() const { return config; }
     const Layer &At(size_t i) const { return layers.at(i); }
+    const Prediction &Draft() const { return prediction.value(); }
     const void *Embedding() const { return embedding; }
     const float *Norm() const { return norm; }
     const void *Output() const { return output; }
@@ -72,6 +83,7 @@ private:
     const void *embedding;              ///< FP16 [词表, H]，本卡完整词表。
     const float *norm;                  ///< FP32 [H]，末层归一化增量。
     const void *output;                 ///< FP16 [词表, H]，可以和输入词表共享地址。
+    std::optional<Prediction> prediction; ///< 仅 MTP 开启时绑定，随本卡模型卸载。
     std::vector<Layer> layers;          ///< 按原始模型顺序保存，建成后不变。
 };
 

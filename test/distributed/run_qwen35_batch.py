@@ -234,13 +234,13 @@ def native(args, directory, row, *, peer=False, shared=False):
 
 
 def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, peer=False, probe=native, world=1,
-              device_backend=None, model_free=False, device_warmup=1):
+              device_backend=None, model_free=False, device_warmup=1, device_worlds=None):
     """/**
      * 后台按指定组执行合成、主机或设备检查并增量保存报告。
      * @param title 验收范围名称。
      * @param fixtures 合成用例名到预期异常的映射。
      * @param host 主机用例名列表。
-     * @param device 单卡设备用例名列表。
+     * @param device 全部设备用例名，先按完整矩阵核对数量，再按指定卡数选择。
      * @param verify_fixture 生成并核对单个合成用例。
      * @param verify_device 核对实际前向记录和输出。
      * @param peer 将检查器切换到同批退出场景。
@@ -249,6 +249,7 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
      * @param device_backend 跨多个 TP 规模的设备套件可提供总体说明，实际配置仍逐例记录。
      * @param model_free 纯通信专项使用 --build 和 --architecture 选择设备，无需模型目录。
      * @param device_warmup 设备用例预热次数，加载阶段就应拒绝的测试填零。
+     * @param device_worlds 可选的设备用例名到 TP 卡数的映射。省略时按原套件运行。
      * @return 全部检查通过时返回零，否则返回非零。
      */"""
     parser = argparse.ArgumentParser(description=title)
@@ -258,6 +259,8 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
     parser.add_argument("--model", type=Path)
     parser.add_argument("--architecture")
     parser.add_argument("--output", type=Path, required=True)
+    if device_worlds is not None:
+        parser.add_argument("--world", type=int, choices=sorted(set(device_worlds.values())))
     args = parser.parse_args()
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():
@@ -272,6 +275,14 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
 
     if len(fixtures) + len(host) + len(device) > 50:
         parser.error("单个脚本用例总数超过 50")
+    if device_worlds is not None:
+        if set(device_worlds) != set(device) or world not in device_worlds.values():
+            parser.error("设备用例卡数配置不完整")
+        if args.world is not None and not on_device:
+            parser.error("--world 仅用于设备检查")
+        if on_device:
+            world = args.world if args.world is not None else world
+            device = tuple(name for name in device if device_worlds[name] == world)
     cases = fixtures if args.fixtures_only else (device if on_device else host)
     if not cases:
         parser.error("所选模式没有用例，请选择有对应检查的模式")

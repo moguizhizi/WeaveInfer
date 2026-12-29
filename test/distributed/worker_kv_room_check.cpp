@@ -28,9 +28,10 @@ std::vector<int> Seed(PagedCacheManager &pool, int count, int token = 7) {
 /**
  * 以实际主机目录和两个物理池验证回载分配，不发送设备传输。
  * @param mode 初始有 6 个缓存页和 2 个空闲页，按场景保护不同的驻留段或传输页。
+ * @param direct 为真时验证 MoE 的页号表，其他情况验证张量描述符。
  * @return 选中长度、保留长度、回载页、最小输入长度、准入结果、各池实际淘汰数及持有页数。
  */
-std::vector<size_t> ReloadRoom(const std::string &mode) {
+std::vector<size_t> ReloadRoom(const std::string &mode, bool direct = false) {
     constexpr int page = 128;
     PagedCacheManager k, v;
     std::vector<int> ids;
@@ -96,26 +97,62 @@ std::vector<size_t> ReloadRoom(const std::string &mode) {
     Cache index({&k, &v}, page, 4, 4);
     Data key, value;
     size_t calls = 0;
-    const bool ok = host.Claim(plan, count, {&key, &value}, [&](size_t reload) {
+    std::vector<std::vector<int>> maps(2);
+    const auto prepare = [&](size_t reload) {
         if (++calls != 1 || reload != count - kept) throw std::runtime_error("incorrect reload demand");
         for (size_t i = 0; i < kept; ++i)
             if (k.pageRefCount.at(ids[i]) != 1 || v.pageRefCount.at(ids[i]) != 1)
                 throw std::runtime_error("unprotected prefix");
         return index.PrepareReload(reload, minimum, capacity);
-    });
-    if (!calls || key.pageIndex != value.pageIndex || key.pageIndex.size() != (ok ? count : 0) ||
-        (ok && !std::equal(plan.resident.begin(), plan.resident.end(), key.pageIndex.begin())))
+    };
+    const bool ok = direct ? host.ClaimPages(plan, count, maps, prepare)
+                           : host.Claim(plan, count, {&key, &value}, prepare);
+    const auto &claimed = direct ? maps.front() : key.pageIndex;
+    const auto &other = direct ? maps.back() : value.pageIndex;
+    if (!calls || claimed != other || claimed.size() != (ok ? count : 0) ||
+        (ok && !std::equal(plan.resident.begin(), plan.resident.end(), claimed.begin())))
         throw std::runtime_error("inconsistent host reload ownership");
-    const auto held = key.pageIndex.size();
+    const auto held = claimed.size();
     for (auto *pool : {&k, &v}) {
         std::vector<int> owners(8);
-        for (int id : key.pageIndex)
+        for (int id : claimed)
             if (++owners.at(id) != 1) throw std::runtime_error("duplicate reload page");
         if (pool->pageRefCount != owners) throw std::runtime_error("wrong reload page ownership");
     }
-    for (int id : key.pageIndex)
+    for (int id : claimed)
         if (k.transfers.count(id) || v.transfers.count(id)) throw std::runtime_error("claimed protected page");
-    for (auto *target : {&key, &value}) ReleasePagedCacheReferences(*target, true);
+
+    if (!ok && !direct) {
+        for (auto *target : {&key, &value}) {
+            if (target->isPagedKVCache || target->pagedKVCacheData || !target->pageIndex.empty() ||
+                target->lastPageLen || !target->dims.empty() || !target->strides.empty() ||
+                !target->expansionDims.empty() || target->cudaData)
+                throw std::runtime_error("declined reload left a bound descriptor");
+        }
+
+        // 首次回载 5 页后无法追加 129 个 Token，改在驻留段末尾恢复，复用原描述符和追加预算。
+        if (mode == "cross") {
+            plan.snapshots.at(kept - 1).slot = store->Stage({1});
+            const bool retried = host.Claim(plan, kept, {&key, &value}, [&](size_t reload) {
+                return !reload && index.PrepareReload(reload, minimum, capacity);
+            });
+            if (!retried || !key.isPagedKVCache || !value.isPagedKVCache ||
+                key.pagedKVCacheData != &k || value.pagedKVCacheData != &v ||
+                key.pageIndex != plan.resident || value.pageIndex != plan.resident ||
+                key.lastPageLen != page || value.lastPageLen != page)
+                throw std::runtime_error("failed to retry with a shorter resident prefix");
+            for (int id : plan.resident)
+                if (k.pageRefCount.at(id) != 1 || v.pageRefCount.at(id) != 1)
+                    throw std::runtime_error("incorrect retry reference count");
+        }
+    }
+
+    if (direct) {
+        k.ReleasePageIndices(maps.front());
+        v.ReleasePageIndices(maps.back());
+    } else {
+        for (auto *target : {&key, &value}) ReleasePagedCacheReferences(*target, true);
+    }
     for (auto *pool : {&k, &v}) {
         if (std::any_of(pool->pageRefCount.begin(), pool->pageRefCount.end(), [](int refs) { return refs != 0; }))
             throw std::runtime_error("leaked host reload reference");
@@ -278,6 +315,31 @@ std::vector<size_t> Observe(const std::string &mode) {
     }
     auto fence = std::make_shared<hicache::Fence>([] { throw std::runtime_error("retired a protected page"); });
     Cache cache({&k, &v}, 1, 4, 4);
+    if (mode == "claim_pages") {
+        // 原请求发布三页。另两个请求共享，先归还原请求，再清空索引并逐个解除引用。
+        auto ids = Take(k, 3);
+        if (Take(v, 3) != ids ||
+            !cache.Publish(1, {7, 8, 9}, ids, [] { return std::make_unique<int>(3); }))
+            throw std::runtime_error("cannot publish test prefix");
+        std::vector<std::vector<int>> a(2), b(2);
+        const auto &entry = cache.Entries().front();
+        if (!cache.ClaimPages(entry, a) || !cache.ClaimPages(entry, b) || a != b || a[0] != ids || a[1] != ids)
+            throw std::runtime_error("prefix maps differ");
+
+        for (auto *pool : {&k, &v}) pool->ReleasePageIndices(ids);
+        std::vector<size_t> result{cache.PageRoom(capacity).second, cache.Clear()};
+        for (int remaining : {2, 1, 0}) {
+            for (auto *pool : {&k, &v})
+                for (int page : ids)
+                    if (pool->pageRefCount.at(page) != remaining) throw std::runtime_error("wrong page reference");
+            result.push_back(cache.PageRoom(capacity).second);
+            if (!remaining) break;
+            auto &owner = remaining == 2 ? a : b;
+            k.ReleasePageIndices(owner[0]);
+            v.ReleasePageIndices(owner[1]);
+        }
+        return result;
+    }
     if (mode == "two_limits" || mode == "logical_limit") {
         // K 剩 3 空闲加 20 可回收，V 余 7 空闲但已有 16 张活动页。
         Seed(k, 20);
@@ -393,6 +455,7 @@ int main(int argc, char **argv) {
     try {
         const std::string name(argv[1]);
         const auto counts = name.rfind("independent_", 0) == 0 ? Independent(name.substr(12)) :
+                            name.rfind("moe_reload_", 0) == 0 ? ReloadRoom(name.substr(11), true) :
                             name.rfind("reload_", 0) == 0 ? ReloadRoom(name.substr(7)) :
                             name.rfind("demand_", 0) == 0 ? Demand(name.substr(7)) : Observe(name);
         std::cout << R"({"backend":"worker/host","status":"PASS","scenario":")" << argv[1] << R"(","pages":[)";

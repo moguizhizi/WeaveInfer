@@ -1,4 +1,5 @@
 #include "distributed/executor_failure.h"
+#include "distributed/executor_batch.h"
 #include "distributed/executor_result.h"
 
 #include <fstream>
@@ -12,6 +13,51 @@ namespace {
 /** 检查器自身错误必须非零退出，不能伪装成协议正常拒绝。 */
 void Check(bool ok) {
     if (!ok) throw std::logic_error("executor failure evidence mismatch");
+}
+
+/**
+ * 让正式预检在混合批次尾行拒绝错误计划，再经正式协议还原原始请求键。
+ * @param a 正常的首行 Prefill，先于错误行通过本卡检查。
+ * @param b 原始 Decode 指令，校验失败时其代次不能被活动表中较新代次替换。
+ * @param code 本例检查的公共错误编号。
+ */
+void CheckPreflight(const ExecutorCommand &a, const ExecutorCommand &b, uint32_t code) {
+    using namespace sync_worker;
+    const RequestKey newer{b.key.uuid, b.key.generation + 1};
+    if (code == 6) {
+        Check(BeginConflict(b.key, b.key) == ExecutorCode::REQUEST_EXISTS);
+        Check(BeginConflict(newer, b.key) == ExecutorCode::GENERATION_MISMATCH);
+        Check(BeginConflict(a.key, b.key) == ExecutorCode::BUSY);
+        return;
+    }
+    if (code != 7 && code != 8 && code != 12) return;
+
+    ActiveRequests active;
+    const BeginInfo head{a.key, 1, 0, {0, 1, 0}, false, "test"};
+    active.emplace(a.key.uuid, ActiveRequest{head, 0, std::nullopt, 0, 0});
+    if (code != 7) {
+        const BeginInfo tail{code == 8 ? newer : b.key, 2, 0, {1, 1, 0}, false, "test"};
+        active.emplace(b.key.uuid, ActiveRequest{tail, b.start + 1, 7, 1, 1});
+    }
+    float slots[]{3, 7};
+    SampleBindings previous{slots, 2, 1};
+    previous.slots[0] = 1;
+    try {
+        (void)PrepareBatch({a, b}, active, slots, 2, 0, &previous);
+        Check(false);
+    } catch (const ExecutorFailure &error) {
+        Check(previous.count == 1 && previous.slots.front() == 1 && !active.at(a.key.uuid).computed);
+        if (code != 7) Check(active.at(b.key.uuid).computed == b.start + 1);
+        const auto frame = EncodeExecutorFailure(error.detail, {17, 9, 1, ExecutorOp::ExecuteBatch});
+        try {
+            ValidateExecution(frame, 17, 9, 1, EncodePlans({a, b}));
+            Check(false);
+        } catch (const ExecutorFailure &decoded) {
+            const auto &detail = decoded.detail;
+            Check(uint32_t(detail.code) + 1 == code && detail.scope == ErrorScope::Request);
+            Check(detail.key && *detail.key == b.key && !detail.usage && !detail.nativeCode);
+        }
+    }
 }
 
 /** 区分空值和已知为零的资源。对照由 Python 独立编码的报文和本地结果解包路径。 */
@@ -62,6 +108,7 @@ int main(int argc, char **argv) {
         b.step = 2;
         const auto plans = EncodePlans({a, b});
         const auto code = uint32_t(std::stoul(argv[1]));
+        CheckPreflight(a, b, code);
         try {
             ValidateExecution(frame, 17, 9, 1, plans);
         } catch (const ExecutorFailure &failure) {

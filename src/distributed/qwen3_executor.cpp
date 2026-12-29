@@ -71,7 +71,7 @@ public:
             !plan.vocabSize || plan.vocabSize > UINT32_MAX || !plan.vocabCount ||
             plan.vocabBegin >= plan.vocabSize || plan.vocabCount > plan.vocabSize - plan.vocabBegin)
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Worker, "mismatched Qwen3 TP plan"};
-        FeatureSet enabled{"text", "single_request", "host_logits"};
+        FeatureSet enabled{"text", "single_request", "host_logits", "request_identity"};
         if (p.options.graph) enabled.emplace_back("legacy_decode_graph");
         if (p.options.prefixCache) enabled.emplace_back("prefix_cache");
         if (p.options.precision != "float16" || !p.options.pageSize || p.options.pageSize != uint32_t(GetPageLen()) ||
@@ -107,8 +107,7 @@ public:
         };
         if (!io.weights || isolated) return reject(Code::NOT_READY, "model unavailable");
         if (p.accepted) return reject(Code::UNSUPPORTED, "Qwen3 compatibility path cannot replay generated history");
-        if (current) return reject(current->begin.key.uuid == p.key.uuid ? Code::REQUEST_EXISTS : Code::BUSY,
-                                   "Qwen3 request already active");
+        if (current) return reject(BeginConflict(current->begin.key, p.key), "Qwen3 request already active");
         if (released.AlreadyReleased(p.key))
             return reject(Code::GENERATION_MISMATCH, "already released generation");
         if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
@@ -143,7 +142,10 @@ public:
         if (input.release || input.items.size() != 1 || input.tokens.data || input.positions.data)
             return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "expected one local Qwen3 item"};
         const auto &item = input.items.front();
-        if (item.offset || !item.count || !item.pageMap.empty() || !item.sampleStep || item.decodeToken)
+        const bool slot = input.deviceScoresOnly && item.phase == Phase::Decode;
+        if (item.offset || !item.count || !item.pageMap.empty() || !item.sampleStep ||
+            bool(item.decodeToken) != slot || item.decodeId.has_value() != slot ||
+            (input.deviceScoresOnly && (input.uncachedPosition || input.localTokens)))
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "invalid Qwen3 batch layout", item.key};
 
         if (input.uncachedPosition) {
@@ -158,11 +160,11 @@ public:
             if (req.begin.cancelled || item.context != req.begin.context || item.start != req.computed ||
                 *item.sampleStep != req.nextStep || item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
                 (prefill && (item.count != req.prompt - req.computed || input.localTokens)) ||
-                (!prefill && (item.count != 1 || !input.localTokens || input.localTokens->size() != 1)))
+                (!prefill && (item.count != 1 || (!slot && (!input.localTokens || input.localTokens->size() != 1)))))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid Qwen3 range or step", item.key};
             if (item.count > req.capacity - req.computed)
                 return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Request, "Qwen3 request capacity exhausted", item.key};
-            if (!prefill && input.localTokens->front() >= model.vocabSize)
+            if (!prefill && (slot ? *item.decodeId : input.localTokens->front()) >= model.vocabSize)
                 return ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "Qwen3 prefill token ID outside vocabulary", item.key};
         }
 
@@ -172,11 +174,12 @@ public:
             if (input.uncachedPosition)
                 host = Layer().Prefill(*input.localTokens, *input.uncachedPosition, &scores);
             else if (item.phase == Phase::Prefill)
-                host = Layer().ExecutePrefill(&scores);
+                host = Layer().ExecutePrefill(&scores, input.deviceScoresOnly);
             else
-                host = Layer().Decode(input.localTokens->front(), &scores);
-            if (!scores || host.size() != model.vocabCount) throw std::runtime_error("invalid Qwen3 local logits");
-            DeviceBuffer buffer{std::move(scores), host.size() * sizeof(float), {}};
+                host = Layer().Decode(slot ? *item.decodeId : input.localTokens->front(), &scores, item.decodeToken);
+            if (!scores || host.size() != (input.deviceScoresOnly ? 0u : model.vocabCount))
+                throw std::runtime_error("invalid Qwen3 local logits");
+            DeviceBuffer buffer{std::move(scores), model.vocabCount * sizeof(float), {}};
             LogitsView view{std::move(buffer), model.vocabCount, model.vocabBegin, model.vocabCount,
                             {{item.key, *item.sampleStep}}, std::move(host)};
             ResourceUsage added{};
@@ -222,10 +225,20 @@ public:
         if (p.cacheStorage)
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "legacy storage statistics unavailable"};
         StateSnapshot state{io.weights && !isolated, std::nullopt, std::nullopt};
+        if (p.scope == QueryScope::Release) {
+            if (!state.loaded) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
+            return released.QueryRelease(p);
+        }
         if (p.scope == QueryScope::Request) {
-            if (!p.uuid) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "missing UUID"};
-            RequestKey key{*p.uuid, p.generation.value_or(current ? current->begin.key.generation : 0)};
-            if (auto error = Check(key)) return *error;
+            if (!p.uuid || *p.uuid == RequestId{} || (p.generation && !*p.generation))
+                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "invalid Qwen3 query"};
+            const RequestKey asked{*p.uuid, p.generation.value_or(0)};
+            if (!state.loaded) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable", asked};
+            if (!current || current->begin.key.uuid != asked.uuid)
+                return ExecutorError{Code::REQUEST_NOT_FOUND, Scope::Operation, "unknown Qwen3 request", asked};
+            const auto key = current->begin.key;
+            if (p.generation && !(key == asked))
+                return ExecutorError{Code::GENERATION_MISMATCH, Scope::Operation, "stale Qwen3 query", asked};
             state.request = RequestProgress{key, current->computed};
             state.usage = ResourceUsage{Pages(current->computed), 0, 0};
         } else if (p.uuid || p.generation) {

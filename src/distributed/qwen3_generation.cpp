@@ -1,6 +1,7 @@
 #include "distributed/qwen3_limits.h"
 #include "distributed/qwen3_generation.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace weaveinfer {
@@ -36,6 +37,7 @@ GenerationBackend Qwen3GenerationAdapter::Bind() & {
 }
 
 void Qwen3GenerationAdapter::Invalidate() {
+    deviceSteps = 0;
     states.clear();
     checkActive = true;
 }
@@ -59,13 +61,27 @@ std::optional<ExecutorReply> Qwen3GenerationAdapter::Submit(const ExecutorComman
                 reply.enabled = loaded.front().enabled;
                 for (auto &local : loaded) reply.rankFeatures.push_back(std::move(local.enabled));
             }
+            deviceSampling = std::find(reply.enabled.begin(), reply.enabled.end(), "gpu_sampling") != reply.enabled.end();
+            requestIdentity = std::find(reply.enabled.begin(), reply.enabled.end(), "request_identity") != reply.enabled.end();
             states.clear();
             checkActive = false;
             break;
         }
         case ExecutorOp::ExecuteBatch:
             if (cmd.release) throw std::logic_error("legacy protocol cannot release a preempted allocation");
-            if (cmd.phase == Phase::Prefill) {
+            if (cmd.phase == Phase::Prefill) deviceSteps = 0;
+            if (deviceSampling) {
+                if (input.previous) throw std::logic_error("unexpected host token for device sampling");
+                if (cmd.phase == Phase::Prefill) states.clear();
+                auto sampled = group.SampleCompatPlan(cmd, input.sampling, input.cancelFd, input.cancelled);
+                if (sampled) ++deviceSteps;
+                return sampled;
+            }
+            if (requestIdentity) {
+                if (cmd.phase == Phase::Prefill) states.clear();
+                reply.logits = group.ExecuteQwen3Plan(cmd, input.previous, input.cancelFd, input.cancelled);
+                if (reply.logits.empty()) return std::nullopt;
+            } else if (cmd.phase == Phase::Prefill) {
                 if (cmd.start || cmd.count != cmd.prompt.size() || cmd.step != 1 || input.previous)
                     throw std::logic_error("invalid Qwen3 initial batch");
                 states.clear();
@@ -82,7 +98,7 @@ std::optional<ExecutorReply> Qwen3GenerationAdapter::Submit(const ExecutorComman
             reply.computed = cmd.start + cmd.count;
             break;
         case ExecutorOp::EndRequest:
-            states = group.EndQwen3RequestWithState();
+            states = requestIdentity ? group.EndQwen3RequestWithState(cmd) : group.EndQwen3RequestWithState();
             break;
         case ExecutorOp::ClearCache:
             group.ClearQwen3PrefixCache();
@@ -90,6 +106,8 @@ std::optional<ExecutorReply> Qwen3GenerationAdapter::Submit(const ExecutorComman
             break;
         case ExecutorOp::UnloadModel:
             group.UnloadQwen3();
+            deviceSampling = false;
+            requestIdentity = false;
             Invalidate();
             break;
         default:

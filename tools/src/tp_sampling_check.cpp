@@ -115,29 +115,84 @@ static int CheckAgreement(const std::string &name) {
 }
 
 /**
+ * 验证固定负载计时只在首个请求核对全组，拒绝失败的预热、变更输入或独立采样分歧。
+ * @param name 单个主机用例名称。
+ * @return 仅当判定结果及核对次数与预期一致时返回零。
+ */
+static int CheckWarmup(const std::string &name) {
+    SamplingWarmup warm;
+    RequestKey first{};
+    first.uuid.front() = 1;
+    first.generation = 1;
+    auto next = first;
+    ++next.uuid.front();
+    SamplingParameters params{0.75, 5, 0.9, 7};
+    std::vector<uint32_t> prompt{1, 2};
+    warm.Begin(first, prompt, params);
+    int checks = 0;
+    auto verify = [&] {
+        ++checks;
+        if (name == "failed") throw std::runtime_error("verification failed");
+    };
+    bool accepted = false;
+    if (name == "failed") {
+        try {
+            warm.Check(first, 1, 10, verify);
+            return 1;
+        } catch (const std::runtime_error &) {
+            accepted = warm.Check(next, 1, 10, verify);
+        }
+    } else {
+        if (!warm.Check(first, 1, 10, verify) || !warm.Check(first, 2, 11, verify)) return 1;
+        if (name == "seed") ++params.seed;
+        else if (name == "input") ++prompt.back();
+        else if (name == "reentry") ++next.generation;
+        else if (name != "match" && name != "diverged" && name != "longer") return 2;
+
+        try {
+            warm.Begin(next, prompt, params);
+            accepted = warm.Check(next, 1, 10, verify) &&
+                       warm.Check(next, 2, name == "diverged" ? 12 : 11, verify);
+            if (name == "longer") accepted = accepted && warm.Check(next, 3, 12, verify);
+        } catch (const std::invalid_argument &) {
+            if (name != "input" && name != "seed" && name != "reentry") throw;
+        }
+    }
+    const bool pass = accepted == (name == "match") && checks == (name == "failed" ? 1 : 2);
+    std::cout << Json(Json::object{{"status", pass ? "PASS" : "FAIL"}, {"warmup", name},
+        {"accepted", accepted}, {"checks", checks}}).dump() << std::endl;
+    return pass ? 0 : 1;
+}
+
+/**
  * 用确定的概率边界验证正式 CPU 采样入口，不启动 worker 或 CUDA。
  * @param argc 无参数时保留旧版全部黄金用例，指定单项时传入两个附加参数。
- * @param argv --case 选择采样用例，--stream 选择随机数状态用例，--agreement 检查多卡记录。
+ * @param argv --case 选择采样用例，--stream 选择随机数状态用例，--agreement 检查多卡记录，--warmup 检查预热基准。
  * @return 所有黄金输出和拒绝路径符合预期时为 0，否则为 1；输出逐例 JSON。
  */
 int main(int argc, char **argv) {
+    if (argc == 3 && std::string(argv[1]) == "--warmup") return CheckWarmup(argv[2]);
     if (argc == 3 && std::string(argv[1]) == "--agreement") return CheckAgreement(argv[2]);
     if (argc == 3 && std::string(argv[1]) == "--stream") return CheckStream(argv[2]);
     if (argc != 1 && (argc != 3 || std::string(argv[1]) != "--case")) return 2;
     Json::array cases;
     bool passed = true;
     auto check = [&](const std::string &name, const std::vector<float> &logits,
-                     GenerationOptions options, double draw, int expected) {
+                     GenerationOptions options, double draw, int expected, const RepeatHistory &history = RepeatHistory{},
+                     bool expectNonfinite = false) {
         if (argc == 3 && name != argv[2]) return;
         Json::object row{{"case", name}, {"expected", expected}, {"backend", "coordinator_cpu_sampler"}};
         bool correct = false;
         try {
-            auto token = SampleCpuReference(logits, options, draw);
+            auto token = SampleCpuReference(logits, options, draw, history);
             row["actual"] = static_cast<long long>(token);
             correct = expected >= 0 && token == uint32_t(expected);
+        } catch (const NonfiniteCpuLogits &error) {
+            row["error"] = error.what();
+            correct = expected < 0 && expectNonfinite;
         } catch (const std::exception &error) {
             row["error"] = error.what();
-            correct = expected < 0;
+            correct = expected < 0 && !expectNonfinite;
         }
         row["status"] = correct ? "PASS" : "FAIL";
         row["max_abs_error"] = correct ? 0 : 1;
@@ -148,6 +203,27 @@ int main(int argc, char **argv) {
         passed = passed && correct;
     };
     GenerationOptions options;
+    if (argc == 3) {
+        RepeatHistory history;
+        history.Push(0);
+        history.Push(0);
+        GenerationOptions penalized;
+        penalized.repeatPenalty = 2;
+        check("penalty_positive", {8, 3}, penalized, 0, 1, history);
+        check("penalty_negative", {-1, -3}, penalized, 0, 1, history);
+        check("penalty_mul_overflow", {std::numeric_limits<float>::lowest(), 3}, penalized, 0, -1, history, true);
+        penalized.temperature = 1;
+        penalized.topK = 1;
+        check("penalty_topk", {8, 3}, penalized, 0, 1, history);
+        penalized.repeatPenalty = 0.5;
+        check("penalty_div_overflow", {std::numeric_limits<float>::max(), 3}, penalized, 0, -1, history, true);
+        penalized.repeatPenalty = 2;
+        for (uint32_t i = 0; i < RepeatHistory::window; ++i) history.Push(1);
+        check("penalty_window", {1, 2}, penalized, 0, 0, history);
+        penalized.repeatPenalty = 0;
+        check("penalty_zero", {1, 2}, penalized, 0, -1, history);
+    }
+
     check("greedy_tie", {1, 3, 3, -2}, options, 0.9, 1);
     check("greedy_negative", {-5, -2, -4}, options, 0, 1);
     options.temperature = 1;
@@ -173,8 +249,8 @@ int main(int argc, char **argv) {
     check("tiny_temperature", {-3.4e38f, 3.4e38f}, options, 0.99, 1);
     options = GenerationOptions{};
     check("empty", {}, options, 0, -1);
-    check("nan_logits", {std::numeric_limits<float>::quiet_NaN()}, options, 0, -1);
-    check("inf_logits", {std::numeric_limits<float>::infinity()}, options, 0, -1);
+    check("nan_logits", {std::numeric_limits<float>::quiet_NaN()}, options, 0, -1, {}, true);
+    check("inf_logits", {std::numeric_limits<float>::infinity()}, options, 0, -1, {}, true);
     check("draw_one", {0}, options, 1, -1);
     check("draw_negative", {0}, options, -0.1, -1);
     check("draw_nan", {0}, options, std::numeric_limits<double>::quiet_NaN(), -1);

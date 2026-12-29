@@ -17,6 +17,8 @@ from weaveinfer.qwen3_process_session import (
 
 BROKEN = dict(mux_wrong_id="ID or UUID mismatch", mux_wrong_uuid="ID or UUID mismatch",
               mux_bad_index="out-of-order token", mux_bad_result="ID or UUID mismatch",
+              mux_bad_step="generation steps", mux_missing_step="generation steps", mux_not_admitted="admission",
+              mux_vocab_stream="invalid or out-of-order token event", mux_vocab_final="invalid session generated output",
               mux_disconnect="session disconnected")
 REJECTED = dict(mux_cancel=GenerationCancelled, mux_observer=GenerationObserverError, mux_reject=GenerationRejected)
 FIXTURES = (*BROKEN, *REJECTED, "mux_reorder", "mux_slow", "mux_duplicate", "mux_bad_capability")
@@ -25,24 +27,24 @@ WAKE = ("wake_early", "wake_wrong_group", "wake_spurious", "wake_barrier", "wake
         "wake_cancel", "wake_incoming", "wake_disconnect", "wake_compute", "wake_release",
         "wake_preempt_cancel", "wake_failed_release", "wake_isolation", "wake_replacement")
 MONITOR = ("monitor_idle_exit_first", "monitor_idle_exit_last", "monitor_heartbeat_timeout", "monitor_group_isolation")
-# 顺序为创建尝试、间隔等待、加载失败、成功恢复。恢复成功不会重置累计上限。
-REBUILD = {"rebuild_ok": (1, 1, 0, 1), "rebuild_retry": (2, 2, 1, 1), "rebuild_exhaust": (2, 2, 2, 0),
-           "rebuild_repeat": (2, 2, 0, 2), "rebuild_healthy": (0, 0, 0, 0), "rebuild_abort": (0, 1, 0, 0)}
-HOST = (*REBUILD, *MONITOR, *WAKE, *QUEUE, "session_cancel", "session_legacy", "session_partial", "session_bad_uuid", "session_duplicate",
+HOST = (*MONITOR, *WAKE, *QUEUE, "session_cancel", "session_legacy", "session_partial", "session_bad_uuid", "session_duplicate",
         "session_truncated", "session_bad_id", "session_pressure")
 
 
-def fixture(directory, name, row):
+def fixture(directory, name, row, *, broken=BROKEN, rejected=REJECTED):
     """/**
      * 向真实 Python 客户端提交两个请求并检查各自的 Token 和最终应答。
      * @param directory 每例独立的模拟模型与会话日志目录。
      * @param name 夹具的成功或故障模式。
      * @param row 记录实际事件、错误和回收状态。
+     * @param broken 必须隔离连接的应答与预期报错。
+     * @param rejected 允许会话继续使用的请求级异常。
      */"""
+    rejection = name.startswith("mux_round_reject_")
     config = dict(model_type="qwen3_5", text_config=dict(model_type="qwen3_5_text", vocab_size=16))
     (directory / "config.json").write_text(json.dumps(config))
     binary = Path(__file__).with_name("qwen35_entry_fixture.py").resolve()
-    session = Qwen3ProcessSession(binary, binary, directory, "0", directory / "logs", timeout=8,
+    session = Qwen3ProcessSession(binary, binary, directory, "0", directory / "logs", timeout=8, online=rejection,
                                   environment=dict(os.environ, CUDA_VISIBLE_DEVICES="0"))
     if name == "mux_bad_capability":
         try:
@@ -87,9 +89,16 @@ def fixture(directory, name, row):
                     raise
             else:
                 raise AssertionError("active UUID reused")
-        second = pool.submit(session.generate, dict(token_ids=[3], max_new_tokens=1), on_token=observe_b, _uuid=b,
+        other = dict(token_ids=[3], max_new_tokens=2 if rejection else 1)
+        if name == "mux_large_sampling":
+            other.update(temperature=10**18 - 1, repeat_penalty=10**18 + 1)
+        if name == "mux_round_reject_waiting":
+            other["max_new_tokens"] = None  # 原生入队校验失败时，不能再用非法上限解释空步骤。
+        silent = name in ("mux_round_reject_bad_steps", "mux_round_reject_outside_vocab", "mux_vocab_final")
+        second = pool.submit(session.generate, other,
+                             on_token=None if silent else observe_b, _uuid=b,
                              cancel_event=cancel if name == "mux_cancel" else None)
-        if name in BROKEN:
+        if name in broken:
             errors = []
             for future in (second, first):
                 try:
@@ -97,27 +106,39 @@ def fixture(directory, name, row):
                 except RuntimeError as exc:
                     errors.append(str(exc))
             row["errors"] = errors
-            if len(errors) != 2 or BROKEN[name] not in errors[0] or session.state != "failed":
+            if name == "mux_vocab_stream" and events[1]:
+                raise AssertionError("out-of-vocabulary token reached the callback")
+            if len(errors) != 2 or broken[name] not in errors[0] or session.state != "failed":
                 raise AssertionError(f"unexpected disconnect evidence {errors}")
         else:
             try:
                 result = second.result(timeout=6)
             except (GenerationRejected, GenerationObserverError) as exc:
-                if (type(exc) != REJECTED.get(name) or exc.report["uuid"] != b or
+                if (type(exc) != rejected.get(name) or exc.report["uuid"] != b or
                         exc.report["id"] != 2 or exc.report["error"] != name):
                     raise
                 row["failure_b"] = type(exc).__name__
+                if rejection:
+                    steps = [dict(token_id=4)] if name == "mux_round_reject_partial" else []
+                    if exc.report["steps"] != steps or exc.report["admitted"] != (name != "mux_round_reject_waiting"):
+                        raise AssertionError("lost rejection progress")
             else:
                 if name in REJECTED or (result["id"], result["uuid"], result["token_ids"]) != (2, b, [4]):
                     raise AssertionError("incorrect B result")
+                if name == "mux_large_sampling":
+                    echo = row["echo"] = result["request"]
+                    if (echo["temperature"] != 10**18 - 1 or echo["repeat_penalty"] != 1e18
+                            or other["repeat_penalty"] != 10**18 + 1):
+                        raise AssertionError("changed caller input or sampling parameters")
             finally:
                 released.set()
             result = first.result(timeout=6)
             if (result["id"], result["uuid"], result["token_ids"]) != (1, a, [2]):
                 raise AssertionError("incorrect A result")
-            if events != [[2], [] if name in ("mux_cancel", "mux_reject") else [4]]:
+            silent = name in ("mux_cancel", "mux_reject", "mux_round_reject_waiting", "mux_round_reject_active")
+            if events != [[2], [] if silent else [4]]:
                 raise AssertionError("token callbacks crossed")
-    if not session.process_group_reaped or session.state != ("failed" if name in BROKEN else "closed"):
+    if not session.process_group_reaped or session.state != ("failed" if name in broken else "closed"):
         raise AssertionError("session not reaped")
     row["reaped"] = True
 
@@ -147,16 +168,10 @@ def probe(args, directory, row, *, peer=False):
     """/** 验证已有 C++ 程序的连接收发和资源释放证据，不启动 GPU。 */"""
     name = row["case"]
     command = [str(args.build.resolve() / "weaveinfer_tp_check"), "--control-only", "--case", name]
-    if name in MONITOR or name in REBUILD:
+    if name in MONITOR:
         command.extend(["--worker", str(args.build.resolve() / "weaveinfer_tp_worker"), "--devices", "0,1"])
     result = run_case(name, command, directory, 20)
     row["result"] = result
-    if name in REBUILD:
-        counts = tuple(result.get(key) for key in ("attempts", "waits", "load_failures", "ready_count"))
-        if (result.get("backend") != "process/control-only" or result.get("workers_reaped") is not True or
-                result.get("status") != "PASS" or any(type(v) is not int for v in counts) or counts != REBUILD[name]):
-            raise AssertionError(f"wrong group recovery: {result}")
-        return
     if name in MONITOR:
         verify_monitor(name, result)
         return

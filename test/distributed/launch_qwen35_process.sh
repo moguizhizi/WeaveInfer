@@ -129,6 +129,10 @@ elif [[ ${1:-} == --kv-safe-only ]]; then
     shift
     name=kv_safe
     runner=run_kv_safe.py
+elif [[ ${1:-} == --kv-release-waiting-only ]]; then
+    shift
+    name=kv_release_waiting
+    runner=run_kv_release_waiting.py
 elif [[ ${1:-} == --kv-release-only ]]; then
     shift
     name=kv_release
@@ -281,6 +285,10 @@ elif [[ ${1:-} == --decode-rejection-only ]]; then
     shift
     name=decode_rejection
     runner=run_decode_rejection.py
+elif [[ ${1:-} == --history-rejection-only ]]; then
+    shift
+    name=history_rejection
+    runner=run_history_rejection.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection
@@ -317,6 +325,11 @@ elif [[ ${1:-} == --sample-failure-only ]]; then
     shift
     name=sample_failure
     runner=run_sample_failure.py
+elif [[ ${1:-} == --sampling-comparison-only ]]; then
+    shift
+    name=sampling_comparison
+    runner=run_sampling_perf.py
+    set -- --compare "$@"
 elif [[ ${1:-} == --sampling-perf-only ]]; then
     shift
     name=sampling_perf
@@ -361,6 +374,10 @@ elif [[ ${1:-} == --sampling-protocol-only ]]; then
     shift
     name=sampling_protocol
     runner=run_sampling_protocol.py
+elif [[ ${1:-} == --sampling-penalty-only ]]; then
+    shift
+    name=sampling_penalty
+    runner=run_sampling_penalty.py
 elif [[ ${1:-} == --sampling-only ]]; then
     shift
     name=process_sampling
@@ -441,6 +458,14 @@ elif [[ ${1:-} == --policy-only ]]; then
     shift
     name=admission_policy
     runner=run_admission_policy.py
+elif [[ ${1:-} == --qwen2-moe-batch-only ]]; then
+    shift
+    name=qwen2_moe_batch
+    runner=run_qwen2_moe_batch.py
+elif [[ ${1:-} == --qwen3-batch-only ]]; then
+    shift
+    name=qwen3_batch
+    runner=run_qwen3_batch.py
 elif [[ ${1:-} == --rounds-only ]]; then
     shift
     name=generation_rounds
@@ -461,6 +486,10 @@ elif [[ ${1:-} == --http-cancellation-only ]]; then
     shift
     name=http_cancellation
     runner=run_http_cancellation.py
+elif [[ ${1:-} == --dp-presubmit-only ]]; then
+    shift
+    name=dp_presubmit
+    runner=run_dp_presubmit.py
 elif [[ ${1:-} == --dp-identity-only ]]; then
     shift
     name=dp_identity
@@ -561,6 +590,10 @@ elif [[ ${1:-} == --session-json-only ]]; then
     shift
     name=session_json
     runner=run_session_json.py
+elif [[ ${1:-} == --session-rebuild-only ]]; then
+    shift
+    name=session_rebuild
+    runner=run_session_rebuild.py
 elif [[ ${1:-} == --session-io-only ]]; then
     shift
     name=session_io
@@ -693,6 +726,10 @@ elif [[ ${1:-} == --expert-concurrency-only ]]; then
     shift
     name=expert_concurrency
     runner=run_expert_concurrency.py
+elif [[ ${1:-} == --expert-coordinator-only ]]; then
+    shift
+    name=expert_coordinator
+    runner=run_expert_coordinator.py
 elif [[ ${1:-} == --expert-entry-only ]]; then
     shift
     name=expert_entry
@@ -729,10 +766,18 @@ elif [[ ${1:-} == --qwen35-moe-dp-only ]]; then
     shift
     name=qwen35_moe_dp
     runner=run_qwen35_moe_dp.py
+elif [[ ${1:-} == --qwen35-moe-tier-only ]]; then
+    shift
+    name=qwen35_moe_tier
+    runner=run_qwen35_moe_tier.py
 elif [[ ${1:-} == --qwen35-moe-entry-only ]]; then
     shift
     name=qwen35_moe_entry
     runner=run_qwen35_moe_entry.py
+elif [[ ${1:-} == --qwen35-moe-graph-only ]]; then
+    shift
+    name=qwen35_moe_graph
+    runner=run_qwen35_moe_graph.py
 elif [[ ${1:-} == --qwen35-moe-generate-only ]]; then
     shift
     name=qwen35_moe_generate

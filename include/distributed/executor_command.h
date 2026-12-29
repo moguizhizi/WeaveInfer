@@ -17,6 +17,15 @@ struct PrefixOptions {
     uint32_t tokens{}; ///< 优先按 Token 指定间隔，正数必须与实际页长对齐。
     uint32_t pages{};  ///< 兼容按页指定，两个字段不能同时非零。
 
+    /**
+     * 将已校验的快照配置转换为本轮调度和设备执行共用的间隔。
+     * @param pageSize 每页包含的位置数。
+     * @return 快照间隔的 Token 数。按页配置的缺省间隔为 16 页。
+     */
+    uint32_t Interval(uint32_t pageSize) const {
+        return tokens ? tokens : (pages ? pages : 16u) * pageSize;
+    }
+
     /** 校验间隔可由分块接口表示。两字段均为零时使用模型默认值。 */
     bool Valid(uint32_t pageSize) const {
         return pageSize && !(tokens && pages) && tokens <= INT32_MAX && tokens % pageSize == 0 &&
@@ -86,12 +95,12 @@ public:
 };
 
 /**
- * 首次初始化被预检拒绝，或申请私有元数据失败且本次增量已清零。只证明本条指令没有遗留占用，
+ * 首代初始化被预检拒绝，或新代申请私有元数据失败且本次增量已清零。只证明本条指令没有遗留占用，
  * 不代表同名的既有请求已归还。单卡只报告本地拒绝，按卡归还证据由协调器保留。
  */
 class BeginRejected final : public std::runtime_error {
 public:
-    const RequestKey key;           ///< 本次初始化的 UUID 和第一代资源标识。
+    const RequestKey key;           ///< 本次初始化的 UUID 和资源代次，重入必须逐卡匹配当前代。
     const ExecutorCode code;        ///< 初始化失败原因，不能由普通执行异常或超时推断。
     const size_t confirmedRanks;    ///< 协调器核验的连接数，本地拒绝时为零。
     const std::optional<ResourceUsage> usage; ///< 仅私有分配失败携带本次增量的显式零值，预检拒绝不填。
@@ -104,20 +113,22 @@ public:
           released(std::move(rollback)) {}
 
     /** 申请失败必须逐项证明无遗留资源。预检错误不能捎带占用信息。 */
-    static bool Supported(ExecutorCode status, const std::optional<ResourceUsage> &residual) {
+    static bool Supported(const RequestKey &request, ExecutorCode status, const std::optional<ResourceUsage> &residual) {
+        if (!request.generation || request.uuid == RequestId{}) return false;
         if (status == ExecutorCode::RESOURCE_EXHAUSTED)
             return residual && !residual->pages && !residual->slots && !residual->bytes;
-        return !residual && (status == ExecutorCode::INVALID_ARGUMENT || status == ExecutorCode::REQUEST_EXISTS ||
-                             status == ExecutorCode::GENERATION_MISMATCH || status == ExecutorCode::BUSY);
+        // 重入不能用槽位忙、旧代冲突等预检错误推断当前代没有资源。
+        return request.generation == 1 && !residual &&
+               (status == ExecutorCode::INVALID_ARGUMENT || status == ExecutorCode::REQUEST_EXISTS ||
+                status == ExecutorCode::GENERATION_MISMATCH || status == ExecutorCode::BUSY);
     }
 
     /** 仅在全组证据通过后判断是否等待已有请求归还槽位。 */
     bool SlotsBusy() const { return code == ExecutorCode::BUSY; }
 
-    /** 只接受首次申请。部分成功必须既有拒绝卡又有已归还卡，不能将未核实的分配解释为零占用。 */
+    /** 只接受本代新申请。部分成功必须既有拒绝卡又有已归还卡，不能将未核实的分配解释为零占用。 */
     bool Confirmed(const RequestKey &request, size_t ranks) const {
-        if (!ranks || confirmedRanks != ranks || !(key == request) || key.generation != 1 ||
-            key.uuid == RequestId{} || !Supported(code, usage)) return false;
+        if (!ranks || confirmedRanks != ranks || !(key == request) || !Supported(key, code, usage)) return false;
         if (released.empty()) return true;
         return code == ExecutorCode::RESOURCE_EXHAUSTED && released.size() == ranks &&
                std::all_of(released.begin(), released.end(), [](uint8_t flag) { return flag <= 1; }) &&
@@ -129,7 +140,7 @@ public:
 /** 提前续算或多 Token 验证的固定停止条件。初始化时传一次，由本代 Worker 保留到归还。 */
 struct ContinuationGuard {
     uint64_t deadlineNs{}; ///< 同主机单调时钟的绝对纳秒值，零表示无时限。
-    std::vector<uint32_t> eos; ///< 本请求的停止 ID，空列表表示仅按时限、取消和长度控制。
+    std::vector<uint32_t> eos; ///< 模型 EOS 与请求指定停止 ID 的并集。仅用于阻止续算和截断验证，具体原因由协调器裁决。
 };
 
 /** 协调进程的文本命令。公共 TP 帧按操作编码，兼容适配层把首批计划转换成原启动帧。 */
@@ -159,7 +170,16 @@ struct ExecutorCommand {
     uint32_t retryPrefix{}; ///< 仅协调器内部缩短恢复时携带，单位 Token。非零表示撤销本代上次选中的位置。
     uint32_t mtp{}; ///< 本次加载要求的每请求候选上限。零关闭，非零须确认执行器支持，不代表实际验证数。
     uint32_t draftCount{}; ///< 本次 Decode 计划验证的候选数 K，正数时 count 必须为 K+1。与加载上限及最终接受数独立。
+    std::vector<uint32_t> expertRestorePages{}; ///< 组批时逐卡预留首块后可领取的零引用页上限。选卡后仅编码本卡额度。
     std::vector<bool> expertEligible{}; ///< 本次完整历史能常驻且首块可调度的候选卡，仅传给协调器通信线程，不写入 Worker 消息。
+
+    /**
+     * 判断初始化是否涉及前缀页占用变化。重试到零页时仅撤销旧引用，不再查询快照。
+     * @return 成功回执可携带本卡最新页容量时为真。拒绝回执不能发布余量。
+     */
+    bool CanReportRestoreRoom() const {
+        return op == ExecutorOp::BeginRequest && (restoreLimit || retryPrefix);
+    }
 };
 
 /**
@@ -301,7 +321,7 @@ struct ExecutorReply {
     std::optional<PrefillLimits> prefill{}; ///< 仅加载回执。单卡声明或整组交集，旧帧缺失时沿用普通文本规则。
     FeatureSet enabled{}; ///< 仅加载时有效。单卡为本次实际可用能力，整组汇总后为所有参与卡的交集。
     std::vector<FeatureSet> rankFeatures{}; ///< 仅协调器按 Rank 保存各卡加载报告，不随本卡二进制帧重复发送。
-    std::string rejectedInput{}; ///< 非空仅表示本项输入预检失败（请求级 INVALID_ARGUMENT）。不含采样及新进度。
+    std::string rejectedInput{}; ///< 非空表示本行在提交前被独立拒绝，保留错误说明，不含采样及新进度。
 
     std::optional<uint32_t> safePages{}; ///< 与空闲量同帧，已含立即可用页的安全回收后总量，旧帧为空。
     std::vector<uint32_t> rankSafePages{}; ///< 本副本逐卡安全总量。仅协调器汇总时填入，不能与其他卡相加。
@@ -310,8 +330,10 @@ struct ExecutorReply {
 
     std::optional<MtpOutput> verified{}; ///< 仅验证行携带。computed 已扣除未接受的输入位置。
     uint32_t nextDraftLimit{}; ///< 本代本次交付后可验证的候选上限。跨卡汇总取最小值，零表示尚未就绪。
-    std::optional<size_t> expertOwner{}; ///< 仅协调进程核实 EP 初始化后记录的本代归属卡，不写入线协议。
+    std::optional<size_t> expertOwner{}; ///< 协调进程按 EP 初始化、计算或归还的实际连接记录本代归属卡，不写入线协议。
     std::vector<KVPoolReport> rankKVPools{}; ///< 仅加载时有效。单卡帧只有本卡，协调器按卡号汇总。旧帧为空。
+
+    bool missingState{}; ///< 仅拒绝行可置位，表示本代独占历史缺失，保留原占用直至收尾，禁止再提交该代。
 
     /**
      * 核实验证结果、生成数量和实际保留的主模型前缀相符。停止词由持有请求参数的控制器另行检查。
@@ -320,6 +342,7 @@ struct ExecutorReply {
      * @return 普通行不含验证结果或验证行的长度、词表与占用均合法时为真。
      */
     bool ValidVerification(const ExecutorCommand &cmd, bool peer = false) const {
+        if (missingState) return false;
         if (nextDraftLimit && (cmd.op != ExecutorOp::ExecuteBatch || !cmd.step || cmd.release ||
                                failedSample || !rejectedInput.empty())) return false;
         if (!cmd.draftCount) return !verified;
@@ -347,7 +370,7 @@ struct ExecutorReply {
         return !nextDraftLimit && !verified && !cmd.draftCount && failedSample && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.trace &&
                cmd.count && uint64_t(cmd.start) + cmd.count == computed && computed <= 2048 &&
                vocab && vocab <= 250000 && usage.slots == 1 && usage.pages == (computed + 127) / 128 &&
-               HasUsageFrom(ranks) && !token && logits.empty() && rejectedInput.empty() &&
+               HasUsageFrom(ranks) && !token && logits.empty() && rejectedInput.empty() && !missingState &&
                !sharedPages && sharedWith.empty() && !readyPages && !safePages && rankReadyPages.empty() &&
                rankSafePages.empty() && weights.empty() && !memory && !kvPages && rankKVPages.empty() && rankKVPools.empty() &&
                !prefill && enabled.empty() && rankFeatures.empty();
@@ -366,6 +389,7 @@ struct ExecutorReply {
      */
     bool ValidInputRejection(const ExecutorCommand &cmd) const {
         const bool decode = cmd.phase == Phase::Decode && cmd.start && cmd.step >= 2 && cmd.count == 1;
+        if (missingState && (!cmd.start || usage.pages != (uint64_t(cmd.start) + 127) / 128)) return false;
         return !nextDraftLimit && !verified && !cmd.draftCount && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release &&
                (cmd.phase == Phase::Prefill || decode) && !cmd.trace && cmd.count &&
                uint64_t(cmd.start) + cmd.count <= 2048 && computed == cmd.start && vocab && vocab <= 250000 &&

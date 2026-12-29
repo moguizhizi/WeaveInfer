@@ -47,7 +47,8 @@ struct ProcessGroupOptions {
     bool expertParallel = false; ///< 显式创建 Attention TP=1 的专家组，普通 TP 和独立 DP 副本保持关闭。
     bool expertRoundRobin = false; ///< EP 默认按已分配请求数选择归属卡，同分轮转。显式轮转时忽略负载。
     bool auditSampling = false; ///< 仅显式多卡诊断时由协调器固定。各卡独立采样并在提交结果前核对一致性。
-    bool reportCompatFeatures = false; ///< 普通兼容生成组启动时固定，要求加载回执携带本次模型能力。权重诊断沿用旧帧。
+    SamplingBenchmark samplingBenchmark{}; ///< 仅固定输入的稠密 TP 性能对照启用。与逐步诊断互斥，整组同一模式。
+    bool reportCompatFeatures = false; ///< 普通 TP 或联合 EP 生成组启动时固定，要求加载回执携带本次模型能力。权重诊断沿用旧帧。
 };
 
 /** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */
@@ -83,7 +84,7 @@ struct ProcessModelInfo {
     uint64_t sourceBytesRead = 0; ///< 本卡本次读取的源权重字节数。
     bool batchInvariant = false; ///< 仅收到专家批次不变性确认后为真。
     std::vector<uint32_t> batchInvariantConfig; ///< 已逐项核对的专家矩阵乘配置，未启用时为空。
-    FeatureSet enabled{}; ///< 本次普通 TP 加载确认的能力，无协商的独立检查和 EP 入口为空。
+    FeatureSet enabled{}; ///< 兼容生成入口的加载能力，独立权重检查不协商。EP 仅在已建本卡采样槽后报告 GPU 采样。
 };
 
 /** 最紧张的单层K/V页池；尚未建立页池时两项均为0，不包含可回收前缀页。 */
@@ -134,13 +135,59 @@ struct Qwen3RequestInfo {
 /** 一轮联合调度的本地操作；Idle 仍参加专家通信，End 在轮次边界释放活动状态。 */
 enum class QwenMoeAction : uint32_t { Idle = 0, Begin = 1, Decode = 2, End = 3, Prepared = 4, Hold = 5 };
 
+/** 协调器下发给一个 Attention 副本的本轮动作，专家组的每个成员都收到同一份有序列表。 */
 struct QwenMoeStep {
-    QwenMoeAction action = QwenMoeAction::Idle;
-    uint32_t capacity = 0, positionBegin = 0;
-    std::vector<uint32_t> tokenIds;
-    uint64_t transferKey = 0;
-    std::string notifyPath;
+    QwenMoeAction action = QwenMoeAction::Idle; ///< 空闲卡仍参与专家通信，不产生本地输出。
+    uint32_t capacity = 0; ///< 首轮分配的最大 KV 位置数，后续轮次为零。
+    uint32_t positionBegin = 0; ///< 首轮起始位置，其余动作不修改。
+    std::vector<uint32_t> tokenIds; ///< 当前输入，结束及空闲动作必须为空。
+    uint64_t transferKey = 0; ///< 仅 P/D 预备动作携带传输键，独立于服务请求身份。
+    std::string notifyPath; ///< 预备动作完成时的本机通知地址。
+    RequestId uuid{}; ///< 由服务分配，首次计算到收尾均不变。旧帧、空闲和 P/D 路径置零。
+    uint32_t sampleStep{}; ///< 本请求从 1 开始的设备采样步，旧帧、P/D 及不生成的动作置零。
+    SamplingParameters sampling{}; ///< 仅在设备采样首步发送，后续由本卡独占到 End。
+    bool trace{}; ///< 设备采样同时读回未经重复惩罚的分数，诊断时按轮开启。
+    bool forced{}; ///< 诊断 Decode 显式给定输入 ID，不读取上一步设备槽。
 };
+
+/** 单卡执行回执。协调器核对整轮 UUID、步号和词表后才交付任何请求结果。 */
+struct QwenMoeResult {
+    uint32_t vocab{}; ///< 设备采样回报本卡完整词表宽度，旧帧由分数数量确定。
+    std::optional<uint32_t> token; ///< 仅设备采样的 Begin 和 Decode 持有结果，零也是有效 ID。
+    std::vector<float> logits; ///< 完整 FP32 [vocab]，仅诊断、旧帧或 P/D 计算返回。
+};
+
+/**
+ * 常驻 EP 服务独占的逐卡轮次状态。新会话从空表开始，整轮校验成功才替换上一轮快照。
+ * 所有字段均为主机副本，不持有设备资源或页引用，独立 P/D 操作不使用该表。
+ */
+struct QwenMoeRoundState {
+    std::vector<Qwen3RequestInfo> ranks; ///< 按本次进程组的卡号保存最近一次确认的状态，供下一轮核对进度。
+    bool inlineReply{}; ///< 真表示全部状态随本轮结果返回。旧协议或超帧时经独立查询确认。
+};
+
+/** 仅允许三种非空请求动作携带服务 UUID，旧帧不调用此校验。 */
+inline void CheckMoeIdentityField(const QwenMoeStep &step) {
+    if ((step.uuid[6] >> 4) != 4 || (step.uuid[8] >> 6) != 2 ||
+        (step.action != QwenMoeAction::Begin && step.action != QwenMoeAction::Decode &&
+         step.action != QwenMoeAction::End))
+        throw std::invalid_argument("invalid MoE request UUID");
+}
+
+/**
+ * 检查联合轮次的本地动作能否作用于当前请求。协调器和 Worker 均在改变状态前调用。
+ * @param active 当前 Attention 槽的请求 UUID，未绑定时全零。
+ * @param step 当前卡的单个动作。既有带标识请求不得中途退回无标识帧。
+ * @return 成功完成动作后的绑定值。异常时不得更新原槽或交付结果。
+ */
+inline RequestId NextMoeIdentity(const RequestId &active, const QwenMoeStep &step) {
+    if (step.uuid == RequestId{} && active == RequestId{}) return {};
+    CheckMoeIdentityField(step);
+    if (step.action == QwenMoeAction::Begin && active == RequestId{}) return step.uuid;
+    if (step.uuid == active && step.action == QwenMoeAction::Decode) return active;
+    if (step.uuid == active && step.action == QwenMoeAction::End) return {};
+    throw std::invalid_argument("MoE request UUID does not match active slot");
+}
 
 enum class Qwen3LayerStage : uint32_t { Full = 0, Attention = 1, Mlp = 2 };
 
@@ -272,7 +319,7 @@ public:
      * 向本副本所有 Worker 提交同一轮有序的公共执行计划。
      * 提交前的单项范围或阶段错误抛出 RequestPlanError，附带原请求键。此时整批均未发送，
      * 调用方可对故障请求收尾并为其他请求重新制定计划。发送后仅单卡普通多项批次允许
-     * 通过 rejectedInput 报告已证明未执行的 Prefill 越界或普通 Decode 容量耗尽。该行须另行收尾，不得读取 token。
+     * 通过 rejectedInput 报告已证明未执行的 Prefill 越界、普通 Decode 容量耗尽或独占历史缺失。该行须另行收尾，不得读取 token。
      * 多请求的非有限分数经全组核实后抛出 BatchSamplingFailure，仅能按原代次归还这一批。
      * @param plans 各请求的计算指令，每个 UUID 最多出现一次。
      * @return 按计划顺序核对后的逐请求结果，通信或设备异常时隔离进程组。
@@ -354,6 +401,17 @@ public:
      */
     std::vector<QwenMoeLayerResult> ForwardQwenMoeLayer(uint32_t layer, uint32_t hidden,
         Qwen3LayerStage stage, const std::vector<QwenMoeLayerInput> &inputs, int timeoutMs = 60000);
+
+    /**
+     * 下发完整 MoE 联合轮次，按动作返回设备采样结果或兼容路径分数。
+     * @param steps 有序的每卡操作，设备续算仅传步号和请求身份。
+     * @param graph 是否整组使用 Decode Graph。
+     * @param timeoutMs 整轮截止毫秒数。
+     * @param states 常驻生成传入本组的上轮状态，成功后更新。旧调用和 P/D 传空指针，沿用原帧。
+     * @return 逐卡核验后的结果，任一确认失败即隔离整组。
+     */
+    std::vector<QwenMoeResult> RunQwenMoeRound(const std::vector<QwenMoeStep> &steps,
+                                              bool graph, int timeoutMs, QwenMoeRoundState *states = nullptr);
 
     /**
      * 按共同轮次执行完整 MoE 模型，各 Attention rank 独立持有请求及 KV。
@@ -439,10 +497,34 @@ public:
      */
     std::vector<float> DecodeQwen3(uint32_t tokenId, int timeoutMs = 300000);
 
+    /**
+     * 向已确认支持请求身份的 Qwen3 稠密组下发合并首批或单步 Decode。
+     * @param plan 含 UUID、代次及本次计算范围的公共执行行。
+     * @param previous 首批为空，Decode 传上一步选出的 Token。
+     * @param cancelFd 首批回载的取消通知描述符，负值禁用。
+     * @param cancelled 仅在首批回载期间使用的取消探针。
+     * @return 按 Rank 拼接的完整分数，已确认回载取消时返回空向量。
+     */
+    std::vector<float> ExecuteQwen3Plan(const ExecutorCommand &plan, std::optional<uint32_t> previous,
+                                      int cancelFd, const std::function<bool()> &cancelled);
+
+    /**
+     * 普通 TP 的设备采样兼容入口。首批携带参数，续算由各卡读取自己的结果槽。
+     * @param plan 协调器已登记的单项计算计划。
+     * @param sampling 首批的请求参数，后续不重复发送。
+     * @param cancelFd 回载取消通知，负值禁用。
+     * @param cancelled 仅首批回载期间使用的取消探针。
+     * @return 已核对的整组进度与根卡结果。已确认取消返回空，协议异常隔离整组。
+     */
+    std::optional<ExecutorReply> SampleCompatPlan(const ExecutorCommand &plan, const SamplingParameters &sampling,
+                                                int cancelFd, const std::function<bool()> &cancelled);
+
     /** 同步释放活动请求的全部 KV，允许重复调用；失败终止整组。 */
     void EndQwen3Request();
     /** 同步收尾并返回按 Rank 排列的已校验状态，供协调器直接生成报告。 */
     std::vector<Qwen3RequestInfo> EndQwen3RequestWithState();
+    /** 按公共结束指令核对请求代次、传递已裁决的原因并复用各卡收尾快照。 */
+    std::vector<Qwen3RequestInfo> EndQwen3RequestWithState(const ExecutorCommand &end);
 
     /** 同组调用已授权的 PD 本地存储接口；返回每个 rank 的真实 IPC 描述，失败终止整组。 */
     std::vector<std::vector<PDRegion>> PDStorage(const PDCommand &command);
@@ -480,7 +562,8 @@ public:
 
     /**
      * 自动重建前关闭旧会话并核实回收。已强制回收超时的会话即使稍后退出也要上报隔离。
-     * @return 全部退出且未发生强制回收超时才返回，否则抛异常。设备资源还须在新组中重新核验。
+     * 下一次 Start 先用独立进程核验原设备 UUID 和新显存读写，之后由正式组重新确认可用容量。
+     * @return 全部退出、收齐状态且未发生强制回收超时才返回，任何设备检查失败都会阻止重试。
      */
     void StopForRebuild();
 

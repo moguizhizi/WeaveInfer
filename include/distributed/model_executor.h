@@ -33,6 +33,24 @@ inline std::array<char, 33> RequestIdText(const RequestId &uuid) {
     return id;
 }
 
+/**
+ * 将进程服务分配的标识还原为协议中的 16 字节，不允许客户端字符串或空值代替。
+ * @param input 32 位小写十六进制 UUID v4，不含连字符。
+ * @return 校验后的请求标识，格式和版本不符时抛出参数错误。
+ */
+inline RequestId ParseRequestUuid(std::string_view input) {
+    RequestId id{};
+    if (input.size() != 32) throw std::invalid_argument("invalid UUID length");
+    auto digit = [](char c) {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return 10 + c - 'a';
+        throw std::invalid_argument("invalid UUID digit");
+    };
+    for (size_t i = 0; i < id.size(); ++i) id[i] = uint8_t(16 * digit(input[i*2]) + digit(input[i*2+1]));
+    if ((id[6] >> 4) != 4 || (id[8] >> 6) != 2) throw std::invalid_argument("expected UUID v4");
+    return id;
+}
+
 /** 协调器分配的请求身份。抢占重入保留 UUID，重新分配资源时递增代次。 */
 struct RequestKey {
     RequestId uuid{};       ///< 进程后端内部 UUID，与客户端标识和批内行号无关。
@@ -43,6 +61,18 @@ struct RequestKey {
         return uuid == other.uuid && generation == other.generation;
     }
 };
+
+/**
+ * 判断重新分配后是否只剩最后一次已接受的输出需要作为解码输入。
+ * @param key 保留原 UUID 的新代次。首次准入即使仅剩一个输入也走 Prefill。
+ * @param accepted 已交付的输出数，不含待采样位置。
+ * @param history 原始提示词与已接受输出拼接后的长度。
+ * @param restored 初始化时实际恢复的连续位置数，不能传入后来分块重算的进度。
+ * @return 已恢复前次前向的全部状态且有真实输出可用时返回 true。
+ */
+inline bool CanResumeDecode(const RequestKey &key, uint64_t accepted, size_t history, uint32_t restored) {
+    return key.generation > 1 && accepted && accepted < history && restored && uint64_t(restored) + 1 == history;
+}
 
 /** 生命周期模块选定的结束原因，进入收尾后保持不变。 */
 enum class FinishReason : uint32_t { NONE, EOS, STOP, LENGTH, CANCELLED, TIMEOUT, ERROR };
@@ -60,6 +90,17 @@ enum class ExecutorCode {
     SLOT_CAPACITY    ///< 权重、基础页池与单槽可用，额外状态槽或合并采样行无法同时驻留。
 };
 
+/**
+ * 初始化时核对已占用上下文的身份。只读判断，不覆盖活动记录或改变代次。
+ * @param active 已持有目标上下文的请求。
+ * @param asked 原始初始化指令的请求键。
+ * @return 同一分配返回重复初始化，同一 UUID 的其他代次返回代次不符，其他请求占用返回忙。
+ */
+inline ExecutorCode BeginConflict(const RequestKey &active, const RequestKey &asked) {
+    if (active.uuid != asked.uuid) return ExecutorCode::BUSY;
+    return active == asked ? ExecutorCode::REQUEST_EXISTS : ExecutorCode::GENERATION_MISMATCH;
+}
+
 /** 各池独立统计，容量和占用均以本卡为单位。 */
 struct ResourceUsage {
     uint64_t pages{};  ///< 本卡 KV 逻辑页数，不按层重复计数。
@@ -76,7 +117,7 @@ struct ExecutorError {
     std::optional<RequestKey> key{};          ///< 请求相关时指定原代次。
     std::optional<int> nativeCode{};          ///< 设备或通信错误码。
     std::optional<ResourceUsage> usage{};     ///< 已确认的占用，缺失不表示零。
-    bool inputRejected{};                     ///< 仅请求级输入预检可置位，证明本项未提交且独占状态未改写。
+    bool inputRejected{};                     ///< 仅请求级预检置位。INVALID_ARGUMENT 为输入错误，INVALID_STATE 为独占历史缺失，均未提交且持有量不变。
 };
 /** 无额外负载的成功结果。 */
 struct Done {};
@@ -237,9 +278,23 @@ struct BatchItem {
     std::optional<uint64_t> sampleStep;   ///< 从 1 起的生成步。预测时对应首个待验证输出，普通批次仅末位置采样。
     std::vector<ResourceRef> pageMap{};   ///< 本卡外部页映射，内部管理时为空。
     const float *decodeToken{};           ///< 可选本卡只读 FP32[1] 整数 ID。Worker 保留至前向完成，不跨进程传递。
-    std::optional<uint32_t> decodeId{};   ///< 同槽上次采样回执的 ID，仅供本卡登记已计算前缀，前向仍读设备槽。
+    std::optional<uint32_t> decodeId{};   ///< 本卡槽内的已接受 ID，来自上次采样或重入历史。前向仍读设备槽。
     uint32_t draftCount{}; ///< 本卡须生成并验证的候选数。正数时 offset 和 count 按主模型验证位置计，仅首个位置来自结果槽。
     bool prepareDraft{}; ///< Worker 在有停止条件和贪心采样的代次中允许维护预测历史，包含尚无采样的 Prefill 段。
+
+    /**
+     * 在本卡提交前检查 Prefill 分块和采样位置，避免无效行写入缓存或占用分数行。
+     * 调用方先核对请求、代次、起点、阶段和已有采样步序号，另行决定是否可以独立拒绝。
+     * @param length 本代输入总长度，包含重新准入时需要重算的历史 Token。
+     * @param limit 该执行器的单块 Token 上限。额外的对齐约束由执行器检查。
+     * @return 合法时为空指针，失败时返回生命周期覆盖整个进程的诊断字面量。
+     */
+    const char *PrefillInputError(uint64_t length, uint32_t limit) const {
+        const uint64_t end = uint64_t(start) + count;
+        if (!count || count > limit || end > length) return "invalid prefill input range";
+        if (sampleStep.has_value() != (end == length)) return "invalid prefill sampling boundary";
+        return nullptr;
+    }
 };
 /** 只在 Worker 内传递的设备内存及其等待依赖。 */
 struct DeviceBuffer {
@@ -273,6 +328,7 @@ struct BatchInput {
     bool allowInputRejection{};  ///< Worker 仅授权无提前续算的普通单卡多请求批次隔离输入预检错误。
     uint32_t graphRows{}; ///< 零为 Eager。普通图可补齐尾行，验证图须等于真实请求数且各项 count 相同。
     uint32_t expertRows{}; ///< EP 本轮每卡通信行数上限。空卡也使用相同正值，实际请求只取 items。非 EP 和回收均为零。
+    bool deviceScoresOnly{}; ///< 兼容执行器将分数仅交给本卡公共 GPU 采样，诊断回读由采样端按需执行。
 };
 /** 将采样行映射到请求的某次生成。 */
 struct SampleRow {
@@ -352,12 +408,17 @@ struct EndParams {
     FinishReason reason;  ///< 已确定的结束原因。
 };
 /** 明确指定查询范围，避免正常执行隐式查询全组。 */
-enum class QueryScope { Model, Request, Resources };
+enum class QueryScope {
+    Model,     ///< 模型实例的加载状态。
+    Request,   ///< 本卡活动请求，可指定代次。
+    Resources, ///< 本卡资源占用和可选的存储统计。
+    Release    ///< 本次加载期间已核实的普通归还，UUID 与资源代次均必填。
+};
 /** 指定本卡只读查询目标。 */
 struct StateQuery {
     QueryScope scope;                    ///< 查询对象。
-    std::optional<RequestId> uuid{};      ///< 查请求时必填。
-    std::optional<uint64_t> generation{}; ///< 需要限定代次时指定。
+    std::optional<RequestId> uuid{};      ///< 查活动请求或归还记录时必填。
+    std::optional<uint64_t> generation{}; ///< 查归还时必须指定非零代次，禁止以新代确认旧代。
     bool cacheStorage{};                 ///< 仅查询本卡资源时按需统计缓存存储，不在前向过程中采集。
 };
 /** 当前执行器独立持有的设备存储字节数。池容量不随槽位借还变化，不包含公共管理器已登记的分配。 */
@@ -377,6 +438,7 @@ struct StateSnapshot {
     std::optional<RequestProgress> request;   ///< 指定请求的进度。
     std::optional<ResourceUsage> usage;       ///< 所查询的占用。
     std::optional<CacheStorage> storage{};    ///< 仅显式查询时返回，未采集和零占用分别表示。
+    std::optional<ReleaseInfo> released{};    ///< 仅核实指定普通归还时携带原回执副本，不表示当前页池余量。
 };
 /** 明确选择整库。 */
 struct AllPrefixes {};

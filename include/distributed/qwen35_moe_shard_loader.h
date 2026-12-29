@@ -13,6 +13,7 @@ struct Qwen35MoeLayer {
 
 /** 本卡 MoE 模型的文本执行参数。加载时从配置解析，独立于文件索引和读取器的生命周期。 */
 struct Qwen35MoeText {
+    static constexpr uint32_t maxDrafts = 4; ///< 本版 MoE 每槽最多保留四个中间前缀，公共调度器读取实际能力。
     uint32_t hidden = 0;          ///< 每个 Token 的隐藏维度。
     uint32_t vocab = 0;           ///< 完整输出词表行数。
     uint32_t positions = 0;       ///< 模型配置的最大位置数。
@@ -29,6 +30,7 @@ struct Qwen35MoeText {
     float epsilon = 1e-6f;        ///< RMSNorm 分母的稳定项。
     std::string ropeType;         ///< 配置声明的位置缩放类型，未配置时为 default。
     float ropeScale = 1.f;        ///< 位置缩放因子，默认不缩放。
+    uint32_t draftLimit = 0;     ///< 加载时核准的单卡候选上限，零表示不加载预测层和快照。
     size_t fullLayers = 0;        ///< 每个请求需要的独立 KV 层数。
     size_t linearLayers = 0;      ///< 每个请求需要的独立卷积和递归状态层数。
     std::vector<Qwen35MoeLayer> layers; ///< 按执行顺序排列的完整层计划。
@@ -58,8 +60,9 @@ public:
      * @param directory 本地未量化 HF 模型目录，文件在读取期间必须保持不变。
      * @param rank 组内编号，范围 [0, world)。
      * @param world EP 组大小，Attention TP 固定为 1。
+     * @param mtp 用户要求的候选数上限。单卡按本执行器的实际快照能力截断。
      */
-    Qwen35MoeShardLoader(const std::string &directory, int rank, int world);
+    Qwen35MoeShardLoader(const std::string &directory, int rank, int world, uint32_t mtp = 0);
 
     /** @return 与本读取器同生命周期的只读计划。 */
     const Qwen35MoeShardPlan &Plan() const { return plan; }

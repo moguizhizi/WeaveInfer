@@ -17,7 +17,8 @@ VERDICTS = {
     "bad_total": (384, 5, "inconsistent KV occupancy"), "bad_held": (384, 2, "inconsistent KV occupancy"),
     "unconfirmed": (384, 4, "missing KV page size"),
 }
-HOST = tuple("kv_progress_" + key for key in VERDICTS)
+DIRECT = ("direct_plain", "direct_ready", "direct_safe")
+HOST = tuple("kv_progress_" + key for key in (*VERDICTS, *DIRECT))
 BROKEN = {key: "invalid KV growth result" for key in (
     "waiting", "flag", "wrong_request", "wrong_reason", "new_output", "bad_token")}
 BROKEN.update({key: "inconsistent KV growth evidence" for key in ("short", "over", "no_steps", "stopped", "limit")})
@@ -70,9 +71,18 @@ def probe(args, directory, row, *, peer=False):
     name = row["case"]
     command = [str(args.build.resolve() / "weaveinfer_tp_check"), "--control-only", "--case", name]
     row["result"] = result = run_case(name, command, directory, 20)
-    observed = tuple(result.get(field) for field in ("computed", "occupied", "verdict"))
     if (result.get("status") != "PASS" or result.get("case") != name or result.get("reaped") is not True or
-            result.get("backend") != "process/control-only" or observed != VERDICTS[name[len("kv_progress_"):]]):
+            result.get("backend") != "process/control-only"):
+        raise AssertionError("KV 增长检查未正常完成")
+    mode = name[len("kv_progress_"):]
+    if mode in DIRECT:
+        if (result.get("failure") != "next generation step exceeds resident KV capacity" or
+                result.get("delivered") != [9, 10] or result.get("next") != [9, 10] or
+                result.get("batches") != 4 or result.get("releases") != 2):
+            raise AssertionError("单请求增长超限时的已交付输出、资源归还或会话复用异常")
+        return
+    observed = tuple(result.get(field) for field in ("computed", "occupied", "verdict"))
+    if observed != VERDICTS[mode]:
         raise AssertionError(f"KV 增长诊断错误 {observed!r}")
 
 

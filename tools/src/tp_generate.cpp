@@ -263,7 +263,10 @@ void Generate(ProcessGeneration &executor, Qwen3GenerationAdapter *legacy, const
         report["finish_reason"] = result.finishReason;
         if (report.count("prefix_cache")) report["restored_tokens"] = int(result.restoredTokens);
         report["cache_after_generate"] = EmptyCache(executor, legacy);
-        if (legacy) report["graph"] = GraphState(legacy->States());
+        if (legacy) {
+            report["graph"] = GraphState(legacy->States());
+            report["gpu_sampling_steps"] = int(legacy->DeviceSteps());
+        }
     } catch (...) {
         report["steps"] = std::move(steps);
         ReportCleanup(executor, report);

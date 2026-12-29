@@ -450,6 +450,17 @@ public:
     std::vector<float> ExecuteQwen3Plan(const ExecutorCommand &plan, std::optional<uint32_t> previous,
                                       int cancelFd, const std::function<bool()> &cancelled);
 
+    /**
+     * 普通 TP 的设备采样兼容入口。首批携带参数，续算由各卡读取自己的结果槽。
+     * @param plan 协调器已登记的单项计算计划。
+     * @param sampling 首批的请求参数，后续不重复发送。
+     * @param cancelFd 回载取消通知，负值禁用。
+     * @param cancelled 仅首批回载期间使用的取消探针。
+     * @return 已核对的整组进度与根卡结果。已确认取消返回空，协议异常隔离整组。
+     */
+    std::optional<ExecutorReply> SampleCompatPlan(const ExecutorCommand &plan, const SamplingParameters &sampling,
+                                                int cancelFd, const std::function<bool()> &cancelled);
+
     /** 同步释放活动请求的全部 KV，允许重复调用；失败终止整组。 */
     void EndQwen3Request();
     /** 同步收尾并返回按 Rank 排列的已校验状态，供协调器直接生成报告。 */

@@ -161,6 +161,7 @@ struct GenerationInput {
     std::optional<uint32_t> previous; ///< 主机采样路径上一步选中的 ID，首轮为空。
     int cancelFd = -1;               ///< 当前会话的取消通知句柄，负值禁用回载中断。
     std::function<bool()> cancelled; ///< 借用本次请求的取消探针，适配层不得跨提交保存。
+    SamplingParameters sampling{};   ///< 合并首批的设备采样参数，独立初始化路径仍随 BeginRequest 下发。
 };
 
 /**

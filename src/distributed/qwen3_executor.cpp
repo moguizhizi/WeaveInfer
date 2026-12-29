@@ -143,7 +143,10 @@ public:
         if (input.release || input.items.size() != 1 || input.tokens.data || input.positions.data)
             return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "expected one local Qwen3 item"};
         const auto &item = input.items.front();
-        if (item.offset || !item.count || !item.pageMap.empty() || !item.sampleStep || item.decodeToken)
+        const bool slot = input.deviceScoresOnly && item.phase == Phase::Decode;
+        if (item.offset || !item.count || !item.pageMap.empty() || !item.sampleStep ||
+            bool(item.decodeToken) != slot || item.decodeId.has_value() != slot ||
+            (input.deviceScoresOnly && (input.uncachedPosition || input.localTokens)))
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "invalid Qwen3 batch layout", item.key};
 
         if (input.uncachedPosition) {
@@ -158,11 +161,11 @@ public:
             if (req.begin.cancelled || item.context != req.begin.context || item.start != req.computed ||
                 *item.sampleStep != req.nextStep || item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
                 (prefill && (item.count != req.prompt - req.computed || input.localTokens)) ||
-                (!prefill && (item.count != 1 || !input.localTokens || input.localTokens->size() != 1)))
+                (!prefill && (item.count != 1 || (!slot && (!input.localTokens || input.localTokens->size() != 1)))))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid Qwen3 range or step", item.key};
             if (item.count > req.capacity - req.computed)
                 return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Request, "Qwen3 request capacity exhausted", item.key};
-            if (!prefill && input.localTokens->front() >= model.vocabSize)
+            if (!prefill && (slot ? *item.decodeId : input.localTokens->front()) >= model.vocabSize)
                 return ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "Qwen3 prefill token ID outside vocabulary", item.key};
         }
 
@@ -172,11 +175,12 @@ public:
             if (input.uncachedPosition)
                 host = Layer().Prefill(*input.localTokens, *input.uncachedPosition, &scores);
             else if (item.phase == Phase::Prefill)
-                host = Layer().ExecutePrefill(&scores);
+                host = Layer().ExecutePrefill(&scores, input.deviceScoresOnly);
             else
-                host = Layer().Decode(input.localTokens->front(), &scores);
-            if (!scores || host.size() != model.vocabCount) throw std::runtime_error("invalid Qwen3 local logits");
-            DeviceBuffer buffer{std::move(scores), host.size() * sizeof(float), {}};
+                host = Layer().Decode(slot ? *item.decodeId : input.localTokens->front(), &scores, item.decodeToken);
+            if (!scores || host.size() != (input.deviceScoresOnly ? 0u : model.vocabCount))
+                throw std::runtime_error("invalid Qwen3 local logits");
+            DeviceBuffer buffer{std::move(scores), model.vocabCount * sizeof(float), {}};
             LogitsView view{std::move(buffer), model.vocabCount, model.vocabBegin, model.vocabCount,
                             {{item.key, *item.sampleStep}}, std::move(host)};
             ResourceUsage added{};

@@ -21,9 +21,11 @@ class Qwen3Compat {
     uint64_t step{};                          ///< 已返回的分数行数，首个预填充返回第 1 行。
 
     /** 核对单项批次的回执和词表分片，拒绝缺失、错位或属于其他生成步的结果。 */
-    std::vector<float> Submit(const BatchItem &item, TokenBufferRef input, std::optional<uint32_t> uncached = std::nullopt) {
+    LogitsView Submit(const BatchItem &item, TokenBufferRef input, std::optional<uint32_t> uncached = std::nullopt,
+                      bool device = false) {
         BatchInput plan{{item}, std::move(input)};
         plan.uncachedPosition = uncached;
+        plan.deviceScoresOnly = device;
         auto batch = sync_worker::Require(executor->ExecuteBatch(std::move(plan)));
         auto report = sync_worker::Completed(batch.completion);
         if (report.items.size() != 1 || !(report.items.front().first == item.key))
@@ -35,19 +37,44 @@ class Qwen3Compat {
         auto &view = *batch.logits;
         if (view.rows.size() != 1 || !(view.rows.front().key == item.key) || view.rows.front().step != item.sampleStep ||
             view.vocabBegin != model.vocabBegin || view.vocabCount != model.vocabCount ||
-            view.stride != model.vocabCount || !view.buffer.data || view.hostCopy.size() != model.vocabCount ||
-            view.buffer.bytes != view.hostCopy.size() * sizeof(float))
+            view.stride != model.vocabCount || !view.buffer.data ||
+            view.hostCopy.size() != (device ? 0u : model.vocabCount) ||
+            view.buffer.bytes != model.vocabCount * sizeof(float))
             throw std::runtime_error("mismatched Qwen3 logits shard");
-        return std::move(view.hostCopy);
+        return std::move(view);
     }
 
     /** 只有已确认的有状态前向才能推进兼容会话。 */
-    std::vector<float> Execute(Phase phase, uint32_t count, TokenBufferRef input) {
+    LogitsView Execute(Phase phase, uint32_t count, TokenBufferRef input, bool device = false,
+                       const float *slot = nullptr, std::optional<uint32_t> token = std::nullopt) {
         if (!active || active->cancelled) throw std::runtime_error("Qwen3 decode requires active request");
-        auto scores = Submit({active->key, active->context, phase, 0, count, computed, step + 1}, std::move(input));
+        BatchItem item{active->key, active->context, phase, 0, count, computed, step + 1};
+        item.decodeToken = slot;
+        item.decodeId = token;
+        auto scores = Submit(item, std::move(input), std::nullopt, device);
         computed += count;
         ++step;
         return scores;
+    }
+
+    /** 初始化本次分配，返回扣除已恢复前缀后需要实际计算的 Token 数。 */
+    uint32_t Prepare(RequestKey key, std::vector<uint32_t> ids, uint32_t capacity, uint32_t position,
+                     const std::function<bool()> &cancelled, bool identified) {
+        if (active) throw std::runtime_error("Qwen3 request already active");
+        if (ids.empty() || ids.size() > capacity) throw std::runtime_error("invalid Qwen3 request capacity/position");
+        const uint32_t length = uint32_t(ids.size());
+        BeginParams params{key, std::make_shared<const std::vector<uint32_t>>(std::move(ids)),
+                           position, capacity, std::nullopt, cancelled};
+        if (prefixCache) params.restore = RestorePlan{length - 1, {}};
+        auto begin = executor->BeginRequest(std::move(params));
+        active = sync_worker::Completed(begin);
+        keyed = identified;
+        if (!(active->key == key) || !active->context || active->contextPool.empty() || active->restoredTokens >= length ||
+            (!prefixCache && active->restoredTokens))
+            throw std::runtime_error("unexpected Qwen3 initialization result");
+        if (active->cancelled) throw Qwen3GenerationCancelled();
+        computed = active->restoredTokens;
+        return length - computed;
     }
 
 public:
@@ -91,28 +118,15 @@ public:
      */
     std::vector<float> Begin(RequestKey key, std::vector<uint32_t> ids, uint32_t capacity, uint32_t position,
                              const std::function<bool()> &cancelled, bool identified = false) {
-        if (active) throw std::runtime_error("Qwen3 request already active");
-        if (ids.empty() || ids.size() > capacity) throw std::runtime_error("invalid Qwen3 request capacity/position");
-        const uint32_t length = uint32_t(ids.size());
-        BeginParams params{key, std::make_shared<const std::vector<uint32_t>>(std::move(ids)),
-                           position, capacity, std::nullopt, cancelled};
-        if (prefixCache) params.restore = RestorePlan{length - 1, {}};
-        auto begin = executor->BeginRequest(std::move(params));
-        active = sync_worker::Completed(begin);
-        keyed = identified;
-        if (!(active->key == key) || !active->context || active->contextPool.empty() || active->restoredTokens >= length ||
-            (!prefixCache && active->restoredTokens))
-            throw std::runtime_error("unexpected Qwen3 initialization result");
-        if (active->cancelled) throw Qwen3GenerationCancelled();
-        computed = active->restoredTokens;
-        return Execute(Phase::Prefill, length - computed, {});
+        const auto remaining = Prepare(key, std::move(ids), capacity, position, cancelled, identified);
+        return Execute(Phase::Prefill, remaining, {}).hostCopy;
     }
 
     /** 为无状态诊断使用独立指令键及空上下文，不读写当前请求进度。 */
     std::vector<float> Prefill(RequestKey key, std::vector<uint32_t> ids, uint32_t position) {
         const auto count = uint32_t(ids.size());
         return Submit({key, 0, Phase::Prefill, 0, count, 0, 1},
-                      std::make_shared<const std::vector<uint32_t>>(std::move(ids)), position);
+                      std::make_shared<const std::vector<uint32_t>>(std::move(ids)), position).hostCopy;
     }
 
     /**
@@ -129,13 +143,34 @@ public:
         if (begin) return Begin(plan.key, std::move(plan.prompt), plan.capacity, 0, cancelled, true);
         if (!keyed || !active || !(plan.key == active->key) || plan.start != computed || plan.step != step + 1)
             throw std::runtime_error("stale Qwen3 decode plan");
-        return Execute(Phase::Decode, 1, std::make_shared<const std::vector<uint32_t>>(1, *previous));
+        return Execute(Phase::Decode, 1, std::make_shared<const std::vector<uint32_t>>(1, *previous)).hostCopy;
+    }
+
+    /**
+     * 设备采样入口。只消费已核对的同代槽，输出分片由调用方持有到采样同步完成。
+     * @param plan 已解码的公共计算行，首批转移提示词所有权。
+     * @param slot 仅解码时传入上一生成步的设备 FP32[1]。
+     * @param token 同一结果的本卡回读值，仅用于历史和缓存登记。
+     * @param cancelled 首批分层回载使用的取消探针。
+     * @return 含请求及生成步的本卡设备分数，禁止附带主机副本。
+     */
+    LogitsView ExecuteDevice(ExecutorCommand &plan, const float *slot, std::optional<uint32_t> token,
+                             const std::function<bool()> &cancelled) {
+        if (plan.phase == Phase::Prefill) {
+            if (slot || token) throw std::runtime_error("unexpected Qwen3 initial slot");
+            const auto remaining = Prepare(plan.key, std::move(plan.prompt), plan.capacity, 0, cancelled, true);
+            return Execute(Phase::Prefill, remaining, {}, true);
+        }
+        if (!slot || !token || !keyed || !active || !(plan.key == active->key) ||
+            plan.start != computed || plan.step != step + 1)
+            throw std::runtime_error("stale Qwen3 device slot");
+        return Execute(Phase::Decode, 1, {}, true, slot, token);
     }
 
     /** 旧帧只能追加到使用旧帧创建的上下文。 */
     std::vector<float> Decode(uint32_t token) {
         if (keyed) throw std::runtime_error("missing Qwen3 decode identity");
-        return Execute(Phase::Decode, 1, std::make_shared<const std::vector<uint32_t>>(1, token));
+        return Execute(Phase::Decode, 1, std::make_shared<const std::vector<uint32_t>>(1, token)).hostCopy;
     }
 
     /** 只读核对本代次，模型特有的图及缓存诊断由外层按旧格式补齐。 */

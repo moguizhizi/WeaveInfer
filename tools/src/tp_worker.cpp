@@ -39,6 +39,7 @@
 #include "distributed/executor_failure.h"
 #include "distributed/control_replay.h"
 #include "distributed/qwen3_compat.h"
+#include "distributed/compat_sampling.h"
 #include "distributed/qwen3_executor.h"
 #endif
 
@@ -137,6 +138,7 @@ struct DeviceRuntime {
     std::unique_ptr<weaveinfer::distributed::ProcessAllReduce> allReduce; ///< 本组归约服务。
     std::unique_ptr<weaveinfer::hicache::Runtime> hierarchicalCache; // 本 Rank 预算，生命周期覆盖执行器与权重。
     std::unique_ptr<weaveinfer::distributed::Qwen3DeviceWeights> weights; ///< 本卡权重，后于层实例释放。
+    std::unique_ptr<weaveinfer::distributed::CompatSampling> sampler; ///< 普通 TP 设备采样及本卡结果槽，晚于层和图释放。
     std::unique_ptr<weaveinfer::distributed::Qwen3LayerExecutor> layerExecutor; ///< 诊断及 PD 共用本卡唯一层实例。
     std::unique_ptr<weaveinfer::distributed::Qwen3Compat> dense; ///< 仅普通稠密 Qwen3 加载后持有。
     bool pdRequest = false; ///< PD 接收端已成功准备独立上下文，直到收尾或卸载。
@@ -337,17 +339,31 @@ struct DeviceRuntime {
                 *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
         if (reportCompatFeatures && !moe) {
+            FeatureSet enabled;
             if (dense) {
-                PutModelFeatures(result, dense->Features());
+                enabled = dense->Features();
             } else {
                 // 旧加载入口也可能命中 Qwen2 MoE 的普通 TP 分片。它不持有稠密执行器。
                 if (cudaGraph && weights->Offloaded())
                     throw std::runtime_error("CPU weight offload requires Eager execution");
-                FeatureSet enabled{"text", "single_request", "host_logits", "moe"};
+                enabled = {"text", "single_request", "host_logits", "moe"};
                 if (cudaGraph) enabled.emplace_back("legacy_decode_graph");
                 if (prefixCache) enabled.emplace_back("prefix_cache");
-                PutModelFeatures(result, enabled);
             }
+
+            const auto &plan = weights->Plan();
+            if (plan.vocabSize <= 250000) {
+                int device = -1;
+                CheckCuda(cudaGetDevice(&device));
+                const auto count = uint32_t(plan.vocabCount);
+                sampler = std::make_unique<CompatSampling>(ParallelConfig{device, uint32_t(rank), uint32_t(world)}, comm,
+                    VocabularyShard{uint32_t(plan.vocabSize), uint32_t(plan.vocabBegin), count, count},
+                    uint32_t(weaveinfer::GetPageLen()));
+                if (!dense) enabled.emplace_back("request_identity");
+                enabled.emplace_back("gpu_sampling");
+                enabled.emplace_back("random_sampling");
+            }
+            PutModelFeatures(result, enabled);
         }
         if (batchInvariant) {
             Put32(result, 1);
@@ -389,19 +405,24 @@ struct DeviceRuntime {
             throw std::runtime_error("Qwen3 weights require CUDA");
         }
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+        if (sampler && sampler->Active()) throw std::runtime_error("unreleased sampling request");
         if (dense) {
             dense->Unload();
             dense.reset();
             pdRequest = false;
-            return;
+        } else {
+            if (layerExecutor) {
+                layerExecutor->Clear();
+                layerExecutor.reset();
+            }
+            if (weights) {
+                weights->Clear();
+                weights.reset();
+            }
         }
-        if (layerExecutor) {
-            layerExecutor->Clear();
-            layerExecutor.reset();
-        }
-        if (weights) {
-            weights->Clear();
-            weights.reset();
+        if (sampler) {
+            sampler->Close();
+            sampler.reset();
         }
 #endif
     }
@@ -571,20 +592,68 @@ struct DeviceRuntime {
 #endif
     }
 
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
     /**
-     * 解码无状态 Prefill、请求初始化或单 token Decode，统一打包词表分片。
+     * 从普通 TP 的设备采样帧派发模型计算，模型仅产生分片，公共模块负责汇总和选取。
+     * @param payload 已识别的设备采样计划。
+     * @param begin 是否含首批输入及固定参数。
+     * @param cancelled 仅回载阶段受理的取消探针。
+     * @return 单行公共回执，成功后已释放分片引用，图可以在下一步复用。
+     */
+    std::vector<uint8_t> SamplePlan(const std::vector<uint8_t> &payload, bool begin,
+                                    const std::function<bool()> &cancelled) {
+        using namespace weaveinfer::distributed;
+        if (!sampler || !weights || pdRequest) throw std::runtime_error("device sampling not enabled");
+        auto reply = sampler->Execute(payload, begin, [&](ExecutorCommand &plan, const float *slot,
+                                                          std::optional<uint32_t> token) -> LogitsView {
+            if (dense) return dense->ExecuteDevice(plan, slot, token, cancelled);
+
+            // Qwen2 MoE 普通 TP 使用原模型专有前向，不复用稠密请求上下文。
+            const auto &shard = weights->Plan();
+            if (shard.model != ShardModel::Qwen2MoeTP) throw std::runtime_error("invalid TP sampling model");
+            if (!layerExecutor) {
+                layerExecutor = std::make_unique<Qwen3LayerExecutor>(
+                    *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
+            }
+            std::shared_ptr<const void> scores;
+            if (begin) {
+                layerExecutor->PrepareRequest(std::move(plan.prompt), plan.capacity, 0, cancelled);
+                layerExecutor->ExecutePrefill(&scores, true);
+            } else {
+                if (!slot || !token) throw std::runtime_error("missing MoE decode slot");
+                layerExecutor->Decode(*token, &scores, slot);
+            }
+
+            const auto state = layerExecutor->RequestInfo();
+            if (!state.active || state.tokens != plan.start + plan.count)
+                throw std::runtime_error("invalid MoE compatibility progress");
+            const auto count = uint32_t(shard.vocabCount);
+            DeviceBuffer output{std::move(scores), count * sizeof(float), {}};
+            return LogitsView{std::move(output), count, uint32_t(shard.vocabBegin), count, {{plan.key, plan.step}}};
+        });
+        layerExecutor->CheckScoreRelease();
+        return reply;
+    }
+#endif
+
+    /**
+     * 解码无状态 Prefill、请求初始化或单 token Decode，按加载能力返回设备采样或原始分片。
      * @param payload 稠密请求计划或旧位置/Token 帧，第二项固定为回载超时毫秒数。
      * @param kind PrefillQwen3、BeginQwen3Request 或 DecodeQwen3。
      * @param session 当前进程组会话，用于建立兼容请求键。
      * @param sequence 已验证的当前指令序号，仅 Begin 和无状态诊断用于建立请求键。
      * @param cancelled 仅可取消的 Begin 提供，借用本次控制事务的收帧回调。
-     * @return 三个 uint64（词表起点、长度、总长）及 FP32 logits；失败由 worker 终止整组。
+     * @return 设备采样为公共计算回执，原协议为三项词表元数据及 FP32 logits。失败终止整组。
      */
     std::vector<uint8_t> Prefill(const std::vector<uint8_t> &payload, Kind kind, uint64_t session, uint64_t sequence,
                                  const std::function<bool()> &cancelled = {}) {
         const bool decode = kind == Kind::DecodeQwen3, begin = kind == Kind::BeginQwen3Request;
         const size_t header = begin ? 12 : 8;
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+        if ((begin || decode) && payload.size() >= 8 && Get32(payload, 0) == kCompatGpuPlan)
+            return SamplePlan(payload, begin, cancelled);
+        if (sampler && sampler->Active() && (begin || decode))
+            throw std::runtime_error("host input during device sampling");
         const bool planned = (begin || decode) && payload.size() >= 8 && Get32(payload, 0) == kQwen3RequestPlan;
         if (planned && (!reportCompatFeatures || !dense || pdRequest))
             throw std::runtime_error("unexpected Qwen3 request plan");
@@ -653,6 +722,7 @@ struct DeviceRuntime {
     std::vector<uint8_t> PDStorage(const std::vector<uint8_t> &payload) {
         auto command = DecodePD(payload);
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
+        if (sampler && sampler->Active()) throw std::runtime_error("PD storage during device sampling");
         if (!weights || controlOnly) throw std::runtime_error("PD storage requires loaded CUDA workers");
         if (command.targetRank < -1 || command.targetRank >= weights->Plan().worldSize)
             throw std::runtime_error("invalid PD target rank");
@@ -715,10 +785,20 @@ struct DeviceRuntime {
                 *weights, stream, comm, *allReduce, cudaGraph, prefixCache, batchInvariant, hierarchicalCache.get());
         }
         if (end) {
-            if (!payload.empty() && (!reportCompatFeatures || !dense || pdRequest))
-                throw std::runtime_error("unexpected Qwen3 finish identity");
-            if (dense && !pdRequest) dense->End(payload);
-            else if (layerExecutor) layerExecutor->EndRequest();
+            // 稠密主机帧也有身份，按活动请求的实际协议收尾。无活动请求时由各自持有者核对重复确认。
+            if (sampler && (sampler->Active() || (!dense && !payload.empty()))) {
+                if (pdRequest || (!sampler->Active() && layerExecutor && layerExecutor->RequestInfo().active))
+                    throw std::runtime_error("stale device sampling finish");
+                sampler->End(payload, [&] {
+                    if (dense) dense->End(payload);
+                    else layerExecutor->EndRequest();
+                });
+            } else {
+                if (!payload.empty() && (!reportCompatFeatures || !dense || pdRequest))
+                    throw std::runtime_error("unexpected Qwen3 finish identity");
+                if (dense && !pdRequest) dense->End(payload);
+                else if (layerExecutor) layerExecutor->EndRequest();
+            }
             pdRequest = false;
         }
         if (clearPrefix) {

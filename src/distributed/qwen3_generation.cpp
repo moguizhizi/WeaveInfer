@@ -37,6 +37,7 @@ GenerationBackend Qwen3GenerationAdapter::Bind() & {
 }
 
 void Qwen3GenerationAdapter::Invalidate() {
+    deviceSteps = 0;
     states.clear();
     checkActive = true;
 }
@@ -60,6 +61,7 @@ std::optional<ExecutorReply> Qwen3GenerationAdapter::Submit(const ExecutorComman
                 reply.enabled = loaded.front().enabled;
                 for (auto &local : loaded) reply.rankFeatures.push_back(std::move(local.enabled));
             }
+            deviceSampling = std::find(reply.enabled.begin(), reply.enabled.end(), "gpu_sampling") != reply.enabled.end();
             requestIdentity = std::find(reply.enabled.begin(), reply.enabled.end(), "request_identity") != reply.enabled.end();
             states.clear();
             checkActive = false;
@@ -67,6 +69,14 @@ std::optional<ExecutorReply> Qwen3GenerationAdapter::Submit(const ExecutorComman
         }
         case ExecutorOp::ExecuteBatch:
             if (cmd.release) throw std::logic_error("legacy protocol cannot release a preempted allocation");
+            if (cmd.phase == Phase::Prefill) deviceSteps = 0;
+            if (deviceSampling) {
+                if (input.previous) throw std::logic_error("unexpected host token for device sampling");
+                if (cmd.phase == Phase::Prefill) states.clear();
+                auto sampled = group.SampleCompatPlan(cmd, input.sampling, input.cancelFd, input.cancelled);
+                if (sampled) ++deviceSteps;
+                return sampled;
+            }
             if (requestIdentity) {
                 if (cmd.phase == Phase::Prefill) states.clear();
                 reply.logits = group.ExecuteQwen3Plan(cmd, input.previous, input.cancelFd, input.cancelled);
@@ -96,6 +106,7 @@ std::optional<ExecutorReply> Qwen3GenerationAdapter::Submit(const ExecutorComman
             break;
         case ExecutorOp::UnloadModel:
             group.UnloadQwen3();
+            deviceSampling = false;
             requestIdentity = false;
             Invalidate();
             break;

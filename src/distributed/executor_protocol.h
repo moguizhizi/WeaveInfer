@@ -202,7 +202,7 @@ inline FeatureSet ReadModelFeatures(BodyReader &in) {
 
 /**
  * 核对普通 TP 兼容生成的加载回执。固定头仍由调用方检查权重数量和字节数。
- * 兼容入口仅回传本地词表分数，采样能力由调用方决定，禁止误报设备采样和调度图规格。
+ * 旧兼容组可仅回传本地分数。设备采样要求请求身份和随机采样能力同时就绪。
  * @param data 旧权重头和已协商的公共能力段。
  * @param graph 本组是否为逐请求解码启用图路径，实际捕获与回放由运行计数另行验证。
  * @param prefix 本组是否允许复用完整前缀。
@@ -219,9 +219,15 @@ inline FeatureSet ReadCompatFeatures(const std::vector<uint8_t> &data, bool grap
     FeatureSet expected{"text", "single_request", "host_logits"};
     if (graph) expected.emplace_back("legacy_decode_graph");
     if (prefix) expected.emplace_back("prefix_cache");
-    if (std::find(features.begin(), features.end(), "moe") != features.end()) expected.emplace_back("moe");
-    else if (std::find(features.begin(), features.end(), "request_identity") != features.end())
+    const bool moe = std::find(features.begin(), features.end(), "moe") != features.end();
+    if (moe) expected.emplace_back("moe");
+    if (std::find(features.begin(), features.end(), "gpu_sampling") != features.end()) {
         expected.emplace_back("request_identity");
+        expected.emplace_back("gpu_sampling");
+        expected.emplace_back("random_sampling");
+    } else if (!moe && std::find(features.begin(), features.end(), "request_identity") != features.end()) {
+        expected.emplace_back("request_identity");
+    }
     if (features.size() != expected.size() || !std::is_permutation(features.begin(), features.end(), expected.begin()))
         throw std::runtime_error("inconsistent compatibility features");
     return features;
@@ -815,9 +821,14 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
  * @param cmd 已提交的指令。
  * @param data 仅当前请求的帧体，缺失或多余字段均拒绝。
  * @param rank 由连接确定的组内编号，禁止依据帧长度选择角色。
+ * @param compatPageTokens 普通 TP 兼容计算的实际页长，该路径只占 KV 页。零沿用混合模型的 128 及状态槽校验。
  * @return 本卡回执，普通批次非根卡仅供核对进度和占用。
  */
-inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<uint8_t> &data, size_t rank = 0) {
+inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<uint8_t> &data, size_t rank = 0,
+                                 uint32_t compatPageTokens = 0) {
+    if (compatPageTokens && (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || cmd.draftCount))
+        throw std::invalid_argument("invalid compatibility execution");
+    const uint32_t pageTokens = compatPageTokens ? compatPageTokens : 128;
     BodyReader in(data);
     if (in.U32() != uint32_t(cmd.op) || !(in.Key() == cmd.key) || in.U64() != cmd.step)
         throw std::runtime_error("executor reply identity mismatch");
@@ -843,9 +854,9 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         (cmd.op != ExecutorOp::ExecuteBatch && reply.token) ||
         (cmd.op == ExecutorOp::QueryState && !aggregate && reply.usage.slots != 1) ||
         reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) ||
-        reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 16) ||
+        reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 1 + 2047 / pageTokens) ||
         (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && ((!cmd.draftCount && reply.computed != uint64_t(cmd.start) + cmd.count) ||
-         reply.usage.slots != 1 || (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
+         reply.usage.slots != (compatPageTokens ? 0u : 1u) || (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
         (cmd.release && (cmd.op != ExecutorOp::ExecuteBatch || reply.token || count)) ||
         (cmd.op == ExecutorOp::BeginRequest && (reply.computed > cmd.restoreLimit || reply.computed % 128 ||
             (reply.computed && !cmd.retryPrefix && reply.computed >= cmd.prompt.size()) ||

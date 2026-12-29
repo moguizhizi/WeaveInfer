@@ -3325,6 +3325,32 @@ std::vector<float> ProcessGroup::BeginQwen3Request(const std::vector<uint32_t> &
     return impl->Logits(Kind::BeginQwen3Request, payload, timeoutMs, cancelFd, cancelled);
 }
 
+std::optional<ExecutorReply> ProcessGroup::SampleCompatPlan(const ExecutorCommand &plan,
+        const SamplingParameters &sampling, int cancelFd, const std::function<bool()> &cancelled) {
+    constexpr int timeoutMs = 300000;
+    auto payload = EncodeQwen3Plan(plan, std::nullopt, timeoutMs, &sampling);
+    return impl->Submit([&]() -> std::optional<ExecutorReply> {
+        if (impl->state != ProcessGroupState::Ready || !impl->options.reportCompatFeatures || impl->moeModel)
+            throw std::runtime_error("device sampling requires a ready compatibility group");
+        const bool begin = plan.phase == Phase::Prefill;
+        auto kind = begin ? Kind::BeginQwen3Request : Kind::DecodeQwen3;
+        if (begin && impl->options.prefixCache && cancelFd >= 0 && cancelled) kind = Kind::BeginCancellable;
+        try {
+            bool forwarded = false;
+            auto responses = impl->Exchange(kind, Kind::PrefillLogits, payload,
+                Clock::now() + std::chrono::milliseconds(timeoutMs), cancelFd, cancelled, &forwarded);
+            if (!responses.empty() && responses.front().kind == Kind::ReloadCancelled) return std::nullopt;
+            auto reply = DecodeCompatSamples(plan, responses, impl->children.size(), impl->options.pageSize);
+            // 取消可能晚于回载表决。先核实各卡结果，再丢弃本次输出并由上层发起收尾。
+            if (forwarded) return std::nullopt;
+            return reply;
+        } catch (const std::exception &failure) {
+            impl->Fail(failure.what());
+            throw std::runtime_error(impl->error);
+        }
+    }).get();
+}
+
 std::vector<float> ProcessGroup::ExecuteQwen3Plan(const ExecutorCommand &plan, std::optional<uint32_t> previous,
                                                    int cancelFd, const std::function<bool()> &cancelled) {
     constexpr int timeoutMs = 300000;

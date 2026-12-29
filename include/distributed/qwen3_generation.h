@@ -40,17 +40,21 @@ public:
     /** 绑定进程组和单张量读取上限，零表示使用进程组默认限制。 */
     explicit Qwen3GenerationAdapter(ProcessGroup &group, uint64_t maxTensorBytes = 0)
         : group(group), maxTensorBytes(maxTensorBytes) {}
-    /** 绑定旧控制帧、主机采样及参数校验，生成调度由公共会话完成。 */
+    /** 绑定兼容控制帧、默认主机采样及参数校验，加载后按整组能力启用设备采样，生成调度由公共会话完成。 */
     GenerationBackend Bind() &;
     /** 返回最近一次收尾证据。首次诊断或外部操作后按需向各卡查询。 */
     const std::vector<Qwen3RequestInfo> &States();
     /** 外部调用可能绕过公共会话建立请求，下次准入前需要重新核对。 */
     void Invalidate();
+    /** 最近一次合并首批以来已收齐设备采样应答的步数，兼容主机采样始终返回零。 */
+    uint32_t DeviceSteps() const { return deviceSteps; }
 private:
     ProcessGroup &group;             ///< 进程组由入口持有，适配层不负责启动或停止。
     uint64_t maxTensorBytes;         ///< 每卡读取单张量的主机字节上限，仅用于加载。
     std::vector<Qwen3RequestInfo> states; ///< 按 Rank 排列的已确认状态，空表示无快照。
-    bool requestIdentity = false;  ///< 本组稠密 Worker 加载时一致确认，旧组沿用会话和指令序号。
+    uint32_t deviceSteps{};        ///< 逐步核实设备采样和进度后递增，首批和外部操作清零。
+    bool deviceSampling = false;   ///< 组内协商成功后使用公共 GPU 采样，卸载时清除。
+    bool requestIdentity = false;  ///< 本组普通 TP Worker 加载时一致确认，旧组沿用会话和指令序号。
     bool checkActive = true;        ///< 借用已加载组或 PD 改动后为真，避免结束其他调用的请求。
 
     /** 将完整首批和后续单步计划映射到原协议，空值仅表示已确认的回载取消。 */

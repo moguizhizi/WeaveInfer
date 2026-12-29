@@ -273,6 +273,7 @@ struct BatchInput {
     bool allowInputRejection{};  ///< Worker 仅授权无提前续算的普通单卡多请求批次隔离输入预检错误。
     uint32_t graphRows{}; ///< 零为 Eager。普通图可补齐尾行，验证图须等于真实请求数且各项 count 相同。
     uint32_t expertRows{}; ///< EP 本轮每卡通信行数上限。空卡也使用相同正值，实际请求只取 items。非 EP 和回收均为零。
+    bool deviceScoresOnly{}; ///< 兼容执行器将分数仅交给本卡公共 GPU 采样，诊断回读由采样端按需执行。
 };
 /** 将采样行映射到请求的某次生成。 */
 struct SampleRow {

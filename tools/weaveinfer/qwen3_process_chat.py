@@ -147,8 +147,11 @@ def check_compat_features(report, model_type, world, *, graph, prefix):
     expected = {"text", "single_request", "host_logits"}
     if model_type == "qwen2_moe":
         expected.add("moe")
-    elif isinstance(info["ranks"][0], list) and "request_identity" in info["ranks"][0]:
-        # 旧协调器可省略此能力，同一组内各卡必须一致。
+    root = info["ranks"][0]
+    if isinstance(root, list) and "gpu_sampling" in root:
+        # 设备采样需要带身份的结果槽和完整的随机采样工作区，各卡同时确认。
+        expected.update(("request_identity", "gpu_sampling", "random_sampling"))
+    elif model_type == "qwen3" and isinstance(root, list) and "request_identity" in root:
         expected.add("request_identity")
     if graph:
         expected.add("legacy_decode_graph")

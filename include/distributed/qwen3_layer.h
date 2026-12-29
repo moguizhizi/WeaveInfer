@@ -95,9 +95,10 @@ public:
     /**
      * 执行已初始化请求尚未复用的 Prompt 后缀，成功后才登记可共享的完整页。
      * @param scores 可选，接收本卡 FP32 [vocabCount] 设备输出的持有引用。
-     * @return 最后位置的本卡 FP32 词表分片。未初始化、已取消或重复提交均抛出异常。
+     * @param deviceOnly 仅交付设备引用，省略本卡分数回读，必须同时提供 scores。
+     * @return 最后位置的本卡 FP32 词表分片，设备模式返回空。未初始化、已取消或重复提交均抛出异常。
      */
-    std::vector<float> ExecutePrefill(std::shared_ptr<const void> *scores = nullptr);
+    std::vector<float> ExecutePrefill(std::shared_ptr<const void> *scores = nullptr, bool deviceOnly = false);
 
     /**
      * 兼容旧调用，一次完成请求准备和首个 Prefill。
@@ -115,9 +116,11 @@ public:
      * 为已完成预填充的请求追加一个位置。
      * @param tokenId 追加的合法 ID，请求必须有剩余容量。
      * @param scores 可选，接收本卡 FP32 [vocabCount] 设备输出。图回放前必须解除上次引用。
-     * @return 与设备输出一致的本卡分数，失败终止 Worker。
+     * @param decodeToken 非空时前向直接读取设备 FP32[1] 结果槽。tokenId 只用于本卡历史登记和边界校验。
+     * @return 主机路径返回本卡分数，设备路径仅写入 scores，失败终止 Worker。
      */
-    std::vector<float> Decode(uint32_t tokenId, std::shared_ptr<const void> *scores = nullptr);
+    std::vector<float> Decode(uint32_t tokenId, std::shared_ptr<const void> *scores = nullptr,
+                              const float *decodeToken = nullptr);
 
     /** 同步解除请求页引用，普通 TP 销毁请求图，EP 保留跨请求图和工作区。 */
     void EndRequest();
@@ -149,17 +152,21 @@ private:
      * @param positionBegin 当前输入的 RoPE 起点，缓存模式必须紧接历史位置。
      * @param cached true 时读取并追加各层 FP16 KV；false 不接触活动请求缓存。
      * @param scores 非空时接管设备分数，临时工作区释放后仍可读取。
-     * @return 本 rank 的 FP32 词表分片，出现异常后必须终止 worker。
+     * @param deviceOnly 为真时不回读分数。
+     * @param decodeToken 可选本卡 FP32[1]，仅单步 Decode 使用，执行完成前不得改写。
+     * @return 本 rank 的 FP32 词表分片，设备路径为空，出现异常后必须终止 worker。
      */
     std::vector<float> RunTokens(const std::vector<uint32_t> &tokenIds, uint32_t positionBegin, bool cached,
-                                 std::shared_ptr<const void> *scores = nullptr);
+                                 std::shared_ptr<const void> *scores = nullptr, bool deviceOnly = false,
+                                 const float *decodeToken = nullptr);
     /**
      * 使用请求内固定地址重放单 token Decode，成功后才提交 KV 长度。
      * @param tokenId 已验证范围的输入 ID；首次调用先预热同一位置，再捕获和重放。
      * @param scores 非空时借出固定输出地址，最后一个引用释放前禁止覆盖。
-     * @return FP32 本 rank 词表 logits；任何捕获、执行或检查失败均终止 worker，不回退。
+     * @param decodeToken 设备采样槽地址，非空时须在图销毁前保持稳定。
+     * @return 主机路径返回本卡分数，设备路径只交付引用。捕获、执行或检查失败均终止 worker。
      */
-    std::vector<float> DecodeGraph(uint32_t tokenId, std::shared_ptr<const void> *scores);
+    std::vector<float> DecodeGraph(uint32_t tokenId, std::shared_ptr<const void> *scores, const float *decodeToken);
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

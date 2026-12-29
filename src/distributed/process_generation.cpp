@@ -222,6 +222,9 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     if (!backend.fusedPrefill) load.prefillLimit = std::min(chunkSize, 2048u);
     Run(load);
     features = std::move(confirmed.enabled);
+    // 兼容组在整组加载确认后一次性确定采样位置，运行期间禁止按单卡或单步回退。
+    if (backend.fusedPrefill && std::find(features.begin(), features.end(), "gpu_sampling") != features.end())
+        backend.sample = nullptr;
     rankFeatures = std::move(confirmed.rankFeatures);
     if (mtp) mtpLimit = ReplicaMtpLimit(mtp, rankFeatures, backend.ranks);
     prefill = confirmed.prefill.value_or(PrefillLimits{});
@@ -676,7 +679,7 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
 
     // 上下文和生成长度是独立的执行能力约束，不影响输入本身的最低驻留量。
     backend.validate(prompt, options, confirmed.vocab);
-    // 旧入口由协调器取得完整分数并校验 CPU 采样参数，Worker 没有设备随机采样能力。
+    // 仅沿用主机采样的旧组免查设备随机采样能力。
     if (options.temperature > 0 && !(backend.fusedPrefill && backend.sample))
         SamplingCapability(features).Require(options.temperature);
     if (!backend.fusedPrefill && prompt.size() < prefill.tailMinimum)
@@ -804,6 +807,7 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
         const std::function<bool()> &cancelled, int cancelFd, const std::function<void()> &collect) {
     GenerationInput input;
     input.cancelFd = cancelFd;
+    if (backend.fusedPrefill && !backend.sample) input.sampling = options.Sampling();
     if (cancelled) input.cancelled = std::cref(cancelled);
     std::optional<RequestSamplingStream> random;
     RepeatHistory history;
@@ -900,8 +904,8 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
                 TraceCounts("sample", request, compute, token);
                 result.tokenIds.push_back(token);
                 if (observer) observer(token, confirmed.logits);
-                // 兼容主机采样在下一次 Decode 前检查取消，末次回调后优先保留停止条件或长度终止。
-                const bool cancel = !backend.sample && cancelled && cancelled();
+                // 兼容会话在下一次 Decode 前检查取消，末次回调仍按原入口优先保留停止条件或长度终止。
+                const bool cancel = !backend.fusedPrefill && !backend.sample && cancelled && cancelled();
                 request.FinishIfNeeded({
                     request.Counts().generated == options.maxNewTokens ? FinishReason::LENGTH : FinishReason::NONE,
                     TokenReason(options, token),

@@ -49,7 +49,7 @@ std::vector<ExecutorReply> Results(const Plans &plans, uint32_t rank, uint32_t s
 }
 
 /**
- * 用两条流式连接控制首轮与续算的到达时机，根卡仅在已观察到指定进度后才发包。
+ * 用两条流式连接控制首轮与续算的到达时机，慢卡的完整帧仅在已观察到指定进度后才交付。
  * @param mode 指定撤销、首轮封口、跨轮交错、重复或过期序号等场景。
  */
 void Wire(const std::string &mode) {
@@ -91,13 +91,13 @@ void Wire(const std::string &mode) {
         Send(fd[2 * rank + 1], {Kind::ExecutorReply, 17, seq, EncodeAheadReplies(tail, skip, Results(tail, rank, skip), rank)},
              deadline);
     };
-    const auto beforeRoot = [&](const WorkerReceipt &sink, const Plans &batch, uint32_t mask) {
+    const auto checkEarly = [&](const WorkerReceipt &sink, const Plans &batch, uint32_t mask, size_t readyRank = 1) {
         std::unique_lock<std::mutex> lock(wake->mutex);
         Check(wake->available.wait_until(lock, deadline, [&] { return sink.HasBatches(lock); }) &&
-              !sink.Ready(lock), "fast worker blocked by root");
+              !sink.Ready(lock), "missing independent worker progress");
         lock.unlock();
         const auto events = sink.TakeBatches();
-        Check(events.size() == 1 && events.front().rank == 1 &&
+        Check(events.size() == 1 && events.front().rank == readyRank &&
               events.front().vocab == (mask == 3 ? 0u : 64u) &&
               events.front().rows.size() == batch.size(), "wrong progress batch");
         for (size_t i = 0; i < batch.size(); ++i) {
@@ -110,7 +110,7 @@ void Wire(const std::string &mode) {
     };
     if (mode == "late_offer" || mode == "first_only") {
         sendFirst(1);
-        beforeRoot(*window.first, first, 0);
+        checkEarly(*window.first, first, 0);
         if (mode == "first_only") {
             sendFirst(0);
             Check(job.get().empty() && sequence == 9 && window.replies.size() == 2 &&
@@ -130,11 +130,34 @@ void Wire(const std::string &mode) {
             Check(ReadRevocation(Receive(peer, deadline), 17, 10, 2, 0) == skip, "cancel");
     }
 
+    if (mode == "pressure_root" || mode == "pressure_peer") {
+        const uint32_t target = mode == "pressure_root" ? 0u : 1u;
+        Check(ReplyPressureRank(2) == target, "pressure target");
+        PendingReply pending;
+        Message message{Kind::ExecutorReply, 17, 9, EncodePlanReplies(first, Results(first, target, 0), target)};
+        Check(pending.Start(fd[2 * target + 1], message, deadline, true) && pending.Pending(), "send did not block");
+
+        // 指定连接实际受阻时，另一卡的两轮结果仍须能分别交给控制线程。
+        sendFirst(1 - target);
+        checkEarly(*window.first, first, 0, 1 - target);
+        sendTail(1 - target);
+        checkEarly(*window.done, tail, 0, 1 - target);
+        pending.Drain();
+        sendTail(target);
+        const auto replies = job.get();
+        Check(sequence == 10 && window.replies.size() == 2 && window.replies[0].token == 12 &&
+              window.replies[1].token == 22 && replies.size() == 2 && replies[0] && replies[1] &&
+              replies[0]->token == 23 && replies[1]->token == 13 &&
+              replies[0]->rankUsage.size() == 2 && replies[1]->rankUsage.size() == 2, "pressure result");
+        Check(window.first->TakeBatches().empty() && window.done->TakeBatches().empty(), "duplicate progress");
+        return;
+    }
+
     const bool reversed = mode == "reverse" || mode == "duplicate_tail";
     const bool early = reversed || mode == "skew" || mode == "late_offer";
     if (reversed) {
         sendTail(1);
-        beforeRoot(*window.done, tail, skip);
+        checkEarly(*window.done, tail, skip);
         if (mode == "duplicate_tail") {
             sendTail(1);
             job.get();
@@ -143,11 +166,11 @@ void Wire(const std::string &mode) {
     }
     if (mode != "late_offer") {
         sendFirst(1);
-        beforeRoot(*window.first, first, 0);
+        checkEarly(*window.first, first, 0);
     }
     if (early && !reversed) {
         sendTail(1);
-        beforeRoot(*window.done, tail, skip);
+        checkEarly(*window.done, tail, skip);
     }
     if (early) {
         std::unique_lock<std::mutex> lock(wake->mutex);
@@ -162,7 +185,7 @@ void Wire(const std::string &mode) {
           window.replies[1].rankUsage.size() == 2 && !window.Offer(tail), "first progress");
     if (!early) {
         sendTail(1);
-        if (mode != "stale") beforeRoot(*window.done, tail, skip);
+        if (mode != "stale") checkEarly(*window.done, tail, skip);
     }
     sendTail(0);
 
@@ -194,6 +217,10 @@ void Run(const std::string &mode) {
         Check(called && result == (skip | 1u), "consensus");
         return;
     }
+    if (mode == "pressure_invalid" || mode == "pressure_off") {
+        Check(ReplyPressureRank(2) == 2, "inactive pressure");
+        return;
+    }
     if (mode == "recompute") {
         ExecutorCommand begin{ExecutorOp::BeginRequest, RequestKey{{1}, 2}};
         begin.prompt = {1, 2};
@@ -211,7 +238,7 @@ void Run(const std::string &mode) {
     }
     if (mode == "pair" || mode == "initial" || mode == "all" || mode == "cancel" || mode == "skew" ||
         mode == "stale" || mode == "late_offer" || mode == "first_only" || mode == "reverse" ||
-        mode == "duplicate_tail") {
+        mode == "duplicate_tail" || mode == "pressure_root" || mode == "pressure_peer") {
         Wire(mode);
         return;
     }

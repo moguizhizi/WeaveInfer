@@ -113,7 +113,7 @@ def fixture(directory, name, row):
 
 
 def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=False, mtp=0, budget=17,
-                   trace_scores=False, verification_batch=0):
+                   trace_scores=False, verification_batch=0, pressure_rank=None):
     """/**
      * 使用同一常驻实例先独立生成，再并发提交相同输入。保留原始采样行及实际批次证据。
      * @param args 已有程序、模型目录和架构参数。
@@ -125,6 +125,7 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
      * @param mtp 同一会话独立与并发请求共用的预测数量上限，零关闭。
      * @param budget 每轮 Token 的显式上限，预测专项用紧预算制造竞争。
      * @param trace_scores 仅投影检查启用，首个三请求验证批次另存每卡原始分数。
+     * @param pressure_rank 仅 TP2、TP4 普通续算诊断使用的单个受压连接。默认所有连接正常读取。
      * @param verification_batch 非零时启用验证图，用同一常驻会话分别并发提交长、短两组请求。
      * @return 本次模型的有效词表和本地分词器。
      */"""
@@ -170,8 +171,14 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
             env["WEAVEINFER_QWEN35_VERIFY_SCORES_DIR"] = str(directory)
     # 压力用例单独创建会话，正常对照禁止继承外部的套接字故障注入。
     env.pop("WEAVEINFER_TEST_REPLY_PRESSURE", None)
+    env.pop("WEAVEINFER_TEST_REPLY_RANK", None)
     env.pop("WEAVEINFER_TEST_LATE_REPLY_UUID", None)
-    if row["case"] == "ahead_pressure_gpu":
+    if pressure_rank is not None:
+        require(world in (2, 4) and type(pressure_rank) is int and 0 <= pressure_rank < world and
+                not (mtp or verification_batch or stop_first), "invalid pressure run")
+        env.update(WEAVEINFER_TEST_REPLY_PRESSURE="1", WEAVEINFER_TEST_REPLY_RANK=str(pressure_rank))
+        row["injection"] = f"WEAVEINFER_TEST_REPLY_PRESSURE=1 WEAVEINFER_TEST_REPLY_RANK={pressure_rank}"
+    elif row["case"] == "ahead_pressure_gpu":
         env["WEAVEINFER_TEST_REPLY_PRESSURE"] = "1"
         row["injection"] = "WEAVEINFER_TEST_REPLY_PRESSURE=1"
     devices = list(range(world))

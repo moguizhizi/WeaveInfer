@@ -257,6 +257,10 @@ elif [[ ${1:-} == --mtp-weights-only ]]; then
     shift
     name=mtp_weights
     runner=run_mtp_weights.py
+elif [[ ${1:-} == --tp-reply-pressure-only ]]; then
+    shift
+    name=tp_reply_pressure
+    runner=run_tp_reply_pressure.py
 elif [[ ${1:-} == --tp-window-only ]]; then
     shift
     name=tp_window

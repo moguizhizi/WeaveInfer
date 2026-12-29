@@ -3124,3 +3124,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [公共预检](../../src/distributed/worker_page_room.h)逐池核对实际领取区间、页引用、空闲集合、前缀归属和传输保护。独立页表允许同页长的各层容量和物理页号不同。[同页号路径](../../src/distributed/worker_prefix.h)保留领取顺序检查，只复用单页归属判断。
 - C++ [Qwen3.5 MoE 缓存](../../src/distributed/qwen35_moe_cache.cpp)按本卡有效请求分别向上取整后汇总。同一池内不能合并独占尾页余量。所有池可用才修改槽位，预领途中异常按原进度撤回增量。[MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)预热和正式提交共用此路径。目标页不足时不进入 CUDA 前向，归属矛盾时仍交给 Worker 隔离。沿用原有 CUDA C++ 设备索引和专家计算。
 - Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)增加 `--kv-independent-only`。Python [判读器](../../test/distributed/run_kv_independent.py)可用 `--fixtures-only` 检查报告。指定 `--build` 后调用已有的 [C++ 主机检查器](../../test/distributed/worker_kv_room_check.cpp)核对四个真实页池的独立领取顺序。不同页长的索引计算和异构模型适配不在本项范围内。
+
+<a id="family-features"></a>
+
+### 7.174 加载回执的逐卡能力约束
+
+- C++ [加载校验](../../src/distributed/weight_validation.cpp)在构造共同能力前检查 Qwen3.5 稠密与 MoE 的专家并行标记。首卡容量不足时，以首个成功加载的成员为参照核对主机和磁盘前缀配置。配置冲突使本次加载失败，保持原有整组回收边界。
+- Python [进程入口](../../tools/weaveinfer/qwen3_process_chat.py)根据本地选定的执行器、并行方式和已确认槽数复核逐卡能力。多槽要求支持抢占释放，当前 MoE 路径拒绝任一成员报告的前缀缓存能力。稠密模型要求磁盘、主机和 GPU 缓存依赖完整。允许各卡保留不进入交集的可选扩展。
+- Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--family-features-only` 使用 [Python 稠密入口用例](../../test/distributed/run_family_features.py)，`--expert-entry-only` 使用 [Python 专家入口用例](../../test/distributed/run_expert_entry.py)。`--fixtures-only` 检查模拟异常回执。前一组指定 `--build` 后通过 [主机驱动](../../test/distributed/run_model_features.py)调用已有的 [C++ 校验程序](../../test/distributed/qwen35_validation.cpp)，核对 TP2 误报和 TP4 降档冲突。

@@ -14,6 +14,7 @@ HOST = {**dict.fromkeys(("pair", "initial", "cancel", "all", "skew", "agree", "l
         "pages": "inconsistent TP batch progress", "vocab": "inconsistent TP batch progress",
         "room": "incomplete TP available KV pages", "missing": "incomplete TP continuation replies"}
 DEVICE = {f"tp{world}_{kind}": (world, kind == "stop") for world in (2, 4) for kind in ("regular", "stop")}
+GUARDS = {"guarded_tp2": 2, "guarded_tp4": 4}
 FIXTURES = {"pair": "", "four": "", "asymmetric": "", "eos": "", "two_windows": "",
             "foreign": "rank", "mask": "mask", "missing": "inconsistent", "late": "order", "count": "count",
             "different": "inconsistent", "different_mask": "inconsistent", "duplicate": "depth",
@@ -105,6 +106,14 @@ def probe(args, directory, row, *, peer=False):
         row.update(trace=output, expected=HOST[name])
         require(result["status"] == "PASS" and output == f"WINDOW {name} PASS\n", "native result")
         return
+    if name in GUARDS:
+        world = row["world"] = GUARDS[name]
+        build = args.build.resolve()
+        command = [str(build / "weaveinfer_begin_rejection_check"), "guarded",
+                   str(build / "weaveinfer_tp_worker"), str(args.model.resolve()), str(world)]
+        result = row["native"] = run_case(name, command, directory, 600, parse_json=False)
+        require(result["status"] == "PASS", "guarded admission failed")
+        return (None, None)
     world, stop = DEVICE[name]
     row.update(world=world, stop=stop)
     return collect_device(args, directory, row, world=world, stop_first=stop)
@@ -113,6 +122,12 @@ def probe(args, directory, row, *, peer=False):
 def device(directory, vocab, tokenizer, row):
     """/** 逐卡核对实际预取，结合协调器原始顺序验证跳过位置、设备输入槽和每个请求的输出。 */"""
     world = row["world"]
+    if row["case"] in GUARDS:
+        state, ranks, first, second, vocab = (directory / f"{row['case']}.stdout.log").read_text().split()
+        row.update(tokens=[int(first), int(second)], vocab=int(vocab))
+        require(state == "RESUMED" and int(ranks) == world and all(0 <= t < int(vocab) for t in row["tokens"]),
+                "invalid guarded continuation")
+        return
     require([(w["rank"], w["device"]) for w in row["ready"]["workers"]] == [(i, i) for i in range(world)],
             "wrong workers")
     log = (directory / "session" / "native.stderr.log").read_text()
@@ -121,5 +136,5 @@ def device(directory, vocab, tokenizer, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("普通 TP 提前续算", FIXTURES, HOST, DEVICE, fixture, device,
+    raise SystemExit(run_suite("普通 TP 提前续算", FIXTURES, HOST, (*DEVICE, *GUARDS), fixture, device,
                                probe=probe, device_backend="process/TP2,TP4"))

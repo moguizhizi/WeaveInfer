@@ -627,6 +627,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L8c1](#tp-04l8c1) | [搜索上限报告判读](../docs/tp/IMPLEMENTATION_PLAN.md#lookahead-perf) | 已接独立序号核对与基线检查 | 24/24 模拟通过 | 验收成功 | 只覆盖报告判读与输入异常 |
 | [TP-04L8c2](#tp-04l8c2) | [FCFS 搜索上限主机微基准](../docs/tp/IMPLEMENTATION_PLAN.md#lookahead-perf) | 已接正式 C++ 队列和首块预算 | 待编译和主机运行 0/8 | 未验收 | 两种负载分别对照 0、8、16、32，不外推 GPU 性能 |
 | [TP-04L9a](#tp-04l9a) | [8.2.5 等待保护的触发条件](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 已接单卡累计等待和单对象保护，默认 5000 毫秒 | 待编译与原生联调 | 未验收 | 在 FCFS 和优先级模式下核对默认及自定义阈值的候选资格边界，跳过本轮不重置计时 |
+| [TP-04L9a1](#tp-04l9a1) | [同轮准入与槽位重试的累计排队时间](../docs/tp/IMPLEMENTATION_PLAN.md#admission-policy) | C++ 调度器逐请求记录出队时刻，已补主机断言 | 待编译与主机运行 | 未验收 | 核对等待同轮前序初始化的时间、首次未占槽重试后的原始等待起点 |
 | [TP-04L9b](#tp-04l9b) | [8.2.5 每个副本的保护对象选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation) | 已接单卡累计等待和单对象保护，默认 5000 毫秒 | 待编译与原生联调 | 未验收 | 多个请求达到阈值时选择等待最久者，保持原优先级和 WAITING 状态 |
 | [TP-04L9c](#tp-04l9c) | [8.2.5 逻辑预留与资源使用边界](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-starvation) | 已接普通 TP 与 EP 逻辑预留、准入和取消解除，故障路径待验 | 待编译与原生联调 | 未验收 | 核对仅限制竞争预留额度的新请求，已有任务正常增长，独立资源及余量仍可使用 |
 | [TP-04L9c1](#tp-04l9c1) | [等待保护触发与公共额度](../docs/tp/IMPLEMENTATION_PLAN.md#expert-wait-guard) | C++ 已接 5 秒边界与普通 TP 对照 | 待编译与主机运行 0/3 | 未验收 | 核对 4999 毫秒、5000 毫秒及普通 TP，保留全组名额和 Token 约束 |
@@ -3635,6 +3636,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 **TP-04L9a｜等待保护的触发条件**　2026-12-24 用户确认[第 8.2.5 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-starvation)默认启用等待时间保护。2026-12-27 用户确认首版默认阈值为 5 秒，允许配置。
 
 在 FCFS 和优先级模式下，先按[图 30](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-request-starvation)省略阈值配置，核对累计等待不足 5 秒时没有候选资格，恰好达到和超过 5 秒时均有资格。再指定不同阈值，按配置值复核相同边界。改变调度频率和跳过次数，核对相同等待时长下的判断一致。实际获选条件见[保护对象选择](#tp-04l9b)。
+
+<a id="tp-04l9a1"></a>
+
+**TP-04L9a1｜同轮准入与槽位重试的累计排队时间**　[逐轮调度](../src/distributed/generation_round.cpp)在每个请求出队时独立结算等待时间。沿用[槽位检查器](../test/distributed/begin_rejection_check.cpp)的 `defer` 场景，第二个请求遇到槽位忙，归还后与第三个请求同轮准入。逐请求在初次入队前后和最终选取、提交初始化时读取单调时钟，核对交付的累计等待纳秒数落在上下界内。使用已有 C++ 主机检查器执行，Python 合成报告不覆盖此行为。
 
 <a id="tp-04l9b"></a>
 

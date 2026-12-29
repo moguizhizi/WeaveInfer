@@ -420,11 +420,11 @@ FinishReason ProcessGeneration::TokenReason(const GenerationOptions &options, ui
 /**
  * 用已有续算保护字段一次传递设备端所需的全部停止 ID，不在每轮重复下发。
  * @param options 本次准入或抢占后重新准入的原始参数。
- * @return 去重后的并集。仅配置 EOS 时保留原帧。
+ * @return 按 ID 升序去重的并集。原始两份列表保留给协调器裁决结束原因。
  */
 std::vector<uint32_t> ProcessGeneration::GuardTokens(const GenerationOptions &options) {
+    // 直接提交的 EOS 也可能重复。短数字转成 uint32 后，未去重的数组可能超过初始化帧上限。
     auto ids = options.eosTokenIds;
-    if (options.stopTokenIds.empty()) return ids;
     ids.insert(ids.end(), options.stopTokenIds.begin(), options.stopTokenIds.end());
     std::sort(ids.begin(), ids.end());
     ids.erase(std::unique(ids.begin(), ids.end()), ids.end());

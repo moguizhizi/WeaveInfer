@@ -437,11 +437,20 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
     }
     if (group.State() != ProcessGroupState::Ready)
         throw std::runtime_error("worker group lost before ready: " + group.LastError());
+    // 测量开关只影响连续批处理中的常规续算，不改变控制命令、采样参数或资源回收。
+    const auto *comparison = std::getenv("WEAVEINFER_BENCH_CONTINUATION");
+    const auto continuationMode = ParseContinuationMode(comparison);
+    if (comparison) {
+        if (legacy || !executor.ResidentLimit().pages)
+            throw std::invalid_argument("continuation comparison requires continuous generation");
+        ready["continuation_mode"] = comparison;
+    }
     socket.Write(ready);
     WaitingSubmissions waiting(socket, executor, report, &handoff.frames);
     auto &outputs = handoff.outputs;
     if (!legacy && executor.ResidentLimit().pages) {
         GenerationEvents events;
+        events.continuationMode = continuationMode;
         events.groupFailed = [&] { return group.State() == ProcessGroupState::Failed && socket.Connected(); };
         if (report.count("worker_restart_limit")) {
             events.noOutput = [&](uint32_t id) {

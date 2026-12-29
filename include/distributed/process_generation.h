@@ -8,6 +8,8 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <stdexcept>
+#include <string_view>
 #include <utility>
 
 namespace weaveinfer::distributed {
@@ -26,6 +28,25 @@ struct GenerationResult {
     uint64_t rejectedGeneration{}; ///< 非零表示曾准入但无输出的请求在重建后被拒绝，记录被终止的等待代次。
     std::optional<size_t> growthOwner{}; ///< 仅 EP 生成增长超限时保留本代逻辑 Rank，供归还后核实页池上限。
 };
+
+/** 调度性能对照只限制常规续算计划的最早准备与提交时间。会话内固定，均保留异步收件和撤销。 */
+enum class ContinuationMode {
+    Serial,  ///< 等本轮回执确认后再构建下轮计划。
+    Prepare, ///< 在途时可试排，按真实进度复核后方可提交。
+    Submit   ///< 默认策略。满足完整依赖检查时最多提前提交一轮，否则沿用普通组批。
+};
+
+/**
+ * 解析服务启动时的续算对照模式。显式空值或拼写错误须中止启动，防止错误标注测量路径。
+ * @param value 由协调进程读取的环境变量，空指针表示没有指定模式。
+ * @return 本次会话使用的策略。
+ */
+inline ContinuationMode ParseContinuationMode(const char *value) {
+    if (!value || std::string_view(value) == "submit") return ContinuationMode::Submit;
+    if (std::string_view(value) == "prepare") return ContinuationMode::Prepare;
+    if (std::string_view(value) == "serial") return ContinuationMode::Serial;
+    throw std::invalid_argument("invalid WEAVEINFER_BENCH_CONTINUATION");
+}
 
 /** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
 struct GenerationEvents {
@@ -54,6 +75,7 @@ struct GenerationEvents {
     std::function<void(const RequestKey &, size_t)> rankDraining;
     /** 仅在控制线程核对早到的逐卡进度时调用，回调不拥有事件，不得提交公共结果。 */
     std::function<void(const RankBatchProgress &)> rankProgress;
+    ContinuationMode continuationMode{ContinuationMode::Submit}; ///< 由控制线程在建立会话时设置，不能放宽后端的执行限制。
 };
 
 /** 协调器独占的重建等待快照。只复制控制信息，不持有输入、GPU 资源或交付回调。 */

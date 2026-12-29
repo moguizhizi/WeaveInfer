@@ -521,7 +521,7 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             room.Hold(entry.second.request.Counts().computed, entry.second.expertOwner);
 
         // 候选只替代续算顺序和指令构造。重新核算本轮预算，准入始终扫描当前等待队列。
-        if (MatchesNext()) {
+        if (events.continuationMode != ContinuationMode::Serial && MatchesNext()) {
             for (auto &row : nextRound) plan(row.order, nullptr, &row);
         } else {
             for (auto order : ContinuationOrder(false)) plan(order, nullptr, nullptr);
@@ -1081,7 +1081,8 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             const bool verifying = std::any_of(batch.begin(), batch.end(), [](const auto &cmd) {
                 return cmd.draftCount != 0;
             });
-            if (!mtpLimit && backend.windowAsync && !split && batch.size() == running.size() &&
+            if (events.continuationMode == ContinuationMode::Submit && !mtpLimit && backend.windowAsync &&
+                !split && batch.size() == running.size() &&
                 std::all_of(batch.begin(), batch.end(), [](const auto &cmd) { return !cmd.trace && cmd.step; })) {
                 window = std::make_shared<BatchWindow>(events.wake);
                 completion = backend.windowAsync(batch, window);
@@ -1096,7 +1097,8 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             }
             auto receipt = std::make_shared<WorkerReceipt>(events.wake);
             auto pending = backend.batchAsync(batch, receipt);
-            if (!verifying && !split && pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout)
+            if (events.continuationMode != ContinuationMode::Serial && !verifying && !split &&
+                pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout)
                 PrepareNext(events);
             Await(events, *receipt);
             return pending.get();

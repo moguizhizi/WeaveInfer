@@ -69,10 +69,11 @@ size_t StreamSteps(const std::string &mode) {
  * @param delivered 主线程已经交付先到的结果后才解除的等待，避免靠睡眠推断先后。
  * @param registered 调度线程核实第一张卡的归还时置位，才允许其他卡提交最终回执。
  * @param reported 四卡时确认末号卡的计算进度后才让其余卡返回。
+ * @param received 模拟首卡收齐每批计划的时间。仅由对端写，主线程等对端结束后检查。
  */
 void Respond(Peers &peers, const std::string &mode, const ExecutorCommand &end,
              const std::vector<ExecutorCommand> &plans, std::future<void> &delivered,
-             std::future<void> &registered, std::future<void> &reported) {
+             std::future<void> &registered, std::future<void> &reported, std::vector<Deadline> &received) {
     const auto limit = Clock::now() + 4s;
     const auto world = peers.endpoints.size();
     const bool retry = mode == "retry";
@@ -115,6 +116,7 @@ void Respond(Peers &peers, const std::string &mode, const ExecutorCommand &end,
             if (!rank && mode == "stale") return;
         }
         auto next = Receive(fd, limit);
+        if (!rank) received.push_back(Clock::now());
         Validate(next, Kind::ExecutorCommand, session, sequence);
         Check(next.payload == EncodePlans(plans), "changed batch or duplicate retry");
     }
@@ -128,6 +130,7 @@ void Respond(Peers &peers, const std::string &mode, const ExecutorCommand &end,
                 ++expected.step;
                 for (auto fd : peers.endpoints) {
                     auto next = Receive(fd, limit);
+                    if (fd == peers.endpoints.front()) received.push_back(Clock::now());
                     Validate(next, Kind::ExecutorCommand, session, sequence + step);
                     Check(next.payload == EncodePlans({expected}), "wrong continuation order or progress");
                 }
@@ -192,12 +195,19 @@ void Exchange(const std::string &mode, size_t world, const ExecutorCommand &end,
     Peers peers;
     peers.Open(world);
     uint64_t sequence = first - 1;
+    std::vector<Deadline> received, deadlines;
     auto response = std::async(std::launch::async, [&] {
-        Respond(peers, mode, end, plans, delivered, registered, reported);
+        Respond(peers, mode, end, plans, delivered, registered, reported, received);
     });
     try {
+        // 借用监听入口记录实际交给 poll 的截止时间，不发查询，不依赖固定休眠。
+        QueryMonitor observe = [&](const std::vector<pollfd> &, short, Deadline &deadline) {
+            if (deadlines.empty() || deadlines.back() != deadline) deadlines.push_back(deadline);
+            return -1;
+        };
         const auto policy = mode == "retry" ? ControlRetryPolicy{300, 1} : ControlRetryPolicy{};
-        ExchangeReleaseBatch(peers.watch, sequence, mode == "timeout" ? 500 : 3000, policy, end, plans, window);
+        ExchangeReleaseBatch(peers.watch, sequence, mode == "timeout" ? 500 : 3000, policy, end, plans, window,
+                             DecodeGraphs(), observe);
         Check(sequence == first + StreamSteps(mode) + policy.retries, "wrong batch sequence");
         if (mode == "stream_prefix")
             Check(window.LatestReadyPages(world) == 10, "reused first batch page snapshot");
@@ -210,6 +220,15 @@ void Exchange(const std::string &mode, size_t world, const ExecutorCommand &end,
         throw;
     }
     response.get();
+
+    if (mode == "release_first" || mode == "stream_late") {
+        Check(deadlines.size() == 2 && received.size() == StreamSteps(mode), "missing batch deadline");
+        const auto sent = deadlines.back() - 3s;
+        const auto previous = received.size() > 1 ? received[received.size() - 2] : deadlines.front() - 3s;
+        Check(previous < sent && sent <= received.back(), "timer not anchored to current batch");
+    } else if (mode == "batch_first" || mode == "stream2") {
+        Check(deadlines.size() == 1, "continued batch extended release timeout");
+    }
 }
 
 /** 走常驻调度器，检查独立续算只提交一次、实际输出、回收前的预算与错误归属。 */

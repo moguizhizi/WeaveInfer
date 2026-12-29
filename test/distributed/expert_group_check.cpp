@@ -222,6 +222,113 @@ void CheckInputCapacity(const std::string &mode) {
 }
 
 /**
+ * 用并行的短请求验证已耗尽的请求能否独立收尾。归属回执由主机提供，调度与归还沿用正式入口。
+ * @param mode 覆盖整组超限、逆序入队、仍有尾页、仅本卡受限、同卡临时占用、轮间取消和正常结束。
+ */
+void CheckPeerGrowth(const std::string &mode) {
+    const bool busy = mode == "budget_peer_busy";
+    const bool reverse = busy || mode == "budget_peer_reverse";
+    const bool tail = mode == "budget_peer_tail";
+    const bool bound = mode == "budget_peer_bound";
+    const bool cancel = mode == "budget_peer_cancel";
+    const bool length = mode == "budget_peer_length";
+    Check(reverse || tail || bound || cancel || length || mode == "budget_peer_full", "unknown peer growth case");
+    const size_t owner = bound ? 0 : 1;
+    const size_t peer = busy ? owner : 1 - owner;
+    const uint32_t positions = bound || busy ? 256 : (tail ? 383 : 384);
+    const auto reason = cancel ? FinishReason::CANCELLED :
+                        (tail || length || busy ? FinishReason::LENGTH : FinishReason::ERROR);
+    unsigned batches = 0;
+    bool closed[3]{}, done[3]{};
+    std::vector<uint32_t> outputs[3];
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.expertWorld = 2;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{16};
+        const uint32_t id = cmd.key.uuid[0] >> 4;
+        if (cmd.op == ExecutorOp::LoadModel) {
+            reply.kvPages = 2;
+            reply.rankKVPages = {2, 3};
+            reply.rankFeatures.resize(2);
+        } else if (cmd.op == ExecutorOp::BeginRequest) {
+            Check(id == 1 || id == 2, "invalid admission id");
+            reply.expertOwner = id == 1 ? owner : peer;
+            Check(cmd.expertEligible.at(*reply.expertOwner), "wrong candidate mask");
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            Check((id == 1 || id == 2) && !closed[id] && !cmd.release &&
+                  cmd.reason == (id == 1 ? reason : FinishReason::LENGTH), "premature or wrong release");
+            closed[id] = true;
+        } else {
+            Check(cmd.op == ExecutorOp::UnloadModel && closed[1] && closed[2], "unexpected control");
+            reply.rankUsage.resize(2);
+        }
+        return reply;
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        ++batches;
+        std::vector<ExecutorReply> replies;
+        for (const auto &cmd : plans) {
+            const uint32_t id = cmd.key.uuid[0] >> 4;
+            Check((id == 1 || id == 2) && !closed[id] && cmd.step == outputs[id].size() + 1, "wrong peer step");
+            Check(id != 1 || batches == 1 || (tail && batches == 2) || (busy && done[2] && batches == 5),
+                  "executed exhausted request");
+            ExecutorReply reply{16};
+            reply.computed = cmd.start + cmd.count;
+            reply.usage = {(reply.computed + 127) / 128, 1, 0};
+            reply.token = id;
+            replies.push_back(reply);
+        }
+        return replies;
+    };
+
+    ProcessGeneration session(std::move(backend), "host", "qwen3_5_moe", 512, 0.9, {2, 1024});
+    auto enqueue = [&](uint32_t id) {
+        GenerationOptions options;
+        options.maxNewTokens = id == 2 ? 4 : (length ? 1 : 2);
+        session.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                        std::vector<uint32_t>(id == 1 ? positions : 17u, id), options);
+    };
+    enqueue(reverse ? 2 : 1);
+    enqueue(reverse ? 1 : 2);
+    bool cancelled = false;
+    GenerationEvents events;
+    events.cancelled = [&](uint32_t id) { return cancelled && id == 1; };
+    events.token = [&](uint32_t id, uint32_t token, const auto &) { outputs[id].push_back(token); };
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Check(closed[id] && !done[id] && outputs[id] == result.tokenIds && result.admitted, "incorrect delivery");
+        if (id == 1 && reason == FinishReason::ERROR) {
+            Check(result.finishReason == "error" && result.growthOwner == owner &&
+                  error == "next generation step exceeds resident KV capacity", "wrong exhausted owner");
+        } else if (id == 1 && cancel) {
+            Check(result.finishReason == "cancelled" && !result.growthOwner &&
+                  error == "generation cancelled", "cancellation overwritten");
+        } else {
+            Check(result.finishReason == "length" && !result.growthOwner && error.empty(), "peer failed");
+        }
+        done[id] = true;
+    };
+    session.Advance(events);
+    Check(done[1] == length && !done[2] && outputs[1].size() == 1 && outputs[2].size() == 1,
+          "wrong initial mixed batch");
+    cancelled = cancel;
+    session.Advance(events);
+    Check(done[1] == !(bound || busy) && !done[2] && outputs[2].size() == 2 &&
+          session.WorkerPages(1 - owner) == (busy ? 0u : 1u) &&
+          session.WorkerPages(owner) == (busy ? 3u : bound ? 2u : 0u),
+          "delayed failure, early release or blocked peer");
+    for (int i = 0; i < 3 && session.RunningCount(); ++i) session.Advance(events);
+    Check(done[1] && done[2] && !session.RunningCount() && batches == (busy ? 5u : 4u) &&
+          outputs[1] == std::vector<uint32_t>(tail || busy ? 2 : 1, 1) && outputs[2] == std::vector<uint32_t>(4, 2),
+          "incorrect outputs after growth boundary");
+    session.Unload();
+}
+
+/**
  * 以固定单调时钟驱动真实等待队列，核对受保护请求和同轮短请求分别可用的额度。
  * @param mode 区分保护阈值、资源竞争、归还、取消及不同卡容量。全程不分配显存。
  */
@@ -365,6 +472,7 @@ void Host(const std::string &mode) {
     if (mode.rfind("budget_", 0) == 0) {
         if (mode.rfind("budget_input_", 0) == 0) CheckInputCapacity(mode);
         else if (mode.rfind("budget_guard_", 0) == 0) CheckProtection(mode);
+        else if (mode.rfind("budget_peer_", 0) == 0) CheckPeerGrowth(mode);
         else BudgetCase(mode);
         std::cout << "HOST " << mode << " OK\n";
         return;

@@ -29,6 +29,7 @@ FIXTURES += ("deadline_ready", "deadline_missing", "deadline_boundary", "deadlin
 FIXTURES += ("mux_large_sampling", "mux_bool_echo")
 HOST = tuple("session_json_" + name for name in (
     "valid", "precision", "id", "alias", "op", "uuid", "cancel", "child", "array", "surrogate", "badkey", "utf8", "overflow"))
+HOST += ("session_token_identity", "session_load_identity")
 SAMPLING = dict(temperature=1e-15, top_p=1 / 3, repeat_penalty=1.0000000000000002,
                 seed=4294967295, token_ids=[12, 34])
 
@@ -36,6 +37,9 @@ SAMPLING = dict(temperature=1e-15, top_p=1 / 3, repeat_penalty=1.000000000000000
 def probe(args, directory, row, *, peer=False):
     """/** 复用原生收发验证，再以 Python 单次生成入口解析原始回执并逐项比对。 */"""
     probe_session(args, directory, row, peer=peer)
+    if row["case"] in ("session_token_identity", "session_load_identity"):
+        if row["result"].get("observed") != "unknown session event":
+            raise AssertionError("missing session event rejection")
     if row["case"] == "session_json_precision":
         result = parse_report(row["result"]["response_json"])
         if result != dict(event="result", id=2, uuid="B", request=SAMPLING):

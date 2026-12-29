@@ -344,9 +344,12 @@ def resident_events(channel, report, data, case):
     event = dict(event="load", id=data["id"], uuid=data["uuid"], sequence=0, phase="running", **first)
     if case == "resident_load_sequence":
         event["sequence"] = 1
+    if case == "sync_load_missing":
+        del event["uuid"]
     send(channel, event)
     if data.get("stream_tokens"):
-        send(channel, dict(event="token", id=data["id"], uuid=data["uuid"], index=0, token_id=3))
+        key = "10112233445546778899aabbccddeeff" if case == "sync_load_wrong_token" else data["uuid"]
+        send(channel, dict(event="token", id=data["id"], uuid=key, index=0, token_id=3))
     if case != "resident_load_incomplete":
         final = resident_load(report, 1 if case == "resident_load_other" else 0)
         send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=1, phase="complete", **final))
@@ -823,6 +826,12 @@ def serve(args, report, children, stack):
                           initial_workers=report["workers"])
         ready = dict(report, event="ready", protocol=1, model_load_count=1, cache=cache,
                      token_events=True, cancellation="request_id_datagram", **capability)
+        if case.startswith("sync_load_"):
+            ready.update(load_stats=1, load=resident_load(report, 0))
+        if case == "resident_load_protocol_bool":
+            ready["protocol"] = True
+        if case == "resident_load_count_float":
+            ready["model_load_count"] = 1.0
         resize = case.removeprefix("resident_load_dp_wr_resize_") if case.startswith("resident_load_dp_wr_resize_") else ""
         if resize in ("waiting", "retry", "leak", "stale", "unmarked"):
             ready["kv_capacity"]["max_available_pages"] = 18
@@ -917,7 +926,7 @@ def serve(args, report, children, stack):
                 if midflight and data["id"] == 1:
                     handoff(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
                     continue
-                if case.startswith("resident_load_"):
+                if case.startswith(("resident_load_", "sync_load_")):
                     if case == "resident_load_rejected" and data["id"] == 1:
                         # 首块预检未通过，没有设备执行或占页。归还确认后只发布完成负载。
                         send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=0,

@@ -2,6 +2,7 @@
 """核对常驻批处理的活动 KV 页反馈。模拟服务和已有主机检查器独立运行。"""
 
 import json
+import os
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -10,7 +11,7 @@ from unittest.mock import patch
 from run_http_admission import require
 from run_input_rejection import probe
 from run_qwen35_batch import run_suite
-from weaveinfer.qwen3_process_session import GenerationRejected
+from weaveinfer.qwen3_process_session import GenerationRejected, Qwen3ProcessSession
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 RETRY = {
@@ -21,6 +22,7 @@ RETRY = {
     "retry_lookup": ["--release-retry-limit", "2", "--release-retry-interval-ms", "10000"],
 }
 FAILURES = {
+    "protocol_bool": "invalid session startup response", "count_float": "invalid session startup response",
     "retry_missing": "inconsistent release retry configuration",
     "retry_bool": "inconsistent release retry configuration",
     "version": "invalid load telemetry version", "bool": "invalid load telemetry version",
@@ -32,6 +34,7 @@ FAILURES = {
 }
 CASES = tuple("resident_load_" + n for n in ("tp1", "tp2", "tp4", "other", "stream", "off", "rejected",
                                              *RETRY, *FAILURES))
+CASES += ("sync_load_valid", "sync_load_missing", "sync_load_wrong_token")
 HOST = ("round_all_rejected",)
 
 
@@ -57,8 +60,43 @@ def tokenizer_module():
     return SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: tok))
 
 
+def sync_events(directory, name, row):
+    """/**
+     * 保持最终回执正确，单独验证同步会话在回调前核对中间帧身份。
+     * @param directory 本次模拟的模型和进程日志目录。
+     * @param name 正常序列、缺失负载 UUID 或错配 Token UUID。
+     * @param row 保留实际交付的事件以及会话回收结果。
+     */"""
+    (directory / "config.json").write_text(json.dumps(dict(model_type="qwen3_5", vocab_size=16)))
+    binary = Path(__file__).with_name("qwen35_entry_fixture.py")
+    session = Qwen3ProcessSession(binary, binary, directory, "0", directory / "logs", timeout=8,
+                                  environment=dict(os.environ, CUDA_VISIBLE_DEVICES="0"))
+    samples = row["samples"] = []
+    tokens = row["tokens"] = []
+    try:
+        with session:
+            require(not session.ready.get("session_multiplex"), "expected synchronous protocol")
+            session.load_observer = samples.append
+            result = session.generate(dict(token_ids=[1], max_new_tokens=1), on_token=tokens.append,
+                                      _uuid="00112233445546778899aabbccddeeff")
+    except RuntimeError as error:
+        row["error"] = str(error)
+        if name == "sync_load_valid" or "executor response UUID mismatch" not in str(error):
+            raise
+        require(session.state == "failed" and not tokens, "mismatched Token was delivered")
+        require([s["kv_cache_usage"] for s in samples] == ([0.125] if name == "sync_load_wrong_token" else []),
+                "mismatched load was delivered")
+    else:
+        require(name == "sync_load_valid" and result["token_ids"] == tokens == [3], "accepted wrong identity")
+        require([s["kv_cache_usage"] for s in samples] == [0.125, 0.0], "missing load")
+    row["reaped"] = session.process_group_reaped
+    require(row["reaped"], "session not reaped")
+
+
 def fixture(directory, name, row):
     """/** 检查回调、序号、逐卡容量、运行与完成的页压力以及真实返回 Token。 */"""
+    if name.startswith("sync_load_"):
+        return sync_events(directory, name, row)
     kind = name.removeprefix("resident_load_")
     size = {"tp1": 1, "tp4": 4, "rejected": 1}.get(kind, 2)
     request = dict(token_ids=[1] * 129, max_new_tokens=1, top_k=0, top_p=1, temperature=0, seed=0, eos_token_ids=[])

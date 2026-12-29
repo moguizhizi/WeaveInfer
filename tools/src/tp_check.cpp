@@ -1291,6 +1291,25 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
                     "invalid session JSON value" : name == "badkey" ? "invalid session JSON key" :
                     "duplicate session JSON key";
             }
+        } else if (mode == "session_token_identity" || mode == "session_load_identity") {
+            stream.Put(second);
+            Require(service.Read(command) && command == b, "missing second session command");
+            const bool load = mode == "session_load_identity";
+            Json::object event{{"event", load ? "load" : "token"}, {"id", 1}};
+            if (!load) event["uuid"] = "B";
+            std::string error;
+            try {
+                service.Write(event);
+            } catch (const std::runtime_error &failure) {
+                error = failure.what();
+            }
+            Require(error == "unknown session event", "accepted mismatched generation event");
+            report["observed"] = error;
+            // 错帧不得出队或解除 A 的取消关联。正确的中间事件也不能提前结束 A。
+            event["uuid"] = "A";
+            service.Write(event);
+            stream.Expect(event);
+            Require(!service.Cancelled(1) && !service.Cancelled(2), "lost active session request");
         } else if (mode == "session_duplicate") {
             stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", 2}, {"uuid", "A"}}));
             expected = "duplicate active session UUID";
@@ -1315,7 +1334,8 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
                     "unknown session case");
             Json large;
             if (mode == "session_pressure") {
-                large = Json::object{{"event", "load"}, {"details", std::string(1 << 20, 'x')}};
+                large = Json::object{{"event", "load"}, {"id", 1}, {"uuid", "A"},
+                                     {"details", std::string(1 << 20, 'x')}};
                 service.Write(large);
                 pollfd readable{stream.fds[1], POLLIN, 0};
                 Require(poll(&readable, 1, 3000) == 1 && (readable.revents & POLLIN), "missing partial response");

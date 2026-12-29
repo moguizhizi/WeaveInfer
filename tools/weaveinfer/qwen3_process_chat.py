@@ -69,7 +69,7 @@ def graph_arguments(family, cuda_graph, padding):
      */"""
     if type(cuda_graph) is not bool or type(padding) is not bool:
         raise ValueError("cuda_graph and cuda_graph_padding must be boolean")
-    if not padding and (family != QWEN35_BACKEND or not cuda_graph):
+    if not padding and (family not in QWEN35_EXECUTORS or not cuda_graph):
         raise ValueError("--no-cuda-graph-padding requires executor Decode Graph")
     flags = ["--cuda-graph", "1"] if cuda_graph else []
     return flags if padding else flags + ["--cuda-graph-padding", "0"]
@@ -88,9 +88,9 @@ def qwen35_backend(devices, *, cuda_graph=False, family=QWEN35_BACKEND, expert_r
             raise ValueError("expected Qwen3.5 MoE Eager EP2/EP4 with load or round_robin")
         return f"qwen35_moe_process_ep{len(devices)}_eager"
     if family == QWEN35_MOE_BACKEND:
-        if len(devices) != 1 or cuda_graph:
-            raise ValueError("Qwen3.5 MoE requires single GPU Eager")
-        return QWEN35_MOE_BACKEND
+        if len(devices) != 1:
+            raise ValueError("Qwen3.5 MoE requires single GPU or explicit Eager EP")
+        return "qwen35_moe_process_tp1_decode_graph" if cuda_graph else QWEN35_MOE_BACKEND
     if family in BATCH_EXECUTORS:
         if cuda_graph:
             raise ValueError("scheduled TP requires Eager")

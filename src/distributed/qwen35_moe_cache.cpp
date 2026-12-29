@@ -202,6 +202,20 @@ Cache::Cache(const Qwen35MoeText &config, int device, uint32_t pageTokens, uint3
 }
 Cache::~Cache() = default;
 
+void Cache::Expand(const Qwen35MoeText &config, int device, uint32_t pages, uint64_t budget) {
+    if (!impl || !impl->active.empty() || pages <= impl->limit.pages)
+        throw std::logic_error("unsafe MoE pool expansion");
+    impl->driver.CheckDevice();
+    const auto slots = uint32_t(impl->slots.size());
+    const auto page = impl->limit.pageTokens;
+    const auto next = impl->next;
+    // 图只引用固定地址的批次索引。下次提交前必须重填所有有效映射，预热槽不能跨池复用。
+    impl.reset();
+    Cache replacement(config, device, page, pages, slots, budget);
+    impl = std::move(replacement.impl);
+    impl->next = next;
+}
+
 ContextRef Cache::Acquire(const RequestKey &key, uint32_t capacity) {
     if (!key.generation || key.uuid == RequestId{} || !capacity || capacity > impl->positions ||
         impl->next == UINT64_MAX) throw std::invalid_argument("invalid MoE cache request");
@@ -506,7 +520,7 @@ LinearView Cache::LinearState(const BatchItem &item, size_t state) const {
             base + impl->linearLayers * impl->windowBytes + state * impl->matrixBytes};
 }
 
-BatchIndex::BatchIndex(const Cache &cache, uint32_t maxRows)
+BatchIndex::BatchIndex(const Cache &cache, uint32_t maxRows, bool graph)
     : cache(cache), capacity(maxRows), pageSize(cache.impl->limit.pageTokens) {
     static_assert(sizeof(Position) % alignof(Page) == 0 && sizeof(Page) % alignof(Span) == 0);
     const auto &c = *cache.impl;
@@ -514,7 +528,7 @@ BatchIndex::BatchIndex(const Cache &cache, uint32_t maxRows)
     if (!capacity || capacity > INT_MAX) throw std::invalid_argument("invalid MoE row limit");
     const auto positions = CacheBytes(capacity, sizeof(Position));
     // 启用共享后，两个请求可各自列出相同的完整页。按每槽最大可寻址位置预留映射。
-    const auto entries = c.prefixes ? CacheBytes(c.slots.size(), c.limit.Required(2048)) : c.limit.pages;
+    const auto entries = (graph || c.prefixes) ? CacheBytes(c.slots.size(), c.limit.Required(2048)) : c.limit.pages;
     if (entries > UINT32_MAX) throw std::overflow_error("MoE logical page count overflow");
     mapCapacity = uint32_t(entries);
     const auto maps = CacheBytes(CacheBytes(c.pools.size() / 2, mapCapacity), sizeof(Page));
@@ -538,7 +552,7 @@ BatchIndex::~BatchIndex() {
 }
 
 void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t target,
-                         const std::vector<uint32_t> *tokens) {
+                         const std::vector<uint32_t> *tokens, bool fixed) {
     auto &c = *cache.impl;
     stream = nullptr;
     c.driver.CheckDevice();
@@ -569,6 +583,9 @@ void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t targe
     }
 
     if (tokens && tokens->size() != rows) throw std::invalid_argument("extra MoE token input");
+    // 图的参数保存每层页表和状态表的起始地址。实际历史页数变化不能改变这些地址。
+    mapStride = fixed ? uint32_t(requests * c.limit.Required(2048)) : pages;
+    if (mapStride < pages || mapStride > mapCapacity) throw std::logic_error("invalid MoE graph page stride");
     size_t used = size_t(rows) * sizeof(Position);
     for (size_t layer = 0; layer < c.pools.size() / 2; ++layer) {
         for (const auto &item : items) {
@@ -580,6 +597,10 @@ void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t targe
                                        static_cast<uint8_t *>(view.value) + view.values[j] * c.pageBytes};
                 used += sizeof(Page);
             }
+        }
+        for (uint32_t i = pages; i < mapStride; ++i) {
+            new (host + used) Page{};
+            used += sizeof(Page);
         }
     }
     for (size_t layer = 0; layer < c.linearLayers; ++layer) {
@@ -608,13 +629,13 @@ bool BatchIndex::Compatible(const Qwen35MoeText &cfg) const {
 
 const Page *BatchIndex::Pages(size_t layer) const {
     if (!stream || layer >= cache.impl->pools.size() / 2) throw std::out_of_range("invalid MoE batch KV layer");
-    return reinterpret_cast<const Page *>(device + rows * sizeof(Position)) + layer * pages;
+    return reinterpret_cast<const Page *>(device + rows * sizeof(Position)) + layer * mapStride;
 }
 
 const Span *BatchIndex::Spans(size_t layer) const {
     const size_t full = cache.impl->pools.size() / 2;
     if (!stream || layer >= cache.impl->linearLayers) throw std::out_of_range("invalid MoE batch linear layer");
-    const size_t offset = rows * sizeof(Position) + full * pages * sizeof(Page);
+    const size_t offset = rows * sizeof(Position) + full * mapStride * sizeof(Page);
     return reinterpret_cast<const Span *>(device + offset) + layer * requests;
 }
 

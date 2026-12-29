@@ -44,6 +44,9 @@ public:
           uint32_t slots, uint64_t budget);
     ~Cache();
 
+    /** 仅在加载期间预热全部结束、没有请求时替换物理池。外部的批次索引仍绑定同一个缓存对象。 */
+    void Expand(const Qwen35MoeText &config, int device, uint32_t pages, uint64_t budget);
+
     /** 逐层核算设备容量。非法参数或字节溢出时抛异常。 */
     static CacheStorage Storage(const Qwen35MoeText &config, uint32_t pageTokens, uint32_t pages, uint32_t slots);
     /** 领取一个新槽，返回实例内不会重复分配的非零句柄。首次写入前清理旧线性状态。 */
@@ -148,7 +151,7 @@ struct Span {
 class BatchIndex {
 public:
     /** 绑定本卡缓存，预先分配主机锁页缓冲区和同容量的设备区。 */
-    BatchIndex(const Cache &cache, uint32_t maxRows);
+    BatchIndex(const Cache &cache, uint32_t maxRows, bool graph = false);
     ~BatchIndex();
     BatchIndex(const BatchIndex &) = delete;
     BatchIndex &operator=(const BatchIndex &) = delete;
@@ -158,9 +161,10 @@ public:
      * @param items 实际参与的请求，零行卡传空数组。
      * @param stream 本批次所有投影和专家通信使用的本卡流。
      * @param tokens 每行一个输入编号，设备采样位置保留占位。为空仅用于已有激活的单层调用。
+     * @param fixed 图捕获和回放固定每层页表跨度，实际页指针、线性状态和输入槽仍逐批更新。
      */
     void Prepare(const std::vector<BatchItem> &items, cudaStream_t stream,
-                 const std::vector<uint32_t> *tokens = nullptr);
+                 const std::vector<uint32_t> *tokens = nullptr, bool fixed = false);
     uint32_t Samples() const { return samples; }
     bool HasInput() const { return hasInput; }
     /** 在读写前核对层数、每页宽度和线性状态字节，防止不兼容的缓存布局越界。 */
@@ -178,6 +182,7 @@ private:
     const Cache &cache;             ///< 只借用本实例的页和槽，禁止跨模型复用。
     uint32_t capacity;              ///< 本卡最大有效 Token 行数。
     uint32_t pageSize;              ///< 单页 Token 容量，由创建页池时的设置确定。
+    uint32_t mapStride = 0;        ///< 图使用每层固定跨度，Eager 使用本批实际页数。
     uint32_t mapCapacity;           ///< 每层逻辑页对数上限，同一物理前缀可出现在多条请求映射中。
     size_t bytes;                   ///< 两端各自持有的最大字节数。
     uint8_t *host = nullptr;        ///< 锁页主机映射，提交后直到批次完成保持不变。

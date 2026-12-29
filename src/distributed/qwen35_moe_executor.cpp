@@ -4,6 +4,8 @@
 #include "distributed/kv_page_demand.h"
 #include "startup_cache.h"
 #include "worker_cuda.h"
+#include "worker_cuda_graph.h"
+#include <array>
 #include "worker_nccl.h"
 #include "release_history.h"
 #include "worker_memory.h"
@@ -78,6 +80,9 @@ struct Runtime {
     CacheStorage storage{};                 ///< 当前实际的三个常驻池字节数。
     std::unique_ptr<Cache> cache;           ///< 归属卡请求槽和物理页。
     std::unique_ptr<BatchIndex> index;      ///< 唯一在途批次的行及状态映射。
+    std::array<WorkerCudaGraph, 5> graphs; ///< 按真实请求数选择，索引零保留给普通执行，未捕获的槽为空。
+    std::array<uint64_t, 5> replays{};      ///< 各规格已确认成功的回放次数，预热和失败不计入。
+    uint32_t launched = 0;                  ///< 在途回放规格，仅在完成事件与设备状态均确认后清零。
     std::map<RequestId, Request> active;    ///< 按 UUID 找本卡上下文，操作前另查代次。
     cudaStream_t stream = cudaStreamPerThread; ///< 绑定 Worker 执行线程，采样后由同一线程续算。
     cublasHandle_t blas = nullptr;          ///< 仅在本流使用的投影句柄。
@@ -121,6 +126,12 @@ struct Runtime {
 
     ~Runtime() {
         if (pending || isolated) cudaStreamSynchronize(stream);
+        // 加载中断时回收已经成功实例化的规格。正常卸载由调用者先显式确认图销毁。
+        for (auto &graph : graphs) {
+            if (graph.Active()) {
+                try { graph.Invalidate(); } catch (...) { /* 异常退出时由 Worker 隔离本实例。 */ }
+            }
+        }
         if (done) cudaEventDestroy(done);
         if (blas) cublasDestroy(blas);
         if (draft) cudaFree(draft);
@@ -226,11 +237,18 @@ struct Runtime {
      * @param tokens 按有效行排列的输入位置，Decode 由设备取值。
      * @param expertRows 专家通信使用的统一行数，零表示本卡独立执行。
      * @param warmup 只在启动时置真，不能对外发布模拟输入生成的分数。
+     * @param graphRows 零为普通执行，非零要求对应规格已捕获。预热时只执行捕获，不回放。
      * @return 缺页时返回假且未写入请求状态。设备提交异常仍由外层隔离。
      */
     bool Start(const std::vector<BatchItem> &items, std::vector<uint32_t> &tokens, uint32_t expertRows,
-               bool warmup = false) {
+               bool warmup = false, uint32_t graphRows = 0) {
         driver.CheckDevice();
+        if (graphRows) {
+            auto &graph = graphs.at(graphRows);
+            if (graph.Active() == warmup || graphRows != items.size() || expertRows || launched)
+                throw std::logic_error("invalid MoE graph submission");
+            graph.RequireWritable(stream);
+        }
         if (!cache->TryReserve(items)) return false;
         pending = true;
         for (const auto &item : items) cache->Start(item, stream);
@@ -238,10 +256,25 @@ struct Runtime {
             RequireWorkerCuda(cudaMemsetAsync(Failure(), 0, sizeof(uint32_t), stream), "reset MoE prediction status");
             for (const auto &item : items) Predict(item, tokens);
         }
-        index->Prepare(items, stream, &tokens);
-        Forward(model, *index, expertRows ? expertRows : index->Rows(), blas, workspace, scratch,
-                Logits(), scores, Failure(), Targets());
-        if (draft) for (const auto &item : items) Align(item, warmup);
+        // 每轮更新输入和物理页指针，图内只借用固定地址的设备表。采样和预测仍在图外。
+        index->Prepare(items, stream, &tokens, graphRows != 0);
+        auto forward = [&] {
+            Forward(model, *index, expertRows ? expertRows : index->Rows(), blas, workspace, scratch,
+                    Logits(), scores, Failure(), Targets());
+        };
+        if (!graphRows) {
+            forward();
+        } else if (index->Rows() != graphRows || index->Samples() != graphRows) {
+            throw std::logic_error("invalid MoE graph shape");
+        } else if (warmup) {
+            graphs[graphRows].Capture(stream, forward, [&] {
+                RequireWorkerCuda(cudaStreamSynchronize(stream), "finish MoE graph warmup");
+            });
+        } else {
+            graphs[graphRows].Launch(stream);
+            launched = graphRows;
+        }
+        if (draft && !(warmup && graphRows)) for (const auto &item : items) Align(item, warmup);
         RequireWorkerCuda(cudaMemcpyAsync(status, Failure(), sizeof(uint32_t), cudaMemcpyDeviceToHost, stream),
                           "read MoE batch status");
         for (const auto &item : items) cache->Record(item);
@@ -258,6 +291,11 @@ struct Runtime {
         for (const auto &item : items)
             if (!cache->Complete(item, !*status)) throw std::logic_error("missing MoE slot event");
         if (*status) throw std::runtime_error("invalid MoE input or nonfinite output");
+        if (launched) {
+            graphs[launched].Confirm();
+            ++replays[launched];
+            launched = 0;
+        }
         pending = false;
         return true;
     }
@@ -319,6 +357,41 @@ struct Runtime {
         const auto room = cache->PageRoom();
         report.readyPages = room.first;
         report.safePages = room.second;
+    }
+
+    /**
+     * 用临时槽捕获本卡普通单步 Decode。输入 ID、页指针和状态指针均在设备表中，
+     * 捕获时保留的只有表地址、行数及各层固定跨度。每个规格发布前必须归还临时槽。
+     * @param count 本规格的真实请求数，每个请求一个输入位置和一个采样行。
+     */
+    void CaptureDecode(uint32_t count) {
+        std::vector<BatchItem> items(count);
+        std::vector<uint32_t> tokens(count, 0);
+        for (uint32_t i = 0; i < count; ++i) {
+            auto &item = items[i];
+            item.key.uuid[0] = uint8_t(i + 1);
+            item.key.generation = 1;
+            item.context = cache->Acquire(item.key, positions);
+            item.offset = i;
+            item.count = 1;
+            item.sampleStep = 1;
+        }
+        if (!Start(items, tokens, 0, true, count)) throw std::length_error("no MoE graph warmup pages");
+        RequireWorkerCuda(cudaEventSynchronize(done), "confirm MoE graph capture");
+        if (!Poll(items)) throw std::logic_error("unfinished MoE graph warmup");
+        for (const auto &item : items) cache->Release(item.key, item.context);
+        info.enabled.emplace_back("decode_graph_" + std::to_string(count));
+        std::fprintf(stderr, "QWEN35_MOE_GRAPH ready rows=%u\n", count);
+    }
+
+    /** 输出消费者、流和请求均已结束时才允许释放图，卸载回报不含预热和失败次数。 */
+    void ReleaseGraphs() {
+        for (uint32_t n = 1; n < graphs.size(); ++n) {
+            if (!graphs[n].Active()) continue;
+            graphs[n].Invalidate();
+            std::fprintf(stderr, "QWEN35_MOE_GRAPH unloaded rows=%u replays=%llu\n", n,
+                         static_cast<unsigned long long>(replays[n]));
+        }
     }
 
     /** 用与推理相同的前向执行一条短请求。同步只发生在加载预热，预热请求不进入活动表。 */
@@ -404,7 +477,7 @@ struct Runtime {
         workspace = static_cast<uint8_t *>(driver.Allocate(scratch + io));
         cache = std::make_unique<Cache>(c, p.parallel.device, pageSize, minimumPages, slots, budget);
         enablePrefixes();
-        index = std::make_unique<BatchIndex>(*cache, rows);
+        index = std::make_unique<BatchIndex>(*cache, rows, p.options.graph);
         charge(index->DeviceBytes(), false);
         WarmupMemory sample{};
         sample.weights = model.WeightBytes();
@@ -434,6 +507,12 @@ struct Runtime {
         if (!Poll({item})) throw std::logic_error("missing MoE warmup");
         cache->Release(item.key, item.context);
         observe();
+        if (p.options.graph) {
+            for (uint32_t count = 1; count <= slots && count < graphs.size(); ++count) {
+                CaptureDecode(count);
+                observe();
+            }
+        }
         if (p.options.recordWarmup) p.options.recordWarmup(sample);
         if (!p.options.kvBudget || slots == 1) return;
 
@@ -441,18 +520,18 @@ struct Runtime {
         const auto available = p.options.kvBudget(model.WeightBytes(), 0, storage.kvPool);
         const auto local = std::min<uint64_t>(available, room + storage.kvPool);
         if (local < storage.kvPool) throw WarmupCapacityError("insufficient MoE base KV capacity");
-        // 共享模式已按所有槽的逻辑上限计入页表，扩物理池不会再扩大索引。
-        const auto more = (local - storage.kvPool) / (per.kvPool + (prefix ? 0 : c.fullLayers * sizeof(Page)));
+        // 前缀和图均已按槽上限预留映射。扩池时只更新映射内容，保留图借用的地址。
+        const bool fixed = prefix || p.options.graph;
+        const auto more = (local - storage.kvPool) / (per.kvPool + (fixed ? 0 : c.fullLayers * sizeof(Page)));
         if (!more) return;
 
         // 仅实例尚未发布且预热流完成时允许扩池，不能让新旧两套同时驻留。
         const auto pages = uint32_t(std::min<uint64_t>(minimumPages * slots, minimumPages + more));
-        index.reset();
-        cache.reset();
+        if (!fixed) index.reset();
         storage = Cache::Storage(c, pageSize, pages, slots);
-        cache = std::make_unique<Cache>(c, p.parallel.device, pageSize, pages, slots, budget);
+        cache->Expand(c, p.parallel.device, pages, budget);
         enablePrefixes();
-        index = std::make_unique<BatchIndex>(*cache, rows);
+        if (!fixed) index = std::make_unique<BatchIndex>(*cache, rows);
         info.capacity.pages = pages;
     }
 };
@@ -588,7 +667,8 @@ class Executor final : public IModelExecutor {
             scores.buffer.bytes = scores.rows.size() * scores.stride * sizeof(float);
             output.emplace(std::move(scores));
         }
-        if (!r.StartRanges(input.items, tokens, input.expertRows))
+        if (!(input.graphRows ? r.Start(input.items, tokens, 0, false, input.graphRows)
+                              : r.StartRanges(input.items, tokens, input.expertRows)))
             return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Batch, "insufficient MoE pages"};
         size_t row = 0;
         for (auto &entry : report.items) {
@@ -635,13 +715,13 @@ public:
         if (p.modelType != "qwen3_5_moe" || group.rank >= group.world || group.world > uint32_t(INT_MAX) ||
             bool(experts) != (group.world > 1) || group.device < 0 ||
             p.modelDir.empty() || p.limits.pages != minimumPages || !p.limits.slots || p.limits.slots > minimumPages ||
-            p.limits.bytes || p.options.graph || p.options.precision != "float16" ||
+            p.limits.bytes || (p.options.graph && experts) || p.options.precision != "float16" ||
             (p.options.prefixCache && (experts || p.options.mtp)) ||
             (!p.options.prefixCache && (p.options.snapshotPages || p.options.snapshotTokens)) ||
             p.options.pageSize != pageSize ||
             (p.options.mtp && (experts || !p.options.selectDraft)) ||
             p.options.prefillLimit > positions || (p.options.kvBudget && !p.options.recordWarmup))
-            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires Qwen3.5 MoE FP16 eager with a matching expert group"};
+            return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires Qwen3.5 MoE FP16 with a compatible execution mode and expert group"};
         for (const auto &feature : p.required)
             if (feature != "text" && feature != "greedy" && feature != "chunked_prefill" &&
                 feature != "preempt_release" && !(experts && feature == "expert_parallel") &&
@@ -739,8 +819,15 @@ public:
             (experts && input.allowInputRejection))
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "inconsistent MoE expert participation"};
         if (input.localTokens || input.tokens.data || input.tokens.bytes || input.tokens.wait ||
-            input.positions.data || input.positions.bytes || input.positions.wait || input.uncachedPosition || input.graphRows)
+            input.positions.data || input.positions.bytes || input.positions.wait || input.uncachedPosition)
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "unsupported MoE input"};
+        if (input.graphRows && (experts || input.release || input.allowInputRejection ||
+            input.graphRows != input.items.size() || input.graphRows >= runtime->graphs.size() ||
+            !runtime->graphs[input.graphRows].Active() ||
+            std::any_of(input.items.begin(), input.items.end(), [](const BatchItem &item) {
+                return item.phase != Phase::Decode || item.count != 1 || !item.sampleStep || item.draftCount;
+            })))
+            return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "unavailable MoE decode graph"};
         if (input.release) {
             if (!input.items.empty()) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "mixed MoE release"};
             auto result = Retire(input.release->key, input.release->point);
@@ -820,6 +907,12 @@ public:
             return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "MoE resources isolated"};
         if (runtime && (runtime->pending || !runtime->active.empty() || runtime.use_count() != 1))
             return ExecutorError{Code::BUSY, Scope::Worker, "MoE model in use"};
+        try {
+            if (runtime) runtime->ReleaseGraphs();
+        } catch (const std::exception &e) {
+            runtime->isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, e.what()};
+        }
         released.Clear();
         runtime.reset();
         return Done{};

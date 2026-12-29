@@ -113,7 +113,7 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     if getattr(args, "cuda_graph_padding", True) is not True:
         path = Path(getattr(args, "path", "") or getattr(args, "model", "") or "").expanduser()
         if (args.cuda_graph_padding is not False or getattr(args, "cuda_graph", False) is not True
-                or allow_pd or is_attention_ep(args) or model_backend(path) != QWEN35_BACKEND):
+                or allow_pd or is_attention_ep(args) or model_backend(path) not in (QWEN35_BACKEND, QWEN35_MOE_BACKEND)):
             raise ValueError("--no-cuda-graph-padding requires executor Decode Graph")
         allowed.add("cuda_graph_padding")
     utilization = getattr(args, 'gpu_mem_ratio', DEFAULT_GPU_MEMORY_UTILIZATION)

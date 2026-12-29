@@ -26,7 +26,9 @@ void Worker(const std::string &mode) {
     scores.stride = scores.vocabCount = 8;
     auto storage = std::make_shared<std::array<float, 16>>();
     scores.buffer = {std::shared_ptr<const void>(storage, storage->data()), sizeof(*storage), {}};
-    const bool all = mode == "all";
+    const bool decode = mode.rfind("decode_", 0) == 0;
+    const bool all = mode == "all" || mode == "decode_all";
+    const bool succeeds = all || mode == "middle" || mode == "tail" || mode == "decode_mixed";
     const uint32_t failed = mode == "tail" ? 3 : 2;
     for (uint32_t id = 1; id <= 3; ++id) {
         const RequestKey key{{uint8_t(id)}, 7};
@@ -38,6 +40,15 @@ void Worker(const std::string &mode) {
         cmd.start = start;
         cmd.count = 2;
         cmd.step = 1;
+        if (decode && skip) {
+            auto &req = active.at(key.uuid);
+            req.capacityTokens = mode == "decode_spare" ? 129 : 128;
+            req.sample = 0;
+            req.accepted = 1;
+            cmd.phase = Phase::Decode;
+            cmd.step = 2;
+            cmd.count = 1;
+        }
         plans.push_back(cmd);
         if (skip) {
             ExecutorError error{ExecutorCode::INVALID_ARGUMENT, ErrorScope::Request, "bad input", key};
@@ -57,7 +68,15 @@ void Worker(const std::string &mode) {
 
     float slots[3]{};
     auto input = PrepareBatch(plans, active, slots, 3);
-    input.allowInputRejection = mode != "guarded";
+    input.allowInputRejection = mode != "guarded" && mode != "decode_guarded";
+    if (mode == "decode_graph") input.graphRows = 4;
+    if (mode == "decode_expert") input.expertRows = 4;
+    if (mode == "decode_unknown") active.at(plans[1].key.uuid).capacityTokens = 0;
+    if (mode == "decode_usage") ++std::get<ExecutorError>(report.items[1].second).usage->pages;
+    if (mode == "decode_draft") input.items[1].prepareDraft = true;
+    if (mode == "decode_token") input.items[1].decodeId = 1;
+    if (mode == "decode_step") input.items[1].sampleStep = 3;
+    if (mode == "decode_source") input.items[1].decodeToken = nullptr;
     if (mode == "wrong_row") scores.rows.back().key = plans[1].key;
     std::optional<LogitsView> view;
     if (!all) view = scores;
@@ -71,14 +90,17 @@ void Worker(const std::string &mode) {
                 return uint32_t(4 + index);
             });
     } catch (const std::runtime_error &) {
-        Check(mode != "middle" && mode != "tail" && !all && sampled.empty(), "unexpected batch failure");
-        for (const auto &entry : active)
-            Check(!entry.second.accepted && !entry.second.sample && entry.second.computed == entry.second.begin.restoredTokens,
-                  "partially committed batch");
+        Check(!succeeds && sampled.empty(), "unexpected batch failure");
+        for (const auto &entry : active) {
+            const auto &req = entry.second;
+            const bool prior = decode && req.begin.restoredTokens;
+            Check(req.accepted == uint64_t(prior) && (prior ? req.sample == 0 : !req.sample) &&
+                  req.computed == req.begin.restoredTokens, "partially committed batch");
+        }
         return;
     }
 
-    Check((all || mode == "middle" || mode == "tail") && sampled.size() == (all ? 0 : 2), "invalid success");
+    Check(succeeds && sampled.size() == (all ? 0 : 2), "invalid success");
     const Message message{Kind::ExecutorReply, 1, 2, EncodePlanReplies(plans, replies)};
     const auto result = DecodeGroupPlanReplies(plans, {message}, 1, true);
     Check(result.size() == 3 && result.back().readyPages == 5, "missing batch balance");
@@ -87,8 +109,9 @@ void Worker(const std::string &mode) {
         const auto &reply = result[i];
         Check(reply.usage.pages == 1 && reply.usage.slots == 1 && reply.computed == req.computed, "bad usage");
         if (all || i + 1 == failed) {
-            Check(reply.rejectedInput == "bad input" && !req.sample && !req.accepted && req.computed == 128 &&
-                  req.begin.usage.pages == 1, "rejected request changed");
+            Check(reply.rejectedInput == "bad input" && (decode ? req.sample == 0 : !req.sample) &&
+                  req.accepted == uint64_t(decode) && req.computed == 128 && req.begin.usage.pages == 1,
+                  "rejected request changed");
         } else {
             Check(reply.rejectedInput.empty() && req.sample == 4 + i && reply.token == *req.sample &&
                   req.accepted == 1 && req.computed == 2, "lost valid sample");
@@ -104,6 +127,12 @@ void Wire(const std::string &mode) {
     auto b = a;
     b.key.uuid.front() = 2;
     ExecutorReply ok{8, 1, 3, {1, 1, 0}}, bad{8, 0, 0, {0, 1, 0}};
+    if (mode.rfind("wire_decode_", 0) == 0) {
+        b.phase = Phase::Decode;
+        b.step = 2;
+        b.start = bad.computed = 128;
+        bad.usage.pages = 1;
+    }
     bad.rejectedInput = "bad input";
     bad.readyPages = 1;
     const std::vector<ExecutorCommand> plans{a, b};
@@ -111,6 +140,9 @@ void Wire(const std::string &mode) {
     const size_t offset = 12 + Get32(message.payload, 4);
     auto &payload = message.payload;
     Check(Get32(payload, offset) == kRejectedInput, "wrong failure tag");
+    if (mode == "wire_decode_phase") payload.at(offset + 28) ^= 1;
+    if (mode == "wire_decode_step") payload.at(offset + 40) = 1;
+    if (mode == "wire_decode_pages") payload.at(offset + 56) = 2;
     if (mode == "wire_generation") payload.at(offset + 20) ^= 1;
     if (mode == "wire_count") payload.at(offset + 36) ^= 2;
     if (mode == "wire_step") payload.at(offset + 40) ^= 1;
@@ -206,10 +238,11 @@ void Round(const std::string &mode) {
  * 正式单卡批次越界后，检查有效请求仍可 Decode，拒绝项保留原页且单独归还。
  * @param worker 已构建的独立 GPU 工作进程路径。
  * @param directory 本机稠密模型或本次生成的独立 MoE 测试模型。
- * @param mode 稠密模型固定拒绝中间行。MoE 覆盖不同位置、分块限制及先前已有进度的请求。
+ * @param mode 两个模型均检查普通 Decode 容量耗尽。MoE 另覆盖不同位置和 Prefill 分块限制。
  */
 void Device(const std::string &worker, const std::string &directory, const std::string &mode) {
-    const bool moe = mode != "device";
+    const bool decode = mode == "decode_dense" || mode == "decode_moe";
+    const bool moe = mode == "decode_moe" || mode.rfind("moe_", 0) == 0;
     const bool prior = mode == "moe_prior";
     const bool chunk = mode == "moe_chunk";
     const auto reject = [&](uint32_t id) {
@@ -239,7 +272,7 @@ void Device(const std::string &worker, const std::string &directory, const std::
     std::vector<ExecutorCommand> plans;
     for (uint32_t id = 1; id <= 3; ++id) {
         ExecutorCommand begin{ExecutorOp::BeginRequest, {{uint8_t(id)}, 1}};
-        begin.capacity = 3;
+        begin.capacity = decode ? (reject(id) ? 2u : 4u) : 3u;
         const uint32_t base = moe ? 2 : 1000;
         begin.prompt = {base, base + id};
         if (chunk && reject(id)) begin.prompt.push_back(7);
@@ -252,8 +285,17 @@ void Device(const std::string &worker, const std::string &directory, const std::
             Check(partial.computed == 1 && partial.usage.pages == 1, "missing initial page");
             step.start = 1;
         }
-        step.count = (reject(id) ? 3u : 2u) - step.start;
+        step.count = (!decode && reject(id) ? 3u : 2u) - step.start;
         step.step = 1;
+        if (decode) {
+            const auto first = group.ExecuteModel(step);
+            Check(first.computed == 2 && first.usage.pages == 1 && first.token < vocab, "invalid first sample");
+            std::cout << "FIRST " << id << ' ' << first.token << ' ' << vocab << '\n';
+            step.phase = Phase::Decode;
+            step.start = 2;
+            step.count = 1;
+            step.step = 2;
+        }
         plans.push_back(step);
     }
     const auto results = group.ExecuteModelBatch(plans);
@@ -266,20 +308,21 @@ void Device(const std::string &worker, const std::string &directory, const std::
               query.usage.slots == 1 && reply.vocab == vocab, "wrong post-batch state");
         const bool failed = reject(uint32_t(i + 1));
         if (failed) {
-            Check(reply.rejectedInput == "invalid prefill input range" && reply.ValidInputRejection(cmd) &&
-                  reply.usage.pages == cmd.start, "missing input rejection");
-            if (moe)
+            const auto *reason = decode ? "decode exceeds request capacity" : "invalid prefill input range";
+            Check(reply.rejectedInput == reason && reply.ValidInputRejection(cmd) &&
+                  reply.usage.pages == (cmd.start + 127) / 128, "missing input rejection");
+            if (moe || decode)
                 std::cout << "REJECT " << i + 1 << ' ' << query.computed << ' ' << query.usage.pages << '\n';
         } else {
-            Check(reply.rejectedInput.empty() && reply.computed == 2 && reply.usage.pages == 1 &&
+            Check(reply.rejectedInput.empty() && reply.computed == (decode ? 3u : 2u) && reply.usage.pages == 1 &&
                   reply.token < vocab, "unexpected successful row");
             cmd.phase = Phase::Decode;
-            cmd.start = 2;
+            cmd.start = reply.computed;
             cmd.count = 1;
-            cmd.step = 2;
+            ++cmd.step;
             cmd.trace = true;
             const auto next = group.ExecuteModel(cmd);
-            Check(next.computed == 3 && next.logits.size() == vocab &&
+            Check(next.computed == cmd.start + 1 && next.logits.size() == vocab &&
                   next.token == SampleCpuRow(next.logits, SamplingParameters{}, 0.0), "incorrect next sample");
             std::cout << "CONTINUE " << i + 1 << ' ' << reply.token << ' ' << next.token << ' ' << vocab << '\n';
         }
@@ -301,7 +344,8 @@ int main(int argc, char **argv) {
     try {
         Check(argc == 2 || argc == 4, "expected case [worker model]");
         const std::string mode = argv[1];
-        if (argc == 4 && (mode == "device" || mode == "moe_middle" || mode == "moe_head" || mode == "moe_tail" ||
+        if (argc == 4 && (mode == "device" || mode == "decode_dense" || mode == "decode_moe" ||
+                          mode == "moe_middle" || mode == "moe_head" || mode == "moe_tail" ||
                           mode == "moe_all" || mode == "moe_prior" || mode == "moe_chunk"))
             Device(argv[2], argv[3], mode);
         else if (mode == "round" || mode == "round_bad_usage") Round(mode);

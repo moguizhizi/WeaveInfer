@@ -1060,7 +1060,7 @@ def main():
             expert = model.name.startswith("resident_load_moe_ep_")
             graph = args.get("--cuda-graph") == "1"
             if ((not expert and len(devices) != 1) or (expert and graph) or
-                    (args.get("--prefix-cache") == "1" and (expert or "--mtp" in args))):
+                    (args.get("--prefix-cache") == "1" and expert)):
                 raise ValueError("unexpected MoE options")
             names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "preempt_release"]
             if args.get("--prefix-cache") == "1":

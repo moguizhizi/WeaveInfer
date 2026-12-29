@@ -17,6 +17,7 @@ void Check(const std::string &directory, const std::string &mode) {
     cmd.prefillLimit = 2;
     cmd.requestSlots = 2;
     if (mode.rfind("mtp_", 0) == 0 || mode == "split_mtp") cmd.mtp = 7;
+    if (mode == "mtp_prefix") cmd.prefix = PrefixOptions{128, 0};
     if (mode == "mtp_bad_shape" || mode == "mtp_no_gate" || mode == "mtp_conflict") {
         const std::string expected = mode == "mtp_conflict" ? "conflicting MoE parameter: mtp_num_hidden_layers" :
             mode == "mtp_no_gate" ? "missing MoE tensor: mtp.layers.0.mlp.gate.weight" :
@@ -33,6 +34,7 @@ void Check(const std::string &directory, const std::string &mode) {
     Qwen35MoeShardLoader loader(directory, 0, 1, cmd.mtp);
     ExecutorReply reply{loader.Plan().vocab};
     reply.enabled = {"text", "greedy", "chunked_prefill", "preempt_release", "gpu_sampling"};
+    if (cmd.prefix) reply.enabled.push_back("prefix_cache");
     if (cmd.mtp) {
         reply.enabled.push_back("mtp");
         reply.enabled.push_back(mode == "mtp_wrong_limit" ? "mtp_max_7" : "mtp_max_4");
@@ -73,7 +75,7 @@ void Check(const std::string &directory, const std::string &mode) {
         expected = "invalid MoE cache";
     } else if (mode == "mtp_wrong_limit") {
         expected = "unexpected MoE prediction limit";
-    } else if (mode != "valid" && mode != "mtp_packed" && mode != "split_mtp") {
+    } else if (mode != "valid" && mode != "mtp_packed" && mode != "split_mtp" && mode != "mtp_prefix") {
         throw std::invalid_argument("unknown case");
     }
 

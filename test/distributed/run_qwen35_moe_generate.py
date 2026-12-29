@@ -183,14 +183,15 @@ def probe(args, directory, row, *, peer=False):
     name = row["case"]
     build = args.build.resolve()
     model = directory / "model"
-    reference(directory, name if name in VALID or name in MTP or name in MTP_ERRORS else "packed")
+    source = "mtp_packed" if name == "mtp_prefix" else name
+    reference(directory, source if source in VALID or source in MTP or source in MTP_ERRORS else "packed")
     if not args.architecture:
         mode = "valid" if name in VALID else name
         command = [str(build / "weaveinfer_qwen35_moe_report_check"), str(model), mode]
         native = row["native"] = run_case(name, command, directory, 60, parse_json=False)
         actual = (directory / f"{name}.stdout.log").read_text().splitlines()
         unloads = 0 if name in MTP_ERRORS and name != "mtp_wrong_limit" else 1
-        expected = intervals(directory) if mode == "valid" or mode in MTP else [f"REJECTED {name} {unloads}"]
+        expected = intervals(directory) if mode == "valid" or source in MTP else [f"REJECTED {name} {unloads}"]
         if native["status"] != "PASS" or sorted(actual) != expected:
             raise ValueError(f"bad host receipt or rollback for {name}")
         return ()
@@ -235,6 +236,6 @@ def probe(args, directory, row, *, peer=False):
 
 if __name__ == "__main__":
     raise SystemExit(run_suite("Qwen3.5 MoE 单卡进程权重与生成", (*VALID, *RELAXED, *BAD, *MTP),
-                               (*HOST, "mtp_packed", "split_mtp", *MTP_ERRORS), (*VALID, *MTP),
+                               (*HOST, "mtp_packed", "split_mtp", "mtp_prefix", *MTP_ERRORS), (*VALID, *MTP),
                                fixture, audit, probe=probe, model_free=True, device_warmup=1,
                                device_backend="C++ 进程协调器 / CUDA C++ 单卡 MoE"))

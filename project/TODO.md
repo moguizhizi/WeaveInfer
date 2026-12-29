@@ -1340,7 +1340,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AN7](#tp-04an7) | [18.2 MTP 逐 Token 停止](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 公共验证行按停止 ID 截断，协调端核对长度并逐个交付，待设备联调 | 待验证 | 未验收 | 核对 EOS、指定停止 Token、输出及上下文长度限制 |
 | [TP-04AN7a](#tp-04an7a) | [MTP 提前停止证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-stop-evidence) | 已完成 | 模拟 24/24 | 验收成功 | 仅验证停止位置、各卡实际输出和保留范围的判读 |
 | [TP-04AN7b](#tp-04an7b) | [MTP 提前停止设备对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-stop-evidence) | 正式生成对照已编码 | 待运行 0/6 | 未验收 | TP1、TP2、TP4 按同组普通生成校准指定停止 ID |
-| [TP-04AN8](#tp-04an8) | [18.2 MTP 随机采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认保持目标分布，具体算法待评估 | 待确定验证方案 | 未验收 | 评估接受和拒绝后的补采样对主模型目标分布的影响 |
+| [TP-04AN8](#tp-04an8) | [18.2 MTP 随机采样](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification) | 已确认保持目标分布，[算法建议待确认](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-random-review) | 已做静态分析，待分布验证 | 未验收 | 正温度请求沿用普通 Decode，确认接受与补采样规则后再开发 |
 | [TP-04AN9a](#tp-04an9a) | [单卡预测与回退证据检查](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-dense-process) | Python 模拟 | 24/24 通过 | 验收成功 | 限模拟证据规则，未运行模型 |
 | [TP-04AN9b](#tp-04an9b) | [稠密单卡 MTP 生成对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-dense-process) | 正式入口成对检查已编码 | 待运行 0/8 | 未验收 | 对照普通 Decode 的输出、执行轨迹、缓存长度及资源收尾 |
 | [TP-04AO1](#tp-04ao1) | [18.3 MTP 有效输入前缀](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback) | 单卡按实收输入截断，补充输出留到下一步 | 待验证 | 未验收 | 首个或中途拒绝时，缓存止于最后一个有效输入 |
@@ -6542,7 +6542,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04an8"></a>
 
-**TP-04AN8｜MTP 随机采样**　2026-12-26 用户在[第 18.2 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认随机采样须保持主模型目标分布。以相同采样参数下主模型普通随机采样的分布为对照，评估候选接受、拒绝后补采样和全部接受时的额外采样。单独审查[现有非贪心路径 qwen3_5.cpp:16068](../src/models/qwen3_5.cpp#L16068-L16080)的 Typical Acceptance，确定算法与分布验证方法。
+**TP-04AN8｜MTP 随机采样**　2026-12-26 用户在[第 18.2 节](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-verification)确认随机采样须保持主模型目标分布。以相同采样参数下主模型普通随机采样的分布为对照，评估候选接受、拒绝后补采样和全部接受时的额外采样。2026-12-29 静态分析发现，候选固定为 A 且主模型给 A、B 的概率分别为 0.6、0.4 时，线程后端的阈值规则在不截断词表的条件下总会接受 A。见[反例、主模型逐位置采样建议与验证范围](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-random-review)。
 
 <a id="tp-04an9a"></a>
 

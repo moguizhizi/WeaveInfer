@@ -2755,6 +2755,18 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 批次回执](../../src/distributed/executor_protocol.h)按验证行附加 VMR1，核对起点、候选数、实际保留长度与匹配数。末个 ID 沿用普通结果字段，仅根卡额外发送此前的有效输出。[请求生命周期](../../include/distributed/request_lifecycle.h)将计划上界收缩至实际保留区间，[协调端](../../src/distributed/generation_round.cpp)核对停止边界并逐个交付。普通行线格式不变。
 - [C++ 主机检查器](../../test/distributed/mtp_output_check.cpp)配合 [Python 运行器](../../test/distributed/run_mtp_output.py)的 --mtp-output-only，构造确定的分数选择及缓存回调，核验跨页、混排、停止位置、故障和多卡回执。见 [TP-04AN6a](../../project/TODO.md#tp-04an6a)。调度扩展、真实设备候选预测与混合缓存快照另行验证。
 
+<a id="mtp-random-review"></a>
+
+#### 随机 MTP 的分布要求与候选方案（待确认）
+
+**当前行为。** [C++ 调度器 generation_round.cpp:258](../../src/distributed/generation_round.cpp#L258) 跳过正温度请求的候选验证，[Worker executor_batch.h:377](../../src/distributed/executor_batch.h#L377-L386) 也限制验证模式。这些请求继续走普通 Decode。[TP-04AN8](../../project/TODO.md#tp-04an8) 已确认输出须保持主模型的目标采样分布。
+
+**静态反例。** 设词表只有 A、B，温度为 1，Top-K 为 2，Top-P 为 1，无重复惩罚。主模型在首个验证位置给 A、B 的概率分别为 0.6 和 0.4，候选固定为 A。线程后端的 [Typical Acceptance 参数 qwen3_5.cpp:134](../../src/models/qwen3_5.cpp#L134-L135) 使[接受阈值 fastllm-cuda.cu:13858](../../src/devices/cuda/fastllm-cuda.cu#L13858-L13869)至多为 0.09。A 每次都通过检查，[提交逻辑 qwen3_5.cpp:14913](../../src/models/qwen3_5.cpp#L14913-L14941)直接输出 A，概率变成 1。只调整拒绝后的补采样无法纠正这个偏差。
+
+**候选方案。** 沿用[贪心候选 executor_sampling.cu:274](../../src/distributed/executor_sampling.cu#L274-L276)，主模型一次计算 K+1 行分数。按有效前缀、原采样参数和请求内生成步逐行采样，直接输出抽到的 Token。与候选相同才继续，首次不同即结束本轮，该位置不再重抽。全部匹配时再采样最后一行。每一步都检查停止条件，丢弃的后缀不推进随机序列或已提交缓存。这样每个实际输出位置之前的候选都与真实历史一致，可以沿用普通 Decode 的条件分布。
+
+**拟验证范围。** 固定分数和随机种子，对照普通 Decode 检查首位拒绝、中途拒绝、全接受、提前停止及回退后的生成步和缓存。再用多组种子对照各位置的条件频率，单独测量吞吐和延迟。算法与统计判据待确认，尚无设备验证结果。
+
 <a id="mtp-scheduler-budget"></a>
 
 ### 7.102 逐请求预测额度与主模型预算

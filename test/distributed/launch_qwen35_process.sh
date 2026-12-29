@@ -649,6 +649,10 @@ elif [[ ${1:-} == --expert-generation-only ]]; then
     shift
     name=expert_generation
     runner=run_expert_generation.py
+elif [[ ${1:-} == --expert-capacity-only ]]; then
+    shift
+    name=expert_capacity
+    runner=run_expert_capacity.py
 elif [[ ${1:-} == --expert-group-only ]]; then
     shift
     name=expert_group

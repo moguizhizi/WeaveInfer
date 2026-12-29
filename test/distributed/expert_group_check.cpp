@@ -104,6 +104,123 @@ void CheckAdmission(bool misroute) {
 }
 
 /**
+ * 用两卡各 2、3 页的加载回执驱动正式入口。整段输入决定可选卡，本轮只领取实际分块。
+ * @param mode 覆盖单次、排队、短请求绕过、错误归属、超限拒绝和输出跨页耗尽。
+ */
+void CheckInputCapacity(const std::string &mode) {
+    const bool busy = mode == "budget_input_busy";
+    const bool growth = mode == "budget_input_growth";
+    const bool wrong = mode == "budget_input_wrong";
+    const bool single = mode == "budget_input_single";
+    const bool reject = mode == "budget_input_reject";
+    Check(busy || growth || wrong || single || reject || mode == "budget_input_chunk", "unknown input case");
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.expertWorld = 2;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    std::vector<uint32_t> opened, delivered, sizes;
+    size_t closed = 0;
+    auto execute = [&](const ExecutorCommand &cmd) {
+        ExecutorReply reply{16};
+        reply.computed = cmd.start + cmd.count;
+        reply.usage.pages = (reply.computed + 127) / 128;
+        reply.usage.slots = 1;
+        if (cmd.step) reply.token = 7;
+        if (cmd.trace) reply.logits.resize(16);
+        sizes.push_back(cmd.count);
+        return reply;
+    };
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{16};
+        if (cmd.op == ExecutorOp::LoadModel) {
+            reply.kvPages = 2;
+            reply.rankKVPages = {2, 3};
+            reply.rankKVPools = {{{1, 2, 4}}, {{1, 4, 3}}};
+            reply.rankFeatures.resize(2);
+        } else if (cmd.op == ExecutorOp::BeginRequest) {
+            const uint32_t id = cmd.key.uuid[0] >> 4;
+            const bool small = id == 3;
+            Check(cmd.expertEligible == std::vector<bool>{small, !small}, "invalid static or dynamic EP mask");
+            opened.push_back(id);
+            reply.expertOwner = small || wrong ? 0 : 1;
+            reply.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::ExecuteBatch) {
+            Check(single, "unexpected single batch");
+            return execute(cmd);
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            Check(cmd.reason == (growth ? FinishReason::ERROR : FinishReason::LENGTH), "incorrect release reason");
+            ++closed;
+        } else {
+            Check(cmd.op == ExecutorOp::UnloadModel, "unexpected EP command");
+            reply.rankUsage.resize(2);
+        }
+        return reply;
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        std::vector<ExecutorReply> rows;
+        for (const auto &cmd : plans) rows.push_back(execute(cmd));
+        return rows;
+    };
+
+    ProcessGeneration generation(std::move(backend), "host", "qwen3_5_moe", busy ? 512 : 128, 0.9, {2, 1024});
+    GenerationOptions options;
+    options.maxNewTokens = growth ? 2 : 1;
+    auto uuid = [](uint32_t id) { return std::to_string(id) + "0112233445546778899aabbccddeeff"; };
+    auto enqueue = [&](uint32_t id, uint32_t length) {
+        return generation.Enqueue(id, uuid(id), std::vector<uint32_t>(length, id), options);
+    };
+    if (reject) {
+        try {
+            enqueue(1, 385);
+            throw std::runtime_error("oversized EP input admitted");
+        } catch (const KVCapacityExceeded &error) {
+            Check(error.inputTokens == 385 && error.requiredPages == 4 && error.limit.pages == 3 &&
+                  !generation.NextWaiting() && opened.empty(), "incorrect rejection evidence");
+        }
+    }
+    if (single) {
+        auto result = generation.Generate(std::vector<uint32_t>(257, 1), options, uuid(1), false, {}, {});
+        Check(result.tokenIds == std::vector<uint32_t>{7} && result.finishReason == "length", "bad single result");
+    } else {
+        GenerationEvents events;
+        events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+            Check(result.tokenIds == std::vector<uint32_t>{7}, "invalid EP output prefix");
+            if (growth)
+                Check(result.growthOwner == 1 && result.finishReason == "error" &&
+                      error == "next generation step exceeds resident KV capacity", "wrong growth limit");
+            else
+                Check(!result.growthOwner && result.finishReason == "length" && error.empty(), "bad EP result");
+            delivered.push_back(id);
+        };
+        Check(enqueue(1, busy || growth ? 384 : 257) == 1, "rejection consumed order");
+        if (busy) {
+            enqueue(2, 257);
+            enqueue(3, 128);
+        }
+        if (wrong) {
+            Refused([&] { generation.Advance(events); });
+            Check(opened == std::vector<uint32_t>{1} && sizes.empty() && !closed, "executed wrong owner");
+            return;
+        }
+        for (int i = 0; i < 5 && delivered.size() < (busy ? 3u : 1u); ++i) {
+            generation.Advance(events);
+            if (busy && i == 0)
+                Check(generation.NextWaiting() == 2 && opened == std::vector<uint32_t>{1, 3} &&
+                      delivered.size() == 2, "blocked short input or dispatched busy owner");
+        }
+        Check(delivered == opened, "incomplete delivery");
+    }
+
+    const std::vector<uint32_t> order = busy ? std::vector<uint32_t>{1, 3, 2} : std::vector<uint32_t>{1};
+    const std::vector<uint32_t> expected = busy ? std::vector<uint32_t>{384, 128, 257} :
+        std::vector<uint32_t>{128, 128, growth ? 128u : 1u};
+    Check(opened == order && closed == order.size() && sizes == expected, "wrong chunk, order or release");
+    generation.Unload();
+}
+
+/**
  * 在主机按卡验证续算、增长保护及撤回边界。每次只创建一轮独立的调度预算。
  * @param mode 用例名称，未知值直接失败。
  */
@@ -166,7 +283,8 @@ void BudgetCase(const std::string &mode) {
 /** 不访问 GPU，使用正式编解码器检查本卡与空闲卡的独立身份。 */
 void Host(const std::string &mode) {
     if (mode.rfind("budget_", 0) == 0) {
-        BudgetCase(mode);
+        if (mode.rfind("budget_input_", 0) == 0) CheckInputCapacity(mode);
+        else BudgetCase(mode);
         std::cout << "HOST " << mode << " OK\n";
         return;
     }

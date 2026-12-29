@@ -845,9 +845,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q11d](#tp-04q11d) | [稠密与 MoE 单卡能力误报](../docs/tp/IMPLEMENTATION_PLAN.md#family-features) | Python 正式入口接模拟协调器 | 5 个新增反例后台通过 | 验收成功 | 组内交集正确时仍逐卡拒绝错误的专家、释放或缓存能力，明确逻辑 Rank |
 | [TP-04Q11e](#tp-04q11e) | [稠密模型误报专家并行](../docs/tp/IMPLEMENTATION_PLAN.md#family-features) | 已补 C++ TP2 主机检查 | 待编译及运行 0/1 | 未验收 | 拒绝错误身份并核对整组卸载次数 |
 | [TP-04Q11f](#tp-04q11f) | [容量不足与缓存配置矛盾同时出现](../docs/tp/IMPLEMENTATION_PLAN.md#family-features) | 已补 C++ TP4 主机检查 | 待编译及运行 0/2 | 未验收 | 首卡容量不足时，已加载卡的主机或磁盘前缀能力冲突必须阻止降档重试 |
-| [TP-04Q12](#tp-04q12) | [10.2 必要能力缺失时的错误反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-extensions) | 已接文本入口和稠密进程采样准入，其他模型待接 | 待验证 | 未验收 | 核对不支持请求所需能力时明确返回错误，禁止静默忽略。未使用该能力的请求仍按原语义处理 |
+| [TP-04Q12](#tp-04q12) | [10.2 必要能力缺失时的错误反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-extensions) | 已接文本入口、稠密与 MoE 采样准入及进程组提交前检查 | 待验证 | 未验收 | 核对不支持请求所需能力时明确返回错误，禁止静默忽略。未使用该能力的请求仍按原语义处理 |
 | [TP-04Q12a](#tp-04q12a) | [文本入口拒绝图文输入](../docs/tp/IMPLEMENTATION_PLAN.md#tp-model-features) | 已接 Python 请求准备和 HTTP 校验 | 7 例后台通过 | 验收成功 | 仅检查模板调用前的拒绝及纯文本对照 |
 | [TP-04Q12b](#tp-04q12b) | 随机采样能力不足的单请求拒绝 | 已接 C++ 生成准入 | 待编译及运行 | 未验收 | 主机检查有无随机采样能力时的准入、序号、取消和卸载 |
+| [TP-04Q12c](#tp-04q12c) | [专家组采样能力与请求准入](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-admission) | 已接 C++ 共同能力检查及 EP4 场景 | 待编译和主机运行 0/4 | 未验收 | 核对首卡、末卡或全组缺少能力时单请求被拒，全组支持时准入，随后取消和卸载 |
+| [TP-04Q12d](#tp-04q12d) | [非排队初始化的采样能力拦截](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-admission) | 普通 TP、EP 归属控制和重算重叠已接 | 待进程实测 | 未验收 | 缺少随机采样时正温度请求不发送、不占卡，进程组仍可继续执行贪心请求 |
 | [TP-04Q13](#tp-04q13) | [10.3 Python 服务与 C++ 协调器的请求和结果编码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding) | 已接 C++ 和 Python 公共 JSON 校验 | 待各模型双向联调 | 未验收 | 核对各模型的请求、流式结果、最终结果和错误均可正确解析并关联原请求，保留后续切换二进制编码的能力 |
 | [TP-04Q13a](#tp-04q13a) | [服务会话的并发 JSON 应答分发](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 已接 Python 唯一读者与发送前校验 | 17/17 套接字模拟通过 | 验收成功 | 只覆盖提交、乱序交付和歧义帧隔离 |
 | [TP-04Q13b](#tp-04q13b) | [同步 JSON 响应与单次报告](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 已接 Python 会话及文件解码 | 12/12 模拟通过 | 验收成功 | 7 项同步收发和 5 项文件报告，不含原生模型 |
@@ -4415,6 +4417,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04q12b"></a>
 
 **TP-04Q12b｜采样准入**　[主机检查](../test/distributed/qwen35_validation.cpp)中两项使用已汇总的加载回执，检查未启用随机采样时拒绝正温度请求，贪心仍可使用首个排队序号。另核对已启用时同样的正温度请求可入队。均在分配前取消并确认卸载后能力清空。
+
+<a id="tp-04q12c"></a>
+
+**TP-04Q12c｜专家组采样能力与请求准入**　以 [EP 回执主机检查](../test/distributed/qwen35_moe_report_check.cpp)和 [Python 结果核对](../test/distributed/run_qwen35_moe_ep_report.py)覆盖共同能力与逐卡上报。先校验本代与重新准入指令，再经真实等待队列检查首次序号、取消和整组卸载。六组离线模拟复查 96 项通过，包含 EP 回执原有的 21 项（`20261229T065907Z_qwen35_moe_ep_report_b2073f73`），未执行新增主机用例。
+
+<a id="tp-04q12d"></a>
+
+**TP-04Q12d｜非排队初始化的采样能力拦截**　按 [进程组](../src/distributed/process_group.cpp)三条提交路径验证。须核对指令序号、归属映射、后续请求和卸载重载后的能力更新。主机测试单独检查判定逻辑，不能证明真实通信没有发出。
 
 <a id="tp-04q13"></a>
 

@@ -3197,3 +3197,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 本卡批次映射](../../src/distributed/executor_batch.h)在准备真实行的同时保留 FP32 采样区地址、槽数和按提交顺序排列的目标槽。新快照只由 Worker 保存，不拷贝输入，不随指令传输，也不交给模型。
 - [C++ Worker](../../src/distributed/executor_worker.cpp)在完成回调核对分配编号，在推进随机流、写入首个采样结果前检查所有真实行及未调度请求的独占槽。Decode 必须保留本代上步的来源地址和 ID，末块 Prefill 在第一次写入前也须核对目标。普通 TP、提前批次和有本地请求的 EP 走同一检查，空闲 EP 卡不采样。只读取主机记录，不触发设备回读或额外同步。
 - [C++ 主机用例](../../test/distributed/qwen35_index_check.cpp)增加 4 项提交后故障注入。[Python 驱动](../../test/distributed/run_decode_mapping.py)按 33 项模拟、16 项主机、1 项单卡实测分别运行。Bash 后台入口选用 `--decode-mapping-only`。
+
+<a id="sampling-admission"></a>
+
+### 7.183 按加载时的共同能力检查采样请求
+
+- [C++ 采样能力判断](../../include/distributed/executor_command.h)根据本次模型的共同能力判断是否支持正温度请求。缺少 `random_sampling` 时明确返回 `unsupported model feature: random_sampling`，温度为零仍走贪心。公共执行器加载时已检查必需能力，旧适配器无报告时保留原参数校验。
+- [C++ 生成入口](../../src/distributed/process_generation.cpp)在排队前检查。[C++ 进程组](../../src/distributed/process_group.cpp)在通信线程保存相同判断，在 TP 初始化、EP 选卡及恢复与批次重叠下发前检查。拒绝发生在指令编号和设备事务之前，不触发整组故障恢复。成功卸载或重新启动时清空判定，后续加载重新取交集。该路径没有新增跨卡查询。
+- [C++ 主机检查](../../test/distributed/qwen35_moe_report_check.cpp)使用 EP4 权重回执，覆盖全组支持、均不支持、首卡或末卡缺少随机采样能力。[Python 驱动](../../test/distributed/run_qwen35_moe_ep_report.py)复核准入结果和各卡权重范围。Bash 后台入口 `--qwen35-moe-ep-report-only` 分开运行 21 项模拟及已有构建下 22 项主机检查。

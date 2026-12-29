@@ -16,6 +16,7 @@ from run_qwen35_moe_forward import weights
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 DEVICE = {"packed": (2, "load"), "split": (4, "round_robin"), "mixed": (2, "round_robin"), "single": (4, "load")}
+PREFIX = {"prefix_ep2": (2, "round_robin"), "prefix_ep4": (4, "round_robin")}
 RELAXED = ("top5", "top5_near_tie")
 BAD = ("missing_rank", "wrong_width", "duplicate_batch", "wrong_count", "wrong_owner", "extra_owner", "stale",
        "position", "pages", "step", "late_release", "leak", "lost_sample", "foreign_sample", "duplicate_sample",
@@ -29,11 +30,18 @@ def require(ok, message):
 
 
 def routes(log, world, row):
-    """/** 重建各次已确认的归属、区间和通信宽度，空闲卡也要有回执。只处理无抢占的四个输入。 */"""
-    outputs = row["batch"] + row["solo"]
+    """/** 重建各次已确认的归属、区间和通信宽度，空闲卡也要有回执。同时核对本卡暖命中与清空后的冷重算。 */"""
+    prefix = row["case"] in PREFIX
+    outputs = row["series"] if prefix else row["batch"] + row["solo"]
+    chunk, budget = (256, 256) if prefix else (8, 16)
     requests = {result["uuid"]: result["request"] for result in outputs}
-    require(len(row["batch"]) == len(row["solo"]) == 2 and len(requests) == 4, "missing independent submissions")
-    pair = {result["uuid"] for result in row["batch"]}
+    restored = {result["uuid"]: result["restored_tokens"] if prefix else 0 for result in outputs}
+    if prefix:
+        require(len(requests) == len(outputs) == world + 2 and
+                list(restored.values()) == [0] * world + [128, 0], "unexpected cross-rank hit or stale prefix")
+    else:
+        require(len(row["batch"]) == len(row["solo"]) == 2 and len(requests) == 4, "missing independent submissions")
+    pair = {result["uuid"] for result in row.get("batch", [])}
     owners = row["owners"] = {}
     active, positions, rounds = {}, {}, {}
     for line in log.splitlines():
@@ -43,11 +51,12 @@ def routes(log, world, row):
         if tag == "WEAVEINFER_EP_OWNER":
             op, rank, key, generation, pages, slots = fields
             rank = int(rank)
-            require(rank in range(world) and key in requests and generation == "1" and pages == "0", "bad owner")
+            require(rank in range(world) and key in requests and generation == "1", "bad owner")
+            require(int(pages) == (restored[key] // 128 if op == "bind" else 0), "wrong bound pages")
             if op == "bind":
                 require(key not in owners and slots == "1", "duplicate or missing slot")
                 active[key] = owners[key] = rank
-                positions[key] = 0
+                positions[key] = restored[key]
             else:
                 req = requests[key]
                 require(op == "release" and slots == "0" and active.get(key) == rank and
@@ -57,7 +66,7 @@ def routes(log, world, row):
             seq, rank, width, count = map(int, fields)
             require(seq > 0 and (not rounds or seq >= next(reversed(rounds))), "backwards sequence")
             batch = rounds.setdefault(seq, {})
-            require(rank in range(world) and rank not in batch and 0 < width <= 16 and count in (0, 1, 2),
+            require(rank in range(world) and rank not in batch and 0 < width <= budget and count in (0, 1, 2),
                     "invalid rank or count")
             batch[rank] = dict(width=width, count=count, rows={}, tokens=0)
         else:
@@ -68,8 +77,10 @@ def routes(log, world, row):
                     active.get(key) == rank and generation == "1", "misrouted row")
             local = rounds[seq][rank]
             length = len(requests[key]["token_ids"])
+            if prefix and start < length:
+                require(end <= (start // 128 + 1) * 128, "crossed expert snapshot boundary")
             require(key not in local["rows"] and positions[key] == start and
-                    (start < end <= min(length, start + 8) if start < length else end == start + 1) and
+                    (start < end <= min(length, start + chunk) if start < length else end == start + 1) and
                     step == max(0, end - length + 1) and pages == (end + 127) // 128, "wrong progress")
             local["rows"][key] = [start, end, step, pages]
             local["tokens"] += end - start
@@ -83,11 +94,15 @@ def routes(log, world, row):
         require(all(r["count"] == len(r["rows"]) and r["width"] == width for r in batch.values()),
                 "inconsistent shared row count")
         ids = [key for r in batch.values() for key in r["rows"]]
-        require(0 < len(ids) <= 2 and sum(r["tokens"] for r in batch.values()) <= 16, "shared budget exceeded")
+        require(0 < len(ids) <= 2 and sum(r["tokens"] for r in batch.values()) <= budget, "shared budget exceeded")
         if len(ids) == 2:
             require(set(ids) == pair, "unexpected overlapping requests")
             together.append(seq)
-    require(together and len({owners[key] for key in pair}) == 2, "no cross-card batching")
+    if prefix:
+        ranks = [owners[out["uuid"]] for out in outputs]
+        require(len(set(ranks[:world])) == world and ranks[world] == ranks[0], "missing owner-local replay")
+    else:
+        require(together and len({owners[key] for key in pair}) == 2, "no cross-card batching")
     row.update(rounds=rounds, joint_sequences=together)
     return owners
 
@@ -115,9 +130,13 @@ def audit(directory, world, log, row):
         return dict(output, steps=steps, text=" ".join(map(str, ids)))
 
     comparisons = row["comparisons"] = []
-    for batch, solo in zip(row["batch"], row["solo"], strict=True):
-        comparisons.append(compare_generation_all(report(batch), report(solo)))
-    require(len(contexts) == 4 and not samples, "extra samples or reused context")
+    if row["case"] in PREFIX:
+        cold, *others = map(report, row["series"])
+        comparisons.extend(compare_generation_all(actual, cold) for actual in others)
+    else:
+        for batch, solo in zip(row["batch"], row["solo"], strict=True):
+            comparisons.append(compare_generation_all(report(batch), report(solo)))
+    require(len(contexts) == len(owners) and not samples, "extra samples or reused context")
     require(all(item["status"] == "PASS" for item in comparisons), "generation mismatch")
 
 
@@ -125,7 +144,11 @@ def audit(directory, world, log, row):
 def probe(args, directory, row, *, peer=False):
     """/** 使用实际设备选择和进程模型工厂。两条并发请求完成后，分别独立重跑，采样记录与负载均须完整。 */"""
     name = row["case"]
-    world, policy = DEVICE[name]
+    prefix = name in PREFIX
+    world, policy = PREFIX[name] if prefix else DEVICE[name]
+    chunk, budget = (256, 256) if prefix else (8, 16)
+    flags = (["--prefix-cache", "true", "--prefix-cache-snapshot-interval-tokens", "128"] if prefix
+             else ["--prefix-cache", "false"])
     weights(directory, name)
     model = directory / "model"
     path = model / "config.json"
@@ -137,7 +160,7 @@ def probe(args, directory, row, *, peer=False):
         str(model), "--tp-backend", "process", "--tp", "1", "--ep", str(world), "--attention-dp", str(world),
         "--dp-routing", policy, "--tp-output", str(directory), "--tp-binary", str(build / "weaveinfer_tp_generate"),
         "--tp-worker", str(build / "weaveinfer_tp_worker"), "--tp-timeout", "600", "--max_batch", "2",
-        "--max_batched_tokens", "16", "--chunked_prefill_size", "8", "--prefix-cache", "false"])
+        "--max_batched_tokens", str(budget), "--chunked_prefill_size", str(chunk), *flags])
     config.command = "serve"
     tokenizer = SimpleNamespace(decode=lambda ids, **kw: " ".join(map(str, ids)), eos_token_id=15)
     transformers = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer))
@@ -166,13 +189,21 @@ def probe(args, directory, row, *, peer=False):
             startup = ready["startup_attempts"][-1]
             require(ready["backend"] == f"qwen35_moe_process_ep{world}_eager" and ready["dp_routing"] == policy and
                     ready["attention_dp"] == ready["ep"] == world and startup["max_batch"] == 2 and
-                    startup["max_batched_tokens"] == 16 and ready["chunked_prefill_size"] == 8,
+                    startup["max_batched_tokens"] == budget and ready["chunked_prefill_size"] == chunk,
                     "wrong expert topology or budget")
             pool.session.load_observer = lambda snapshot: None
-            with ThreadPoolExecutor(max_workers=2) as executor:
-                jobs = [executor.submit(generate, req, True) for req in requests]
-                row["batch"] = [job.result(timeout=610) for job in jobs]
-            row["solo"] = [generate(req, False) for req in requests]
+            if prefix:
+                require(ready.get("prefix_cache") == dict(snapshot_tokens=128, snapshot_pages=0),
+                        "missing EP device prefix")
+                # 同一输入依次覆盖所有归属卡，然后回到首卡。清空后下一卡也必须冷启动。
+                row["series"] = [generate(requests[0], False) for _ in range(world + 1)]
+                row["clear"] = pool.clear_prefix_cache()
+                row["series"].append(generate(requests[0], False))
+            else:
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    jobs = [executor.submit(generate, req, True) for req in requests]
+                    row["batch"] = [job.result(timeout=610) for job in jobs]
+                row["solo"] = [generate(req, False) for req in requests]
             row["final_load"] = pool.session.load_state
             require(row["final_load"]["kv_cache_usage"] == 0, "incomplete KV release")
         require(pool.state == "closed" and pool.session.process_group_reaped, "group not reaped")
@@ -269,5 +300,5 @@ def fixture(directory, name, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("专家组并发和按卡采样", (*DEVICE, *RELAXED, *BAD), (), tuple(DEVICE), fixture, audit, probe=probe,
+    raise SystemExit(run_suite("专家组并发和按卡采样", (*DEVICE, *RELAXED, *BAD), (), (*DEVICE, *PREFIX), fixture, audit, probe=probe,
                                model_free=True, device_backend="C++ 常驻会话 / CUDA C++ / NCCL / EP2、EP4"))

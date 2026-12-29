@@ -156,6 +156,102 @@ void CheckAdmission(const std::string &mode) {
 }
 
 /**
+ * 用同一个输入验证专家组前缀生命周期。前两项在卡 0 共享一页，卡 1 从零分块。
+ * 每卡仅最后一行给出余量，按物理占用检验调度、续算、归还以及全组清空。
+ */
+void CheckExpertPrefix() {
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.expertWorld = 2;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    RequestKey source{};
+    uint32_t opened = 0, closed = 0, delivered = 0, rounds = 0;
+    bool cleared = false;
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{16};
+        const auto id = uint32_t(cmd.key.uuid[0] >> 4);
+        if (cmd.op == ExecutorOp::LoadModel) {
+            Check(cmd.prefix && cmd.prefix->tokens == 128, "missing expert prefix options");
+            reply.kvPages = 3;
+            reply.rankKVPages = {3, 4};
+            reply.rankFeatures.resize(2);
+        } else if (cmd.op == ExecutorOp::BeginRequest) {
+            Check(id == ++opened && id <= 3 && cmd.restoreLimit == 128 &&
+                  cmd.expertRestorePages == std::vector<uint32_t>{id == 1 ? 1u : 0u, 1u} &&
+                  cmd.expertEligible == std::vector<bool>{id != 3, true}, "incorrect local prefix budgets");
+            reply.expertOwner = id == 3 ? 1 : 0;
+            reply.usage.slots = 1;
+            if (id == 1) source = cmd.key;
+            if (id == 2) {
+                reply.sharedWith.push_back(source);
+                reply.sharedPages = 1;
+            }
+            reply.computed = id == 3 ? 0 : 128;
+            reply.usage.pages = reply.computed / 128;
+            reply.readyPages = reply.safePages = id == 3 ? 4u : 2u;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            Check(cmd.reason == FinishReason::LENGTH && (closed == 2) == (id == 3), "bad prefix release");
+            reply.expertOwner = id == 3 ? 1 : 0;
+            reply.sharedPages = closed == 0 ? 1 : 0;
+            reply.readyPages = reply.safePages = closed == 0 ? 1u : closed == 1 ? 3u : 4u;
+            ++closed;
+        } else {
+            Check(closed == 3 && cmd.op == (cleared ? ExecutorOp::UnloadModel : ExecutorOp::ClearCache),
+                  "unexpected expert prefix control");
+            reply.rankUsage.resize(2);
+            cleared = true;
+        }
+        return reply;
+    };
+    backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
+        ++rounds;
+        Check(plans.size() == (rounds < 3 ? 3u : 1u), "lost expert prefix row");
+        std::vector<ExecutorReply> rows;
+        size_t warm = 0;
+        for (const auto &plan : plans) {
+            const auto id = uint32_t(plan.key.uuid[0] >> 4);
+            const bool cold = id == 3;
+            const bool first = cold && rounds == 1;
+            Check(plan.start == (first ? 0 : 128 + rounds - (cold ? 2 : 1)) &&
+                  plan.count == (first ? 128 : 1), "incorrect expert prefix segment");
+            ExecutorReply reply{16};
+            reply.expertOwner = cold ? 1 : 0;
+            reply.computed = plan.start + plan.count;
+            reply.usage.pages = first ? 1 : 2;
+            reply.usage.slots = 1;
+            reply.token = plan.step ? 7 : 0;
+            if (cold || ++warm == 2) reply.readyPages = reply.safePages = cold ? (first ? 3u : 2u) : 0u;
+            rows.push_back(std::move(reply));
+        }
+        return rows;
+    };
+
+    ProcessGeneration generation(std::move(backend), "host", "qwen3_5_moe", 256, 0.9, {3, 512},
+                                 AdmissionPolicy{}, PrefixOptions{128, 0});
+    GenerationEvents events;
+    events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
+        Check(error.empty() && result.restoredTokens == (id == 3 ? 0u : 128u) &&
+              result.tokenIds == std::vector<uint32_t>{7, 7}, "incorrect expert prefix output");
+        ++delivered;
+    };
+    GenerationOptions options;
+    options.maxNewTokens = 2;
+    for (uint32_t id = 1; id <= 3; ++id)
+        generation.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
+                           std::vector<uint32_t>(129, 5), options);
+    generation.Advance(events);
+    Check(generation.WorkerPages(0) == 3 && generation.WorkerPages(1) == 1, "incorrect shared occupancy");
+    generation.Advance(events);
+    generation.Advance(events);
+    Check(rounds == 3 && delivered == 3 && !generation.WorkerPages(0) && !generation.WorkerPages(1),
+          "missed expert prefix release");
+    generation.Clear();
+    generation.Unload();
+    Check(cleared, "missing expert prefix clear");
+}
+
+/**
  * 用两卡各 2、3 页的加载回执驱动正式入口。整段输入决定可选卡，本轮只领取实际分块。
  * @param mode 覆盖单次、排队、短请求绕过、错误归属、超限拒绝和输出跨页耗尽。
  */
@@ -525,6 +621,7 @@ void Host(const std::string &mode) {
         if (mode.rfind("budget_input_", 0) == 0) CheckInputCapacity(mode);
         else if (mode.rfind("budget_guard_", 0) == 0) CheckProtection(mode);
         else if (mode.rfind("budget_peer_", 0) == 0) CheckPeerGrowth(mode);
+        else if (mode == "budget_prefix") CheckExpertPrefix();
         else BudgetCase(mode);
         std::cout << "HOST " << mode << " OK\n";
         return;

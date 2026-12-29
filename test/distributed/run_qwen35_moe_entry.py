@@ -22,7 +22,8 @@ VALID = (*PREFIX, *GRAPH, "single", "run", "chat", "serve", "server", "flat", "b
 BAD_CONFIG = ("dense_text", "quant", "topk", "zero", "bool", "conflict", "vocab")
 BAD_OPTIONS = {"ep_graph": ({"cuda_graph": True, "expert_routing": "load"}, "Eager EP2/EP4"),
                "tp": ({}, "single GPU"),
-               "ep_prefix": ({"expert_routing": "load", "prefix_cache": True}, "prefix cache"),
+               "ep_snapshot": ({"expert_routing": "load", "prefix_cache": True, "snapshot_tokens": 127},
+                               "snapshot interval"),
                "negative_mtp": ({"mtp": -1}, "--mtp"),
                "ep_mtp": ({"expert_routing": "load", "mtp": 1}, "MTP requires a single GPU"),
                "snapshot": ({"snapshot_pages": 1}, "snapshot interval")}
@@ -65,7 +66,7 @@ def fixture(directory, name, row):
     if name in BAD_CONFIG or name in BAD_OPTIONS:
         options, reason = BAD_OPTIONS.get(name, ({}, "MoE text config"))
         try:
-            Qwen3ProcessSession(binary, binary, model, "0,1" if name in ("tp", "ep_mtp", "ep_prefix", "ep_graph") else "0", directory, **options)
+            Qwen3ProcessSession(binary, binary, model, "0,1" if name in ("tp", "ep_mtp", "ep_snapshot", "ep_graph") else "0", directory, **options)
         except ValueError as error:
             if reason not in str(error) or (model / "started.json").exists():
                 raise

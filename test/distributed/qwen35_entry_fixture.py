@@ -888,6 +888,9 @@ def serve(args, report, children, stack):
                 if case in ("resident_load_dp_cache", "resident_load_dp_moe_cache"):
                     result.pop("prefix_cache", None)
                     result["restored_tokens"] = 0 if data["id"] == 1 else 128
+                if case.startswith("resident_load_moe_ep_") and "prefix_cache" in report:
+                    result.pop("prefix_cache")
+                    result["restored_tokens"] = 0
                 if case.startswith("resident_moe_prefix"):
                     result.pop("prefix_cache", None)
                     result["restored_tokens"] = 128 if data["id"] == 2 else 0
@@ -1059,8 +1062,7 @@ def main():
                 raise ValueError("incorrect worker reader count")
             expert = model.name.startswith("resident_load_moe_ep_")
             graph = args.get("--cuda-graph") == "1"
-            if ((not expert and len(devices) != 1) or (expert and graph) or
-                    (args.get("--prefix-cache") == "1" and expert)):
+            if (not expert and len(devices) != 1) or (expert and graph):
                 raise ValueError("unexpected MoE options")
             names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "preempt_release"]
             if args.get("--prefix-cache") == "1":

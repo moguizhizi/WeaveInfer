@@ -23,7 +23,7 @@ from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 VALID = {"run": (2, "load"), "chat": (4, "round_robin"), "serve": (2, "round_robin"), "server": (4, "load")}
 BAD_FLAGS = {"graph": (("--cuda-graph",), "Eager EP"), "invariant": (("--batch-invariant",), "batch-invariant"),
-             "prefix": (("--prefix-cache", "true"), "prefix cache"), "mtp": (("--mtp", "1"), "GPU executor")}
+             "mtp": (("--mtp", "1"), "GPU executor")}
 BAD_REPORT = {"policy": "topology or routing", "attention": "topology or routing", "count": "topology or routing",
               "members": "expert capabilities", "stats": "resident load telemetry"}
 BAD_REPORT.update({"partial_" + name: "invalid Qwen3.5 MoE capability report at rank 1"
@@ -64,6 +64,8 @@ def run_entry(directory, row, model, binary, worker, simulated):
     extra = ["--max-batch", "2", "--max-batched-tokens", "8", "--chunked_prefill_size", "3"]
     if policy == "round_robin":
         extra.extend(["--dp-routing", policy])
+    if name == "prefix":
+        extra.extend(["--prefix-cache", "true", "--prefix-cache-snapshot-interval-pages", "1"])
     if name in BAD_FLAGS:
         extra.extend(BAD_FLAGS[name][0])
     tokenizer = SimpleNamespace(chat_template="fixture", eos_token_id=15, decode=lambda ids, **k: f"token-{ids[0]}",
@@ -87,7 +89,7 @@ def run_entry(directory, row, model, binary, worker, simulated):
                 raise
             row["rejected"] = str(exc)
             return
-    if name not in VALID or result["ep"] != world or result["attention_dp"] != world or result["dp_routing"] != policy:
+    if (name not in VALID and name != "prefix") or result["ep"] != world or result["attention_dp"] != world or result["dp_routing"] != policy:
         raise ValueError("incorrect resident topology")
     if "health" in result:
         health = result["health"]
@@ -101,6 +103,10 @@ def run_entry(directory, row, model, binary, worker, simulated):
                        ("--model-type", "qwen3_5_moe"), ("--devices", ",".join(map(str, range(world))))):
         if cmd.count(key) != 1 or cmd[cmd.index(key) + 1] != value:
             raise ValueError(f"incorrect expert option {key}")
+    if name == "prefix":
+        for key in ("--prefix-cache", "--prefix-cache-snapshot-interval-pages"):
+            if cmd.count(key) != 1 or cmd[cmd.index(key) + 1] != "1":
+                raise ValueError(f"incorrect expert prefix option {key}")
     row.update(result=result, command_line=cmd)
 
 
@@ -197,6 +203,6 @@ def audit(directory, model, build, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("Qwen3.5 MoE EP 公开入口", (*VALID, *BAD_FLAGS, *BAD_REPORT, *LOAD, *RESTART),
+    raise SystemExit(run_suite("Qwen3.5 MoE EP 公开入口", (*VALID, "prefix", *BAD_FLAGS, *BAD_REPORT, *LOAD, *RESTART),
                                (), (*VALID, "restart_ep2", "restart_ep4"), fixture, audit, probe=probe, model_free=True,
                                device_backend="Python CLI / C++ 协调器 / CUDA C++ EP2、EP4"))

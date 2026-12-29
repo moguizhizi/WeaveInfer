@@ -5,6 +5,8 @@
 #include "distributed/process_group.h"
 #include "distributed/process_sampling.h"
 
+#include <array>
+#include <chrono>
 #include <iostream>
 #include <set>
 
@@ -276,12 +278,15 @@ void Drive(const std::string &mode, bool allocation = false, bool partial = fals
  * @param mode 核对等待、恢复排队后的取消、等待应答期间取消，以及无已知占用的异常。
  */
 void DriveBusy(const std::string &mode) {
+    using Clock = AdmissionTicket::Clock;
     const bool untracked = mode == "untracked";
     const bool awaiting = mode == "defer_wait";
     const bool cancelled = awaiting || mode == "defer_cancel";
     bool busy = false;
     std::vector<int> attempts, executed, released;
     std::set<int> held;
+    // 请求 1～3 的初次入队和最近一次出队各取两个时间界限，无需假定初始化耗时。
+    std::array<Clock::time_point, 4> beforeEnqueue{}, afterEnqueue{}, candidate{}, begin{};
     GenerationBackend backend;
     backend.ranks = 1;
     backend.residentPageTokens = 128;
@@ -296,6 +301,7 @@ void DriveBusy(const std::string &mode) {
         }
         if (cmd.op == ExecutorOp::BeginRequest) {
             Check(cmd.key.generation == 1 && !cmd.step, "wrong retry generation");
+            begin.at(id) = Clock::now();
             attempts.push_back(id);
             if (id == 2 && !busy) {
                 busy = true;
@@ -326,6 +332,12 @@ void DriveBusy(const std::string &mode) {
     };
 
     GenerationEvents events;
+    if (mode == "defer") {
+        events.measureContinuation = true;
+        events.budget = [&](BudgetPoint point, uint32_t seq, AdmissionRoom) {
+            if (point == BudgetPoint::Candidate) candidate.at(seq) = Clock::now();
+        };
+    }
     bool notified = false;
     if (awaiting) {
         events.cancelled = [&](uint32_t seq) { return seq == 2 && busy; };
@@ -353,6 +365,16 @@ void DriveBusy(const std::string &mode) {
     std::set<uint32_t> done;
     events.done = [&](uint32_t seq, const GenerationResult &result, const std::string &error) {
         Check(done.insert(seq).second, "duplicate terminal result");
+        if (events.measureContinuation) {
+            // 2 首次无槽，重试仍从原入队时刻累计。3 与 2 同轮准入，须计入等待 2 初始化的时间。
+            using Ns = std::chrono::nanoseconds;
+            const auto lower = std::chrono::duration_cast<Ns>(candidate.at(seq) - afterEnqueue.at(seq));
+            const auto upper = std::chrono::duration_cast<Ns>(begin.at(seq) - beforeEnqueue.at(seq));
+            const auto elapsed = result.continuation.queuedNs;
+            Check(lower >= Ns::zero() && upper >= lower &&
+                  elapsed >= uint64_t(lower.count()) && elapsed <= uint64_t(upper.count()),
+                  "incorrect cumulative waiting time across admission or retry");
+        }
         if (seq == 2 && cancelled)
             Check(result.finishReason == "cancelled" && error == GenerationCancelled().what() &&
                   !result.admitted && result.tokenIds.empty(), "changed cancellation");
@@ -365,7 +387,9 @@ void DriveBusy(const std::string &mode) {
     for (uint32_t seq : {1u, 2u, 3u}) {
         if (untracked && seq == 1) continue;
         options.maxNewTokens = seq == 1 ? 3 : 1;
+        beforeEnqueue.at(seq) = Clock::now();
         session.Enqueue(seq, std::to_string(seq) + "0112233445546778899aabbccddeeff", {5}, options);
+        afterEnqueue.at(seq) = Clock::now();
     }
     if (untracked) {
         try {

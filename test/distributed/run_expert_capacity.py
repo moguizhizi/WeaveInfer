@@ -111,7 +111,7 @@ def fixture(directory, name, row):
         result["request"] = request
     try:
         _check_kv_rejection(result, request, capacity)
-        _check_kv_growth(result, request, capacity)
+        _check_kv_growth(result, request, capacity, vocab_size=16)
     except RuntimeError as error:
         if name in VALID or str(error) != reason:
             raise

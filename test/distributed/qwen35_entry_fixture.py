@@ -247,6 +247,7 @@ def concurrent(channel, model, report, cache):
                     "conflict": dict(finish_reason="length"), "bad_flag": dict(admitted=1),
                     "final_tokens": dict(token_ids=[4]), "double_cache": dict(cache_after_generate=cache),
                     "bad_steps": dict(steps=[dict(token_id=True)]),
+                    "outside_vocab": dict(steps=[dict(token_id=16)]),
                 }.get(mode, {}))
             if partial:
                 send(channel, token(b))
@@ -261,6 +262,12 @@ def concurrent(channel, model, report, cache):
             send(channel, dict(report, event="shutdown", id=3, cache_after_unload=cache, shutdown_complete=True))
             return
 
+        if case in ("mux_vocab_stream", "mux_vocab_final"):
+            if b.get("stream_tokens"):
+                send(channel, dict(token(b), token_id=16))
+            send(channel, dict(success(b), token_ids=[16], admitted=True, steps=[dict(token_id=16)]))
+            reader.read(1)
+            return
         if case in ("mux_bad_step", "mux_missing_step", "mux_not_admitted"):
             send(channel, token(b))
             answer = success(b)

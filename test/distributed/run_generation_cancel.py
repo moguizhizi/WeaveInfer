@@ -23,7 +23,7 @@ FAULTS["bad_success"] = "invalid session generated output"
 INVALID_REJECTION = {
     f"mux_round_reject_{mode}": "invalid generation rejection"
     for mode in ("unadmitted_output", "wrong_request", "no_error", "conflict", "bad_flag",
-                 "missing_request", "final_tokens", "double_cache", "bad_steps")
+                 "missing_request", "final_tokens", "double_cache", "bad_steps", "outside_vocab")
 }
 REJECTIONS = dict(mux_round_reject_waiting=GenerationRejected, mux_round_reject_active=GenerationRejected,
                   mux_round_reject_partial=GenerationRejected)

@@ -18,6 +18,7 @@ from weaveinfer.qwen3_process_session import (
 BROKEN = dict(mux_wrong_id="ID or UUID mismatch", mux_wrong_uuid="ID or UUID mismatch",
               mux_bad_index="out-of-order token", mux_bad_result="ID or UUID mismatch",
               mux_bad_step="generation steps", mux_missing_step="generation steps", mux_not_admitted="admission",
+              mux_vocab_stream="invalid or out-of-order token event", mux_vocab_final="invalid session generated output",
               mux_disconnect="session disconnected")
 REJECTED = dict(mux_cancel=GenerationCancelled, mux_observer=GenerationObserverError, mux_reject=GenerationRejected)
 FIXTURES = (*BROKEN, *REJECTED, "mux_reorder", "mux_slow", "mux_duplicate", "mux_bad_capability")
@@ -91,8 +92,9 @@ def fixture(directory, name, row, *, broken=BROKEN, rejected=REJECTED):
         other = dict(token_ids=[3], max_new_tokens=2 if rejection else 1)
         if name == "mux_round_reject_waiting":
             other["max_new_tokens"] = None  # 原生入队校验失败时，不能再用非法上限解释空步骤。
+        silent = name in ("mux_round_reject_bad_steps", "mux_round_reject_outside_vocab", "mux_vocab_final")
         second = pool.submit(session.generate, other,
-                             on_token=None if name == "mux_round_reject_bad_steps" else observe_b, _uuid=b,
+                             on_token=None if silent else observe_b, _uuid=b,
                              cancel_event=cancel if name == "mux_cancel" else None)
         if name in broken:
             errors = []
@@ -102,6 +104,8 @@ def fixture(directory, name, row, *, broken=BROKEN, rejected=REJECTED):
                 except RuntimeError as exc:
                     errors.append(str(exc))
             row["errors"] = errors
+            if name == "mux_vocab_stream" and events[1]:
+                raise AssertionError("out-of-vocabulary token reached the callback")
             if len(errors) != 2 or broken[name] not in errors[0] or session.state != "failed":
                 raise AssertionError(f"unexpected disconnect evidence {errors}")
         else:

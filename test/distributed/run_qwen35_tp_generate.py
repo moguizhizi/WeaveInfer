@@ -32,6 +32,7 @@ OUTPUT_FAULTS = {
     "tp1_bool_release": "per-worker release", "tp1_no_unload": "per-worker release",
     "tp1_no_steps": "generation steps", "tp1_bad_token": "generation steps",
     "tp1_bad_type": "generation steps", "tp1_extra_step": "generation steps",
+    "tp1_outside_vocab": "invalid session generated output",
 }
 
 
@@ -90,7 +91,9 @@ def simulate(name, folder, row):
         raise AssertionError("accepted " + name)
 
     fixture = Path(__file__).with_name("qwen35_entry_fixture.py").resolve()
-    (folder / "config.json").write_text(json.dumps(dict(model_type="qwen3_5", vocab_size=5000)))
+    # 模拟进程在逐步记录与最终序列中都返回 3。相同的 ID 在词表大小为 4 时合法，为 3 时越界。
+    vocab = {"tp1": 4, "tp1_outside_vocab": 3}.get(name, 5000)
+    (folder / "config.json").write_text(json.dumps(dict(model_type="qwen3_5", vocab_size=vocab)))
     request = dict(token_ids=[1, 2], max_new_tokens=1, temperature=0, top_k=0, top_p=1, seed=0, eos_token_ids=[])
     invalid = OUTPUT_FAULTS.get(name)
     row.update(devices=devices, request=request)

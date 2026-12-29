@@ -78,7 +78,8 @@ class ProcessDPModel:
         self._recovery_errors = {}  # 最近一次重建失败原因，新实例通过就绪检查后清除。
         self._recovery_pool = None  # 仅在监测到故障时创建清理线程，停服时等待在途任务退出。
         self._executing = {}  # 副本编号 -> 已交付且未收尾的预约号集合。最后一个调用归还才允许维护或重建。
-        self._next_rank, self._next_id = 0, 1
+        self._next_rank = 0  # 下次按副本编号环形扫描的起点，在调度锁内更新。
+        self._next_id = 1  # 本副本池内下一张预约的唯一序号。
         self.replicas = []
         self._prefixes = [[] for _ in range(self.dp_size)]
         self._queues = [deque() for _ in range(self.dp_size)]
@@ -553,10 +554,10 @@ class ProcessDPModel:
             raise ReplicaUnavailable('no available DP replica')
         # 已预约但尚未取得执行位的队首同样占用副本。全部忙时仍在选定副本 FIFO 等待。
         idle = [r for r in candidates if r not in self._busy and not self._queues[r]]
-        choices = idle or candidates
+        choices = candidates if self.routing == 'load' else (idle or candidates)
         scores = {}
         if self.routing == 'load':
-            rank = min(candidates, key=lambda item: snapshot[item]['score'])
+            rank = min(choices, key=lambda item: snapshot[item]['score'])
         elif self.routing == 'prefix':
             if request is None:
                 raise ValueError('prefix routing requires tokenized request')
@@ -564,7 +565,9 @@ class ProcessDPModel:
             rank = max(choices, key=lambda item: scores[item])
         else:
             rank = choices[0]
-        self._next_rank = (self._next_rank + 1) % self.dp_size
+
+        # 从首个可选副本前进一位，跳过本轮不可选的编号。评分胜出的位置不改变轮转顺序。
+        self._next_rank = (choices[0] + 1) % self.dp_size
         return rank, dict(policy=self.routing, replicas=snapshot, selected_score=snapshot[rank]['score'],
                           idle_ranks=idle, estimated_reused_tokens=scores.get(rank), wait_ms=0.0,
                           isolated_ranks=sorted(self._isolated.keys() | self._worker_down))

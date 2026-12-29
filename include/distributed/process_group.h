@@ -269,7 +269,7 @@ public:
      * 向本副本所有 Worker 提交同一轮有序的公共执行计划。
      * 提交前的单项范围或阶段错误抛出 RequestPlanError，附带原请求键。此时整批均未发送，
      * 调用方可对故障请求收尾并为其他请求重新制定计划。发送后仅单卡普通多项批次允许
-     * 通过 rejectedInput 报告已证明未执行的 Prefill 拒绝。该行须另行收尾，不得读取 token。
+     * 通过 rejectedInput 报告已证明未执行的 Prefill 越界或普通 Decode 容量耗尽。该行须另行收尾，不得读取 token。
      * 多请求的非有限分数经全组核实后抛出 BatchSamplingFailure，仅能按原代次归还这一批。
      * @param plans 各请求的计算指令，每个 UUID 最多出现一次。
      * @return 按计划顺序核对后的逐请求结果，通信或设备异常时隔离进程组。

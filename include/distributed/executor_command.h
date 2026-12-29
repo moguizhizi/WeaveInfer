@@ -360,13 +360,15 @@ struct ExecutorReply {
     }
 
     /**
-     * 核对单项拒绝是否只描述未执行的 Prefill 与原有占用。旧页数还须由收发双方各自核对。
+     * 核对单项拒绝是否只描述未执行的 Prefill 或普通 Decode 与原有占用。旧页数由收发双方各自核对。
      * @param cmd 本卡已解码或协调器已提交的对应计划。
      * @return 真表示可以作为单卡普通批次的一项拒绝证据，不代表资源已归还。
      */
     bool ValidInputRejection(const ExecutorCommand &cmd) const {
-        return !nextDraftLimit && !verified && !cmd.draftCount && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && cmd.phase == Phase::Prefill &&
-               !cmd.trace && cmd.count && computed == cmd.start && vocab && vocab <= 250000 &&
+        const bool decode = cmd.phase == Phase::Decode && cmd.start && cmd.step >= 2 && cmd.count == 1;
+        return !nextDraftLimit && !verified && !cmd.draftCount && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release &&
+               (cmd.phase == Phase::Prefill || decode) && !cmd.trace && cmd.count &&
+               uint64_t(cmd.start) + cmd.count <= 2048 && computed == cmd.start && vocab && vocab <= 250000 &&
                !token && logits.empty() && usage.slots == 1 && usage.pages <= 16 && !declinedPrefix && !sharedPages &&
                sharedWith.empty() && rankUsage.empty() && rankReadyPages.empty() &&
                rankSafePages.empty() && ValidPageRoom() && weights.empty() && !memory && !kvPages &&

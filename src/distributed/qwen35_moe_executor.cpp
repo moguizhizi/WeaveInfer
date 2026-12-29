@@ -311,7 +311,8 @@ class Executor final : public IModelExecutor {
         scores.stride = scores.vocabCount = r.info.vocabSize;
         BatchReport report;
         const ResidentKVLimit limit{r.info.capacity.pages, pageSize};
-        const bool isolateInput = input.allowInputRejection && !experts && input.items.size() > 1;
+        const bool isolateInput = input.allowInputRejection && !input.graphRows && !input.expertRows &&
+                                  !experts && input.items.size() > 1;
         uint32_t offset = 0;
         size_t valid = 0;
         for (auto &item : input.items) {
@@ -333,14 +334,15 @@ class Executor final : public IModelExecutor {
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid MoE append", item.key};
 
             const auto held = r.cache->Query(req.key, req.context);
-            const bool badRange = prefill && (item.count > r.chunk || end > length);
+            const bool badRange = prefill ? item.count > r.chunk || end > length : item.start == req.capacity;
             if (held.busy || held.completed != item.start || (badRange ? !isolateInput : end > req.capacity))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid MoE append", item.key};
 
             // 校验原始偏移时计入被拒绝的项。拒绝项保留此前确认的占用，不申请页或分数行。
             offset += item.count;
             if (badRange) {
-                ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, "invalid prefill input range", item.key};
+                const auto *message = prefill ? "invalid prefill input range" : "decode exceeds request capacity";
+                ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, message, item.key};
                 error.usage = ResourceUsage{held.pages, 1, 0};
                 error.inputRejected = true;
                 report.items.emplace_back(item.key, std::move(error));

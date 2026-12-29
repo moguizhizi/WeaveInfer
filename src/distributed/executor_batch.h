@@ -23,6 +23,7 @@ struct ActiveRequest {
     std::optional<RequestSamplingStream> random{}; ///< 仅本卡正温度采样时按原种子和已接受步数重建。仅接收时为空。
     bool outputInvalid{}; ///< 本代所在批次的采样失败。槽位仍独占，禁止续算和抢占重用，普通归还后移除。
     uint32_t nextDraftLimit{}; ///< 本卡上次确认的本代预测能力。缺失、未对齐或未启用时为零。
+    uint32_t capacityTokens{}; ///< 初始化时确认的本代最大前向位置数。恢复前缀不重置，零表示缺少上限证据。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
@@ -115,6 +116,7 @@ inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model,
     }
     ActiveRequest request{info, info.restoredTokens, std::nullopt, cmd.step, slot,
                                        std::move(cmd.guard), cmd.sampling};
+    request.capacityTokens = cmd.capacity;
     if (draw)
         request.random.emplace(cmd.sampling.seed, uint32_t(cmd.step));
     if (slot >= model.capacity.slots || slot != FirstFreeSlot(active, model.capacity.slots) ||
@@ -472,8 +474,10 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     for (size_t i = 0; i < items.size(); ++i) {
         const auto &item = items[i];
         if (const auto *error = std::get_if<ExecutorError>(&report.items[i].second)) {
-            if (!submitted.allowInputRejection || items.size() < 2 || !error->inputRejected ||
-                item.phase != Phase::Prefill || error->code != ExecutorCode::INVALID_ARGUMENT ||
+            if (!submitted.allowInputRejection || submitted.graphRows || submitted.expertRows ||
+                items.size() < 2 || !error->inputRejected ||
+                (item.phase != Phase::Prefill && item.phase != Phase::Decode) ||
+                error->code != ExecutorCode::INVALID_ARGUMENT ||
                 error->scope != ErrorScope::Request || !error->key || !(*error->key == item.key) ||
                 !(report.items[i].first == item.key) || error->nativeCode || !error->usage ||
                 error->message.empty() || error->message.size() > 4096 || error->message.find('\0') != std::string::npos)
@@ -507,6 +511,14 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         const auto &item = items[i];
         const auto &req = *resolve(item);
         if (const auto *error = std::get_if<ExecutorError>(&report.items[i].second)) {
+            // 只有普通 Decode 恰好耗尽初始化时确认的容量，才能在本行尚未提交时独立收尾。
+            // 核验在等待分数和推进任何一行随机流之前完成，不能用执行器的错误文本替代证据。
+            if (item.phase == Phase::Decode &&
+                (!item.start || item.start >= 2048 || item.start != req.capacityTokens ||
+                 item.count != 1 || item.draftCount || item.prepareDraft || !item.sampleStep || *item.sampleStep < 2 ||
+                 !req.sample || item.decodeId != req.sample ||
+                 !item.decodeToken || req.begin.usage.pages != (uint64_t(item.start) + 127) / 128))
+                throw std::runtime_error("unconfirmed decode capacity rejection");
             const auto &usage = req.begin.usage;
             if (usage.slots != 1 || error->usage->pages != usage.pages || error->usage->slots != usage.slots ||
                 error->usage->bytes != usage.bytes)

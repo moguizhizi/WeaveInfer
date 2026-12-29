@@ -2856,3 +2856,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 执行器](../../src/distributed/qwen35_executor.cpp)在候选确定后、验证前向之前，按真实输入加候选的总长度为每层 K、V 领取后缀页。保留历史页号，检查目标独占、无在途传输、各层映射一致。验证槽留出固定地址存放查询长度、页数、页表和末页长度。部分领取失败时隔离，主模型的有效进度仍由接受结果决定。
 - [C++ 模型](../../src/models/qwen3_5.cpp)一次上传该行的元数据。每个全注意力层的 [CUDA C++ 写页算子](../../src/devices/cuda/attention/fastllm-attention.cu)按同一设备页表和末页长度，从两个连续的 FP16 张量按头、按位置同时写入独立的 K、V 页池。分页注意力复用该表。普通 Prefill 和单步 Decode 沿用原路径。此处尚未捕获验证图。
 - 显式启用 [C++ 诊断](../../src/distributed/qwen35_paged_kv.cpp)时，在缩短缓存前导出整个验证段，包括最终拒绝的位置。[Python 检查](../../test/distributed/run_mtp_cache.py)通过 `--mtp-cache-only` 先比对每个源行与物理页中的原始字节，再检查有效前缀和后续执行。模拟与设备验收分见 [TP-04AQ4c](../../project/TODO.md#tp-04aq4c)、[TP-04AQ4d](../../project/TODO.md#tp-04aq4d)。
+
+<a id="mtp-verification-inputs"></a>
+
+### 7.142 Qwen3.5 稠密进程的设备端验证输入
+
+- [C++ 执行器](../../src/distributed/qwen35_executor.cpp)为每个验证槽按核准宽度预算 FP32 输入和绝对位置。上一轮只保留部分候选时，下一轮从实际保留的结束位置开始。只有显式诊断才在采样覆盖之前读取原始输入。
+- [CUDA C++ 输入准备](../../src/devices/cuda/attention/fastllm-attention.cu)按值传递短页表和候选编号，同一次提交中读取本卡上一轮的采样结果，生成输入、连续文本位置和分页元数据。[C++ 模型](../../src/models/qwen3_5.cpp)直接借用这两行设备数据。普通单步、非验证 Prefill 和多模态位置的处理保持原样。输入准备位于主模型捕获范围之外。
+- [Python 设备对照](../../test/distributed/run_mtp_cache.py)复用 `--mtp-cache-only` 的 6 个进程入口用例，检查本轮真实输入、全部候选及逐位置编号，包含被拒绝的后缀。另有 44 个模拟用例。见 [TP-04AQ4e](../../project/TODO.md#tp-04aq4e)、[TP-04AQ4f](../../project/TODO.md#tp-04aq4f)。

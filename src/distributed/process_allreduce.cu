@@ -14,7 +14,7 @@ constexpr size_t kAllocation = 2 * 1024 * 1024; // IPC 独占 2 MiB，避免暴�
 constexpr size_t kDataOffset = 4096;
 constexpr size_t kMaxElements = 65536;
 constexpr int kBlocks = 16;
-thread_local ProcessSumObserver *observer = nullptr; // 只在显式 Eager 诊断的一条计算命令内借用。
+thread_local ProcessSumObserver *observer = nullptr; // 只在显式诊断的前向或捕获范围内借用。
 
 struct alignas(128) Signals {
     unsigned long long ready[kBlocks];

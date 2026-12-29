@@ -1,4 +1,5 @@
 // 通过正式进程组检查同一卡上的请求交替、批次换序与旧代次重复收尾。
+#include "distributed/decode_graph_plan.h"
 #include "distributed/executor_batch.h"
 #include "distributed/executor_protocol.h"
 #include "distributed/process_group.h"
@@ -9,6 +10,7 @@
 #include "distributed/worker_budget.h"
 #include "models/qwen3_5_progress.h"
 
+#include <algorithm>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -1066,6 +1068,135 @@ void StateCapacity(const std::string &name) {
 }
 
 /**
+ * 在预热、逐笔托管分配和发布之间改变设备余量，用正式管理器检查每张卡的独立预留。
+ * @param name 只运行指定情形，每卡 8 字节托管、6 字节工作区、12 字节专用池缺口。
+ */
+void StartupReservation(const std::string &name) {
+    using Manager = WorkerMemoryManager<BudgetDriver>;
+    auto prepare = [](BudgetDevice &device, Manager &memory) {
+        device.reading = {120, 128};
+        auto plan = memory.BeginLoad(4);
+        WarmupMemory sample{3, 128, 96, 12, 8, 4, 12};
+        sample.batchScratch = 6;
+        plan.RecordWarmup(sample, 4);
+        device.reading.free = 96;
+        memory.PlanRemaining(plan, 12, {8, 0, 0}, {4, 8});
+        device.reading.free = 26;
+        return plan;
+    };
+
+    BudgetDevice device;
+    Manager memory{BudgetDriver{device}};
+    const auto plan = prepare(device, memory);
+    const auto before = memory.RemainingBytes();
+    if (name == "reserve_first" || name == "reserve_overflow" || name == "reserve_overplan") {
+        if (name == "reserve_first") --device.reading.free;
+        Reject([&] { memory.AllocateForLoad(plan, name == "reserve_overflow" ? UINT64_MAX : 12,
+                                            name == "reserve_overplan" ? 9 : 4); });
+        Check(!device.allocations && memory.RemainingBytes() == before, "unauthorized first allocation");
+        return;
+    }
+
+    const auto a = memory.AllocateForLoad(plan, 12, 4);
+    if (name == "reserve_between" || name == "reserve_device" || name == "reserve_cards") {
+        if (name == "reserve_device") --device.reading.total;
+        else --device.reading.free;
+        Reject([&] { memory.AllocateForLoad(plan, 12, 4); });
+        Check(device.allocations == 1 && memory.AllocatedBytes() == 4, "second allocation changed balance");
+        if (name == "reserve_cards") {
+            BudgetDevice other;
+            Manager peer{BudgetDriver{other}};
+            auto second = prepare(other, peer);
+            peer.AllocateForLoad(second, 12, 8);
+            Check(peer.ConfirmLoad(second, 12).free == 18 && memory.AllocatedBytes() == 4,
+                  "other device affected by local shortage");
+        }
+    } else if (name == "reserve_incomplete") {
+        Reject([&] { memory.ConfirmLoad(plan, 12); });
+    } else {
+        const auto b = memory.AllocateForLoad(plan, 12, 4);
+        if (name == "reserve_after") {
+            --device.reading.free;
+            Reject([&] { memory.ConfirmLoad(plan, 12); });
+        } else if (name == "reserve_exact") {
+            Check(memory.ConfirmLoad(plan, 12).free == 18 && memory.RemainingBytes() == before - 8,
+                  "incorrect final reserve");
+        } else {
+            throw std::invalid_argument("unknown startup reservation check");
+        }
+        memory.Release(b);
+    }
+    memory.Release(a);
+    Check(memory.RemainingBytes() == before && device.allocations == device.releases, "startup balance leak");
+}
+
+/**
+ * 核对已落实的验证工作区从预留转为常驻后的各阶段额度。
+ * @param name 每例在本卡规划 10 字节工作区，其中 6 字节在加载完成前已常驻。
+ */
+void StartupScratch(const std::string &name) {
+    BudgetDevice device;
+    device.reading = {120, 128};
+    WorkerMemoryManager<BudgetDriver> memory{BudgetDriver{device}};
+    auto plan = memory.BeginLoad(4);
+    const bool graph = name == "scratch_graph" || name == "scratch_shrink";
+    WarmupMemory sample{3, 128, 96, 12, 8, 4, 12};
+    sample.batchScratch = graph ? 4 : 10;
+    sample.residentScratch = graph ? 6 : 0;
+    if (name == "scratch_overflow") {
+        sample.residentScratch = UINT64_MAX;
+        Reject([&] { plan.RecordWarmup(sample, 4); });
+        Check(!plan.warmupKVLimit && plan.pending == 4, "mutated failed warmup");
+        return;
+    }
+
+    plan.RecordWarmup(sample, 4);
+    device.reading.free = 100;
+    Check(plan.warmupKVLimit == 73 && plan.modelStorageLimit == 97 &&
+          memory.KVBytes(plan, 12, 12, 8) == 73, "incorrect KV allocation before confirmation");
+    if (name == "scratch_shrink" || name == "scratch_excess") {
+        Reject([&] { plan.ConfirmScratch(graph ? 5 : 11); });
+        Check(plan.batchScratch == sample.batchScratch && plan.residentScratch == sample.residentScratch &&
+              plan.pending == 8 + sample.batchScratch, "mutated rejected workspace");
+        return;
+    }
+
+    plan.ConfirmScratch(6);
+    plan.ConfirmScratch(6);
+    Check(plan.pending == 12 && plan.batchScratch == 4 && plan.residentScratch == 6 &&
+          plan.modelStorageLimit == 97 && plan.warmupKVLimit == 73, "double charged workspace");
+    if (name == "scratch_floor" || graph) {
+        // 其他进程归还了显存，驱动增量低于本次分配下限。
+        memory.PlanRemaining(plan, 12, {8, 6, 0}, {4, 8});
+        Check(memory.RemainingBytes() == 71, "missing resident floor");
+        return;
+    }
+
+    device.reading.free = 29;
+    memory.PlanRemaining(plan, 12, {8, 0, 0}, {4, 8});
+    Check(memory.RemainingBytes() == 8, "charged resident twice");
+    if (name == "scratch_short") {
+        device.reading.free = 23;
+        Reject([&] { memory.AllocateForLoad(plan, 12, 4); });
+        Check(!device.allocations, "ignored pending workspace");
+        return;
+    }
+    if (name != "scratch_eager" && name != "scratch_late")
+        throw std::invalid_argument("unknown workspace check");
+    device.reading.free = 24;
+    const auto result = memory.AllocateForLoad(plan, 12, 4);
+    const auto sampling = memory.AllocateForLoad(plan, 12, 4);
+    if (name == "scratch_late") {
+        --device.reading.free;
+        Reject([&] { memory.ConfirmLoad(plan, 12); });
+    } else {
+        Check(memory.ConfirmLoad(plan, 12).free == 16, "missing final workspace");
+    }
+    memory.Release(sampling);
+    memory.Release(result);
+}
+
+/**
  * 用可变设备余量验证按卡计费，分别检查预算拒绝和驱动拒绝。
  * @param name 单个主机用例名称。失败时抛出异常交给检查器记录。
  */
@@ -1425,6 +1556,7 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memo
     step(b, 1);
 
     open(a, {first});
+    if (memory) usage(2, 2);
     step(a, 128);
     ExpectQueryError(group, old.key, ExecutorCode::GENERATION_MISMATCH);
     Check(group.ExecuteModel({ExecutorOp::QueryState, a.Key()}).computed == 128, "stale query changed new request");
@@ -1441,6 +1573,19 @@ void ExerciseReentry(ProcessGroup &group, std::ofstream &out, std::ostream *memo
         group.ExecuteModel(end);
     }
     usage(0, 0);
+    if (memory) {
+        // 在首次计算前取消，检查已归还的常驻槽既不携带逻辑进度，也不会被提前释放。
+        const RequestKey key{{3}, 1};
+        ExecutorCommand begin{ExecutorOp::BeginRequest, key};
+        begin.capacity = 3;
+        begin.prompt = {1000, 1001};
+        Check(!group.ExecuteModel(begin).computed, "new owner inherited progress");
+        usage(1, 0);
+        ExecutorCommand cancel{ExecutorOp::EndRequest, key};
+        cancel.reason = FinishReason::CANCELLED;
+        group.ExecuteModel(cancel);
+        usage(0, 0);
+    }
 }
 
 /**
@@ -1462,28 +1607,88 @@ void SharedUsage(ProcessGroup &group, const char *stage, uint32_t slots, uint32_
 }
 
 /**
- * 运行一次真实的两请求交替序列，查询只用于验收，不参与调度。
+ * 在相同请求上逐次改变 MTP 候选数，记录验证租约归还后的本卡存储。
+ * 按实际接受的前缀推进生成位置。缺少任何一步结果或统计时立即终止。
+ * @param group 已加载稠密模型及四候选预测层的单卡进程组。
+ * @param out 每行保存本轮候选数、已计算位置、逻辑占用及七项显存读数。
+ * @param vocab 加载确认的词表大小，用来检查实际生成结果。
+ */
+void ExerciseMtpMemory(ProcessGroup &group, std::ostream &out, uint32_t vocab) {
+    auto snapshot = [&](uint32_t count, uint32_t position) {
+        ExecutorCommand query{ExecutorOp::QueryState};
+        query.memoryStats = true;
+        const auto state = group.QueryWorker(0, query);
+        Check(state.computed == position, "inconsistent MTP cache position");
+        const auto &m = state.memory.value();
+        out << count << ' ' << position << ' ' << state.usage.slots << ' ' << state.usage.pages << ' '
+            << m.deviceTotal << ' ' << m.deviceFree << ' ' << m.managed << ' ' << m.remaining << ' '
+            << m.storage.kvPool << ' ' << m.storage.convolution << ' ' << m.storage.recurrent << std::endl;
+    };
+
+    snapshot(0, 0);
+    const RequestKey key{{1}, 1};
+    ExecutorCommand begin{ExecutorOp::BeginRequest, key};
+    begin.capacity = 32;
+    begin.prompt = {1000, 1001};
+    begin.guard.emplace();
+    group.ExecuteModel(begin);
+    const auto first = group.ExecuteModel(Item(key, Phase::Prefill, 0, 2, 1));
+    Check(first.computed == 2 && first.nextDraftLimit == 4 && first.token < vocab, "missing MTP prefill");
+    auto position = first.computed;
+    snapshot(0, position);
+
+    // 两个提示词完成后生成第一项。每次验证保留的输出数等于已计算位置增量。
+    for (uint32_t count : {1u, 4u, 2u}) {
+        auto step = Item(key, Phase::Decode, position, count + 1, position);
+        step.draftCount = count;
+        const auto results = group.ExecuteModelBatch({step});
+        Check(results.size() == 1 && results.front().ValidVerification(step) &&
+              results.front().nextDraftLimit == 4 && results.front().vocab == vocab, "invalid MTP verification");
+        position = results.front().computed;
+        snapshot(count, position);
+    }
+
+    ExecutorCommand end{ExecutorOp::EndRequest, key};
+    end.reason = FinishReason::LENGTH;
+    group.ExecuteModel(end);
+    snapshot(0, 0);
+}
+
+/**
+ * 运行多请求交替序列。多卡直接使用各卡进度回执，逐项额外查询只用于单卡验收。
  * @param worker 已有正式 Worker 的路径。
- * @param model 稠密单卡 FP16 模型目录。
+ * @param model 稠密 FP16 模型目录。
  * @param path 由检查器独占的逐项进度和采样 ID 文件。
  * @param compare 开启时扩缩批次，再在同一 Worker 上逐请求单独运行相同的分块计划。
  * @param exitMode 非空时检查同批成员在两次提交之间结束、取消或计划参数出错。
  * @param shared 预先由独立请求发布快照，使两个请求实际领取同一整页。
+ * @param draws 四行图专项使用独立随机流，第二个请求保持贪心以检查混合采样。
+ * @param world 普通 TP 组的卡数，默认单卡。多卡用于四行图和整批回退验收。
  */
 void Exercise(const char *worker, const char *model, const char *path, bool compare = false,
-              const std::string &exitMode = "", bool shared = false) {
+              const std::string &exitMode = "", bool shared = false, bool draws = false,
+              size_t world = 1) {
     ProcessGroup group;
     ProcessGroupOptions options;
     options.workerPath = worker;
-    options.devices = {0};
+    options.devices.resize(world);
+    std::iota(options.devices.begin(), options.devices.end(), 0);
     options.pageSize = 128;
     options.cacheTokens = 2048;
     options.operationTimeoutMs = 300000;
+    const bool four = exitMode == "padded_four" || exitMode == "exact_four";
+    const uint32_t fallback = exitMode == "graph_three" || exitMode == "eager_three" ? 3u :
+                              exitMode == "graph_five" || exitMode == "eager_five" ? 5u : 0u;
+    const bool mtpMemory = exitMode == "mtp_memory_graph" || exitMode == "mtp_memory_eager";
+    options.cudaGraph = four || exitMode == "mtp_memory_graph" || exitMode == "graph_pair" ||
+                        exitMode == "graph_three" || exitMode == "graph_five";
+    options.graphPadding = exitMode != "exact_four" && fallback != 3;
     group.Start(options);
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelDir = model;
     load.modelType = "qwen3_5";
-    load.requestSlots = 2;
+    load.requestSlots = fallback ? 5 : (four ? 4 : 2);
+    if (mtpMemory) load.mtp = 4;
     if (shared) load.prefix = PrefixOptions{128, 0};
     const auto loaded = group.ExecuteModel(load);
     const auto vocab = loaded.vocab;
@@ -1491,6 +1696,13 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     std::ofstream out;
     out.exceptions(std::ios::failbit | std::ios::badbit);
     out.open(path);
+    if (mtpMemory) {
+        ExerciseMtpMemory(group, out, vocab);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
     if (exitMode == "preempt" || exitMode == "memory" || exitMode == "random_reentry") {
         std::ofstream memory;
         if (exitMode == "memory") {
@@ -1512,7 +1724,9 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         std::iota(cmd.prompt.begin(), cmd.prompt.end(), first);
         // 常规换序验收保持未过滤的贪心语义，独立执行与混排的相同输入使用相同种子。
         if (compare) cmd.sampling.seed = first == 1000 ? 0u : (first == 2000 ? 17u : UINT32_MAX);
-        if (!exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
+        if (draws && key.uuid.front() != 2)
+            cmd.sampling = {0.75, 32, 0.875, uint32_t(key.uuid.front()) * 17u};
+        if (!four && !fallback && !exitMode.empty() && exitMode != "kv_budget" && key.uuid.front() == 1) cmd.prompt.back() = 2000;
         if (shared) {
             cmd.restoreLimit = 128;
             cmd.restorePages = 1;
@@ -1534,8 +1748,11 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         group.ExecuteModel(cmd);
     };
     auto usage = [&](uint32_t slots, uint32_t pages) {
-        const auto state = group.ExecuteModel({ExecutorOp::QueryState});
-        Check(state.usage.slots == slots && state.usage.pages == pages, "wrong aggregate usage");
+        if (world > 1 && slots) return;
+        for (size_t rank = 0; rank < world; ++rank) {
+            const auto state = group.QueryWorker(rank, {ExecutorOp::QueryState});
+            Check(state.usage.slots == slots && state.usage.pages == pages, "wrong aggregate usage");
+        }
     };
     auto batch = [&](const std::vector<ExecutorCommand> &plan) {
         const auto replies = group.ExecuteModelBatch(plan);
@@ -1543,16 +1760,101 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
         for (size_t i = 0; i < plan.size(); ++i) {
             const auto &item = plan[i];
             const auto &reply = replies[i];
-            const auto state = group.ExecuteModel({ExecutorOp::QueryState, item.key});
-            Check(state.computed == item.start + item.count && reply.computed == state.computed &&
-                  state.usage.pages == (state.computed + 127) / 128 && state.usage.pages == reply.usage.pages &&
-                  state.usage.slots == 1 && reply.vocab == vocab && reply.token < vocab, "wrong request progress");
+            Check(reply.computed == item.start + item.count && reply.usage.pages == (reply.computed + 127) / 128 &&
+                  reply.usage.slots == 1 && reply.vocab == vocab && reply.token < vocab, "wrong request progress");
+            if (world == 1) {
+                const auto state = group.ExecuteModel({ExecutorOp::QueryState, item.key});
+                Check(state.computed == reply.computed && state.usage.pages == reply.usage.pages &&
+                      state.usage.slots == 1, "wrong request state");
+            } else {
+                Check(reply.HasUsageFrom(world), "missing or inconsistent rank usage");
+            }
             out << int(item.key.uuid.front()) << ' ' << item.key.generation << ' ' << reply.computed
                 << ' ' << reply.token << '\n';
         }
         out.flush();
     };
 
+    if (fallback) {
+        // 两种模式使用同一请求、相同顺序和实际设备采样槽。两个 Decode 批次均无匹配图。
+        const auto graphs = DecodeGraphs::Read(loaded.enabled, load.requestSlots, options.graphPadding);
+        Check(options.cudaGraph ? graphs.Supports(4, 4) : graphs.Empty(), "unexpected fallback graph set");
+        std::vector<ExecutorCommand> prefill, reverse, forward;
+        for (uint32_t n = 1; n <= fallback; ++n) {
+            const RequestKey key{{uint8_t(n)}, 1};
+            begin(key, n * 100, n + 1);
+            prefill.push_back(Item(key, Phase::Prefill, 0, n + 1, 1));
+            reverse.push_back(Item(key, Phase::Decode, n + 1, 1, 2));
+            forward.push_back(Item(key, Phase::Decode, n + 2, 1, 3));
+        }
+        std::reverse(reverse.begin(), reverse.end());
+        Check(!graphs.Select(reverse) && !graphs.Select(forward), "unexpected graph selected before dispatch");
+        batch(prefill);
+        batch(reverse);
+        batch(forward);
+        for (const auto &cmd : forward) end(cmd.key);
+        usage(0, 0);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        Check(group.LastError().empty() && group.Workers().empty(), "fallback shutdown failed");
+        out.close();
+        return;
+    }
+
+    if (four) {
+        const auto graphs = DecodeGraphs::Read(loaded.enabled, load.requestSlots);
+        Check(graphs.Supports(4, 4) && graphs.Supports(3, 4) == options.graphPadding,
+              "wrong four-row graph capabilities or insufficient padding capacity");
+        const RequestKey a{{1}, 1}, b{{2}, 1}, c{{3}, 1}, d{{4}, 1}, e{{5}, 1};
+        begin(a, 100, 127);
+        begin(b, 200, 128);
+        begin(c, 300, 126);
+        begin(d, 400, 125);
+        batch({Item(a, Phase::Prefill, 0, 127, 1), Item(b, Phase::Prefill, 0, 128, 1),
+               Item(c, Phase::Prefill, 0, 126, 1), Item(d, Phase::Prefill, 0, 125, 1)});
+        usage(4, 4);
+        batch({Item(a, Phase::Decode, 127, 1, 2), Item(b, Phase::Decode, 128, 1, 2),
+               Item(c, Phase::Decode, 126, 1, 2), Item(d, Phase::Decode, 125, 1, 2)});
+        end(d);
+        usage(3, 4);
+        batch({Item(c, Phase::Decode, 127, 1, 3), Item(a, Phase::Decode, 128, 1, 3),
+               Item(b, Phase::Decode, 129, 1, 3)});
+        usage(3, 5);
+        begin(e, 500, 128);
+        batch({Item(e, Phase::Prefill, 0, 128, 1)});
+        batch({Item(b, Phase::Decode, 130, 1, 4), Item(c, Phase::Decode, 128, 1, 4),
+               Item(a, Phase::Decode, 129, 1, 4), Item(e, Phase::Decode, 128, 1, 2)});
+        usage(4, 8);
+        for (auto key : {a, b, c, e}) end(key);
+        usage(0, 0);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
+    if (exitMode == "graph_pair" || exitMode == "eager_pair") {
+        const auto graphs = DecodeGraphs::Read(loaded.enabled, load.requestSlots);
+        Check(graphs.Supports(1, 1) == options.cudaGraph && graphs.Supports(2, 2) == options.cudaGraph,
+              "wrong two-row graph capabilities");
+        const RequestKey a{{1}, 1}, b{{2}, 1};
+        begin(a, 1000, 127);
+        begin(b, 2000, 128);
+        batch({Item(a, Phase::Prefill, 0, 127, 1), Item(b, Phase::Prefill, 0, 128, 1)});
+        usage(2, 2);
+        batch({Item(b, Phase::Decode, 128, 1, 2), Item(a, Phase::Decode, 127, 1, 2)});
+        usage(2, 3);
+        batch({Item(a, Phase::Decode, 128, 1, 3), Item(b, Phase::Decode, 129, 1, 3)});
+        usage(2, 4);
+        end(a);
+        usage(1, 2);
+        batch({Item(b, Phase::Decode, 130, 1, 4)});
+        end(b);
+        usage(0, 0);
+        group.ExecuteModel({ExecutorOp::UnloadModel});
+        group.Stop();
+        out.close();
+        return;
+    }
     if (exitMode == "kv_budget") {
         Check(loaded.kvPages >= 18, "device test needs at least 18 pages per pool");
         const RequestKey a{{1}, 1}, b{{2}, 1};
@@ -1704,13 +2006,99 @@ void Exercise(const char *worker, const char *model, const char *path, bool comp
     group.Stop();
     out.close();
 }
+/**
+ * 验证图回放的进度提交边界。禁止在同批后续行失败时保留已更新的首行。
+ * @param name 当前独立的主机检查项，不执行设备计算。
+ */
+void GraphProgress(const std::string &name) {
+    using Position = qwen35::CachePosition;
+    using Write = weaveinfer::Qwen35CacheProgress::Write;
+    Position a, b;
+    a.Restore(127);
+    b.Restore(name == "overflow" ? UINT32_MAX : 128);
+    bool entered = false;
+    auto step = [&](auto &writes) {
+        entered = true;
+        Check(!a.UsableAt(127) && !b.UsableAt(128), "batch write allowed stale access");
+        writes.Record(0, Write::KV, 1);
+        writes.Record(1, Write::Conv, 1);
+        if (name == "partial") return;
+        writes.Record(1, Write::Recurrent, 1);
+        if (name == "second_failed") throw std::runtime_error("second row layout failure");
+    };
+    std::vector<Position *> rows{&b, &a};
+    if (name == "reorder") {
+        Position::UpdateDecodeBatch(rows, "FL", step);
+        Check(entered && a.UsableAt(128) && b.UsableAt(129), "wrong batch progress");
+        return;
+    }
+    if (name == "duplicate") rows.back() = &b;
+    if (name == "null") rows.back() = nullptr;
+    if (name == "empty") rows.clear();
+    Reject([&] { Position::UpdateDecodeBatch(rows, "FL", step); });
+    const bool written = name == "partial" || name == "second_failed";
+    Check(entered == written && a.Confirmed() == 127 && b.Confirmed() == (name == "overflow" ? UINT32_MAX : 128) &&
+          a.UsableAt(a.Confirmed()) != written && b.UsableAt(b.Confirmed()) != written, "wrong partial completion");
+    if (written) {
+        Reject([&] { a.Confirm(128); });
+        Reject([&] { b.Confirm(129); });
+    }
+}
 } // namespace
 
 int main(int argc, char **argv) {
     try {
+        if (argc == 3 && std::string(argv[1]) == "--padding-page") {
+            const std::string name = argv[2];
+            const auto pages = name == "minimum" ? 16u : name == "overflow" ? UINT32_MAX : 17u;
+            const auto planned = qwen35::PlanPaddingPage(pages, 16, name == "small" ? 3 : 4, name != "disabled");
+            Check(planned == (name == "extra" ? 16 : -1), "wrong padding reservation");
+            std::cout << "QWEN35_PAGE_PASS " << name << '\n';
+            return 0;
+        }
+        if (argc == 7 && (std::string(argv[1]) == "--fallback-three" ||
+                          std::string(argv[1]) == "--fallback-five")) {
+            const std::string mode = argv[2], devices = argv[6];
+            Check(mode == "graph" || mode == "eager", "invalid fallback mode");
+            Check(devices == "2" || devices == "4", "invalid fallback TP group");
+            const auto tag = mode + (std::string(argv[1]) == "--fallback-three" ? "_three" : "_five");
+            Exercise(argv[3], argv[4], argv[5], false, tag, false, false, size_t(devices.front() - '0'));
+            std::cout << "QWEN35_FALLBACK_PASS " << tag << " tp=" << devices << '\n';
+            return 0;
+        }
+        if ((argc == 6 || argc == 7) &&
+            (std::string(argv[1]) == "--decode-four" || std::string(argv[1]) == "--draw-four")) {
+            const std::string mode = argv[2];
+            Check(mode == "exact" || mode == "padded", "invalid four-row mode");
+            const std::string devices = argc == 7 ? argv[6] : "1";
+            Check(argc == 6 || devices == "2" || devices == "4", "invalid TP group size");
+            Exercise(argv[3], argv[4], argv[5], false, mode + "_four", false,
+                     std::string(argv[1]) == "--draw-four", size_t(devices.front() - '0'));
+            std::cout << "QWEN35_FOUR_PASS " << mode << '\n';
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--graph-progress") {
+            GraphProgress(argv[2]);
+            std::cout << "QWEN35_PROGRESS_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 6 && std::string(argv[1]) == "--decode-pair") {
+            const std::string mode = argv[2];
+            Check(mode == "graph" || mode == "eager", "invalid pair mode");
+            Exercise(argv[3], argv[4], argv[5], false, mode + "_pair");
+            std::cout << "QWEN35_PAIR_PASS " << mode << '\n';
+            return 0;
+        }
         if (argc == 3 && std::string(argv[1]) == "--startup-adjustment") {
             StartupAdjustment(argv[2]);
             std::cout << "QWEN35_ADJUST_PASS " << argv[2] << '\n';
+            return 0;
+        }
+        if (argc == 6 && std::string(argv[1]) == "--mtp-memory") {
+            const std::string mode = argv[2];
+            Check(mode == "mtp_memory_graph" || mode == "mtp_memory_eager", "unknown MTP memory mode");
+            Exercise(argv[3], argv[4], argv[5], false, mode);
+            std::cout << "QWEN35_MEMORY_PASS " << mode << '\n';
             return 0;
         }
         if (argc == 3 && std::string(argv[1]) == "--warmup-memory") {
@@ -1807,6 +2195,8 @@ int main(int argc, char **argv) {
         }
         if (argc == 3 && std::string(argv[1]) == "--memory-protocol") {
             if (std::string(argv[2]).find("memory_limit_") == 0) MemoryBudget(argv[2]);
+            else if (std::string(argv[2]).find("reserve_") == 0) StartupReservation(argv[2]);
+            else if (std::string(argv[2]).find("scratch_") == 0) StartupScratch(argv[2]);
             else MemoryProtocol(argv[2]);
             std::cout << "QWEN35_MEMORY_PASS " << argv[2] << '\n';
             return 0;

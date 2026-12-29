@@ -22,11 +22,18 @@ VALID = {
     "stale": dict(early_ranks=[2, 0, 1], retry_limits=[384], failure=STALE),
     "mismatch": dict(early_ranks=[2, 0, 1], retry_limits=[384], failure="rank=3 inconsistent TP control progress"),
 }
+for expected in VALID.values():
+    expected["progress_ranks"] = [2, 0, 1]
 HOST = tuple("tp_retry_" + mode for mode in VALID)
 BAD = {
     "old_progress": ("short", dict(restored_tokens=512)),
     "missing_peer": ("short", dict(peer_finish=None)),
     "wrong_order": ("cold", dict(early_ranks=[2, 1, 0])),
+    "delayed_progress": ("short", dict(progress_ranks=[2, 0])),
+    "retry_duplicate_progress": ("cold", dict(progress_ranks=[2, 0, 1, 2])),
+    "foreign_progress": ("stale", dict(progress_ranks=[2, 0, 3])),
+    "lost_progress": ("batch_stale", dict(progress_ranks=None)),
+    "invalid_rank_type": ("shared", dict(progress_ranks=[2, False, 1])),
     "wrong_tail": ("short", dict(resume_count=1)),
     "lost_retry": ("cold", dict(retry_limits=[384])),
     "wrong_restart": ("cold", dict(resume_count=257)),
@@ -74,7 +81,7 @@ def host(args, directory, row, *, peer=False):
 def fixture(directory, name, row):
     """/** 合成各个交接阶段的证据。负例必须由判定器明确拒绝，不能借助运行异常通过。 */"""
     mode, patch = BAD.get(name, (name, {}))
-    report = dict(early_ranks=[2, 0, 1])
+    report = dict(early_ranks=[2, 0, 1], progress_ranks=[2, 0, 1])
     if mode != "batch_stale":
         report["retry_limits"] = [p - 128 for p in ((512, 256) if mode == "cold" else (512,))]
     if mode in ("stale", "batch_stale", "mismatch"):

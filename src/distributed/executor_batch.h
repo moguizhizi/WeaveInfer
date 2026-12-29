@@ -22,6 +22,7 @@ struct ActiveRequest {
     SamplingParameters sampling{}; ///< 本卡初始化时复制，随本代归还销毁，批次换序不改变参数归属。
     std::optional<RequestSamplingStream> random{}; ///< 仅本卡正温度采样时按原种子和已接受步数重建。仅接收时为空。
     bool outputInvalid{}; ///< 本代所在批次的采样失败。槽位仍独占，禁止续算和抢占重用，普通归还后移除。
+    uint32_t nextDraftLimit{}; ///< 本卡上次确认的本代预测能力。缺失、未对齐或未启用时为零。
 };
 using ActiveRequests = std::map<RequestId, ActiveRequest>;
 
@@ -281,10 +282,11 @@ inline void FinishPreempted(ActiveRequests &active, const RequestKey &key, const
  * @param active 控制线程当前持有的请求与本卡上下文。
  * @param results 本卡加载期分配的 FP32[capacity]。本轮前向完成前不写入新结果。
  * @param capacity 本卡采样槽总数。
+ * @param mtpLimit 本次加载允许的候选上限。普通解码和可撤销提前提交传零。
  * @return 保留到完成时的提交快照。仅 Decode 项引用本代上一步已确认的设备采样结果。
  */
 inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const ActiveRequests &active,
-                               const float *results, uint32_t capacity) {
+                               const float *results, uint32_t capacity, uint32_t mtpLimit = 0) {
     if (!results) throw std::runtime_error("missing worker sample storage");
     FirstFreeSlot(active, capacity);
 
@@ -300,12 +302,19 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
 
         const auto &req = found->second;
         BatchItem item{cmd.key, req.begin.context, cmd.phase, offset, cmd.count, cmd.start, std::nullopt};
+        item.prepareDraft = mtpLimit && req.guard.has_value() && req.sampling.temperature == 0;
         if (cmd.step) {
             if (cmd.step - 1 != req.accepted) throw std::runtime_error("unexpected worker sample step");
             item.sampleStep = cmd.step;
         }
+        if (cmd.draftCount) {
+            if (cmd.draftCount > mtpLimit || cmd.draftCount > req.nextDraftLimit || cmd.phase != Phase::Decode || cmd.trace || !req.guard ||
+                req.sampling.temperature != 0 || !cmd.start || uint64_t(cmd.start) + cmd.count > 2048)
+                throw std::runtime_error("unsupported worker mtp plan");
+            item.draftCount = cmd.draftCount;
+        }
         if (cmd.phase == Phase::Decode) {
-            if (!req.sample || !req.accepted || !cmd.step || cmd.count != 1)
+            if (!req.sample || !req.accepted || !cmd.step || uint64_t(cmd.draftCount) + 1 != cmd.count)
                 throw std::runtime_error("missing per-request decode token");
             item.decodeToken = results + req.resultSlot;
             item.decodeId = req.sample;
@@ -318,7 +327,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
 
 /**
  * 本代依赖已由 PrepareBatch 确认。到期或前一采样命中停止条件时，只移除该请求。
- * @param plans 已检查身份、位置和采样来源的单卡计划。
+ * @param plans 已检查身份、位置和采样来源的本卡计划。
  * @param active 本卡活动表。中间 Prefill 不从结果槽推断停止条件。
  * @param nowNs 同主机单调时钟纳秒数。
  * @return 执行前须跳过的原始行号掩码，不作为资源归还确认。
@@ -340,6 +349,58 @@ inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const Act
 }
 
 /**
+ * 在多卡提前续算前核对执行行。取消和到期在各卡的观察时刻可能不同，必须先取有效行交集。
+ * @param count 各卡收到的原始行数，掩码中的低位对应较早的行。
+ * @param skipped 本卡确定失效的行，包含前一采样的停止条件，任何卡都不能恢复这些行。
+ * @param intersect 对连续的 uint8 标记原位取全组最小值，所有卡均须参与，包括本卡全跳过的情况。
+ * @return 各卡统一跳过的位置。非法标记或本卡失效行被恢复时抛异常，禁止继续前向。
+ */
+template<class Intersect>
+uint32_t AgreeContinuation(size_t count, uint32_t skipped, Intersect intersect) {
+    if (!count || count > kMaxLocalRequests || (skipped >> count))
+        throw std::runtime_error("invalid local continuation mask");
+
+    std::array<uint8_t, kMaxLocalRequests> allowed{};
+    for (size_t i = 0; i < count; ++i) allowed[i] = (skipped & (1u << i)) ? 0 : 1;
+    intersect(allowed.data(), count);
+
+    for (size_t i = 0; i < count; ++i) {
+        if (allowed[i] > 1 || (allowed[i] && (skipped & (1u << i))))
+            throw std::runtime_error("invalid collective continuation mask");
+        if (!allowed[i]) skipped |= 1u << i;
+    }
+    return skipped;
+}
+
+/**
+ * 逐行应用主模型的贪心结果。首次不同即采用主模型输出，全部通过时再采样最后一行。
+ * @param verification 当前模型本卡持有的候选和提交回调。候选须已在参与卡间保持一致。
+ * @param eos 该代请求的停止词，命中后不再改写设备结果槽。
+ * @param first 本请求在主模型分数矩阵中的首行。
+ * @param sample 按绝对行号执行已有的本卡采样及必要广播。
+ * @param reply 暂存输出及保留位置。实际资源确认后才可交付。
+ */
+template<class Draw>
+void AcceptGreedy(const MtpVerification &verification, const std::vector<uint32_t> &eos, size_t first,
+                  Draw sample, ExecutorReply &reply) {
+    const auto &drafts = verification.candidates;
+    auto &output = reply.verified.emplace();
+    output.prefix.reserve(drafts.size());
+    for (size_t j = 0; j <= drafts.size(); ++j) {
+        const uint32_t token = sample(first + j);
+        if (token >= reply.vocab) throw std::runtime_error("invalid verified token");
+        const bool match = j < drafts.size() && drafts[j] == token;
+        if (match) ++output.accepted;
+        if (!match || std::find(eos.begin(), eos.end(), token) != eos.end()) {
+            reply.token = token;
+            reply.computed -= uint32_t(drafts.size() - j);
+            return;
+        }
+        output.prefix.push_back(token);
+    }
+}
+
+/**
  * 按提交时的映射核对整批进度与采样行，所有采样成功后再统一更新 Worker 的活动表。
  * 对已同步且可隔离的非有限分数仅保留实际占用，全批禁止重试。设备状态和已消耗的随机数
  * 不在此回滚，其他异常沿用 Worker 隔离流程。
@@ -352,13 +413,14 @@ inline uint32_t StoppedRows(const std::vector<ExecutorCommand> &plans, const Act
  * @param isolateSampling 仅独立多请求批次可在设备已同步且无共享缓存时报告非有限分数。
  * @param confirm 通信组本卡状态检查。前向完成后、最后一行采样完成后分别执行，单卡可省略。
  *                抛出异常即停止交付，禁止更新活动表或按可隔离故障回执。
+ * @param mtpLimit 已协商的本卡候选上限，禁止没有已对齐输入的请求声明下一步可预测。
  * @return 按原计划排列的应答。已隔离的采样故障只登记实际前向占用，不提交任何输出。
  */
 template<class Sample>
 std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput &submitted, BatchReport report,
                                        const std::optional<LogitsView> &logits,
                                        const VocabularyShard &vocab, Sample sample, bool isolateSampling = false,
-                                       const std::function<void()> &confirm = nullptr) {
+                                       const std::function<void()> &confirm = nullptr, uint32_t mtpLimit = 0) {
     const auto &items = submitted.items;
     // 先核对所有故障及原占用，再允许任何一行读取分数或推进随机流。
     size_t rows = 0;
@@ -372,7 +434,12 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
                 !(report.items[i].first == item.key) || error->nativeCode || !error->usage ||
                 error->message.empty() || error->message.size() > 4096 || error->message.find('\0') != std::string::npos)
                 throw ExecutorFailure(*error);
-        } else if (item.sampleStep) ++rows;
+        } else if (item.sampleStep) {
+            if (item.draftCount && (item.phase != Phase::Decode || !item.start ||
+                uint64_t(item.draftCount) + 1 != item.count || uint64_t(item.start) + item.count > 2048))
+                throw std::runtime_error("invalid verification range");
+            rows += 1 + item.draftCount;
+        } else if (item.draftCount) throw std::runtime_error("missing verification step");
     }
     if (!vocab.Valid() || submitted.release || report.release || items.empty() || items.size() > kMaxLocalRequests ||
         bool(logits) != bool(rows))
@@ -405,7 +472,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             replies[i].vocab = vocab.total;
             continue;
         }
-        const auto progress = Require(std::move(report.items[i].second));
+        const auto &progress = std::get<ItemProgress>(report.items[i].second);
         if (!(report.items[i].first == item.key) || progress.count != item.count || progress.start != item.start ||
             progress.logitsRow.has_value() != item.sampleStep.has_value())
             throw std::runtime_error("unexpected executor progress");
@@ -413,11 +480,32 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         if (progress.allocated.slots || progress.allocated.bytes || progress.released.pages ||
             progress.released.slots || progress.released.bytes)
             isolateSampling = false;
+        if (progress.nextDraftLimit && (!item.sampleStep || !req.guard || req.sampling.temperature != 0 ||
+                                        progress.nextDraftLimit > mtpLimit))
+            throw std::runtime_error("invalid next mtp limit");
+        replies[i].nextDraftLimit = progress.nextDraftLimit;
+        if (bool(progress.verification) != bool(item.draftCount))
+            throw std::runtime_error("missing or unexpected verification");
+        if (progress.verification) {
+            const auto &verified = *progress.verification;
+            if (!req.guard || req.sampling.temperature != 0 || !verified.retain ||
+                verified.candidates.size() != item.draftCount ||
+                std::any_of(verified.candidates.begin(), verified.candidates.end(),
+                            [&](auto id) { return id >= vocab.total; }))
+                throw std::runtime_error("invalid verification candidates");
+            if (progress.allocated.bytes || progress.allocated.slots || progress.released.pages ||
+                progress.released.slots || progress.released.bytes ||
+                req.begin.usage.pages != (item.start + 127) / 128 ||
+                progress.allocated.pages != (item.start + item.count + 127) / 128 - req.begin.usage.pages)
+                throw std::runtime_error("invalid verification allocation");
+            isolateSampling = false;
+        }
         if (item.sampleStep) {
-            if (*progress.logitsRow != row || !(logits->rows[row].key == item.key) ||
-                logits->rows[row].step != *item.sampleStep)
-                throw std::runtime_error("sample row mismatch");
-            ++row;
+            if (*progress.logitsRow != row) throw std::runtime_error("sample row mismatch");
+            for (uint32_t n = 0; n <= item.draftCount; ++n, ++row) {
+                if (!(logits->rows[row].key == item.key) || logits->rows[row].step != *item.sampleStep + n)
+                    throw std::runtime_error("sample row mismatch");
+            }
         }
         replies[i].computed = item.start + item.count;
         replies[i].usage.pages = progress.allocated.pages;
@@ -431,7 +519,16 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
     for (size_t i = 0; i < items.size(); ++i) {
         if (!items[i].sampleStep || !replies[i].rejectedInput.empty()) continue;
         try {
-            replies[i].token = sample(i, row++, replies[i]);
+            if (items[i].draftCount) {
+                const auto &verified = *std::get<ItemProgress>(report.items[i].second).verification;
+                const auto &guard = resolve(items[i])->guard;
+                if (!guard) throw std::runtime_error("lost verification stop conditions");
+                const auto eos = guard->eos;
+                AcceptGreedy(verified, eos, row, [&](size_t source) { return sample(i, source, replies[i]); }, replies[i]);
+                row += items[i].count;
+            } else {
+                replies[i].token = sample(i, row++, replies[i]);
+            }
         } catch (const NonfiniteLogits &) {
             // 当前行保留值已随原广播抵达所有卡。不能再读取同批其他分数或交付已暂存的结果。
             if (!isolateSampling || items.size() < 2 || report.readyPages || report.safePages ||
@@ -445,6 +542,32 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
 
     // 非有限分数标记也依赖广播。通信失败时不得把整组故障降为可隔离的采样失败。
     if (row && confirm) confirm();
+
+    // 共享页和回载会影响可用量。只有验证行全部完成回退后，才能取得整批的实际页数。
+    const bool verifying = std::any_of(items.begin(), items.end(), [](const auto &item) { return item.draftCount; });
+    if ((verifying && (report.readyPages || report.safePages)) != bool(report.retainedRoom))
+        throw std::runtime_error("missing or unexpected verification page accounting");
+
+    // 整批采样成功才允许模型提交缓存。任何回退失败均令本批失效，不发布部分进度。
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (!replies[i].verified) continue;
+        auto &reply = replies[i];
+        const auto &req = *resolve(items[i]);
+        const auto previous = req.begin.usage;
+        auto &verification = *std::get<ItemProgress>(report.items[i].second).verification;
+        const auto final = verification.retain(reply.computed);
+        if (final.slots != 1 || final.bytes != previous.bytes || final.pages != (reply.computed + 127) / 128 ||
+            final.pages < previous.pages || final.pages - previous.pages > reply.usage.pages)
+            throw std::runtime_error("unconfirmed retained verification prefix");
+        reply.usage.pages = final.pages - previous.pages;
+    }
+
+    if (report.retainedRoom) {
+        const auto [ready, safe] = report.retainedRoom();
+        if (ready > safe) throw std::runtime_error("invalid retained page accounting");
+        report.readyPages = ready;
+        report.safePages = safe;
+    }
 
     // 等待和采样都已结束。此处到回填之间不调用外部代码，也不保留跨轮指针。
     std::array<ActiveRequest *, kMaxLocalRequests> targets{};
@@ -461,11 +584,13 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
                 throw std::runtime_error("unsafe batch sampling failure");
             replies[i].token = 0;
             replies[i].failedSample = failed;
+            replies[i].nextDraftLimit = 0;
         }
     }
     for (size_t i = 0; i < items.size(); ++i) {
         if (!replies[i].rejectedInput.empty()) continue;
         auto &req = *targets[i];
+        req.nextDraftLimit = replies[i].nextDraftLimit;
         req.computed = replies[i].computed;
         req.begin.usage = replies[i].usage;
         if (failed) {
@@ -476,6 +601,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         if (items[i].sampleStep) {
             req.sample = replies[i].token;
             req.accepted = *items[i].sampleStep;
+            if (replies[i].verified) req.accepted += replies[i].verified->prefix.size();
         }
     }
     replies.back().readyPages = report.readyPages;

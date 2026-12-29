@@ -823,6 +823,41 @@ if (BUILD_PROCESS_TP)
     target_include_directories(weaveinfer_worker_graph_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_worker_graph_check PRIVATE weaveinfer_process_tp)
 
+    add_executable(weaveinfer_decode_graph_plan_check EXCLUDE_FROM_ALL test/distributed/decode_graph_plan_check.cpp)
+    target_include_directories(weaveinfer_decode_graph_plan_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_decode_graph_plan_check PRIVATE weaveinfer_process_tp)
+
+    add_executable(weaveinfer_mtp_capability_check EXCLUDE_FROM_ALL test/distributed/mtp_capability_check.cpp)
+    target_include_directories(weaveinfer_mtp_capability_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_mtp_capability_check PRIVATE weaveinfer_process_tp)
+
+    add_executable(weaveinfer_mtp_plan_check EXCLUDE_FROM_ALL test/distributed/mtp_plan_check.cpp)
+    target_include_directories(weaveinfer_mtp_plan_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_mtp_plan_check PRIVATE weaveinfer_process_tp)
+
+    add_executable(weaveinfer_mtp_output_check EXCLUDE_FROM_ALL test/distributed/mtp_output_check.cpp)
+    target_include_directories(weaveinfer_mtp_output_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_mtp_output_check PRIVATE weaveinfer_process_tp)
+
+    add_executable(weaveinfer_mtp_budget_check EXCLUDE_FROM_ALL test/distributed/mtp_budget_check.cpp)
+    target_include_directories(weaveinfer_mtp_budget_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_mtp_budget_check PRIVATE weaveinfer_process_tp)
+
+    add_executable(weaveinfer_tp_window_check EXCLUDE_FROM_ALL test/distributed/tp_window_check.cpp)
+    target_include_directories(weaveinfer_tp_window_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_tp_window_check PRIVATE weaveinfer_process_tp)
+
+    add_executable(weaveinfer_replica_schedule_check EXCLUDE_FROM_ALL test/distributed/replica_schedule_check.cpp)
+    target_include_directories(weaveinfer_replica_schedule_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_replica_schedule_check PRIVATE weaveinfer_process_tp)
+
+    add_executable(weaveinfer_disk_prefix_check EXCLUDE_FROM_ALL test/distributed/disk_prefix_check.cpp
+            src/hicache.cpp src/hicache_store.cpp third_party/json11/json11.cpp)
+    target_include_directories(weaveinfer_disk_prefix_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_compile_definitions(weaveinfer_disk_prefix_check PRIVATE WEAVEINFER_HICACHE_HOST_TEST)
+    target_compile_features(weaveinfer_disk_prefix_check PRIVATE cxx_std_17)
+    target_link_libraries(weaveinfer_disk_prefix_check PRIVATE Threads::Threads)
+
     add_executable(weaveinfer_input_rejection_check EXCLUDE_FROM_ALL test/distributed/input_rejection_check.cpp)
     target_include_directories(weaveinfer_input_rejection_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_input_rejection_check PRIVATE weaveinfer_process_tp)
@@ -889,6 +924,7 @@ if (BUILD_PROCESS_TP)
     add_library(weaveinfer_tp_weights STATIC
         src/distributed/weight_loading.cpp src/distributed/qwen3_shard_loader.cpp
         src/distributed/qwen35_config.cpp src/distributed/qwen35_checkpoint.cpp
+        src/distributed/qwen35_moe_shard_loader.cpp
         third_party/json11/json11.cpp)
     set_target_properties(weaveinfer_tp_weights PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_tp_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
@@ -913,6 +949,12 @@ if (BUILD_PROCESS_TP)
     add_executable(weaveinfer_qwen35_group_check EXCLUDE_FROM_ALL test/distributed/qwen35_group_check.cpp)
     target_include_directories(weaveinfer_qwen35_group_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
     target_link_libraries(weaveinfer_qwen35_group_check PRIVATE weaveinfer_process_tp)
+    add_executable(weaveinfer_expert_group_check EXCLUDE_FROM_ALL test/distributed/expert_group_check.cpp)
+    target_include_directories(weaveinfer_expert_group_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_expert_group_check PRIVATE weaveinfer_process_tp)
+    add_executable(weaveinfer_qwen35_moe_report_check EXCLUDE_FROM_ALL test/distributed/qwen35_moe_report_check.cpp)
+    target_include_directories(weaveinfer_qwen35_moe_report_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+    target_link_libraries(weaveinfer_qwen35_moe_report_check PRIVATE weaveinfer_process_tp)
     add_executable(weaveinfer_qwen35_validation_check EXCLUDE_FROM_ALL test/distributed/qwen35_validation.cpp)
     target_include_directories(weaveinfer_qwen35_validation_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_qwen35_validation_check PRIVATE weaveinfer_process_tp)
@@ -926,7 +968,8 @@ if (BUILD_PROCESS_TP)
         target_include_directories(weaveinfer_paged_budget_check PRIVATE ${PROJECT_SOURCE_DIR}/include ${PROJECT_SOURCE_DIR}/src)
         target_compile_features(weaveinfer_paged_budget_check PRIVATE cxx_std_17)
         add_library(weaveinfer_tp_device_weights STATIC src/distributed/weight_transfer.cpp
-            src/distributed/qwen3_device_weights.cpp src/paged_expert_weights.cpp)
+            src/distributed/qwen3_device_weights.cpp src/distributed/qwen35_moe_weights.cpp
+            src/paged_expert_weights.cpp)
         target_include_directories(weaveinfer_tp_device_weights PUBLIC ${PROJECT_SOURCE_DIR}/include
             ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         target_compile_features(weaveinfer_tp_device_weights PUBLIC cxx_std_17)
@@ -944,12 +987,35 @@ if (BUILD_PROCESS_TP)
             src/distributed/executor_worker.cpp src/distributed/executor_sampling.cu src/distributed/vocabulary_embedding.cu
             src/distributed/qwen3_executor.cpp src/distributed/qwen35_executor.cpp src/distributed/qwen35_weights.cpp
             src/distributed/qwen35_paged_kv.cpp src/distributed/qwen35_conv_history.cpp
+            src/distributed/qwen35_moe_model.cpp src/distributed/qwen35_moe_cache.cpp
+            src/distributed/qwen35_moe_block.cu src/distributed/qwen35_moe_full.cu
+            src/distributed/qwen35_moe_linear.cu src/distributed/qwen35_moe_forward.cu
+            src/distributed/qwen35_moe_executor.cpp
             src/distributed/process_allreduce.cu src/distributed/sm70_expert_gemm.cu)
         target_include_directories(weaveinfer_tp_layer PRIVATE ${PROJECT_SOURCE_DIR}/third_party/cutlass/include ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
         set_target_properties(weaveinfer_tp_layer PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON)
         target_link_libraries(weaveinfer_tp_layer PUBLIC weaveinfer_tp_device_weights weaveinfer_process_tp
             ${WEAVEINFER_PROCESS_CUBLAS} ${WEAVEINFER_PROCESS_CUBLASLT} nccl)
         target_link_libraries(weaveinfer_tp_worker PRIVATE weaveinfer_tp_layer)
+        add_executable(weaveinfer_qwen35_moe_device_check EXCLUDE_FROM_ALL test/distributed/qwen35_moe_device_check.cpp)
+        target_include_directories(weaveinfer_qwen35_moe_device_check PRIVATE ${PROJECT_SOURCE_DIR}/src)
+        target_link_libraries(weaveinfer_qwen35_moe_device_check PRIVATE weaveinfer_tp_device_weights)
+        add_executable(weaveinfer_qwen35_moe_executor_check EXCLUDE_FROM_ALL test/distributed/qwen35_moe_executor_check.cpp)
+        target_include_directories(weaveinfer_qwen35_moe_executor_check PRIVATE ${PROJECT_SOURCE_DIR}/src
+            ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_qwen35_moe_executor_check PRIVATE weaveinfer_tp_layer)
+        add_executable(weaveinfer_qwen35_moe_forward_check EXCLUDE_FROM_ALL test/distributed/qwen35_moe_forward_check.cpp)
+        target_include_directories(weaveinfer_qwen35_moe_forward_check PRIVATE ${PROJECT_SOURCE_DIR}/src
+            ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_qwen35_moe_forward_check PRIVATE weaveinfer_tp_layer)
+        add_executable(weaveinfer_qwen35_moe_attention_check EXCLUDE_FROM_ALL test/distributed/qwen35_moe_attention_check.cpp)
+        target_include_directories(weaveinfer_qwen35_moe_attention_check PRIVATE ${PROJECT_SOURCE_DIR}/src
+            ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_qwen35_moe_attention_check PRIVATE weaveinfer_tp_layer)
+        add_executable(weaveinfer_qwen35_moe_routes_check EXCLUDE_FROM_ALL test/distributed/qwen35_moe_routes_check.cpp)
+        target_include_directories(weaveinfer_qwen35_moe_routes_check PRIVATE ${PROJECT_SOURCE_DIR}/src
+            ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        target_link_libraries(weaveinfer_qwen35_moe_routes_check PRIVATE weaveinfer_tp_layer)
         add_executable(weaveinfer_qwen35_device_check EXCLUDE_FROM_ALL test/distributed/qwen35_weight_check.cpp)
         target_compile_definitions(weaveinfer_qwen35_device_check PRIVATE WEAVEINFER_CHECK_DEVICE_WEIGHTS)
         target_include_directories(weaveinfer_qwen35_device_check PRIVATE ${PROJECT_SOURCE_DIR}/src
@@ -1066,6 +1132,12 @@ if (BUILD_PROCESS_TP AND USE_CUDA)
     add_executable(weaveinfer_tp_paged_cache_check tools/src/tp_paged_cache_check.cpp)
     target_include_directories(weaveinfer_tp_paged_cache_check PRIVATE ${PROJECT_SOURCE_DIR}/third_party/json11)
     target_link_libraries(weaveinfer_tp_paged_cache_check PRIVATE weaveinfer)
+endif()
+
+if (TARGET weaveinfer_tp_paged_cache_check)
+    target_include_directories(weaveinfer_tp_paged_cache_check PRIVATE
+        ${PROJECT_SOURCE_DIR}/src ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+    target_link_libraries(weaveinfer_tp_paged_cache_check PRIVATE ${WEAVEINFER_PROCESS_CUDART})
 endif()
 
 add_executable(main main.cpp)

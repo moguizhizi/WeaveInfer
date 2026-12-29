@@ -6,10 +6,11 @@
 #include <cerrno>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#include <utility>
 
 namespace weaveinfer::distributed {
 
-/** 一个 TP1 事务的单次续算入口。调度线程发布一次，通信线程独占取出和实际发送。 */
+/** 一个 TP 组事务的单次续算入口。调度线程发布一次，通信线程独占取出和实际发送。 */
 class BatchWindow {
     std::mutex mutex; ///< 只保护计划交接和撤销掩码，不跨套接字读写持有。
     bool sealed = false; ///< 通信线程取走续算或已读到首帧时关闭，之后不再接收新计划。
@@ -50,6 +51,14 @@ public:
         offered = std::move(plans);
         Signal();
         return true;
+    }
+
+    /** 本轮无法追加计划时通知通信线程结束监听。已提交的计划仍由原事务核实。 */
+    void Decline() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (sealed || !offered.empty()) return;
+        sealed = true;
+        Signal();
     }
 
     /** 按原续算行号撤销。每一行只发送一次，重复检查不产生额外唤醒。 */

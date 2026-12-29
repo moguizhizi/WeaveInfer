@@ -110,6 +110,16 @@ void Respond(Connections &io, const ExecutorCommand &cmd, const std::string &mod
     if (mode == "session") ++progress.session;
     if (mode == "sequence") ++progress.sequence;
     if (!race) Send(fd, progress, end);
+    if (plain || mode == "mixed" || mode == "silent" || mode == "error") {
+        // 另一张卡尚未作答，控制线程必须已经能取走本卡的在途事件。
+        std::unique_lock<std::mutex> lock(wake->mutex);
+        Check(wake->available.wait_until(lock, end, [&] { return receipt.HasReleases(lock); }) &&
+              !receipt.Ready(lock), "progress blocked on peer");
+        lock.unlock();
+        const auto records = receipt.TakeReleases();
+        Check(records.size() == 1 && records[0].stage == RankRelease::Stage::Draining &&
+              records[0].key == cmd.key && records[0].rank == 0 && !records[0].vocab, "wrong draining event");
+    }
     if (mode == "duplicate") Send(fd, progress, end);
     if (mode == "identity" || mode == "session" || mode == "sequence" || mode == "duplicate") return;
 
@@ -132,7 +142,8 @@ void Respond(Connections &io, const ExecutorCommand &cmd, const std::string &mod
               !receipt.Ready(lock), "missing independent final reply");
         lock.unlock();
         const auto records = receipt.TakeReleases();
-        Check(records.size() == 1 && records[0].rank == 1 && records[0].key == cmd.key && records[0].vocab == 32,
+        Check(records.size() == 1 && records[0].stage == RankRelease::Stage::Released &&
+              records[0].rank == 1 && records[0].key == cmd.key && records[0].vocab == 32,
               "pending worker credited or wrong receipt");
     }
     if (mode == "silent") return;
@@ -175,10 +186,22 @@ void Exchange(const std::string &mode, const ExecutorCommand &cmd) {
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - start).count();
     remote.get();
     const auto remaining = receipt.TakeReleases();
-    if (mode == "plain" || mode == "mixed" || mode == "silent" || mode == "error" ||
-        mode == "duplicate" || mode == "identity" || mode == "session" || mode == "sequence")
-        Check(remaining.empty(), "unexpected independent release");
-    if (mode == "delayed" || mode == "race") Check(remaining.size() == 1, "missing rank receipt");
+    size_t draining = mode == "plain" || mode == "mixed" || mode == "silent" || mode == "error" ? 1 : 0;
+    size_t finals = 0;
+    for (const auto &event : remaining) {
+        Check(event.key == cmd.key, "wrong event owner");
+        if (event.stage == RankRelease::Stage::Draining) {
+            Check(!event.rank && !event.vocab, "invalid progress identity");
+            ++draining;
+        } else {
+            Check(event.rank < 2 && event.vocab == 32, "invalid release identity");
+            ++finals;
+        }
+    }
+    const bool invalid = mode == "identity" || mode == "session" || mode == "sequence";
+    Check(draining == (invalid ? 0u : 1u), "incorrect progress count");
+    if (mode == "unsent") Check(finals <= 1, "accepted unsent confirmation");
+    else Check(finals == (mode == "delayed" || mode == "race" ? 1u : 0u), "wrong rank receipt count");
     const bool second = mode == "mixed" || mode == "race" || mode == "unsent";
     Check(sequence == original + second, "unexpected retry for pending release");
     if (mode == "silent") {
@@ -204,6 +227,7 @@ void Exchange(const std::string &mode, const ExecutorCommand &cmd) {
     }
     Message unwanted{};
     Check(!TryReceive(io.remote[0], unwanted), "resent to acknowledged worker");
+    std::cout << ",\"draining\":" << draining;
     std::cout << ",\"sends\":" << (sequence - original + 1) << ",\"elapsed_ms\":" << elapsed;
 }
 /**

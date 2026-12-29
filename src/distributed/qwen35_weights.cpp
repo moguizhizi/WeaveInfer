@@ -3,8 +3,6 @@
 #include "qwen3_5.h"
 #include "weight_transfer.h"
 
-#include <charconv>
-#include <cstdlib>
 #include <cstring>
 #include <iomanip>
 #include <locale>
@@ -13,18 +11,6 @@
 
 namespace weaveinfer::distributed::qwen35 {
 namespace {
-
-/** 只读取当前 Worker 的加载参数，直接启动未指定时也使用两个读取线程。 */
-size_t ReaderCount() {
-    const char *value = std::getenv("WEAVEINFER_WORKER_WEIGHT_READERS");
-    if (!value) return 2;
-    size_t readers = 0;
-    const auto *end = value + std::strlen(value);
-    const auto result = std::from_chars(value, end, readers);
-    if (result.ec != std::errc{} || result.ptr != end || !readers || readers > 32)
-        throw std::invalid_argument("invalid Qwen3.5 weight reader count");
-    return readers;
-}
 
 /**
  * 用本卡投影宽度初始化稠密前向。全局配置保留在布局中，副本内每个 Worker 只执行本地头。
@@ -43,6 +29,7 @@ void Configure(Qwen3_5Model &model, const DenseLayout &layout) {
     };
     w.AddDict("model_type", "qwen3_5");
     number("num_hidden_layers", c.layers.size());
+    if (c.mtp) number("mtp_num_hidden_layers", 1);
     number("hidden_size", c.hidden);
     number("intermediate_size", local.mlp.count);
     number("vocab_size", c.vocab);
@@ -96,7 +83,7 @@ Data &AllocateTarget(WeightMap &weights, const DenseTarget &target, uint64_t byt
 
 std::vector<ShardSlice> LoadWeights(Qwen3_5Model &model, const DenseLayout &layout, int device,
                                     uint64_t limit, uint64_t &weightBytes) {
-    const auto readers = ReaderCount();
+    const auto readers = checkpoint::WorkerReaderCount();
     layout.CheckPartition();
     if (cudaSetDevice(device) != cudaSuccess) throw std::runtime_error("invalid CUDA device");
     Configure(model, layout);

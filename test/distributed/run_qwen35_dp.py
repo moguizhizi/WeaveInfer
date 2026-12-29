@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""通过普通 DP 工厂启动多个独立的稠密模拟进程组，核验设备、路由和实际返回结果。"""
+"""通过普通 DP 工厂启动多个独立的模拟进程组，核验设备、路由和实际返回结果。"""
 
 from contextlib import ExitStack
 import json
@@ -28,6 +28,7 @@ CASES = tuple("resident_load_dp_" + kind for kind in (
     "tp1", "tp2", "four", "tp1_rr", "tp2_rr", "text", "stream", "vocab", "cache", "restart", *ERRORS))
 
 
+
 def environment():
     """/** 只替换硬件枚举与分词器，保留正式参数校验、进程组、会话和负载协议。 */"""
     with ExitStack() as stack:
@@ -42,10 +43,10 @@ def request():
     return dict(token_ids=[1] * 129, max_new_tokens=1, top_k=0, top_p=1, temperature=0, seed=0, eos_token_ids=[15])
 
 
-def check_pool(model, dp, tp, policy, row):
+def check_pool(model, dp, tp, policy, row, *, moe=False):
     """/** 核实每个副本独立建组、组内 Rank 从零编号、模型与逻辑卡映射一致。 */"""
     report = row["ready"] = model.ready
-    backend = f"qwen35_process_tp{tp}_eager"
+    backend = "qwen35_moe_process_tp1_eager" if moe else f"qwen35_process_tp{tp}_eager"
     # 首次启动存档必须保留，重建后的实时身份由内存快照提供，另查每次恢复的记录。
     initial = row.setdefault("initial_ready", report)
     require(json.loads((model.output / "replicas.ready.json").read_text()) == initial, "wrong startup evidence")
@@ -55,6 +56,9 @@ def check_pool(model, dp, tp, policy, row):
     for rank, entry in enumerate(report["replicas"]):
         ready = entry["ready"]
         groups.add(ready["coordinator_pid"])
+        if moe:
+            require(tp == 1 and ready["model_type"] == "qwen3_5_moe" and ready["execution"] == "eager",
+                    "wrong MoE replica model")
         require(entry["dp_rank"] == rank and ready["model_load_count"] == 1 and ready["backend"] == backend,
                 "wrong replica identity")
         require(Path(entry["output"]).is_relative_to(model.output / f"replica-{rank}"), "shared output")
@@ -64,7 +68,7 @@ def check_pool(model, dp, tp, policy, row):
     require(len(groups) == dp and len({w["pid"] for w in report["workers"]}) == dp * tp, "shared process")
 
 
-def exercise(directory, model, kind, dp, tp, policy, row):
+def exercise(directory, model, kind, dp, tp, policy, row, *, moe=False):
     """/** 核对嵌套词表、生成回调、跨副本身份以及本地缓存清理，错误输入不得提交。 */"""
     if kind == "vocab":
         try:
@@ -87,7 +91,7 @@ def exercise(directory, model, kind, dp, tp, policy, row):
         row["recovery_file"] = str(model.output / "recovery-0-1.json")
         require(model.replicas[1] is peer and model.replicas[0].session.devices == old.session.devices,
                 "recovery moved a TP group")
-        check_pool(model, dp, tp, policy, row)
+        check_pool(model, dp, tp, policy, row, moe=moe)
 
     outputs = row["outputs"] = []
     for i in range(dp * 2):
@@ -113,24 +117,31 @@ def exercise(directory, model, kind, dp, tp, policy, row):
 def fixture(directory, name, row):
     """/** 验证正式工厂能正确接入或明确拒绝每种配置，并检查关闭时无残留进程。 */"""
     kind = name.removeprefix("resident_load_dp_")
+    moe = kind.startswith("moe_")
+    if moe:
+        kind = kind.removeprefix("moe_")
+    errors = ERRORS if not moe else dict(ERRORS, tp2="single GPU Eager", prefix="does not support prefix cache",
+                                         missing="incomplete Qwen3.5 MoE resident capabilities")
     dp = 4 if kind == "four" else 2
     tp = 3 if kind == "short" else 1 if kind.startswith("tp1") or dp == 4 else 2
+    if moe and kind != "tp2":
+        tp = 1
     policy = "round_robin" if kind.endswith("_rr") else "prefix" if kind == "prefix" else "load"
     flags = [] if policy == "load" else ["--dp-routing", policy]
     if kind in ("cache", "prefix"):
         flags += ["--prefix-cache", "true"]
     if kind == "restart":
         flags += ["--dp-restart-limit", "1", "--dp-restart-interval-ms", "0"]
-    args = factory(directory, tp, "--dp", str(dp), *flags)
+    args = factory(directory, tp, "--dp", str(dp), *flags, moe=moe)
     with environment():
         try:
             with make_normal_llm_model(args) as model:
-                require(kind not in ERRORS, "invalid group accepted")
-                check_pool(model, dp, tp, policy, row)
-                exercise(directory, model, kind, dp, tp, policy, row)
+                require(kind not in errors, "invalid group accepted")
+                check_pool(model, dp, tp, policy, row, moe=moe)
+                exercise(directory, model, kind, dp, tp, policy, row, moe=moe)
         except (ValueError, RuntimeError) as error:
             row["error"] = str(error)
-            if kind not in ERRORS or ERRORS[kind] not in str(error):
+            if kind not in errors or errors[kind] not in str(error):
                 raise
 
     if kind == "restart":
@@ -140,7 +151,7 @@ def fixture(directory, name, row):
                 evidence["pid"] == row["ready"]["replicas"][0]["ready"]["coordinator_pid"] and
                 evidence["pid"] != evidence["old_pid"], "wrong replacement evidence")
     started = row["processes"] = [json.loads(p.read_text()) for p in sorted(directory.glob("startup-*.json"))]
-    expected = 0 if kind in ("prefix", "short") else dp + int(kind == "restart")
+    expected = 0 if kind in ("prefix", "short") or (moe and kind == "tp2") else dp + int(kind == "restart")
     require(len(started) == expected and all(len(pids) == tp + 1 for pids in started), "wrong startup count")
     require(all(not Path(f"/proc/{pid}").exists() for group in started for pid in group), "unreaped group")
 

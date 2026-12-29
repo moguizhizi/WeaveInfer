@@ -162,7 +162,8 @@ def verify_restore(name, result):
     """/** 逐项核对 TP4 主机回执，确认正常续算、结束后收尾和整组隔离互不替代。 */"""
     expected = RESTORE[name]
     if name.startswith("deadline_restore_peer_"):
-        require(result.get("early_ranks") == [2, 0, 1], str(result))
+        for key in ("early_ranks", "progress_ranks"):
+            require(result.get(key) == [2, 0, 1] and all(type(rank) is int for rank in result[key]), str(result))
         if isinstance(expected, str):
             require("peer_finish" not in result, str(result))
         else:

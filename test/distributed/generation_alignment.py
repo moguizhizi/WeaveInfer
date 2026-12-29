@@ -24,7 +24,7 @@ def validate_policy(policy, topk, near_tie_tol):
 
 
 def validate_request(request, *, first_eos=False):
-    """/** 默认仅核对定长贪心。首步停止专项另要求单个明确的停止 ID 和可续算的长度。 */"""
+    """/** 默认仅核对定长贪心。指定首次停止位置的专项另要求单个停止 ID 和可续算的长度。 */"""
     ids = request['token_ids']
     if not ids or any(type(token) is not int or token < 0 for token in ids):
         raise ValueError('invalid prompt token IDs')
@@ -39,24 +39,36 @@ def validate_request(request, *, first_eos=False):
         raise ValueError('alignment requires greedy, unfiltered, fixed-length generation with EOS disabled')
 
 
-def validate_output(report, topk, *, first_eos=False):
+def validate_output(report, topk, *, first_eos=False, eos_step=None):
     """/**
      * 检查完整自由生成证据，不能靠zip截断、非有限数或教师强制轨迹取得通过。
      * @param report 包含请求、实际生成Token、文本和每步完整词表logits的报告。
      * @param topk 候选数量，必须不大于词表大小。
      * @param first_eos 仅首步停止专项开启，要求唯一输出等于配置的 EOS，拒绝后续采样。
+     * @param eos_step 指定停止专项期望的首次 EOS 步号，从 1 开始，须早于最大长度。
      * @return 词表大小；长度、形状、贪心选择或执行状态非法时抛出ValueError。
      */"""
-    validate_request(report['request'], first_eos=first_eos)
-    if report.get('status') != 'PASS' or report.get('finish_reason') != ('eos' if first_eos else 'length'):
+    if first_eos:
+        if eos_step is not None:
+            raise ValueError('conflicting EOS checks')
+        eos_step = 1
+    stopped = eos_step is not None
+    validate_request(report['request'], first_eos=stopped)
+    if stopped and (type(eos_step) is not int or not 1 <= eos_step < report['request']['max_new_tokens']):
+        raise ValueError('invalid EOS step')
+    if report.get('status') != 'PASS' or report.get('finish_reason') != ('eos' if stopped else 'length'):
         raise ValueError('generation did not complete successfully at the requested length')
     if report.get('teacher_forced_tokens') is not None:
         raise ValueError('teacher-forced traces are diagnostics, not independent generation')
     tokens, steps = report['token_ids'], report['steps']
     if first_eos and tokens != report['request']['eos_token_ids']:
         raise ValueError('expected only the first EOS token')
-    if len(tokens) != (1 if first_eos else report['request']['max_new_tokens']) or len(steps) != len(tokens):
+    if len(tokens) != (eos_step if stopped else report['request']['max_new_tokens']) or len(steps) != len(tokens):
         raise ValueError('missing generated tokens or logits steps')
+    if stopped:
+        stop = report['request']['eos_token_ids'][0]
+        if tokens[-1] != stop or stop in tokens[:-1]:
+            raise ValueError('wrong first EOS position')
     if not isinstance(report['text'], str):
         raise ValueError('decoded text is required for exact comparison')
     vocab = len(steps[0]['logits'])
@@ -103,10 +115,10 @@ def candidate_check(token, own, other, tolerance):
                 relaxed_cutoff_logprob=None if cutoff is None else cutoff - tolerance)
 
 
-def _pair(actual, expected, topk, *, first_eos=False):
+def _pair(actual, expected, topk, *, first_eos=False, eos_step=None):
     """/** 校验完整生成证据并定位共同历史，绝不计算两侧Logits的数值误差。 */"""
-    actual_vocab = validate_output(actual, topk, first_eos=first_eos)
-    expected_vocab = validate_output(expected, topk, first_eos=first_eos)
+    actual_vocab = validate_output(actual, topk, first_eos=first_eos, eos_step=eos_step)
+    expected_vocab = validate_output(expected, topk, first_eos=first_eos, eos_step=eos_step)
     if actual_vocab != expected_vocab or actual['request'] != expected['request']:
         raise ValueError('model vocabulary, prompt IDs or generation configuration differ')
     token_match = actual['token_ids'] == expected['token_ids']
@@ -168,16 +180,17 @@ def compare_generation(actual, expected, *, policy='topk', topk=5, near_tie_tol=
                 failed_elements=0)
 
 
-def compare_generation_all(actual, expected, *, first_eos=False):
+def compare_generation_all(actual, expected, *, first_eos=False, eos_step=None):
     """/**
      * 按exact、Top-5、Top-5+0.1逐级验收，任一通过即停止，全部未通过才FAIL。
      * 完整证据始终校验；未通过单项记WARNING，未执行项记SKIP，不运行numeric。
      * @param actual 实际完整自由生成报告，不接受教师强制轨迹。
      * @param expected 同输入与配置的完整参考生成报告。
      * @param first_eos 显式要求双方首步命中同一 EOS，默认保持定长检查。
+     * @param eos_step 指定双方首次命中停止 ID 的输出位置，不能与首步模式同时开启。
      * @return 整体状态、接受等级、单项告警和首次分歧；证据非法时抛出异常。
      */"""
-    base = _pair(actual, expected, 5, first_eos=first_eos)
+    base = _pair(actual, expected, 5, first_eos=first_eos, eos_step=eos_step)
     candidates = None if base['exact_match'] else _candidates(actual, expected, base, 5)
     return _cascade(base, candidates)
 

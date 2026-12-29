@@ -1,7 +1,9 @@
+#include "devices/cuda/worker_cache_release.h"
 #include "distributed/executor_failure.h"
 #include "distributed/process_group.h"
 #include "distributed/process_sampling.h"
 
+#include <cstdio>
 #include <iostream>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -13,6 +15,42 @@ using namespace weaveinfer::distributed::protocol;
 /** 检查器的断言不能作为模型拒绝的有效证据。 */
 void Check(bool ok, const char *why) {
     if (!ok) throw std::logic_error(why);
+}
+
+/**
+ * 用不同对象的地址模拟分配标识，在主机上核对卸载记录，不操作 CUDA。
+ * @param mode 每项只破坏一个约束，检查错误不会被后续有效通知掩盖。
+ */
+void CacheLedger(const std::string &mode) {
+    char keys[3]{};
+    const auto id = reinterpret_cast<uintptr_t>(keys);
+    weaveinfer::CacheReleaseLedger ledger(2);
+    const bool good = mode == "release_ok" || mode == "release_other";
+    if (mode == "release_empty") {
+        Check(!ledger.Confirmed(), "empty release accepted");
+    } else {
+        Check(ledger.Track(keys, 32, true) && ledger.Track(keys + 1, 8, false), "registration failed");
+        if (mode == "release_duplicate") Check(!ledger.Track(keys, 32, true), "duplicate registration");
+        else if (mode == "release_null") Check(!ledger.Track(nullptr, 4, true), "null registration");
+        else if (mode == "release_zero") Check(!ledger.Track(keys + 2, 0, false), "zero registration");
+        else if (mode == "release_overflow") Check(!ledger.Track(keys + 2, UINT64_MAX, true), "overflow");
+        else if (mode == "release_other") ledger.Pooled(keys + 2, 1, 24, false);
+        else if (mode == "release_mode") ledger.Direct(reinterpret_cast<uintptr_t>(keys + 1), true);
+        else if (mode == "release_short") ledger.Pooled(keys + 1, 2, 7, true);
+        else if (mode == "release_busy") ledger.Pooled(keys + 1, 2, 8, false);
+        else if (mode == "release_device") ledger.Pooled(keys + 1, 0, 16, true);
+        else if (mode == "release_failed") ledger.Direct(id, false);
+        else if (mode == "release_repeat") ledger.Direct(id, true);
+        else if (mode == "release_repeat_pool") ledger.Pooled(keys + 1, 2, 16, true);
+        else Check(mode == "release_missing" || mode == "release_ok", "unknown release case");
+
+        ledger.Pooled(keys + 1, 2, 16, true);
+        if (mode != "release_missing") ledger.Direct(id, true);
+        Check(ledger.Confirmed() == good, "wrong cache release decision");
+        if (good) Check(ledger.DirectBytes() == 32 && ledger.PooledBytes() == 8 &&
+                        ledger.Count() == 2, "wrong cache accounting");
+    }
+    std::cout << (good ? "RELEASED" : "UNCONFIRMED") << '\n';
 }
 
 /** 使用真实本地连接验证线上只有控制头，再恢复本卡指令并检查目标没有额外字段。 */
@@ -174,6 +212,19 @@ void Exercise(const std::string &worker, const std::string &directory, size_t wo
         end.reason = FinishReason::LENGTH;
         const auto done = group.ExecuteModel(end);
         Check(done.HasUsageFrom(world) && !done.usage.pages && !done.usage.slots, "release incomplete");
+
+        // 仅检查器按需查询本卡实际持有量。生产卸载无需轮询 Worker。
+        for (size_t rank = 0; rank < world; ++rank) {
+            ExecutorCommand query{ExecutorOp::QueryState};
+            query.memoryStats = true;
+            const auto state = group.QueryWorker(rank, query);
+            Check(state.memory && !state.usage.slots && !state.usage.pages, "missing idle storage");
+            const auto &held = state.memory->storage;
+            std::fprintf(stderr, "QWEN35_CACHE_HELD cycle=%d rank=%zu kv=%llu conv=%llu recurrent=%llu\n",
+                         cycle, rank, static_cast<unsigned long long>(held.kvPool),
+                         static_cast<unsigned long long>(held.convolution),
+                         static_cast<unsigned long long>(held.recurrent));
+        }
         const auto released = group.ExecuteModel({ExecutorOp::UnloadModel});
         Check(released.HasUsageFrom(world) && !released.usage.pages && !released.usage.slots &&
               !released.usage.bytes, "incomplete model unload");
@@ -198,6 +249,7 @@ int main(int argc, char **argv) {
         Check(argc == 2 || argc == 5, "expected case [worker directory world]");
         const std::string mode = argv[1];
         if (argc == 5 && mode == "device") Exercise(argv[2], argv[3], std::stoul(argv[4]));
+        else if (mode.rfind("release_", 0) == 0) CacheLedger(mode);
         else if (mode == "empty") EmptyFrame();
         else if (mode.rfind("busy_", 0) == 0) Busy(mode);
         else Invalid(mode);

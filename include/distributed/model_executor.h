@@ -125,6 +125,7 @@ struct WarmupMemory {
     uint64_t states{};      ///< 计划中的全部状态容量，含活动请求和额外槽位。
     uint64_t batchScratch{}; ///< 单请求预热没有覆盖的批次临时工作区上限，按字节额外预留。
     uint32_t vocab{};        ///< 本卡提交给公共采样器的有效词表列数，用于规划逐行复用的空间。
+    uint64_t residentScratch{}; ///< 预热前已分配且保留到卸载的工作区字节，独立于待分配量和缓存池。
 };
 
 /** 加载时固定的运行参数。 */
@@ -145,6 +146,11 @@ struct RuntimeOptions {
     /// 多卡启用前缀时由本地 Worker 提供。模型加载至卸载期间，仅在请求初始化时同步求交集。
     /// 入参是按页排列的主机 0/1 标记和组内固定长度。原地返回，通信失败抛出异常，不跨进程传递。
     std::function<void(uint8_t *, size_t)> intersectPrefixes{};
+    bool graphPadding{true}; ///< 进程组是否允许预留图补齐资源。关闭后只捕获精确规格，不另占 KV 页。
+    uint32_t mtp{}; ///< 本次加载要求的每请求候选上限。零关闭，非零须确认执行器支持，不代表实际验证数。
+    /// 本卡 Worker 在启用贪心预测时提供。借用设备端连续 FP32 分数和有效列数，同步返回全局候选 ID。
+    /// 只在加载成功后的前向中使用，不跨进程传递，不写请求的真实结果槽，卸载时解除绑定。
+    std::function<uint32_t(const float *, uint32_t)> selectDraft{};
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */
@@ -177,6 +183,7 @@ struct ModelInfo {
     StatePoolDemand convolution{}; ///< 本卡卷积历史需求，仅供 Worker 核算，不随加载回执传输。
     StatePoolDemand recurrent{};   ///< 本卡递归状态需求，不可用卷积池余量抵扣。
     PrefillLimits prefill{}; ///< 本次加载的文本分块限制，Worker 随资源上限一起回报。
+    uint64_t residentScratch{}; ///< 加载完成时本卡已落实的常驻工作区总字节，含预热前部分，仅供本地预算核对。
 };
 using TokenBufferRef = std::shared_ptr<const std::vector<uint32_t>>;
 using ContextRef = uint64_t;
@@ -224,10 +231,12 @@ struct BatchItem {
     uint32_t offset{};                    ///< 批内起点。
     uint32_t count{};                     ///< 本次实际计算的 Token 数。
     uint32_t start{};                     ///< 请求内起点。
-    std::optional<uint64_t> sampleStep;   ///< 末位置需要采样时指定从 1 起的生成步。
+    std::optional<uint64_t> sampleStep;   ///< 从 1 起的生成步。预测时对应首个待验证输出，普通批次仅末位置采样。
     std::vector<ResourceRef> pageMap{};   ///< 本卡外部页映射，内部管理时为空。
     const float *decodeToken{};           ///< 可选本卡只读 FP32[1] 整数 ID。Worker 保留至前向完成，不跨进程传递。
     std::optional<uint32_t> decodeId{};   ///< 同槽上次采样回执的 ID，仅供本卡登记已计算前缀，前向仍读设备槽。
+    uint32_t draftCount{}; ///< 本卡须生成并验证的候选数。正数时 offset 和 count 按主模型验证位置计，仅首个位置来自结果槽。
+    bool prepareDraft{}; ///< Worker 在有停止条件和贪心采样的代次中允许维护预测历史，包含尚无采样的 Prefill 段。
 };
 /** 只在 Worker 内传递的设备内存及其等待依赖。 */
 struct DeviceBuffer {
@@ -259,6 +268,8 @@ struct BatchInput {
     std::optional<uint32_t> uncachedPosition{}; ///< 仅无状态诊断填写 RoPE 起点，不得读写活动请求 KV。
     std::optional<AllocationRelease> release{}; ///< 独立的抢占释放计划，与计算项和输入缓冲互斥。
     bool allowInputRejection{};  ///< Worker 仅授权无提前续算的普通单卡多请求批次隔离输入预检错误。
+    uint32_t graphRows{}; ///< 零为 Eager。普通图可补齐尾行，验证图须等于真实请求数且各项 count 相同。
+    uint32_t expertRows{}; ///< EP 本轮每卡通信行数上限。空卡也使用相同正值，实际请求只取 items。非 EP 和回收均为零。
 };
 /** 将采样行映射到请求的某次生成。 */
 struct SampleRow {
@@ -274,13 +285,25 @@ struct LogitsView {
     std::vector<SampleRow> rows; ///< 逐行身份与生成步。
     std::vector<float> hostCopy{}; ///< 旧协议需要回传分数时保留已校验的同布局副本，设备采样路径留空。
 };
+/**
+ * 模型执行器在验证前向结束时交给本卡 Worker 的临时状态。只在当前批次的完成阶段有效。
+ * 预测历史和快照的实际布局由模型持有，异常时禁止再次使用该上下文。
+ */
+struct MtpVerification {
+    std::vector<uint32_t> candidates; ///< 与验证输入顺序一致的 K 个候选 ID，不含上轮已交付的 X。
+    /// 采样确认后调用一次。按请求内绝对长度提交所有缓存，返回实际保留的总占用，失败抛异常。
+    std::function<ResourceUsage(uint32_t)> retain;
+};
+
 /** 仅在前向结束时报告的计算进度，采样进度另计。 */
 struct ItemProgress {
     uint32_t start{};                  ///< 请求内起点。
     uint32_t count{};                  ///< 完成的位置数。
     ResourceUsage allocated;           ///< 新增资源。
     ResourceUsage released;            ///< 已归还资源。
-    std::optional<uint32_t> logitsRow; ///< 在分数矩阵内的行号。
+    std::optional<uint32_t> logitsRow; ///< 本项首个采样行，验证批次连续占用 K+1 行。
+    std::optional<MtpVerification> verification{}; ///< 仅本轮预测验证提供，普通行不得附带。
+    uint32_t nextDraftLimit{}; ///< 本代本次确认后已对齐的预测资源上限。对所有可能保留位置均须成立，零表示不可预测。
 };
 /** 本卡实际完成的归还与解除引用。 */
 struct ReleaseInfo {
@@ -312,6 +335,8 @@ struct BatchReport {
     std::optional<ReleaseInfo> release{}; ///< 仅独立释放计划返回，成功后才可撤销本卡上下文引用。
     std::optional<uint32_t> readyPages{}; ///< 普通批次完成后的本卡直接可用页数。未上报与没有空闲页分开表示。
     std::optional<uint32_t> safePages{};  ///< 同一时点各池可直接分配与安全回收的总量下限，已含空闲页。
+    /// 仅有页池统计且包含验证行时提供。所有请求提交有效前缀后重新读取本卡可用页和安全总量。
+    std::function<std::pair<uint32_t, uint32_t>()> retainedRoom{};
 };
 /** 提交成功仍需跟踪设备完成结果。 */
 struct BatchSubmission {

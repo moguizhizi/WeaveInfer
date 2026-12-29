@@ -8,8 +8,8 @@
 namespace weaveinfer { namespace distributed {
 
 /**
- * Worker 在 Eager 诊断期间借用的本线程观察器。仅能按流序读取张量，不能持有或改写设备地址。
- * 实例由诊断调用者持有，解绑并确认复制完成后才能销毁其主机缓冲区。
+ * Worker 在普通前向或图捕获诊断期间借用的本线程观察器。仅能按流序读取张量，不能改写设备地址。
+ * 调用方持有实例，须在解绑并确认复制完成后释放主机缓冲区。图内目标地址保留到图销毁。
  */
 class ProcessSumObserver {
 public:

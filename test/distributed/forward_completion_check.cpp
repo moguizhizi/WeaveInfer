@@ -62,7 +62,22 @@ void Workspace(const std::string &name) {
     auto a = pool.Acquire(2, allocate);
     check(a && pool.Busy() && *a == Buffer(2, 1));
     a->at(1) = 17;
-    if (name == "ws_serial") {
+    if (name == "ws_storage" || name == "ws_invalid_storage") {
+        auto b = pool.Acquire(1, allocate);
+        const auto copy = a;
+        b.reset();
+        size_t units = 0, calls = 0;
+        const auto &view = pool;
+        const bool complete = view.InspectStorage([&](const Buffer &data) {
+            ++calls;
+            units += data.size();
+            return name == "ws_storage";
+        });
+        check(copy == a && creates == 2 && pool.Busy());
+        if (name == "ws_storage") check(complete && calls == 2 && units == 3);
+        else check(!complete && calls == 1 && units == 2);
+        check(pool.Acquire(1, allocate) && creates == 2);
+    } else if (name == "ws_serial") {
         a.reset();
         check(!pool.Busy());
         auto b = pool.Acquire(2, allocate);

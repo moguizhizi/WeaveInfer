@@ -534,7 +534,9 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument('--tp_backend', '--tp-backend', action=ParallelBackendAction, choices = ['thread', 'process'], default = 'thread',
                         help = 'TP后端；默认thread。process支持Linux CUDA上的稠密Qwen3 FP16推理')
     parser.add_argument('--custom-allreduce', action='store_true', help='process TP2 CUDA IPC FP32 AllReduce')
-    parser.add_argument('--cuda-graph', action='store_true', help='进程TP使用Decode CUDA Graph；失败直接报错')
+    parser.add_argument('--cuda-graph', action='store_true', help='进程 TP 启用普通 Decode CUDA Graph')
+    parser.add_argument('--no-cuda-graph-padding', dest='cuda_graph_padding', action='store_false',
+                        help='进程公共执行器仅使用精确匹配的图，无对应规格时在提交前使用 Eager')
     parser.add_argument('--tp-binary', default='', help='进程TP协调器路径；默认从包目录或PATH查找')
     parser.add_argument('--tp-worker', default='', help='进程TP worker路径；默认从包目录或PATH查找')
     parser.add_argument('--tp-output', default='process-tp-results', help='进程TP日志根目录，每次创建独立子目录')
@@ -566,7 +568,7 @@ def make_normal_parser(des: str, add_help = True) -> argparse.ArgumentParser:
     parser.add_argument("--gpu_mem_ratio", "--gpu-memory-utilization", type=float, default=0.9,
                         help="GPU显存使用比例，如0.9表示使用90%%的显存")
     parser.add_argument("--cuda_slab", type = int, default = 0, help = "CUDA模型权重slab大小（MB），0表示关闭")
-    parser.add_argument("--mtp", type = int, default = 0, help = "Qwen3.5 MTP每步生成的draft token数，0表示关闭（默认），当前最大8")
+    parser.add_argument("--mtp", type = int, default = 0, help = "MTP 每轮候选上限，0 关闭（默认），进程后端需执行器支持，Qwen3.5 线程后端最大 8")
     parser.add_argument("--dspark", type = int, default = 0,
                         help = "启用模型内置 DSpark，并指定每轮 draft token 数；例如 --dspark 7")
     parser.add_argument("--speculative_algorithm", "--speculative-algorithm",
@@ -689,6 +691,11 @@ def make_normal_llm_model(args, startup_progress = None):
     if tp_backend == "process":
         from .parallel_config import is_attention_ep
         if is_attention_ep(args):
+            from .qwen3_process_chat import QWEN35_MOE_BACKEND, model_backend
+            model_dir = os.path.expanduser(getattr(args, "path", "") or getattr(args, "model", "") or "")
+            if model_backend(model_dir) == QWEN35_MOE_BACKEND:
+                from .process_tp import ProcessTPModel
+                return ProcessTPModel(args)
             from .process_moe import ProcessMoeModel
             return ProcessMoeModel(args)
         if getattr(args, 'dp', 1) > 1:
@@ -704,6 +711,8 @@ def make_normal_llm_model(args, startup_progress = None):
         raise ValueError("--max_batched_tokens requires --tp_backend process")
     if getattr(args, "custom_allreduce", False):
         raise ValueError("--custom-allreduce requires --tp_backend process")
+    if getattr(args, "cuda_graph_padding", True) is not True:
+        raise ValueError("--no-cuda-graph-padding requires --tp_backend process")
     if getattr(args, "cuda_graph", False):
         raise ValueError("--cuda-graph requires --tp_backend process; thread mode uses its existing configuration")
 

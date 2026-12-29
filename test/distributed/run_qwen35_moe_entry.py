@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""验证 Qwen3.5 MoE 显式进程入口，模拟只替代分词器和原生进程的计算。"""
+from contextlib import redirect_stdout
+import json
+import os
+from pathlib import Path
+import shlex
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from run_qwen35_batch import run_suite
+from run_qwen35_entry import exercise
+from weaveinfer.qwen3_process_chat import model_backend, text_config, QWEN35_MOE_BACKEND
+from weaveinfer.qwen3_process_session import Qwen3ProcessSession
+
+VALID = ("single", "run", "chat", "serve", "server", "flat", "bare", "budget")
+BAD_CONFIG = ("dense_text", "quant", "topk", "zero", "bool", "conflict", "vocab")
+BAD_OPTIONS = {"graph": ({"cuda_graph": True}, "single GPU Eager"), "tp": ({}, "single GPU Eager"),
+               "prefix": ({"prefix_cache": True}, "prefix cache"), "mtp": ({"mtp": 1}, "MTP"),
+               "snapshot": ({"snapshot_pages": 1}, "snapshot interval")}
+BAD_REPORT = {"identity": "executor or execution mode", "features": "MoE startup report"}
+
+
+def config(name):
+    """/** 只提供入口所依赖的文本配置，原生权重检查由独立套件执行。 */"""
+    text = dict(model_type="qwen3_5_moe_text", vocab_size=16, num_experts=7, num_experts_per_tok=2,
+                moe_intermediate_size=3)
+    root = dict(model_type="qwen3_5_moe", text_config=text, eos_token_id=15)
+    if name == "flat":
+        return dict(text, model_type="qwen3_5_moe", eos_token_id=15)
+    if name == "bare":
+        return dict(text, eos_token_id=15)
+    if name == "dense_text":
+        text["model_type"] = "qwen3_5_text"
+    if name == "quant":
+        text["quantization_config"] = {}
+    if name == "topk":
+        text["num_experts_per_tok"] = 8
+    if name == "zero":
+        text["num_experts"] = 0
+    if name == "bool":
+        text["moe_intermediate_size"] = True
+    if name == "conflict":
+        root["vocab_size"] = 17
+    if name == "vocab":
+        text["vocab_size"] = 250001
+    return root
+
+
+def fixture(directory, name, row):
+    """/** 经正式模型工厂和真实子进程连接验证模型标识、入口参数、生成和退出。 */"""
+    model = directory / ("resident_moe_" + name)
+    model.mkdir()
+    data = config(name)
+    (model / "config.json").write_text(json.dumps(data))
+    binary = Path(__file__).with_name("qwen35_entry_fixture.py").resolve()
+    if name in BAD_CONFIG or name in BAD_OPTIONS:
+        options, reason = BAD_OPTIONS.get(name, ({}, "MoE text config"))
+        try:
+            Qwen3ProcessSession(binary, binary, model, "0,1" if name == "tp" else "0", directory, **options)
+        except ValueError as error:
+            if reason not in str(error) or (model / "started.json").exists():
+                raise
+            row["rejected"] = str(error)
+            return
+        raise ValueError("unsupported MoE option accepted")
+
+    if model_backend(model) != QWEN35_MOE_BACKEND or text_config(data)["eos_token_id"] != 15:
+        raise ValueError("wrong executor selection or EOS")
+    run_entry(directory, name, row, model, binary, binary, True)
+
+
+def run_entry(directory, name, row, model, binary, worker, simulated):
+    """/** 固定分词后输入，保留正式生成链路和 CLI 对输出 Token 的解码。 */"""
+    tokenizer = SimpleNamespace(chat_template="fixture", eos_token_id=15, decode=lambda ids, **k: f"token-{ids[0]}",
+                                apply_chat_template=lambda *a, **k: [1, 2])
+    transform = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **k: tokenizer))
+    command = name if name in ("run", "chat", "serve", "server") else "single"
+    options = {}
+    if name == "budget":
+        command = "run"
+        options = dict(batch=2, tokens=8, extra=("--max-batch", "2", "--max-batched-tokens", "8",
+                                                 "--chunked_prefill_size", "3", "--threads", "3"))
+    env = {"CUDA_VISIBLE_DEVICES": "0"} if simulated else {}
+    with (patch.dict(sys.modules, transformers=transform),
+          patch.dict(os.environ, WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_PREFIX_CACHE="0", USE_TORCH="0",
+                     WEAVEINFER_QWEN35_ENABLE_MTP="0", WEAVEINFER_SKIP_WARMUP="0", **env),
+          (directory / "stdout.log").open("w") as out, redirect_stdout(out)):
+        try:
+            result = exercise(command, directory, model, binary, worker, tokenizer, simulated, moe=True, **options)
+        except RuntimeError as error:
+            if name not in BAD_REPORT or BAD_REPORT[name] not in str(error) or not (model / "started.json").exists():
+                raise
+            row["rejected"] = str(error)
+            return
+    if name in BAD_REPORT or result["model_type"] != "qwen3_5_moe" or result["backend"] != QWEN35_MOE_BACKEND:
+        raise ValueError("wrong MoE execution identity")
+    root = directory if command == "single" else next(directory.glob("logs/*/session"))
+    args = shlex.split((root / "command.txt").read_text())
+    if args.count("--model-type") != 1 or args[args.index("--model-type") + 1] != "qwen3_5_moe":
+        raise ValueError("incorrect model argument")
+    if name == "budget" and args[args.index("--chunked-prefill-size") + 1] != "3":
+        raise ValueError("missing chunk size")
+    if command not in ("serve", "server") and any(type(i) is not int or not 0 <= i < 16 for i in result["token_ids"]):
+        raise ValueError("unexpected token outside model vocabulary")
+    row.update(command_line=args, result=result)
+
+
+def probe(args, directory, row, *, peer=False):
+    """/** 在单卡生成微型 MoE 权重，设备与日志路径由正式入口解析。 */"""
+    from run_qwen35_moe_forward import weights
+    weights(directory, "packed")
+    model = directory / "model"
+    path = model / "config.json"
+    data = json.loads(path.read_text())
+    data["eos_token_id"] = 15
+    path.write_text(json.dumps(data))
+    return (model, args.build.resolve())
+
+
+def audit(directory, model, build, row):
+    """/** 仅执行已有协调器和 Worker 产物，服务用例在监听前验证健康回执。 */"""
+    run_entry(directory, row["case"], row, model, build / "weaveinfer_tp_generate",
+              build / "weaveinfer_tp_worker", False)
+
+
+if __name__ == "__main__":
+    raise SystemExit(run_suite("Qwen3.5 MoE 显式单卡入口", (*VALID, *BAD_CONFIG, *BAD_OPTIONS, *BAD_REPORT),
+                               (), ("run", "serve", "single", "budget"), fixture, audit, probe=probe,
+                               model_free=True, device_backend="Python / C++ 协调器 / CUDA C++ 单卡 MoE"))

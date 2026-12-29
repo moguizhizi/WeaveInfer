@@ -8,6 +8,19 @@
 
 namespace weaveinfer::distributed::qwen35 {
 
+/**
+ * 在已通过设备预算复核的物理页池末尾规划一个补齐专用页。
+ * @param pages 单个 K 或 V 池的物理页数，所有全注意力层的池规格一致。
+ * @param required 本实例已承诺的请求容量，包含最大上下文的最低保障。
+ * @param slots 已分配的独立请求槽数。
+ * @param enabled 进程组是否允许本卡为解码图预留补齐资源。
+ * @return 可保留的末页号，-1 表示只提供精确匹配。调用方仍须在所有池中取得实际引用。
+ */
+inline int PlanPaddingPage(uint64_t pages, uint64_t required, uint64_t slots, bool enabled) {
+    if (!enabled || slots < 4 || pages <= required || pages > INT32_MAX) return -1;
+    return int(pages - 1);
+}
+
 /** 稠密执行器的整页快照策略，加载时确定，所有请求按已计算的绝对位置计数。 */
 struct SnapshotPolicy {
     uint32_t page{};       ///< 每页的 Token 数。
@@ -101,6 +114,7 @@ class CachePosition {
     uint32_t confirmed{};  ///< 上一次完整前向的结束位置，不包括本轮未确认的写入。
     uint32_t pendingEnd{}; ///< 收齐逐层提交后记录本段结束位置。零表示无可确认区间。
     bool valid{true};      ///< 开始原地写入即撤销，只有设备完成且布局核验成功才能恢复。
+    bool pendingVerification{}; ///< 本段含未确认候选时置位，只能逐请求保留有效前缀，消费确认资格时清除。
 
 public:
     CachePosition() = default;
@@ -130,10 +144,12 @@ public:
      * @param count 本段实际输入位置数。
      * @param layers 本次借用的模型层序。
      * @param forward 提交本段前向，失败时必须抛出异常。返回后仍需确认设备完成及布局。
+     * @param verification 本段是否包含候选。即使全部被接受也只能通过 Retain 提交。
      */
     template<class Forward>
-    void Submit(uint32_t start, uint32_t count, std::string_view layers, Forward &&forward) {
-        if (!UsableAt(start) || count > UINT32_MAX - start)
+    void Submit(uint32_t start, uint32_t count, std::string_view layers, Forward &&forward,
+                bool verification = false) {
+        if (!UsableAt(start) || count > UINT32_MAX - start || (verification && (!start || count < 2)))
             throw std::logic_error("invalid Qwen3.5 cache position");
         Qwen35CacheProgress writes(layers, count);
 
@@ -142,6 +158,7 @@ public:
         if (!writes.Complete()) throw std::runtime_error("incomplete Qwen3.5 cache writes");
 
         pendingEnd = start + count;
+        pendingVerification = verification;
     }
 
     /**
@@ -149,12 +166,80 @@ public:
      * @param end 本段独占结束位置，不允许用历史位置或其他段的长度确认。
      */
     void Confirm(uint32_t end) {
-        if (valid || !pendingEnd || pendingEnd != end)
+        if (valid || pendingVerification || !pendingEnd || pendingEnd != end)
             throw std::logic_error("invalid Qwen3.5 cache completion");
 
         confirmed = pendingEnd;
         pendingEnd = 0;
         valid = true;
+    }
+
+    /**
+     * 验证前向完成后，仅提交已确认的输入前缀。回退失败会永久撤销本段的确认资格。
+     * @param start 验证前的确认位置，至少已有一个输入。
+     * @param count 验证行数，含上一轮的真实输入和所有候选。
+     * @param end 主模型保留的绝对结束位置，不含尚未送入模型的补充输出。
+     * @param page 页长，单位 Token。
+     * @param pages 验证后各全注意力层共同的物理页号，回退时截去独占后缀。
+     * @param readOnly 已由共享前缀冻结的完整页数。
+     * @param rollback 部分接受时按快照下标、保留页数和尾页有效长度恢复所有层，失败抛异常。
+     * @param check 核对三类状态的最终布局和设备访问结果，失败时不提交进度。
+     */
+    template<class Rollback, class Check>
+    void Retain(uint32_t start, uint32_t count, uint32_t end, uint32_t page,
+                std::vector<int> &pages, size_t readOnly, Rollback &&rollback, Check &&check) {
+        if (valid || !pendingVerification || !start || start != confirmed || count < 2 || count > UINT32_MAX - start ||
+            pendingEnd != start + count || end <= start || end > pendingEnd || !page ||
+            pages.size() != (pendingEnd - 1) / page + 1 || readOnly > start / page)
+            throw std::logic_error("invalid Qwen3.5 verification interval");
+
+        const bool partial = end != pendingEnd;
+        pendingEnd = 0;
+        pendingVerification = false;
+        if (partial) {
+            const auto keep = (end - 1) / page + 1;
+            rollback(end - start - 1, keep, (end - 1) % page + 1);
+            pages.resize(keep);
+        }
+        if (!check()) throw std::runtime_error("unconfirmed Qwen3.5 verification cache");
+
+        confirmed = end;
+        valid = true;
+    }
+
+    /**
+     * 对同一批的所有请求提交一次等长 Decode 或验证前向。先验证全部位置，再统一撤销旧前缀。
+     * @param positions 按批次顺序借用的独立请求状态，不能重复或为空。
+     * @param layers 当前实例的固定层序。
+     * @param forward 返回前必须完成整批回放、逐行状态回写与布局核验。失败抛出异常，
+     *                所有行均保持失效，不允许部分确认或原地重试。
+     * @param width 每请求输入位置数。单步直接确认，验证前向只登记待定区间，各请求独立回退。
+     */
+    template<class Forward>
+    static void UpdateDecodeBatch(const std::vector<CachePosition *> &positions, std::string_view layers,
+                                  Forward &&forward, uint32_t width = 1) {
+        if (positions.empty() || !width) throw std::logic_error("empty Qwen3.5 graph batch");
+        for (auto it = positions.begin(); it != positions.end(); ++it) {
+            auto *p = *it;
+            if (!p || !p->valid || !p->confirmed || width > UINT32_MAX - p->confirmed ||
+                std::find(positions.begin(), it, p) != it)
+                throw std::logic_error("invalid Qwen3.5 graph position");
+        }
+
+        Qwen35CacheProgress writes(layers, width);
+        for (auto *p : positions) p->valid = false;
+        forward(writes);
+        if (!writes.Complete()) throw std::runtime_error("incomplete Qwen3.5 graph writes");
+
+        for (auto *p : positions) {
+            if (width == 1) {
+                ++p->confirmed;
+                p->valid = true;
+            } else {
+                p->pendingEnd = p->confirmed + width;
+                p->pendingVerification = true;
+            }
+        }
     }
 
     /**

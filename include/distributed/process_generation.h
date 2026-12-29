@@ -8,6 +8,7 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <utility>
 
 namespace weaveinfer::distributed {
 
@@ -48,6 +49,10 @@ struct GenerationEvents {
     std::function<bool(uint32_t)> noOutput; ///< 仅启用重建时提供。核对服务侧提交从未交付 Token，未知时禁止重算。
     /** 控制线程已登记单卡最终归还。只供诊断，不能据此交付请求或增加副本可用额度。 */
     std::function<void(const RequestKey &, size_t)> rankReleased;
+    /** 控制线程已确认本代停止新提交且仍有在途访问。只供诊断，不改变额度和结束原因。 */
+    std::function<void(const RequestKey &, size_t)> rankDraining;
+    /** 仅在控制线程核对早到的逐卡进度时调用，回调不拥有事件，不得提交公共结果。 */
+    std::function<void(const RankBatchProgress &)> rankProgress;
 };
 
 /** 协调器独占的重建等待快照。只复制控制信息，不持有输入、GPU 资源或交付回调。 */
@@ -126,7 +131,7 @@ struct GenerationInput {
  * 下层负责校验应答身份及各卡分片，只有全组确认的结果才能交付协调器。
  */
 struct GenerationBackend {
-    size_t ranks{};                    ///< 参与同一生成计划的 Worker 数，加载后不变。
+    size_t ranks{};                    ///< 单个请求持有状态的卡数，专家并行 TP=1 时仅归属卡持有。
     bool fusedPrefill{};               ///< 首批执行同时创建请求，要求整段提示词一次提交。
     /** 空值仅表示首批回载已确认取消，仍需收尾。无法确认的通信错误必须抛异常。 */
     std::function<std::optional<ExecutorReply>(const ExecutorCommand &, const GenerationInput &)> submit;
@@ -140,7 +145,7 @@ struct GenerationBackend {
     /** 常驻服务可在等待整轮结果时接收新消息。入队后由通信线程保存计划副本并发布一次完成通知。 */
     std::function<std::future<std::vector<ExecutorReply>>(const std::vector<ExecutorCommand> &,
                                                          std::shared_ptr<WorkerReceipt>)> batchAsync;
-    /** 仅支持本卡设备续算的 TP1 后端提供。首轮和追加的一轮分别发布回执。 */
+    /** 仅支持设备端续算的后端提供。首轮和追加的一轮分别发布回执。 */
     std::function<std::future<BatchWindow::Tail>(const std::vector<ExecutorCommand> &,
                                                   std::shared_ptr<BatchWindow>)> windowAsync;
     /** 仅用于归还。通知表示本次事务已结束，仍须核实资源回执才可复用。 */
@@ -150,9 +155,10 @@ struct GenerationBackend {
     /** 多卡常驻路径借用独立请求和可选的从零重算首块。入队时复制两条指令，完成通知覆盖两次组内通信。 */
     std::function<std::future<RestoreBatchReply>(const ExecutorCommand &, const std::vector<ExecutorCommand> &,
                                                  std::shared_ptr<WorkerReceipt>)> restoreBatchAsync;
-    /** 普通归还与独立续算各发布一次整组结果。仅支持逐卡进度的常驻后端设置。 */
+    /** 普通归还与每一批独立续算分别发布整组结果。仅支持逐卡进度的常驻后端设置。 */
     std::function<std::future<void>(const ExecutorCommand &, const std::vector<ExecutorCommand> &,
                                     std::shared_ptr<ReleaseBatchWindow>)> releaseBatchAsync;
+    size_t expertWorld{}; ///< 参与专家交换的物理卡数，零表示普通 TP 或单卡。
 };
 
 /** 协调进程内的常驻生成会话。控制线程独占本副本的等待队列、生成进度和各卡回收记录。 */
@@ -162,12 +168,14 @@ public:
     ProcessGeneration(ProcessGroup &group, const std::string &directory, const std::string &type,
                       uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
                       ScheduleCandidate budget = ScheduleCandidate{1, 2048},
-                      AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt);
+                      AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt,
+                      uint32_t mtp = 0);
     /** 按指定适配层加载模型，统一管理所有参与卡的生成和收尾。 */
     ProcessGeneration(GenerationBackend backend, const std::string &directory, const std::string &type,
                       uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
                       ScheduleCandidate budget = ScheduleCandidate{1, 2048},
-                      AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt);
+                      AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt,
+                      uint32_t mtp = 0);
     /** 仅供兼容入口借用已加载的进程组，提交前由适配层核对原活动请求。 */
     explicit ProcessGeneration(GenerationBackend backend);
     ProcessGeneration(const ProcessGeneration &) = delete;
@@ -251,15 +259,21 @@ public:
     ResidentKVLimit ResidentLimit() const { return pools.Common(); }
 
     /** 获取指定参与卡启动时确认的单池容量。只用于负载比例，不合并不同卡或不同层的页数。 */
-    uint64_t ResidentCapacity(size_t rank) const { return pools.Capacity(rank); }
+    uint64_t ResidentCapacity(size_t rank) const {
+        return expertPages.empty() ? pools.Capacity(rank) : expertPages.at(rank);
+    }
     /** 当前副本已确认的每个同布局页池的活动占用。共享前缀只计一次，不扣除下一轮增长预算。 */
     uint64_t ActivePages() const;
+    /** EP 按本代归属统计各卡已确认活动页，普通 TP 沿用同布局单池占用。 */
+    uint64_t WorkerPages(size_t rank) const;
 
     /** 返回当前副本绑定的 Worker 数。卸载后仍用于校验本次退出回执。 */
-    size_t Participants() const { return backend.ranks; }
+    size_t Participants() const { return backend.expertWorld ? backend.expertWorld : backend.ranks; }
 
     /** 加载完成后可供本副本使用的共同能力，旧适配器无上报时为空。 */
     const FeatureSet &Features() const { return features; }
+    /** 获取本次配置与每卡预测能力共同允许的上限。 */
+    uint32_t MtpLimit() const { return mtpLimit; }
     /** 本次模型加载的逐卡原始声明，按 Rank 排列，随模型卸载失效。 */
     const std::vector<FeatureSet> &RankFeatures() const { return rankFeatures; }
     /** 无活动请求时清理可复用前缀。 */
@@ -282,6 +296,8 @@ private:
         uint64_t admission{};         ///< 最近一次实际准入的次序，首次准入前为零。
         uint32_t residentTokens{};    ///< 本代各卡已证实占页的输入位置数。迟到计算也计入，撤销未执行行不计，抢占归还后清零。
         std::string error{};          ///< 取消、超时或输出交付异常的原因，归还成功后随结果交付。
+        std::optional<size_t> expertOwner; ///< 初始化回执确认的归属卡，抢占后清空，重新准入时重新绑定。
+        uint32_t nextDraftLimit{}; ///< 最近确认的预测额度，按请求代次保存。普通回执也须刷新，抢占后清零。
     };
     bool interrupted{}; ///< 仅在故障分类完成后置位，移交至新组时清除，旧会话始终禁止执行。
     AdmissionTicket::Clock::time_point interruptedAt{}; ///< 进入等待重建的时刻，用于累计可重算请求的等待时长。
@@ -309,6 +325,7 @@ private:
         ExecutorCommand cmd; ///< 已绑定 UUID、代次和下一输入起点，零额度项不得提交。
     };
     std::vector<Continuation> nextRound; ///< 只准备一轮。未复核前不能据此发送指令或推进轮转游标。
+    uint32_t mtpLimit{}; ///< 本次加载确认的副本候选上限，零沿用普通解码，逐轮缩小不改变此值。
     ScheduleCandidate budget{1, 2048}; ///< 启动实测通过的每副本运行名额和单轮 Token 上限。
     std::optional<PrefixOptions> prefix; ///< 加载时确定，未设置时禁止请求持有跨请求快照。
     uint64_t sharedPages{}; ///< 当前逻辑页数超出实际占用的部分，只在确认领取或解除引用后调整。
@@ -323,6 +340,7 @@ private:
     ResidentKVPools pools;         ///< 仅加载成功后建立逐卡上限，卸载成功后失效。计算回执不覆盖。
     PrefillLimits prefill{};      ///< 已确认的分块能力，独立保存，后续控制和计算应答不会覆盖。
     FeatureSet features;                  ///< 仅在加载时写入的组内能力交集，不被后续的计算回执覆盖。
+    std::vector<uint64_t> expertPages; ///< EP 每卡独立的驻留上限，重建后按新组回执更新。
     std::vector<FeatureSet> rankFeatures;  ///< 本次加载的逐卡能力，与进程组顺序一致。
     ExecutorReply confirmed;       ///< 最后一次完整确认，不把通信超时视为已释放。
     bool loaded{};                 ///< 只有加载成功且未卸载时才允许提交。
@@ -339,7 +357,14 @@ private:
     /** 根据已确认进度生成本轮计划，只有末块和 Decode 才携带采样步号。 */
     ExecutorCommand Plan(const std::vector<uint32_t> &prompt, uint32_t capacity, bool trace) const;
     /** 完整校验应答后解除在途标记。仅在首批回载已确认取消时返回 false。 */
-    bool Run(const ExecutorCommand &cmd, const GenerationInput &input = GenerationInput{});
+    bool Run(const ExecutorCommand &cmd, const GenerationInput &input = GenerationInput{},
+             const GenerationOptions *options = nullptr);
+    void CheckPrediction(const ExecutorCommand &cmd, const ExecutorReply &reply,
+                         const GenerationOptions &options) const;
+    /** 同一批次的预测扣账记录。仅诊断启用时按请求序号保存本轮余量，发布后立即销毁。 */
+    using PredictionCharges = std::vector<std::pair<uint32_t, AdmissionRoom>>;
+    PredictionCharges ExpandPredictions(std::vector<ExecutorCommand> &plans, const std::vector<uint64_t> &orders,
+                                        GenerationBudget &room, const GenerationEvents &events) const;
     /** 无法确认执行结果时隔离本次所有参与卡，禁止重发和复用。 */
     void Isolate(const RequestKey &key);
     /** 在允许更新空闲量的回执边界核对所有卡的本次证据。 */
@@ -347,7 +372,7 @@ private:
     /** 加载时各卡已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
         return {ResidentLimit(), budget.maxBatch, budget.maxBatchedTokens, budget.maxBatch, chunkSize,
-                sharedPages, readyPages, prefill, safePages};
+                sharedPages, readyPages, prefill, safePages, expertPages};
     }
     /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
     std::vector<uint64_t> ContinuationOrder(bool projected) const;
@@ -368,10 +393,12 @@ private:
     void PreemptOne(uint64_t order, const GenerationEvents &events);
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
     static bool Stopped(Waiting &item, const GenerationEvents &events, bool eos = false, bool length = false);
+    /** 交接已确认的非末卡归还。多个独立批次共用一份归还记录，整组交付前必须排空。 */
+    void CollectReleases(const GenerationEvents &events, const WorkerReceipt &receipt, RequestLifecycle &request);
     /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */
     void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr,
                RequestLifecycle *reclaiming = nullptr);
-    /** 单卡提前一轮需复核整批的身份、未决范围、占用和预算。 */
+    /** 提前一轮需复核整批身份、未决范围、各卡占用和副本预算。 */
     bool SubmitNext(const GenerationEvents &events, BatchWindow &window);
     /** 验证整批回执与提交计划一致，不推进请求也不交付 Token。 */
     void CheckRoundProgress(const std::vector<ExecutorCommand> &plans, const std::vector<uint64_t> &orders,
@@ -400,7 +427,10 @@ private:
                                             GenerationBudget &room, const AdmissionRoom &available);
     /** 按请求归还已结束的分配。返回是否已在本次收尾中执行一批独立续算。 */
     bool FinishRound(const GenerationEvents &events, bool allowBatch = false);
-    /** 只在调度轮边界尝试一次独立续算，归还方的页和槽位全程按仍在使用计入预算。 */
+    /** 按最近已核实的进度重做本轮预算，追加时交接失败不得修改已提交范围。 */
+    bool PlanDuringRelease(uint64_t order, const GenerationEvents &events, BatchWindow *slot,
+                           std::vector<uint64_t> &orders, std::vector<ExecutorCommand> &plans);
+    /** 归还方的页和槽位全程计入预算。只在前批已核实且通信线程开放交接时追加。 */
     bool ReleaseAndAdvance(uint64_t order, const ExecutorCommand &end, const GenerationEvents &events,
                            bool &released);
     /** 统一记录普通生成和连续批处理的已确认进度。 */

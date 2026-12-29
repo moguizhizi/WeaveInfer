@@ -2,6 +2,7 @@
 #include "distributed/model_executor.h"
 #include "distributed/sampling_parameters.h"
 
+#include <algorithm>
 #include <initializer_list>
 #include <stdexcept>
 #include <utility>
@@ -113,7 +114,7 @@ public:
     }
 };
 
-/** 单卡提前续算的固定停止条件。初始化时传一次，由本代 Worker 保留到归还。 */
+/** 提前续算或多 Token 验证的固定停止条件。初始化时传一次，由本代 Worker 保留到归还。 */
 struct ContinuationGuard {
     uint64_t deadlineNs{}; ///< 同主机单调时钟的绝对纳秒值，零表示无时限。
     std::vector<uint32_t> eos; ///< 本请求的停止 ID，空列表表示仅按时限、取消和长度控制。
@@ -144,6 +145,9 @@ struct ExecutorCommand {
     uint32_t restoreLimit{}; ///< 初始化时最多可恢复的整页 Token 数，零表示本次不领取。
     uint32_t restorePages{}; ///< 允许领取的原零引用页数，剩余页留给本轮的实际输入。
     uint32_t retryPrefix{}; ///< 仅协调器内部缩短恢复时携带，单位 Token。非零表示撤销本代上次选中的位置。
+    uint32_t mtp{}; ///< 本次加载要求的每请求候选上限。零关闭，非零须确认执行器支持，不代表实际验证数。
+    uint32_t draftCount{}; ///< 本次 Decode 计划验证的候选数 K，正数时 count 必须为 K+1。与加载上限及最终接受数独立。
+    std::vector<bool> expertEligible{}; ///< 仅协调器内部首块试算的可选卡，传给通信线程后失效，不写入 Worker 消息。
 };
 
 /**
@@ -154,7 +158,7 @@ struct ExecutorCommand {
  */
 inline bool IsRecomputeStart(const ExecutorCommand &begin, const ExecutorCommand &cmd) {
     return begin.op == ExecutorOp::BeginRequest && begin.key.generation > 1 && !begin.restoreLimit &&
-           !begin.restorePages && !begin.retryPrefix && !begin.guard && begin.step < begin.prompt.size() &&
+           !begin.restorePages && !begin.retryPrefix && begin.step < begin.prompt.size() &&
            cmd.op == ExecutorOp::ExecuteBatch && cmd.key == begin.key && !cmd.release && !cmd.trace &&
            cmd.phase == Phase::Prefill && !cmd.start && cmd.count && cmd.count <= begin.prompt.size() &&
            cmd.step == (cmd.count == begin.prompt.size() ? begin.step + 1 : 0);
@@ -221,6 +225,12 @@ struct WorkerMemoryStats {
     }
 };
 
+/** 已完成前缀恢复的预测验证结果。仅根卡在控制帧中发送实际 Token。 */
+struct MtpOutput {
+    uint32_t accepted{}; ///< 与主模型连续匹配且交付的候选数。命中停止词时允许没有额外输出。
+    std::vector<uint32_t> prefix; ///< 交付顺序中末个 Token 之前的全部 ID。末个 ID 始终由原 token 字段携带。
+};
+
 /** 已确认的单卡结果或适配层汇总结果。公共帧核对请求键与步号，旧帧核对会话、指令序号和各卡分片。 */
 struct ExecutorReply {
     uint32_t vocab{};             ///< 实际词表大小，旧协议在首次计算前未知，取零。
@@ -249,6 +259,34 @@ struct ExecutorReply {
 
     uint32_t failedSample{}; ///< 零表示无批次采样故障。非零为失败请求在原计划中的一基序号，全批只允许收尾。
 
+    std::optional<MtpOutput> verified{}; ///< 仅验证行携带。computed 已扣除未接受的输入位置。
+    uint32_t nextDraftLimit{}; ///< 本代本次交付后可验证的候选上限。跨卡汇总取最小值，零表示尚未就绪。
+    std::optional<size_t> expertOwner{}; ///< 仅协调进程核实 EP 初始化后记录的本代归属卡，不写入线协议。
+
+    /**
+     * 核实验证结果、生成数量和实际保留的主模型前缀相符。停止词由持有请求参数的控制器另行检查。
+     * @param cmd 下发的原始验证范围。
+     * @param peer 非根卡回执只携带数量，不传递输出 ID。
+     * @return 普通行不含验证结果或验证行的长度、词表与占用均合法时为真。
+     */
+    bool ValidVerification(const ExecutorCommand &cmd, bool peer = false) const {
+        if (nextDraftLimit && (cmd.op != ExecutorOp::ExecuteBatch || !cmd.step || cmd.release ||
+                               failedSample || !rejectedInput.empty())) return false;
+        if (!cmd.draftCount) return !verified;
+        if (!verified || cmd.op != ExecutorOp::ExecuteBatch || cmd.phase != Phase::Decode || cmd.release ||
+            !cmd.start || cmd.step < 2 || cmd.trace || uint64_t(cmd.draftCount) + 1 != cmd.count ||
+            uint64_t(cmd.start) + cmd.count > 2048 || computed <= cmd.start || computed > cmd.start + cmd.count ||
+            failedSample || !rejectedInput.empty() || !logits.empty() || !vocab ||
+            usage.pages != (computed + 127) / 128 || usage.slots != 1)
+            return false;
+        const uint32_t outputs = computed - cmd.start;
+        if (verified->accepted > cmd.draftCount || verified->accepted > outputs ||
+            verified->accepted < outputs - 1) return false;
+        if (peer) return !token && verified->prefix.empty();
+        return token < vocab && verified->prefix.size() == outputs - 1 &&
+               std::all_of(verified->prefix.begin(), verified->prefix.end(), [&](auto id) { return id < vocab; });
+    }
+
     /**
      * 核实普通批次采样失败后仅剩前向占用。不得附带可交付结果、缓存共享或加载状态。
      * @param cmd 本项实际执行的计划，故障位置由整批调用者另行核对。
@@ -256,7 +294,7 @@ struct ExecutorReply {
      * @return 仅在该代已完成本次输入、资源仍由原请求持有时返回真。
      */
     bool ValidFailedSample(const ExecutorCommand &cmd, size_t ranks) const {
-        return failedSample && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.trace &&
+        return !nextDraftLimit && !verified && !cmd.draftCount && failedSample && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.trace &&
                cmd.count && uint64_t(cmd.start) + cmd.count == computed && computed <= 2048 &&
                vocab && vocab <= 250000 && usage.slots == 1 && usage.pages == (computed + 127) / 128 &&
                HasUsageFrom(ranks) && !token && logits.empty() && rejectedInput.empty() &&
@@ -277,7 +315,7 @@ struct ExecutorReply {
      * @return 真表示可以作为单卡普通批次的一项拒绝证据，不代表资源已归还。
      */
     bool ValidInputRejection(const ExecutorCommand &cmd) const {
-        return cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && cmd.phase == Phase::Prefill &&
+        return !nextDraftLimit && !verified && !cmd.draftCount && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && cmd.phase == Phase::Prefill &&
                !cmd.trace && cmd.count && computed == cmd.start && vocab && vocab <= 250000 &&
                !token && logits.empty() && usage.slots == 1 && usage.pages <= 16 && !declinedPrefix && !sharedPages &&
                sharedWith.empty() && rankUsage.empty() && rankReadyPages.empty() &&

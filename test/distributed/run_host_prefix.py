@@ -106,8 +106,8 @@ def audit(root, row, layers, scenario):
                                    compared_snapshot_bytes=size))
 
 
-def capture(directory, args, row, name, state_failure=(0, 0)):
-    """/** 正式 TP2 主机缓存入口。仅对指定卡的状态分配注入一次缺额，保留真实调度、回载与输出。 */"""
+def capture(directory, args, row, name, state_failure=(0, 0), *, disk=False, before_result=None):
+    """/** 正式 TP2 主机缓存入口。可在施压后插入应当被拒绝的请求，后续仍校验连续的上下文编号。 */"""
     trace = directory / "trace"
     trace.mkdir()
     limits, pressure, evicted = CASES[name]
@@ -116,6 +116,8 @@ def capture(directory, args, row, name, state_failure=(0, 0)):
                     WEAVEINFER_QWEN35_TEST_KV_PAGES=",".join(map(str, limits)),
                     WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_QWEN35_ENABLE_MTP="0",
                     WEAVEINFER_SKIP_WARMUP="0", USE_TORCH="0")
+    if disk:
+        settings["WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR"] = str(trace.resolve())
     if any(evicted):
         settings["WEAVEINFER_QWEN35_TEST_EVICT_SNAPSHOT"] = ",".join(map(str, evicted))
         settings["WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR"] = str(trace.resolve())
@@ -131,6 +133,16 @@ def capture(directory, args, row, name, state_failure=(0, 0)):
         options_ = options(directory / "logs", model_path, build / "weaveinfer_tp_generate",
                            build / "weaveinfer_tp_worker", ["--enable-hierarchical-cache",
                            "--prefix-cache-snapshot-interval-tokens", "256"], (0, 1))
+        if disk:
+            # 给每卡约 96 MiB 主机额度，利用异前缀的多个完整状态挤出种子，设备测试必须实测命中来源。
+            from weaveinfer.hicache import available_host_bytes
+            usable = available_host_bytes() - (10 << 30)
+            if usable < 192 << 20:
+                raise RuntimeError("insufficient memory for TP2 disk staging")
+            options_.hicache_host_memory_fraction = (192 << 20) / usable
+            options_.hicache_disk_dir = str(directory.resolve())
+            options_.hicache_disk_bytes = 1 << 30
+            row["host_fraction"] = options_.hicache_host_memory_fraction
         if name == "selective":
             options_.hicache_write_policy = "write_through_selective"
         with make_normal_llm_model(options_) as model:
@@ -144,6 +156,8 @@ def capture(directory, args, row, name, state_failure=(0, 0)):
             if name == "selective":
                 row["reuse"] = model.generate(request(SEED + [72]))
             row["pressure"] = model.generate(request([53] * pressure))
+            if before_result is not None:
+                before_result(model)
             row["result"] = model.generate(job)
             row["clear"] = model.clear_prefix_cache()
             row["reference"] = model.generate(job)

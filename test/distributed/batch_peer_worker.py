@@ -2,11 +2,12 @@
 """仅模拟 TP2 的进程消息。先返回一张卡的完整分片，另一卡按测试条件退出或回复。"""
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import sys
 
-from control_exit_worker import BYE, HELLO, INITIALIZE, READY, SHUTDOWN, frame, receive, wait_for
+from control_exit_worker import BYE, HEADER, HELLO, INITIALIZE, READY, SHUTDOWN, frame, receive, wait_for
 
 CREATE_ID, UNIQUE_ID, EXECUTE, REPLY, FAILURE = 2, 3, 45, 46, 49
 PLAN = struct.Struct("<16sQIIIQI")
@@ -46,6 +47,118 @@ def reply(payload, rank, mode, session):
     return frame(REPLY, session, 2 if mode == "stale" else 3, body)
 
 
+def release_peer(conn, root, mode, slow, session, rank):
+    """/** 仅在本卡所有操作均已答复后接收一次诊断，慢卡保留最终归还并核对关闭序号。 */"""
+    key = bytes([3]) + bytes(15)
+    preempt = mode == "preempt"
+    paired = mode in ("overlap", "reserved")
+    point = struct.pack("<4sIQ", b"REL1", 5, 2) if preempt else b""
+    command = (struct.pack("<II16sQ", 3, 0, key, 7) + point if preempt else
+               struct.pack("<I16sQI", 4, key, 7, 3))
+    if mode in ("reserved", "tail"):
+        command = struct.pack("<4sQ", b"RTY1", 3) + command
+    if receive(conn) != (EXECUTE, session, 3, command):
+        raise ValueError("wrong release request")
+    if mode == "tail" and receive(conn) != (EXECUTE, session, 4, command):
+        raise ValueError("expected one release retry")
+
+    result = struct.pack("<I16sQQIIIQQQI", 3 if preempt else 4, key, 7, 0, 8, 0, 0, 0, 0, 0, 0) + point
+    if slow:
+        if not preempt:
+            conn.sendall(frame(48, session, 3, command))
+    else:
+        conn.sendall(frame(REPLY, session, 3, result))
+
+    seq = 4 + int(mode in ("tail", "reserved"))
+    if paired:
+        kind, actual, step, data = receive(conn)
+        if (kind, actual, step) != (EXECUTE, session, seq):
+            raise ValueError("wrong reserved batch sequence")
+        accept(data)
+        conn.sendall(frame(REPLY, session, seq, reply(data, rank, "ok", session)[HEADER.size:]))
+        seq += 1
+
+    if slow:
+        (root / "blocked").touch()
+        if mode == "badquery":
+            if conn.recv(1):
+                raise ValueError("unexpected dispatch to slow worker")
+            return
+        wait_for((root / "release").exists)
+        conn.sendall(frame(REPLY, session, 3, result))
+        if mode == "tail":
+            conn.sendall(frame(REPLY, session, 4, result))
+    else:
+        (root / "sent").touch()
+        query = struct.pack("<I16sQ", 5, key, 7) if mode == "miss" else struct.pack("<I", 5) + bytes(24)
+        if receive(conn) != (EXECUTE, session, seq, query):
+            raise ValueError("wrong release query target or sequence")
+        if mode == "tail":
+            conn.sendall(frame(REPLY, session, 4, result))
+        snapshot = (query + struct.pack("<Q4sI", 0, b"QER1", 1) if mode == "miss" else
+                    struct.pack("<I16sQQIIIQQQI", 5, bytes(16), 0, 0, 8, 0, 0, 2, 2, 128 + rank, 0))
+        conn.sendall(frame(REPLY, session, 3 if mode == "badquery" else seq, snapshot))
+        if mode == "badquery":
+            if conn.recv(1):
+                raise ValueError("query protocol violation not isolated")
+            return
+
+    if receive(conn) != (SHUTDOWN, session, seq + 1, b""):
+        raise ValueError("lost diagnostic sequence")
+    conn.sendall(frame(BYE, session, seq + 1))
+
+
+def heartbeat_peer(conn, root, mode, slow, session, rank, payload):
+    """/** 双卡快慢互换。各卡只接收一次探测，查询、批次与心跳分别核对序号。 */"""
+    broken = mode in ("beatseq", "beatbody", "beatid")
+    if slow:
+        (root / "blocked").touch()
+        if broken:
+            if conn.recv(1):
+                raise ValueError("heartbeat sent before computation")
+            return
+        wait_for((root / "release").exists)
+        if select.select([conn], [], [], 0)[0]:
+            raise ValueError("slow worker probed before reply")
+    conn.sendall(reply(payload, rank, "ok", session))
+    if not slow:
+        (root / "sent").touch()
+
+    def diagnostic(seq):
+        """/** 只有快卡接受定向诊断，保留独立响应内容。 */"""
+        query = struct.pack("<I16sQ", 5, bytes(16), 0)
+        if receive(conn) != (EXECUTE, session, seq, query):
+            raise ValueError("query out of order")
+        conn.sendall(frame(REPLY, session, seq, query + struct.pack("<QIIIQQQI", 0, 8, 0, 0, 2, 2, 128 + rank, 0)))
+
+    if not slow and mode == "beatbefore":
+        diagnostic(4)
+    seq = 5 if mode == "beatbefore" else 4
+    if receive(conn) != (6, session, seq, b""):
+        raise ValueError("wrong heartbeat")
+    pong = frame(7, session ^ int(mode == "beatid"), seq - int(mode == "beatseq" or
+                 (mode == "beatlate" and not slow)), b"x" if mode == "beatbody" else b"")
+    if not slow and mode in ("beatsplit", "beatlate"):
+        conn.sendall(pong[:13])
+        (root / "fast_ping").touch()
+        wait_for((root / "finish_pong").exists)
+        conn.sendall(pong[13:])
+    else:
+        conn.sendall(pong)
+        (root / ("slow_ping" if slow else "fast_ping")).touch()
+    if broken or mode == "beatlate":
+        if conn.recv(1):
+            raise ValueError("continued after bad Pong")
+        return
+    if mode == "beatafter":
+        seq += 1
+        if not slow:
+            diagnostic(seq)
+    if receive(conn) != (SHUTDOWN, session, seq + 1, b""):
+        raise ValueError("repeated heartbeat or wrong shutdown sequence")
+    conn.sendall(frame(BYE, session, seq + 1))
+
+
 def main():
     """/** 独立子进程只连接继承的模拟控制通道。放行前不产生故障，故障后绝不执行后续批次。 */"""
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
@@ -65,12 +178,16 @@ def main():
     if receive(conn) != (INITIALIZE, session, 2, b"mock"):
         raise ValueError("wrong group identity")
     conn.sendall(frame(READY, session, 2))
+    if mode in ("return", "preempt", "overlap", "reserved", "tail", "miss", "badquery"):
+        return release_peer(conn, root, mode, rank == int(target), session, rank)
 
     kind, actual, seq, payload = receive(conn)
     if (kind, actual, seq) != (EXECUTE, session, 3):
         raise ValueError("wrong request identity")
     accept(payload)
     inject = rank == int(target)
+    if mode.startswith("beat"):
+        return heartbeat_peer(conn, root, mode, inject, session, rank, payload)
     if inject:
         (root / "blocked").touch()
         wait_for((root / "release").exists)
@@ -82,16 +199,31 @@ def main():
     conn.sendall(packet)
     if not inject:
         (root / "sent").touch()
+    diagnostic = mode in ("query", "split")
+    if diagnostic and not inject:
+        if receive(conn) != (EXECUTE, session, 4, struct.pack("<I", 5) + bytes(24)):
+            raise ValueError("expected one worker query")
+        snapshot = struct.pack("<I16sQQIIIQQQI", 5, bytes(16), 0, 0, 8, 0, 0, 2, 2, 128 + rank, 0)
+        message = frame(REPLY, session, 4, snapshot)
+        if mode == "split":
+            # 分别在帧头、正文中间停下，等主机收到批次后才允许补齐。
+            cut = 13 if rank else 51
+            conn.sendall(message[:cut])
+            (root / "partial_query").touch()
+            wait_for((root / "finish_query").exists)
+            message = message[cut:]
+        conn.sendall(message)
     try:
         following = receive(conn)
     except (EOFError, ConnectionResetError):
-        if mode == "ok":
+        if mode == "ok" or diagnostic:
             raise
         return
-    if mode != "ok" or following != (SHUTDOWN, session, 4, b""):
+    shutdown = 5 if diagnostic else 4
+    if (mode != "ok" and not diagnostic) or following != (SHUTDOWN, session, shutdown, b""):
         (root / "unexpected_dispatch").touch()
         raise ValueError("unexpected dispatch after failure")
-    conn.sendall(frame(BYE, session, 4))
+    conn.sendall(frame(BYE, session, shutdown))
 
 
 if __name__ == "__main__":

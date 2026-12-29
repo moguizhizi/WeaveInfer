@@ -21,7 +21,8 @@ TEXT = ("chat_text", "chat_image", "chat_extra", "raw_image", "raw_messages", "h
 FIXTURES = TEXT + tuple("resident_prefix_" + name for name in ("caps_single", "caps_multi", "caps_four", *INVALID))
 HOST = tuple("caps_" + name for name in (
     "single", "common", "optional", "prefix", "missing", "required", "chunk", "preempt", "unasked",
-    "mixed", "short", "zero", "count", "duplicate", "name", "overlong", "trailing", "greedy", "sample"))
+    "mixed", "short", "zero", "count", "duplicate", "name", "overlong", "trailing", "greedy", "sample",
+    "disk", "disk_partial", "disk_without_host"))
 
 
 def text_input(directory, name, row):

@@ -102,7 +102,7 @@ def audit_budget(log, limits):
      * @return 逐轮原始记录。缺失、越界、顺序或余量不符时抛出 ValueError。
      */"""
     rounds, current = [], []
-    planned, pending = set(), None
+    planned, predicted, pending = set(), set(), None
     previous = None
     count = 0
     for line in log.splitlines():
@@ -133,6 +133,11 @@ def audit_budget(log, limits):
             planned.add(request)
             pending = None
             count += 1
+        elif stage == "prediction":
+            check(request in planned and request not in predicted, "prediction without unique plan")
+            check(free[0] == previous[0] and free[3] == previous[3] and free[1] < previous[1]
+                  and free[2] <= previous[2], "invalid prediction charge")
+            predicted.add(request)
         elif stage == "withdrawn":
             check(request in planned, "withdrawal without plan")
             check(free[0] == previous[0] and free[3] == previous[3] and free[1] > previous[1]
@@ -147,6 +152,7 @@ def audit_budget(log, limits):
             rounds.append(current)
             current, previous = [], None
             planned.clear()
+            predicted.clear()
     check(count and rounds and not current, "missing or incomplete budget trace")
     return rounds
 

@@ -19,29 +19,46 @@ namespace weaveinfer::distributed::qwen35 {
  */
 class DenseStateSlots {
 public:
-    /** 归还时保留本卡槽号及逐层描述符的容器容量，销毁上一代的所有张量和页引用。 */
+    /** 本卡成对存储的所有者。归还时撤销页引用和有效形状，仅保留已经核实的独占分配。 */
     struct Slot {
         size_t index{};   ///< 池内可复用的零基编号，不用作上下文标识，也不参与跨卡匹配。
         RequestKey key;   ///< 当前占用者的内部请求标识与资源代次，归还时清空。
         ContextRef handle{}; ///< 本次领取对应的上下文，前缀重试时即使代次相同也要更换。
         std::vector<std::pair<Data, Data>> layers; ///< 按模型层序持有 FP16 窗口与矩阵或 K、V 页描述符。
+        bool resident{}; ///< 完整前向或恢复经设备静止及归属校验后置位，池销毁前保留容量，不表示内容有效。
+
+        /**
+         * 撤销单个描述符的逻辑内容，不搬移或释放独占分配。
+         * @param part 设备已停止访问，分页引用已归还的本卡状态。下次前向从空形状初始化。
+         */
+        static void Reset(Data &part) {
+            part.dims.clear();
+            part.strides.clear();
+            part.expansionDims.clear();
+            part.isLinearAttentionTransposed = false;
+            part.isPagedKVCache = false;
+            part.pagedKVCacheData = nullptr;
+            part.lastPageLen = 0;
+        }
     };
 
 private:
     size_t capacity; ///< 加载阶段按本卡两类状态的单槽字节预算确定的最大请求数。
-    std::vector<std::unique_ptr<Slot>> idle; ///< 只持有空闲槽。借出时所有权随请求移动，不保留设备地址。
+    std::vector<std::unique_ptr<Slot>> idle; ///< 空闲槽保留线性层实际存储。借出时所有权随租约移动。
 
     /** 仅在设备访问已结束或尚未提交计算时随请求销毁执行。隔离期间禁止提前归还。 */
     struct Recycle {
         DenseStateSlots *pool{}; ///< 非空租约借用的本卡状态池，回收时无需扩展空闲表。
 
-        /** 先解除公共页引用并归还本代设备存储，再允许新请求领取这个槽。 */
+        /** 先解除公共页引用。分配不完整的首次申请随描述符销毁，不得供下次前向复用。 */
         void operator()(Slot *slot) const {
             for (auto &[first, second] : slot->layers) {
-                ReleasePagedCacheReferences(first, false);
-                ReleasePagedCacheReferences(second, false);
+                for (auto *part : {&first, &second}) {
+                    ReleasePagedCacheReferences(*part, false);
+                    if (slot->resident) Slot::Reset(*part);
+                }
             }
-            slot->layers.clear();
+            if (!slot->resident) slot->layers.clear();
             slot->key = {};
             slot->handle = 0;
             pool->idle.emplace_back(slot);
@@ -69,6 +86,18 @@ public:
     size_t Used() const { return capacity - idle.size(); }
 
     /**
+     * 访问空闲槽仍保留的实际分配。只在所属执行线程上调用，借出部分由活动表核对。
+     * @param inspect 只读检查单个常驻槽，不得更改空闲表或在回调外使用描述符。
+     * @return 首次发现异常时立即返回假。
+     */
+    template<class Inspect>
+    bool InspectIdle(Inspect inspect) const {
+        for (const auto &slot : idle)
+            if (slot->resident && !inspect(static_cast<const Slot &>(*slot))) return false;
+        return true;
+    }
+
+    /**
      * 为一次请求初始化领取本卡状态槽，沿用逐层专用描述符和公共 KV 页的申请方式。
      * @param key 本次请求身份和代次，调用者已排除重复请求。
      * @param handle 执行器为本次领取新建的非零上下文标识。
@@ -81,12 +110,17 @@ public:
         idle.pop_back();
         slot->key = key;
         slot->handle = handle;
-        slot->layers.reserve(layers);
-        for (size_t i = 0; i < layers; ++i) {
-            auto &kv = slot->layers.emplace_back(std::piecewise_construct,
-                std::forward_as_tuple(DataType::FLOAT16), std::forward_as_tuple(DataType::FLOAT16));
-            kv.first.SetKVCache();
-            kv.second.SetKVCache();
+        if (slot->resident && slot->layers.size() != layers)
+            throw std::logic_error("inconsistent Qwen3.5 resident slot");
+        if (!slot->resident) {
+            slot->layers.reserve(layers);
+            for (size_t i = 0; i < layers; ++i)
+                slot->layers.emplace_back(std::piecewise_construct,
+                    std::forward_as_tuple(DataType::FLOAT16), std::forward_as_tuple(DataType::FLOAT16));
+        }
+        for (auto &[first, second] : slot->layers) {
+            first.SetKVCache();
+            second.SetKVCache();
         }
         return slot;
     }

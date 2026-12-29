@@ -44,6 +44,19 @@ public:
     }
 
     /**
+     * 在工作区所属线程只读检查全部物理区域，包括已经归还的租约对应的区域。
+     * 每个区域只访问一次。调用方不得保存借用地址或在访问中调整工作区。
+     * @param inspect 按实际对象检查存储并返回是否有效；不得修改对象或创建租约。
+     * @return 全部有效或工作区尚未分配时为真。遇到第一处异常记录立即返回假。
+     */
+    template<class Inspect>
+    bool InspectStorage(Inspect inspect) const {
+        for (const auto &region : regions)
+            if (!inspect(static_cast<const T &>(*region.storage))) return false;
+        return true;
+    }
+
+    /**
      * 申请一块独立工作区，优先复用满足容量的最小空闲区域。
      * @param units 本次需要的单位数，必须大于零。
      * @param create 创建独立存储的工厂。只有没有合适的空闲区域且预算足够时才调用。

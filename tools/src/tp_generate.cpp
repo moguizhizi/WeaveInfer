@@ -1,3 +1,4 @@
+#include "distributed/mtp.h"
 #include "distributed/qwen3_generation.h"
 #include "distributed/startup_schedule.h"
 #include "distributed/worker_recovery.h"
@@ -451,6 +452,17 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
         events.trace = [&](uint32_t id) { return trace || TraceTop5(waiting.Message(id)["request"]); };
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
         if (diagnostics && std::string(diagnostics) == "1") {
+            events.rankProgress = [](const RankBatchProgress &progress) {
+                for (const auto &row : progress.rows)
+                    std::fprintf(stderr, "WEAVEINFER_RANK_PROGRESS %s %llu %zu %u %u %llu %d\n",
+                                 RequestIdText(row.key.uuid).data(), static_cast<unsigned long long>(row.key.generation),
+                                 progress.rank, row.start, row.computed,
+                                 static_cast<unsigned long long>(row.usage.pages), int(row.skipped));
+            };
+            events.rankDraining = [](const RequestKey &key, size_t rank) {
+                std::fprintf(stderr, "WEAVEINFER_RANK_DRAINING %s %llu %zu\n", RequestIdText(key.uuid).data(),
+                             static_cast<unsigned long long>(key.generation), rank);
+            };
             events.rankReleased = [](const RequestKey &key, size_t rank) {
                 std::fprintf(stderr, "WEAVEINFER_RANK_RELEASED %s %llu %zu\n", RequestIdText(key.uuid).data(),
                              static_cast<unsigned long long>(key.generation), rank);
@@ -469,6 +481,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                     case BudgetPoint::Candidate: stage = "candidate"; break;
                     case BudgetPoint::Admitted: stage = "admitted"; break;
                     case BudgetPoint::Planned: stage = "planned"; break;
+                    case BudgetPoint::Prediction: stage = "prediction"; break;
                     case BudgetPoint::Withdrawn: stage = "withdrawn"; break;
                     case BudgetPoint::Submit: break;
                 }
@@ -664,10 +677,13 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
 /**
  * 从 token ID 文件或常驻控制通道执行真实生成；文本和聊天模板由 Python 前端负责。
  * @param argc/argv --worker、--model 必填，--request 与 --session-fd 二选一，旧入口 --devices 默认 0,1。
- *                 --model-type qwen3_5 显式指定 --devices，--chunked-prefill-size 指定分块上限。
+ *                 多卡 MoE 必须显式给出相同的 --attention-dp 和 --ep，--dp-routing 默认 load。
+ *                 --model-type qwen3_5 或 qwen3_5_moe 显式指定 --devices，--chunked-prefill-size 指定分块上限。
  *                 --gpu-memory-utilization 指定各卡引擎显存比例，默认为 0.90。
  *                 --schedule-mode 区分 online 服务与 offline 离线生成，省略时按离线处理。
  *                 --max-batch 和 --max-batched-tokens 限制并发数和每轮计算量，-1 为自动。
+ *                 --mtp 为每请求每轮预测上限，零关闭，正数要求所有参与卡确认能力。
+ *                 --cuda-graph-padding 0 仅允许精确规格，须在公共模型执行路径开启 Decode 图。
  *                 --trace-logits 1 开启有界诊断，默认不保留词表历史。
  *                 --max-tensor-bytes 指定每个 rank 单张量的读取上限，默认 1 GiB。
  * @return 0 表示生成、KV 释放和 worker 回收均成功；否则 JSON 含错误及部分输出。
@@ -686,8 +702,10 @@ int main(int argc, char **argv) {
             if (key == "--max_batch") key = "--max-batch";
             if (key == "--max_batched_tokens") key = "--max-batched-tokens";
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--model-type" && key != "--request" &&
+                key != "--attention-dp" && key != "--ep" && key != "--dp-routing" &&
                 key != "--devices" && key != "--trace-logits" && key != "--session-fd" &&
-                key != "--cancel-fd" && key != "--cuda-graph" && key != "--custom-allreduce" && key != "--prefix-cache" &&
+                key != "--cancel-fd" && key != "--mtp" && key != "--cuda-graph" && key != "--cuda-graph-padding" &&
+                key != "--custom-allreduce" && key != "--prefix-cache" &&
                 key != "--prefix-cache-snapshot-interval-tokens" && key != "--prefix-cache-snapshot-interval-pages" &&
                 key != "--chunked-prefill-size" && key != "--gpu-memory-utilization" && key != "--schedule-mode" &&
                 key != "--max-batch" && key != "--max-batched-tokens" &&
@@ -798,7 +816,16 @@ int main(int argc, char **argv) {
                 throw std::invalid_argument("invalid --schedule-mode for model executor");
             if (mode == "online") scheduleMode = ScheduleMode::Online;
         }
+        const uint32_t mtp = args.count("--mtp") ? ParseMtpLimit(args.at("--mtp")) : 0;
+        if (mtp && !args.count("--model-type"))
+            throw std::invalid_argument("--mtp requires the public GPU executor");
         options.cudaGraph = args.count("--cuda-graph") && ParseCudaGraph(args.at("--cuda-graph"));
+        if (args.count("--cuda-graph-padding")) {
+            const auto &value = args.at("--cuda-graph-padding");
+            if (!options.cudaGraph || !args.count("--model-type") || (value != "0" && value != "1"))
+                throw std::invalid_argument("--cuda-graph-padding requires executor graphs and 0 or 1");
+            options.graphPadding = value == "1";
+        }
         options.customAllReduce = args.count("--custom-allreduce") && ParseCustomAllReduce(args.at("--custom-allreduce"));
         options.prefixCache = args.count("--prefix-cache") && ParsePrefixCache(args.at("--prefix-cache"));
         std::optional<PrefixOptions> prefix;
@@ -837,12 +864,36 @@ int main(int argc, char **argv) {
             }
             options.devices.push_back(std::stoi(item));
         }
+        if (args.count("--attention-dp") || args.count("--ep") || args.count("--dp-routing")) {
+            const auto world = std::to_string(options.devices.size());
+            const auto policy = args.count("--dp-routing") ? args.at("--dp-routing") : "load";
+            if (!args.count("--model-type") || args.at("--model-type") != "qwen3_5_moe" ||
+                !args.count("--devices") || options.devices.size() < 2 ||
+                !args.count("--attention-dp") || args.at("--attention-dp") != world ||
+                !args.count("--ep") || args.at("--ep") != world ||
+                (policy != "load" && policy != "round_robin"))
+                throw std::invalid_argument("expected Qwen3.5 MoE attention-dp=ep=device count > 1 with load or round_robin");
+            options.expertParallel = true;
+            options.expertRoundRobin = policy == "round_robin";
+            report["attention_dp"] = int(options.devices.size());
+            report["ep"] = int(options.devices.size());
+            report["dp_routing"] = policy;
+        }
         if (args.count("--model-type")) {
-            if (args.at("--model-type") != "qwen3_5" || !args.count("--devices") ||
-                options.cudaGraph || options.customAllReduce || maxTensorBytes ||
+            const bool moe = args.at("--model-type") == "qwen3_5_moe";
+            if (moe && ((!options.expertParallel && options.devices.size() != 1) ||
+                        options.cudaGraph || options.prefixCache || mtp))
+                throw std::invalid_argument("Qwen3.5 MoE requires single GPU or explicit EP Eager without prefix cache or MTP");
+            if ((!moe && args.at("--model-type") != "qwen3_5") || !args.count("--devices") ||
+                options.customAllReduce || maxTensorBytes ||
                 (options.pageSize && options.pageSize != 128) || (options.cacheTokens && options.cacheTokens != 2048))
-                throw std::invalid_argument("expected Qwen3.5 FP16 Eager with explicit devices, page size 128 and capacity 2048");
-            report["backend"] = "qwen35_process_tp" + std::to_string(options.devices.size()) + "_eager";
+                throw std::invalid_argument("expected Qwen3.5 FP16 with explicit devices, page size 128 and capacity 2048");
+            const char *path = options.expertParallel ? "qwen35_moe_process_ep" :
+                               (moe ? "qwen35_moe_process_tp" : "qwen35_process_tp");
+            report["backend"] = path +
+                                std::to_string(options.devices.size()) +
+                                (options.cudaGraph ? "_decode_graph" : "_eager");
+            if (options.cudaGraph) report["cuda_graph_padding"] = options.graphPadding;
             report["chunked_prefill_size"] = int(chunk ? chunk : 2048);
             if (options.prefixCache) {
                 prefix = interval;
@@ -879,20 +930,11 @@ int main(int argc, char **argv) {
         uint32_t acceptedChunk = 0;
         if (args.count("--model-type")) {
             const auto original = hardware;
-            // 按实际型号和本卡总量分别选档。同一批计划需在每张卡上成立，不能累加显存或预算。
-            auto total = original.front().deviceTotal;
-            auto initial = InitialSchedule(original.front().deviceName, total, scheduleMode);
-            for (size_t rank = 1; rank < original.size(); ++rank) {
-                const auto &gpu = original[rank];
-                const auto local = InitialSchedule(gpu.deviceName, gpu.deviceTotal, scheduleMode);
-                total = std::min(total, gpu.deviceTotal);
-                initial.maxBatch = std::min(initial.maxBatch, local.maxBatch);
-                initial.maxBatchedTokens = std::min(initial.maxBatchedTokens, local.maxBatchedTokens);
-            }
-            const auto candidate = ApplyScheduleLimits(initial, batch, tokens, 1);
+            const auto initial = InitialReplicaSchedule(original, scheduleMode);
+            const auto candidate = ApplyScheduleLimits(initial.common, batch, tokens, 1);
             report["startup_candidate"] = Json::object{
                 {"mode", scheduleMode == ScheduleMode::Online ? "online" : "offline"},
-                {"device_total_bytes", std::to_string(total)},
+                {"device_total_bytes", std::to_string(initial.minimumBytes)},
                 {"max_batch", int(candidate.maxBatch)}, {"max_batched_tokens", int(candidate.maxBatchedTokens)}};
             const auto maximum = chunk ? std::min(chunk, 2048u) : 2048u;
             Json::array attempts;
@@ -906,9 +948,11 @@ int main(int argc, char **argv) {
                 }
                 try {
                     resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
-                                                                   chunkLimit, utilization, plan, admission, prefix);
+                                                                   chunkLimit, utilization, plan, admission, prefix, mtp);
                 } catch (const PrefillBudgetError &error) {
                     attempt["status"] = "prefill_budget";
+                    // 可重试的下限一定不超过部署长度，失败报告也保留超出上限的原值。
+                    attempt["minimum_prefill_tokens"] = static_cast<long long>(error.minimum);
                     attempt["reason"] = error.what();
                     attempts.push_back(attempt);
                     report["startup_attempts"] = attempts;
@@ -947,6 +991,10 @@ int main(int argc, char **argv) {
             for (const auto &local : resident->RankFeatures()) ranks.emplace_back(featureList(local));
             report["model_features"] = Json::object{{"common", featureList(resident->Features())},
                                                     {"ranks", std::move(ranks)}};
+            if (mtp) {
+                report["mtp"] = static_cast<long long>(mtp);
+                report["mtp_limit"] = static_cast<long long>(resident->MtpLimit());
+            }
             if (session && resident->ResidentLimit().pages) {
                 report["continuous_batching"] = 1;
                 report["admission_policy"] = Json::object{{"policy", admission.priority ? "priority" : "fcfs"},
@@ -995,7 +1043,7 @@ int main(int argc, char **argv) {
                             throw std::runtime_error("worker configuration changed at rank " + std::to_string(i));
                     }
                     replacement = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
-                        acceptedChunk, utilization, accepted, admission, prefix);
+                        acceptedChunk, utilization, accepted, admission, prefix, mtp);
                     replacement->RequireIdle();
                     if (replacement->RankFeatures() != resident->RankFeatures() ||
                         replacement->ResidentLimit().pageTokens != resident->ResidentLimit().pageTokens)

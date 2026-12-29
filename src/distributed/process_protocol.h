@@ -32,7 +32,7 @@ enum class Kind : uint32_t {
     CancelReload,     // 仅取消仍在提交的回载。迟到时由 worker 在下一条命令前消费。
     ReloadCancelled,  // 全组放弃绑定回载目标，无 logits。协调器仍需发 End。
     ExecutorCommand, ExecutorReply, // 公共执行接口，保留所有旧指令编号。
-    CancelAhead, ///< TP1 提前批次的撤销掩码，沿用该批的序号，无单独回执。
+    CancelAhead, ///< TP 组提前批次的撤销掩码，沿用该批的序号，无单独回执。
     ReleasePending, ///< 原归还尚在进行，回显首发序号和消息体。本帧不确认释放或恢复容量。
     ExecutorFailure, ///< 公共执行器的终止错误，原会话、指令序号和来源卡必须匹配。
     ExecutorRejected, ///< 执行前拒绝，未修改已有执行器或请求资源。各操作独立核对拒绝依据。

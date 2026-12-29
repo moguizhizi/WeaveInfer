@@ -32,6 +32,13 @@ def verify(mode, data):
             raise ValueError(f"invalid {key}")
     partial = data.get("partial")
     count = 0 if not values["paired"] or mode in {"stale", "forged"} else values["world"] - 1
+    draining = 0 if not values["paired"] or mode in {"stale", "forged"} else (
+        values["world"] - int(mode in {"mixed", "prefix"}))
+    if type(data.get("draining")) is not int or data["draining"] != draining:
+        raise ValueError("wrong draining count")
+    early = data.get("early_workers")
+    if type(early) is not int or early not in ((0, 1) if mode == "bad_batch" else (count,)):
+        raise ValueError("wrong worker progress count")
     allowed_counts = (0, 1) if mode == "bad_release" else (count,)
     if type(partial) is not int or partial not in allowed_counts:
         raise ValueError("wrong individual confirmations")
@@ -61,7 +68,7 @@ def fixture(directory, name, row):
         "extra_token": ("cancel", {"tokens": 2}), "ignore_budget": ("budget", {"paired": 1}),
         "wrong_path": ("prefix", {"backend": "mock"}), "bad_status": ("tp1", {"status": "FAIL"}),
         "early_slot": ("cancel_budget", {"paired": 1, "order": "AB"}),
-        "missing": ("mixed", {}), "bool": ("retry", {"paired": True}), "bad_case": ("unknown", {}),
+        "missing": ("mixed", {}), "bool": ("retry", {"early_workers": True}), "bad_case": ("unknown", {}),
     }.get(name, (name, {}))
     data = dict(status="PASS", backend="process/release-batch", order="BA", world=2, paired=1,
                 done=2, cleanup=0, tokens=2)
@@ -72,9 +79,12 @@ def fixture(directory, name, row):
         "bad_release": dict(order="B", done=0, cleanup=1), "timeout": dict(order="B", done=0, cleanup=1),
     }.get(mode, {}))
     data["partial"] = 0 if not data["paired"] or mode in {"stale", "bad_release"} else data["world"] - 1
+    data["draining"] = 0 if not data["paired"] or mode == "stale" else (
+        data["world"] - int(mode in {"mixed", "prefix"}))
+    data["early_workers"] = 0 if not data["paired"] or mode in {"stale", "bad_batch"} else data["world"] - 1
     data.update(damage)
     if name == "missing":
-        del data["partial"]
+        del data["draining"]
     row["evidence"] = data
     (directory / "native.json").write_text(json.dumps(data))
     try:

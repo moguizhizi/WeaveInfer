@@ -89,7 +89,7 @@ class ProcessDPModel:
         self._environment = dict(os.environ)  # 保持原 CUDA 可见设备及编号顺序。
         self._environment.setdefault('USE_TORCH', '0')
         from .hicache import startup_config
-        self._cache_config = startup_config(args, self.plan["total_gpus"])  # 统一沿用首次启动的分层缓存配置。
+        self._cache_config = startup_config(args, self.plan["total_gpus"], allow_disk=True)  # 统一沿用首次启动的分层缓存配置。
 
         try:
             for rank in range(self.dp_size):
@@ -97,9 +97,9 @@ class ProcessDPModel:
                 self.replicas.append(replica)
                 if rank == 0:
                     self.backend = replica.backend  # 固定为本副本的模型及 TP 规模，所有后续握手均须匹配。
-                    self._dense_qwen35 = replica._dense_qwen35  # 只启用已具备常驻批处理协议的稠密路径。
+                    self._uses_executor = replica._uses_executor  # 首个副本固定公共执行协议，所有副本须通过独立握手。
                     self._text_config = replica._text_config  # 词表与特殊 Token 由文本配置给出。
-                    if self._dense_qwen35 and self.routing == 'prefix':
+                    if self._uses_executor and self.routing == 'prefix':
                         raise ValueError('Qwen3.5 DP prefix routing requires a native prefix directory')
                 elif (replica.model_path != self.replicas[0].model_path or
                       replica.config != self.replicas[0].config or replica.backend != self.backend):
@@ -167,7 +167,7 @@ class ProcessDPModel:
                      replicas=[dict(dp_rank=rank, devices=replica.session.devices,
                                     output=str(replica.output), ready=reports[rank])
                                for rank, replica in enumerate(replicas)])
-        if self._dense_qwen35:
+        if self._uses_executor:
             # 各副本单独进行容量判断。只对外公布所有副本都能处理的控制能力。
             ready['session_multiplex'] = 1
             if all(r.get('request_deadline') == 'monotonic_ns' for r in reports):
@@ -181,7 +181,7 @@ class ProcessDPModel:
         if (replica.ready.get('cancellation') != 'request_id_datagram' or
                 replica.ready.get('token_events') is not True):
             raise RuntimeError('all DP replicas require cancellation and token events')
-        if self._dense_qwen35:
+        if self._uses_executor:
             if (replica.ready.get('backend') != self.backend or replica.ready.get('session_multiplex') != 1 or
                     'kv_capacity' not in replica.ready or replica.ready.get('continuous_batching') != 1):
                 raise RuntimeError('missing Qwen3.5 resident replica capabilities')
@@ -608,12 +608,12 @@ class ProcessDPModel:
                         ticket.update(rank=rank, decision=decision)
                         record.update(dp_rank=rank, dp_routing=decision)
                         self._condition.notify_all()
-                    # 兼容会话每次只能处理一个请求。稠密常驻会话由本副本 C++ 调度器决定实际准入批次。
-                    available = self._dense_qwen35 or rank not in self._busy
+                    # 兼容会话每次只能处理一个请求。公共执行器会话由本副本 C++ 调度器决定实际准入批次。
+                    available = self._uses_executor or rank not in self._busy
                     if not self._maintenance and available and self._queues[rank][0] is ticket:
                         self._queues[rank].popleft()
                         self._executing.setdefault(rank, set()).add(request_id)
-                        if self._dense_qwen35 and self._queues[rank]:
+                        if self._uses_executor and self._queues[rank]:
                             self._condition.notify_all()
                         ticket['state'] = 'running'
                         acquired = True
@@ -683,7 +683,7 @@ class ProcessDPModel:
             if _deadline_ns is not None and self.ready.get('request_deadline') != 'monotonic_ns':
                 raise ValueError("unsupported DP request deadline")
             request = copy.deepcopy(request)
-            validate_request(request, self._text_config['vocab_size'], coordinator_length_check=self._dense_qwen35)
+            validate_request(request, self._text_config['vocab_size'], coordinator_length_check=self._uses_executor)
         except BaseException:
             if reservation is not None:
                 self._withdraw(reservation)
@@ -692,7 +692,7 @@ class ProcessDPModel:
             reservation = self._reserve(cancel_event, request=request, _uuid=_uuid)
         with self._lease(cancel_event, request, reservation) as (rank, request_id, replica, decision, key):
             try:
-                extra = dict(priority=priority, _deadline_ns=_deadline_ns) if self._dense_qwen35 else {}
+                extra = dict(priority=priority, _deadline_ns=_deadline_ns) if self._uses_executor else {}
                 result = replica.generate(request, cancel_event=cancel_event, on_token=on_token, _uuid=key, **extra)
             except Exception as error:
                 if hasattr(error, 'report'):

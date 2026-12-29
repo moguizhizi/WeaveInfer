@@ -14,6 +14,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <unordered_map>
@@ -86,15 +87,18 @@ namespace weaveinfer {
         using ProcessEmbedding = std::function<void(const Data &, const Data &, Data &)>;
         /** 进程 TP 中原地合并完整隐藏宽度的 FP16 部分和，参数按设备地址和元素数传递。 */
         using ProcessProjectionSum = std::function<void(void *, size_t)>;
+        /** 借用本卡 FP32 词表分片及有效宽度，由公共采样器返回已核对的全局候选 ID。 */
+        using ProcessDraftSelection = std::function<uint32_t(const float *, uint32_t)>;
 
         /**
          * 在稠密进程实例预热前，按配置顺序一次性绑定本卡已加载的注意力投影。
          * @param order 每层一个字符，F 为全注意力，L 为线性注意力。重复绑定或权重不符时抛出异常。
          * @param embedding 由进程执行器提供的本卡词表查表及合并操作，仅检查权重时允许为空。
          * @param sum 仅多卡进程使用的输出规约，借用 Worker 通信组，不依赖线程后端拓扑。
+         * @param select 仅启用预测时绑定，借用 Worker 的汇总区和临时槽，不能用于最终采样。
          */
         void BindProcessLayerPlan(const std::string &order, ProcessEmbedding embedding = nullptr,
-                                  ProcessProjectionSum sum = nullptr);
+                                  ProcessProjectionSum sum = nullptr, ProcessDraftSelection select = nullptr);
 
         /**
          * 获取稠密进程单卡正式前向所用的全注意力池编号，供预热后核对和重建页池。
@@ -121,12 +125,99 @@ namespace weaveinfer {
             Unchanged = 6     ///< 可选转置未执行，保留原矩阵供普通单步算子使用。
         };
 
+        /** 一条序列的预测层 KV。由各后端自己的请求对象持有，不能与主模型的分页 KV 混用。 */
+        struct MtpKvCache {
+            Data key; ///< 预测层 K，按 [本卡头数,有效长度,头维度] 读取。
+            Data value; ///< 预测层 V，物理容量始终与 K 一致。
+            int tokens = 0; ///< 已写入的预测位置数，链式预测结束后须截掉未经主模型确认的输入。
+        };
+
+        /** 稠密进程的预测上下文，按请求代次独占。仅完整重算或新请求从位置零建立。 */
+        struct ProcessDraft {
+            MtpKvCache kv; ///< 空闲时比主模型少一个位置，最后一个输入尚缺与之配对的输出。
+            Data last; ///< 上一次主模型确认位置的归一化隐状态，FP16 [1,1,H]。
+        };
+
+        /**
+         * 从本卡真实输入和上次主模型隐状态开始，连续预测候选。保留第一个真实输入对应的预测 KV。
+         * @param draft 当前请求独占的预测上下文。
+         * @param start 主模型已确认的输入长度。
+         * @param token Worker 借用的本卡上次采样结果，FP32[1]。
+         * @param count 候选数。零表示普通 Decode，仅更新预测 KV。
+         * @return 按预测顺序排列的候选 ID。设备或进度异常时抛出，当前代次不得续用。
+         */
+        std::vector<uint32_t> PredictProcessTokens(ProcessDraft &draft, uint32_t start, const float *token,
+                                                   uint32_t count);
+
+        /**
+         * 以主模型实际保留的隐状态和后继 ID 校准预测层，最后一个位置留到下次 Decode。
+         * @param draft 当前请求的预测上下文，写入前须已对齐 start。
+         * @param start 本段主模型输入起点。
+         * @param hidden 本次前向归一化输出 FP16 [1,T,H]，T 可以包含已拒绝的后缀。
+         * @param shifted 位置 start+1 起已确认的输入，分块中间段还包含下一块首个真实 ID。
+         * @param pending 末位置是否需要等待下一次采样。为真时留存一行隐状态。
+         */
+        void AlignProcessDraft(ProcessDraft &draft, uint32_t start, Data &hidden,
+                               const std::vector<uint32_t> &shifted, bool pending);
+
+        /**
+         * 稠密进程验证前向的 FP16 中间张量。每卡执行器按最大验证宽度预留一份，
+         * 同一流上逐行、逐层复用。归一化后的隐藏状态和快照必须由各请求独占。
+         * 普通前向只在调用期间构造此组局部变量，不借用进程验证工作区。
+         */
+        struct ProcessVerificationWork {
+            Data attenInput; ///< 归一化的隐藏状态，各层和 MLP 依次复用。
+            Data merged; ///< 本卡拼接的 Q、门控、K 和 V 投影。
+            Data qgate; ///< 非融合全注意力的 Q 和门控，拆分后复用为头优先的验证查询。
+            Data gate; ///< 全注意力逐通道门控。
+            Data q; ///< 旋转后的本卡查询。
+            Data k; ///< 本卡写入页池前的键。
+            Data v; ///< 本卡写入页池前的值。
+            Data attenOutput; ///< 全注意力的门控输出。
+            Data attenLastOutput; ///< 注意力分支的残差投影。
+            Data gateupResult; ///< 本卡 Gate 和 Up 合并结果。
+            Data swigluResult; ///< 门控后的本卡 MLP 激活。
+            Data mlpPart; ///< Down 投影及本卡残差部分和。
+            Data gdnMerged; ///< 线性注意力 QKV、Z、B、A 合并结果。
+            Data baMerged; ///< 每个 V 头的 B、A 参数。
+            Data qkvConvInput; ///< 卷积输入，按位置连续。
+            Data qkvConvInputPermuted; ///< 卷积输入，按通道连续。
+            Data z; ///< 线性注意力输出门控。
+            Data convOutput; ///< 逐通道卷积和激活结果。
+            Data convOutputPermuted; ///< 按位置排列的递归输入。
+            Data coreAttnOut; ///< FP16 [1,T,H,D] 递归结果，逐位置路径借用各行直接写入。
+        };
+
+        /**
+         * 稠密进程单个验证行的设备存储。Worker 在前向前独占领取，确认及回退完成、
+         * 最后一个使用者解除引用后才能再次领取。按首次使用的位置分配，卸载前地址不变。
+         * 本卡按并发槽数限制总量，槽号和写入掩码不参与跨卡协商或前缀复用。
+         */
+        struct ProcessVerification {
+            static constexpr int maxDrafts = 5; ///< 现有序列算子最多处理六行，首行留给上次真实采样结果。
+            uint32_t slot{}; ///< 当前模型实例、本卡内从零分配的存储编号，不用作请求或代次标识。
+            uint64_t uses{}; ///< 通过本轮完整性检查的次数，仅供核对跨轮复用。
+            Data ids; ///< FP32 [1,K+1] 输入，首项取自设备采样槽，容量为加载时核准的最大宽度。
+            Data hidden; ///< FP16 [1,K+1,H] 直接承接词嵌入、逐层残差与最终归一化，保留至预测层校准完毕。
+            Data projection; ///< FP16 [1,K+1,V] 本卡词表投影，独占到验证结束。转换后的 FP32 分数另归批次持有。
+            Data positions; ///< FP32 [1,K+1] 本次主模型的绝对位置，回退后从已确认进度重新生成。
+            Data queries; ///< INT32 [0,K+1]，单请求验证的查询区间。
+            Data pageSizes; ///< INT32 [0,N]，N 含暂时保留、尚未确认的后缀页。
+            Data pages; ///< INT32 [N]，本卡全部全注意力层共用的物理页号。只借用页，实际引用归请求。
+            Data tail; ///< INT32 [1]，本次追加后的最后一页有效长度，整页为页长。
+            uint32_t recurrentRows{}; ///< 本次逐位置递归成功提交的层与位置对数，领取时清零，融合序列不计入。
+            bool hiddenWritten{}; ///< 领取时清除，当前前向提交最终归一化后设置，流完成后才能消费。
+            std::vector<std::vector<std::pair<Data, Data>>> states; ///< [层][有效输入长度减一] 的卷积历史与递归矩阵。
+            std::vector<std::vector<int>> written; ///< 每次领取清零，仅本次 K 项有效。位 0 为卷积，位 1 为递归。
+            std::vector<const void *> addresses; ///< 只记录本次实际借用的地址，按输入、隐状态、投影、绝对位置、分页参数、逐层各对快照顺序核验。
+        };
+
         /** 本卡执行器为单次前向提供的写入记录和可选诊断。模型不持有记录或跨轮保存张量。 */
         struct ProcessTrace {
             Qwen35CacheProgress *progress = nullptr;  ///< 仅借用至本次前向返回，算子提交后记录，线程路径不启用。
             bool recordLayers = true;  ///< 执行器仅在请求层序诊断时打开，避免常规推理逐层拼接字符串。
             std::string visited;  ///< 实际分派的层号和类型，前向开始时清空，成功后由 Worker 读取。
-            // 单卡 Prefill 写页前借用本层 K、V，均为 [本卡头数, 本轮长度, 头维度]。回调返回后不得引用。
+            // 写页前借用 K、V，普通或融合路径为 [H,T,D]，非融合验证为 [1,T,H,D]。回调返回后不得引用。
             std::function<void(int, const Data &, const Data &)> beforeAppend;
             // 线性层完成卷积后借用原始合并投影和活动窗口，末参标记是否实际走融合 Prefill。
             std::function<void(int, const Data &, const Data &, bool)> convHistory;
@@ -138,14 +229,18 @@ namespace weaveinfer {
             std::function<void(int, const char *, const Data &)> normalization;
             // 逐头诊断专用。借用实际投影、旋转后 Q 与门控前后 V，回调不得修改原张量。
             std::function<void(int, const char *, const Data &)> heads;
+            Data *hidden = nullptr; ///< 开启预测时借用本请求的 FP16 [1,T,H] 目标，保存归一化后的实际输入隐状态。
+            ProcessVerification *verification = nullptr; ///< 只在一次 K+1 行的主模型验证中借用，普通前向为空。
+            const void *verificationGraphOwner = nullptr; ///< 仅图预热及捕获借用，输入已在图外就绪，分页计划由图实例负责释放。
+            ProcessVerificationWork *work = nullptr; ///< 仅在当前验证前向借用，按流顺序覆盖，不延长至保留回调。
         };
 
         /**
          * 在进程 Worker 上执行单卡文本前向，返回采样前最后一个位置的设备分数。
-         * @param tokens Prefill 的连续输入 ID，借用设备端单步结果时必须为空。
+         * @param tokens Prefill 的连续输入 ID，普通 Decode 为空，验证时仅传入 K 个候选。
          * @param start 已确认的请求内计算进度。
          * @param layers 借用本卡请求槽的逐层 KV 引用或独占 FP16 卷积历史、递归矩阵，前向期间禁止换槽。
-         * @param logits 需采样时输出 FP32 [1,1,V]，所有权留给本卡调用者。
+         * @param logits 普通采样输出 FP32 [1,1,V]。验证时须传入验证槽的 FP16 [1,K+1,V] 投影，由执行器转换到批次分数行。V 为本卡词表宽度。
          * @param intermediate 中间分块只更新缓存，允许跳过词表投影。
          * @param trace 本段写入记录及可选的层序和缓存诊断，失败时不得使用其结果。
          * @param deviceToken Decode 使用本卡只读 FP32[1] 结果，Worker 持有至本段设备访问完成。
@@ -153,6 +248,36 @@ namespace weaveinfer {
         void ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                   std::vector<std::pair<Data, Data>> &layers, Data &logits, bool intermediate,
                                   ProcessTrace *trace = nullptr, const float *deviceToken = nullptr);
+
+        /** 本次普通 Decode 的一行。仅在本卡回放期间借用，行号不代表请求或槽身份。 */
+        struct ProcessDecodeRow {
+            uint32_t start; ///< 本请求已确认的位置数，本轮只追加一个位置。
+            const float *token; ///< 由 Worker 保留到回放结束的本卡 FP32[1] 采样输入。
+            std::vector<std::pair<Data, Data>> *layers; ///< 对应请求槽的整套可写缓存，禁止与其他行共用。
+            std::string tracePath; ///< 非空时在本步回放完成后导出本行实际设备输入，仅用于验收。
+            bool traceLaunch{}; ///< 仅多卡时序验收记录本轮就绪和提交事件，默认关闭。
+            bool unavailable{}; ///< 仅故障验收在本卡模拟图失效，仍走正式的不可用检查。
+            ProcessDraft *draft{}; ///< 仅回放期间借用。已有预测历史时在图外推进一个真实位置，填充行无此上下文。
+        };
+
+        /**
+         * 对整个稠密 Decode 批次回放一次指定规格的进程图，提交后不允许切换到普通前向。
+         * @param rows 按指令顺序排列的独立请求，全部为单步解码。
+         * @param logits 输出连续 FP32 [1,B,V]，V 为本卡词表分片宽度，第 b 行对应 rows[b]。
+         * @param writes 所有行共享的逐层写入证明，只有回放和状态回写完成才记录。
+         * @param paddingPage 精确命中时为 -1。需要补齐一行时，传入执行器独占的公共页号。
+         */
+        void ForwardProcessDecodeGraph(const std::vector<ProcessDecodeRow> &rows, Data &logits,
+                                       Qwen35CacheProgress &writes, int paddingPage);
+
+        /**
+         * 使用临时前缀捕获本实例的稠密 Decode，仅在本卡 KV 池建好且尚未接受请求时调用。
+         * @param rows 捕获行数，包含未来可能补齐的位置。多卡按相同次序捕获，每次重建前先销毁旧图。
+         */
+        void CaptureProcessGraph(int rows);
+
+        /** 在设备访问确认结束后，先销毁图实例再解除固定地址，必须早于重建页池或卸载。 */
+        void ReleaseProcessGraph();
 
         virtual std::vector <int> ForwardMultimodal(
                 const Data &inputIds,
@@ -226,8 +351,11 @@ namespace weaveinfer {
             Data *input;         ///< 全注意力的合并 QKV 或线性注意力的合并 QKVZBA 投影。
             Data *output;        ///< 本层注意力输出投影，不缓存可能迁移的显存地址。
         };
+        struct DenseProcessGraph;
+        std::map<int, std::shared_ptr<DenseProcessGraph>> processGraphs; ///< 按行数独占固定地址，卸载或重建页池前统一失效。
         std::vector<ProcessLayer> processLayers;  ///< 按层号索引，整体验证通过后发布一次，线程实例保持为空。
         ProcessProjectionSum processProjectionSum; ///< 进程 TP 模型加载时绑定，单卡及线程实例保持为空。
+        ProcessDraftSelection processSelectDraft; ///< 随模型绑定并释放，完成本次候选广播后才可发起下一次。
         ProcessEmbedding processEmbedding;  ///< 与层计划一起发布，预热和实际推理共用，模型卸载时释放。
 
     protected:
@@ -287,7 +415,8 @@ namespace weaveinfer {
                 bool firstTensorParallelRank,
                 int pagedCacheLayerOffset,
                 Data &logits,
-                Data *precomputedHiddenStates = nullptr);
+                Data *precomputedHiddenStates = nullptr,
+                bool scheduledGraph = false, int paddingPage = -1);
 
         void PrepareMtpCudaServingWarmup();
         void PrepareCudaServingAfterWarmup(bool highWaterOnly = false,
@@ -316,11 +445,6 @@ namespace weaveinfer {
 
         int num_k_heads, num_v_heads, head_k_dim, head_v_dim;
         int mtp_num_hidden_layers = 0;
-        struct MtpKvCache {
-            Data key;
-            Data value;
-            int tokens = 0;
-        };
         bool mtpWeightsPrepared = false;
         bool mtpSharedWeightsPrepared = false;
         int mtpWeightsPreparedDevice = -1;
@@ -465,7 +589,7 @@ namespace weaveinfer {
                               const std::vector<int> &inputTokens,
                               const Data &positionIds, int sampleRow,
                               Data *sampledHiddenStates = nullptr,
-                              bool cacheOnly = false);
+                              bool cacheOnly = false, const float *processToken = nullptr);
         std::vector<int> RunMtpGreedyDraftBatch(
                               int device,
                               const std::vector<int> &devices,

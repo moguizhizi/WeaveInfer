@@ -21,8 +21,9 @@ def verify(name, data):
         if (data.get("rejected_at"), data.get("computed")) != expected or "failure" in data:
             raise AssertionError("重算保护触发时机或进度错误")
         return
-    if data.get("early_ranks") != [0, 3, 1]:
-        raise AssertionError("本地任务下发顺序错误")
+    for key in ("early_ranks", "progress_ranks"):
+        if data.get(key) != [0, 3, 1] or any(type(rank) is not int for rank in data[key]):
+            raise AssertionError(f"末卡恢复前缺少逐卡证据 {key}")
     split = "_split" in name
     cancelled = name.endswith("_cancel")
     if (data.get("first_count"), data.get("first_step")) != ((1023, 0) if split else (1025, 3)):
@@ -59,7 +60,7 @@ def host(args, directory, row, *, peer=False):
 
 
 # 每类独立提供期望结果，再逐项篡改，避免报告检查器在缺失必要证据时误判。
-BASE = dict(early_ranks=[0, 3, 1], first_count=1025, first_step=3)
+BASE = dict(early_ranks=[0, 3, 1], progress_ranks=[0, 3, 1], first_count=1025, first_step=3)
 FULL = dict(BASE, handoff_verified=True, restored_tokens=0, tail_count=0, output_count=3, finish_reason="length")
 SPLIT = dict(FULL, first_count=1023, first_step=0, tail_count=2)
 CANCEL = dict(FULL, output_count=2, finish_reason="cancelled")
@@ -73,6 +74,10 @@ BAD = {
     "lost_pending_progress": ("guard_pending", dict(computed=0)),
     "wrong_order": ("ok", dict(early_ranks=[0, 1, 3])),
     "early_last_rank": ("ok", dict(early_ranks=[0, 3, 1, 2])),
+    "missing_progress": ("split", dict(progress_ranks=[0, 3])),
+    "wrong_progress": ("peer", dict(progress_ranks=[0, 3, 2])),
+    "duplicate_progress": ("stale", dict(progress_ranks=[0, 3, 1, 1])),
+    "boolean_progress": ("cancel", dict(progress_ranks=[0, 3, True])),
     "wrong_generation_step": ("ok", dict(first_step=1)),
     "wrong_prefix": ("ok", dict(restored_tokens=512)),
     "missing_peer": ("peer", dict(peer_finish=None)),

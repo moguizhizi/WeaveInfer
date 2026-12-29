@@ -171,6 +171,17 @@ def workspace_evidence(text, vocab, row):
         raise ValueError("unexpected multi-row workspace usage")
 
 
+def cache_layout(text):
+    """/** 由稠密模型配置确定单卡层顺序及 KV、卷积、递归缓存的逻辑形状。 */"""
+    kinds = text.get("layer_types")
+    layers = "".join("L" if (kinds[i] == "linear_attention" if kinds else
+                              (i + 1) % text["full_attention_interval"] != 0) else "F"
+                     for i in range(text["num_hidden_layers"]))
+    matrix = (text["linear_num_value_heads"], text["linear_key_head_dim"], text["linear_value_head_dim"])
+    channels = 2 * text["linear_num_key_heads"] * matrix[1] + matrix[0] * matrix[2]
+    return layers, (text["num_key_value_heads"], text["head_dim"]), channels, matrix
+
+
 def native(args, directory, row, *, peer=False, shared=False):
     """/**
      * 通过已有 C++ 检查器运行单项主机用例或完整的单卡正式进程组对照。
@@ -215,13 +226,7 @@ def native(args, directory, row, *, peer=False, shared=False):
         tokenizer = AutoTokenizer.from_pretrained(str(args.model), trust_remote_code=False, local_files_only=True)
         config = json.loads((args.model / "config.json").read_text())
         text = config.get("text_config", config)
-        kinds = text.get("layer_types")
-        layers = "".join("L" if (kinds[i] == "linear_attention" if kinds else
-                                  (i + 1) % text["full_attention_interval"] != 0) else "F"
-                         for i in range(text["num_hidden_layers"]))
-        matrix = (text["linear_num_value_heads"], text["linear_key_head_dim"], text["linear_value_head_dim"])
-        channels = 2 * text["linear_num_key_heads"] * matrix[1] + matrix[0] * matrix[2]
-        layout = layers, (text["num_key_value_heads"], text["head_dim"]), channels, matrix
+        layout = cache_layout(text)
         if not peer and name == "tp1_batch":
             workspace_evidence((directory / f"{name}.stderr.log").read_text(), text["vocab_size"], row)
         row["layout"] = layout

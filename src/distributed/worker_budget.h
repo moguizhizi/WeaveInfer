@@ -4,6 +4,8 @@
 #include "distributed/startup_schedule.h"
 #include "startup_cache.h"
 #include <algorithm>
+#include <cmath>
+#include <limits>
 #include <utility>
 #include <cstdint>
 #include <cstddef>
@@ -22,6 +24,8 @@ struct DeviceMemoryInfo {
 
 /**
  * 按总显存计算本卡引擎上限，默认比例采用整数计算，安全预留向上取整。
+ * 自定义比例按加载帧实际传递的二进制值拆成整数有效位和二的幂。
+ * 先精确相乘再向下取整，避免不同主机的浮点中间精度把上限多算一字节。
  * @param total 本卡总显存字节数。
  * @param utilization 本次启动使用的比例，范围 (0, 1]。
  * @return 本卡预算字节数。显存总量或使用比例无效时拒绝规划。
@@ -31,7 +35,15 @@ inline size_t WorkerEngineLimit(size_t total, double utilization) {
         throw std::invalid_argument("invalid GPU memory utilization or device total");
     if (utilization == kDefaultGpuMemoryUtilization) return total - total / 10 - (total % 10 != 0);
     if (utilization == 1) return total;
-    return size_t(static_cast<long double>(total) * utilization);
+
+    constexpr int digits = std::numeric_limits<double>::digits;
+    static_assert(std::numeric_limits<double>::radix == 2 && digits <= 64 && sizeof(size_t) <= 8);
+    int exponent = 0;
+    const double fraction = std::frexp(utilization, &exponent);
+    const int shift = digits - exponent;
+    if (shift >= 128) return 0;
+    const auto mantissa = static_cast<uint64_t>(std::ldexp(fraction, digits));
+    return size_t((static_cast<unsigned __int128>(total) * mantissa) >> shift);
 }
 
 /** 本卡单次加载计划。只在同一 Worker 的加载和预热之间使用，不能跨模型复用。 */
@@ -39,9 +51,25 @@ struct WorkerStartupMemory {
     DeviceMemoryInfo before; ///< 绑定设备后、开始加载前的读数，已存在的外部占用只影响空闲量。
     size_t engineLimit{};    ///< 总显存乘以使用比例后的字节上限，已扣除安全余量。
     size_t modelStorageLimit{};    ///< 给后续托管分配留出空间后，权重及必需缓存的字节上限。
-    size_t pending{};        ///< 发布前还需申请的托管字节，核对可行性时预留，实际申请后才记账。
+    size_t pending{};        ///< 托管申请总字节与尚未落实的工作区预留之和，托管申请进度另由管理器记录。
     std::optional<size_t> warmupKVLimit{}; ///< 预热观测给出的 KV 总量上限，未观测时只按常驻量核算。
-    size_t batchScratch{}; ///< 执行器合并采样行的工作区预留，加载后不得计入托管可分配余额。
+    size_t batchScratch{}; ///< 尚未分配的执行器工作区字节，不能挪作托管额度。
+    size_t residentScratch{}; ///< 已分配工作区字节，只计入常驻下限，与驱动观测取较大值。
+
+    /**
+     * 在确认常驻资源前，按执行器最终报告的绝对字节量扣除已落实的预留。
+     * 预热时已经限制过 KV 和模型存储，转为常驻后保持这两个上限不变。
+     * @param bytes 本卡工作区的常驻总字节。重复核对同一读数不再扣费，缩减或超出预留则拒绝发布。
+     */
+    void ConfirmScratch(uint64_t bytes) {
+        if (bytes < residentScratch || bytes - residentScratch > batchScratch || batchScratch > pending)
+            throw std::runtime_error("inconsistent worker resident workspace");
+
+        const size_t allocated = size_t(bytes - residentScratch);
+        batchScratch -= allocated;
+        pending -= allocated;
+        residentScratch = size_t(bytes);
+    }
 
     /**
      * 用预热期间的最小空闲量限制扩容。设备占用增长与已知布局取较大值，
@@ -57,7 +85,10 @@ struct WorkerStartupMemory {
             sample.states > modelStorageLimit - sample.weights - sample.kv)
             throw std::runtime_error("inconsistent worker warmup memory plan");
 
-        const size_t floor = size_t(sample.weights + sample.kv + sample.activeState);
+        const size_t storageRoom = modelStorageLimit - size_t(sample.weights + sample.kv + sample.states);
+        if (sample.residentScratch > storageRoom)
+            throw WarmupCapacityError("insufficient worker resident workspace");
+        const size_t floor = size_t(sample.weights + sample.kv + sample.activeState + sample.residentScratch);
         const size_t growth = before.free > sample.minFree ? before.free - size_t(sample.minFree) : 0;
         const size_t peak = std::max(floor, growth);
         const size_t extra = size_t(sample.states - sample.activeState);
@@ -67,15 +98,15 @@ struct WorkerStartupMemory {
                 " engine_bytes=" + std::to_string(engineLimit) + " min_free=" + std::to_string(sample.minFree) +
                 " additional_states=" + std::to_string(extra) + " pending_bytes=" + std::to_string(pending));
 
-        const auto available = std::min<uint64_t>(room - pending - extra,
-                                                 modelStorageLimit - sample.weights - sample.kv - sample.states);
+        const auto available = std::min(room - pending - extra, storageRoom - size_t(sample.residentScratch));
         if (sampling > available)
             throw WarmupCapacityError("insufficient worker sampling workspace");
         if (sample.batchScratch > available - sampling)
             throw WarmupCapacityError("insufficient worker batch workspace");
         batchScratch = size_t(sample.batchScratch);
         pending += batchScratch + sampling;
-        modelStorageLimit -= batchScratch + sampling;
+        residentScratch = size_t(sample.residentScratch);
+        modelStorageLimit -= batchScratch + sampling + residentScratch;
         warmupKVLimit = size_t(sample.kv) + (room - pending - extra);
     }
 };
@@ -145,8 +176,10 @@ public:
 
         const auto freeWithoutKV = now.free + size_t(existing);
         const auto growth = startup.before.free > freeWithoutKV ? startup.before.free - freeWithoutKV : 0;
-        const auto resident = std::max(size_t(weights), growth);
-        if (resident >= startup.engineLimit || weights >= startup.modelStorageLimit) return 0;
+        if (weights >= startup.modelStorageLimit || startup.residentScratch >= startup.engineLimit - weights)
+            return 0;
+        const auto resident = std::max(size_t(weights) + startup.residentScratch, growth);
+        if (resident >= startup.engineLimit) return 0;
         const auto room = std::min(startup.engineLimit - resident, freeWithoutKV);
         if (room <= startup.pending) return 0;
 
@@ -182,7 +215,9 @@ public:
             known += size_t(bytes);
         }
         const size_t growth = startup.before.free > after.free ? startup.before.free - after.free : 0;
-        const size_t resident = std::max(known, growth);
+        if (startup.residentScratch > startup.engineLimit - known)
+            throw std::runtime_error("resident workspace exceeds worker budget");
+        const size_t resident = std::max(known + startup.residentScratch, growth);
         if (resident >= startup.engineLimit)
             throw std::runtime_error("no worker memory after warmup: engine_bytes=" +
                                      std::to_string(startup.engineLimit) + " resident_bytes=" +
@@ -230,22 +265,35 @@ public:
      * @return 仅本实例有效的编号。失败时不计入已登记用量。
      */
     uint64_t Allocate(size_t bytes) {
-        const size_t available = std::min(RemainingBytes(), DeviceInfo().free);
-        if (!bytes || bytes > available || serial == UINT64_MAX)
-            throw std::runtime_error("worker allocation exceeds budget: required_bytes=" +
-                                     std::to_string(bytes) + " available_bytes=" + std::to_string(available));
-        const auto id = ++serial;
-        auto &block = allocations[id];
-        try {
-            block.address = driver.Allocate(bytes);
-            if (!block.address) throw std::runtime_error("worker allocation returned null");
-        } catch (...) {
-            allocations.erase(id);
-            throw;
-        }
-        block.bytes = bytes;
-        used += bytes;
-        return id;
+        return AllocateChecked(bytes, DeviceInfo().free);
+    }
+
+    /**
+     * 启动时按本卡实时余量逐笔申请。每次都保护其余待申请量、专用池缺口与批次工作区，
+     * 避免其他进程占用显存后仅检查当前小块而提前耗尽整份预留。
+     * @param plan 本次加载的预热计划，待申请量已经包含批次工作区。
+     * @param missing 尚未建立的模型状态池字节数。
+     * @param bytes 本次托管申请的字节数，不能跨越计划中的托管总量。
+     * @return 本卡分配编号。读数变化造成容量不足时，在调用分配器前拒绝。
+     */
+    uint64_t AllocateForLoad(const WorkerStartupMemory &plan, uint64_t missing, size_t bytes) {
+        const auto current = CheckLoadRoom(plan, missing);
+        const auto pending = plan.pending - plan.batchScratch - used;
+        if (bytes > pending) throw std::runtime_error("unplanned worker startup allocation");
+        return AllocateChecked(bytes, current.free);
+    }
+
+    /**
+     * 所有托管分配成功后复查本卡，覆盖最后一次分配产生的额外占用。
+     * @param plan 与申请时相同的启动计划。
+     * @param missing 尚未建立的模型状态池字节数。
+     * @return 当前设备读数。托管存储不齐或预留不足时抛出异常，禁止发布就绪。
+     */
+    DeviceMemoryInfo ConfirmLoad(const WorkerStartupMemory &plan, uint64_t missing) const {
+        const auto current = CheckLoadRoom(plan, missing);
+        if (plan.pending - plan.batchScratch != used)
+            throw std::runtime_error("incomplete worker startup allocation");
+        return current;
     }
 
     /** 借用至对应编号释放之前；禁止用地址本身作为归还凭证。 */
@@ -281,6 +329,50 @@ private:
     uint64_t serial{};                       ///< 本进程实例单调递增的分配编号。
     bool isolated{};                         ///< 释放结果异常时停止复用整个实例。
     std::map<uint64_t, Block> allocations;    ///< 未归还的底层分配，独占写入。
+
+    /**
+     * 比较同一块卡在规划和申请阶段的容量。实际占用已从驱动空闲量扣除，只保留未分配部分。
+     * @param plan 在本卡完成预热并提交托管额度的计划。
+     * @param missing 当前两种专用池尚需的物理字节，外部传入的无符号数不得导致累加溢出。
+     * @return 满足预留要求的设备读数，否则抛出异常。
+     */
+    DeviceMemoryInfo CheckLoadRoom(const WorkerStartupMemory &plan, uint64_t missing) const {
+        const auto current = DeviceInfo();
+        if (!limit || current.total != plan.before.total || plan.pending < plan.batchScratch ||
+            used > plan.pending - plan.batchScratch || plan.pending - plan.batchScratch > limit)
+            throw std::runtime_error("inconsistent worker startup allocation");
+        const auto pending = plan.pending - used;
+        if (pending > current.free || missing > current.free - pending)
+            throw std::runtime_error("worker startup reserve exhausted: free_bytes=" + std::to_string(current.free) +
+                                     " pending_bytes=" + std::to_string(pending) +
+                                     " state_bytes=" + std::to_string(missing));
+        return current;
+    }
+
+    /**
+     * 在同一次设备查询的结果上核对托管余额并登记实际分配。
+     * @param bytes 本次申请字节数。
+     * @param free 同一次预算核对取得的可用字节数。
+     * @return 成功后返回本卡唯一编号。失败时保持原已用额度。
+     */
+    uint64_t AllocateChecked(size_t bytes, size_t free) {
+        const size_t available = std::min(RemainingBytes(), free);
+        if (!bytes || bytes > available || serial == UINT64_MAX)
+            throw std::runtime_error("worker allocation exceeds budget: required_bytes=" +
+                                     std::to_string(bytes) + " available_bytes=" + std::to_string(available));
+        const auto id = ++serial;
+        auto &block = allocations[id];
+        try {
+            block.address = driver.Allocate(bytes);
+            if (!block.address) throw std::runtime_error("worker allocation returned null");
+        } catch (...) {
+            allocations.erase(id);
+            throw;
+        }
+        block.bytes = bytes;
+        used += bytes;
+        return id;
+    }
 
     void CheckDevice() const {
         if (isolated) throw std::runtime_error("worker GPU is isolated");

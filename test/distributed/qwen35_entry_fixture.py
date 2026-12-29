@@ -260,6 +260,10 @@ def resident_events(channel, report, data, case):
     if not data.get("stream_load"):
         return
     first = resident_load(report, 2)
+    if case.startswith("resident_load_moe_ep_"):
+        for worker in first["workers"][:-1]:
+            worker["free_pages"] = worker["total_pages"]
+        first["kv_cache_usage"] = 2 / first["workers"][-1]["total_pages"]
     if case == "resident_load_unbalanced":
         first["workers"][1]["free_pages"] += 1
     if case == "resident_load_drift":
@@ -291,8 +295,14 @@ def dp_pair(channel, reader, model, report, cache):
 
     def load(data, active, final):
         if data.get("stream_load"):
+            snapshot = resident_load(report, active)
+            if report.get("ep"):
+                # 每个请求在对应的独立 Attention 卡占一页，先结束第 2 个请求。
+                for worker in snapshot["workers"]:
+                    worker["free_pages"] = worker["total_pages"] - int(worker["rank"] < active)
+                snapshot["kv_cache_usage"] = int(active > 0) / snapshot["workers"][0]["total_pages"]
             send(channel, dict(event="load", id=data["id"], uuid=data["uuid"], sequence=int(final),
-                               phase="complete" if final else "running", **resident_load(report, active)))
+                               phase="complete" if final else "running", **snapshot))
 
     frames = []
     for index in (1, 2):
@@ -593,6 +603,13 @@ def serve(args, report, children, stack):
             if case.startswith("resident_prefix_host_"):
                 cfg = json.loads(os.environ["WEAVEINFER_WORKER_HICACHE"])
                 selective = case.endswith("_selective")
+                disk = case.startswith("resident_prefix_host_disk_")
+                if disk:
+                    if (cfg.get("hicache_disk_bytes") != "9007199254740993" or
+                            cfg.get("hicache_disk_dir") != str(Path(args["--model"]).resolve())):
+                        raise ValueError("wrong worker disk prefix configuration")
+                elif any(key in cfg for key in ("hicache_disk_bytes", "hicache_disk_dir")):
+                    raise ValueError("unexpected worker disk prefix configuration")
                 if (not cfg["enable_hierarchical_cache"] or cfg["enable_metrics"] or
                         cfg["local_processes"] != len(report["workers"]) or
                         cfg["available_bytes"] != str(64 << 30) or
@@ -606,11 +623,16 @@ def serve(args, report, children, stack):
                 base = ["text", "greedy", "gpu_sampling", "chunked_prefill", "prefix_cache", "preempt_release"]
                 if case.startswith("resident_prefix_host_"):
                     base.append("host_prefix")
+                    if disk and not case.endswith("_missing"):
+                        base.append("disk_prefix")
                 ranks = [list(base) for _ in report["workers"]]
                 report["model_features"] = dict(common=list(base), ranks=ranks)
                 if len(ranks) > 1:
                     ranks[0].append("optional_on_root")
                     ranks[-1].reverse()
+                if case.endswith("_disk_partial"):
+                    ranks[-1].remove("disk_prefix")
+                    report["model_features"]["common"].remove("disk_prefix")
                 fault = case.removeprefix("resident_prefix_caps_")
                 if fault == "count":
                     ranks.pop()
@@ -622,6 +644,8 @@ def serve(args, report, children, stack):
                     ranks[-1].remove("gpu_sampling")
                 elif fault == "prefix":
                     ranks[-1].remove("prefix_cache")
+                    # 公共能力必须与实际交集一致，才能单独检验该卡遗漏前缀能力时的拒绝。
+                    report["model_features"]["common"].remove("prefix_cache")
                 elif fault == "host":
                     ranks[0].append("host_prefix")
                 elif fault == "duplicate":
@@ -649,11 +673,13 @@ def serve(args, report, children, stack):
                 report.pop("prefix_cache")
             if case == "resident_prefix_bool":
                 report["prefix_cache"]["snapshot_pages"] = False
-        if case.startswith("resident_"):
+        if case.startswith("resident_") or (args.get("--cuda-graph") == "1" and len(cache) > 1):
             capability = dict(session_multiplex=1, kv_capacity=dict(page_tokens=128, max_available_pages=16),
                               request_deadline="monotonic_ns")
             if case.startswith("resident_load_"):
                 capability.update(load_stats=2, load=resident_load(report, 0))
+                if case == "resident_load_moe_ep_stats":
+                    capability.pop("load_stats")
                 if case.startswith("resident_load_dp_") and report["workers"][0]["device"] != 0:
                     if case.endswith("_fallback"):
                         capability.pop("request_deadline")
@@ -704,11 +730,17 @@ def serve(args, report, children, stack):
         with channel.makefile("rb") as reader:
             if case.startswith("resident_load_dp_final_") and not report["workers"][0]["device"]:
                 return fail_group(channel, reader, case.removeprefix("resident_load_dp_final_"))
-            if case.startswith("resident_load_dp_pair_"):
+            if case.startswith(("resident_load_dp_pair_", "resident_load_moe_ep_pair_", "resident_load_text_pair_")):
                 dp_pair(channel, reader, Path(args["--model"]), report, cache)
             while header := reader.read(4):
                 data = json.loads(reader.read(struct.unpack("!I", header)[0]))
                 if data["op"] == "shutdown":
+                    if case == "exact_changed":
+                        report["cuda_graph_padding"] = True
+                    if case == "tp_changed_peer":
+                        report["model_features"]["ranks"][-1].append("private_extension")
+                    if case == "graph_lost_at_shutdown":
+                        report.pop("model_features")
                     if case == "resident_prefix_caps_lost":
                         report.pop("model_features")
                     if case == "resident_prefix_caps_changed":
@@ -808,6 +840,8 @@ def serve(args, report, children, stack):
                     return
                 result = dict(report, event="result", id=data["id"], uuid=data["uuid"], request=data["request"],
                               token_ids=[3], finish_reason="length", reusable=True, cache_after_generate=cache)
+                if case == "graph_changed_result":
+                    result["execution"] = "eager"
                 if case == "resident_load_dp_cache":
                     result.pop("prefix_cache", None)
                     result["restored_tokens"] = 0 if data["id"] == 1 else 128
@@ -833,7 +867,10 @@ def main():
     """/** 核对入口下发的真实参数，使用继承进程组的子进程模拟 Worker。 */"""
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
     devices = [int(d) for d in args["--devices"].split(",")]
-    if args.get("--model-type") != "qwen3_5" or len(devices) != len(set(devices)) or min(devices) < 0:
+    moe = Path(args["--model"]).name.startswith(
+        ("resident_moe_", "resident_load_dp_moe_", "resident_load_dp_pair_moe_", "resident_load_moe_ep_"))
+    target = "qwen3_5_moe" if moe else "qwen3_5"
+    if args.get("--model-type") != target or len(devices) != len(set(devices)) or min(devices) < 0:
         raise ValueError("unexpected executor or devices")
     model = Path(args["--model"])
     with ExitStack() as stack:
@@ -844,6 +881,51 @@ def main():
         report = dict(status="PASS", backend=f"qwen35_process_tp{len(devices)}_eager", execution="eager", model_type="qwen3_5",
                       gpu_memory_utilization=args.get("--gpu-memory-utilization", "0.90"),
                       coordinator_pid=os.getpid(), workers=workers)
+        if args.get("--cuda-graph") == "1":
+            names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "decode_graph_1"]
+            ranks = [list(names) for _ in devices]
+            common = list(names)
+            report.update(backend=f"qwen35_process_tp{len(devices)}_decode_graph", execution="decode_cuda_graph",
+                          model_features=dict(common=common, ranks=ranks))
+            if model.name == "tp_missing_peer":
+                ranks.pop()
+            if model.name == "tp_peer_no_graph":
+                ranks[-1].pop()
+            if model.name == "tp_bad_union":
+                ranks[0].append("private_extension")
+                common.append("private_extension")
+            if model.name == "tp_above_slots":
+                ranks[0].append("decode_graph_2")
+            if model.name == "tp_reversed":
+                common.reverse()
+            if model.name == "tp_duplicate_size":
+                ranks[-1].append("decode_graph_1")
+            if model.name == "tp_bad_size":
+                ranks[-1].append("decode_graph_01")
+            if model.name == "tp_large_size":
+                ranks[-1].append("decode_graph_17")
+            if model.name == "tp_unpaired":
+                ranks[-1].append("decode_graph_pad_4")
+            if model.name in ("tp_private", "tp_no_pad"):
+                ranks[-1].extend(["decode_graph_4", "decode_graph_pad_4"])
+            if model.name == "tp_common_pad":
+                for features in [common, *ranks]:
+                    features.extend(["decode_graph_4", "decode_graph_pad_4"])
+            report["cuda_graph_padding"] = args.get("--cuda-graph-padding", "1") == "1"
+            if model.name == "exact_missing":
+                report.pop("cuda_graph_padding")
+            if model.name == "exact_ignored":
+                report["cuda_graph_padding"] = True
+            if model.name == "exact_integer":
+                report["cuda_graph_padding"] = 0
+            if model.name == "graph_missing":
+                report.pop("model_features")
+            if model.name == "graph_wrong_rank":
+                report["model_features"]["ranks"][0].pop()
+            if model.name == "graph_wrong_mode":
+                report["execution"] = "eager"
+            if model.name == "graph_unexpected_backend":
+                report["backend"] = "qwen35_process_tp1_eager"
         if model.name.startswith("resident_load_dp_"):
             # 保留每次启动的真实 PID，启动在最后一个副本失败时也能逐组核实清理。
             (model / f"startup-{os.getpid()}.json").write_text(
@@ -891,6 +973,39 @@ def main():
                 dict(max_batch=1, max_batched_tokens=tokens, prefill_limit=2048, worker_pid=child.pid + 1,
                      status="capacity", reason="simulated warmup capacity"),
                 dict(max_batch=1, max_batched_tokens=1024, prefill_limit=1024, worker_pid=child.pid, status="ready")]
+        if moe:
+            if model.name == "resident_moe_budget" and os.getenv("WEAVEINFER_WORKER_WEIGHT_READERS") != "3":
+                raise ValueError("incorrect worker reader count")
+            expert = model.name.startswith("resident_load_moe_ep_")
+            if ((not expert and len(devices) != 1) or args.get("--cuda-graph") == "1" or
+                    args.get("--prefix-cache") == "1"):
+                raise ValueError("unexpected MoE options")
+            names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "preempt_release"]
+            backend = "qwen35_moe_process_tp1_eager"
+            if expert:
+                size = len(devices)
+                if any(args[k] != str(size) for k in ("--attention-dp", "--ep")):
+                    raise ValueError("unexpected expert group")
+                names.append("expert_parallel")
+                backend = f"qwen35_moe_process_ep{size}_eager"
+                report.update(ep=size, attention_dp=size, dp_routing=args["--dp-routing"])
+            else:
+                workers[0].update(device_total_bytes=str(24 << 30), gpu="fixture")
+            report.update(backend=backend, model_type=target,
+                          model_features=dict(common=names, ranks=[list(names) for _ in devices]))
+            if model.name == "resident_load_moe_ep_members":
+                report["model_features"]["ranks"][-1].remove("expert_parallel")
+                report["model_features"]["common"].remove("expert_parallel")
+            elif model.name == "resident_load_moe_ep_policy":
+                report["dp_routing"] = "bogus"
+            elif model.name == "resident_load_moe_ep_count":
+                report["ep"] = 2.0
+            elif model.name == "resident_load_moe_ep_attention":
+                report.pop("attention_dp")
+            if model.name == "resident_moe_identity":
+                report["model_type"] = "qwen3_5"
+            elif model.name == "resident_moe_features":
+                report.pop("model_features")
         (model / "started.json").write_text(json.dumps(report))
         if model.name == "ratio_missing":
             report.pop("gpu_memory_utilization")
@@ -902,10 +1017,12 @@ def main():
             serve(args, report, children, stack)
         else:
             request = json.loads(Path(args["--request"]).read_text())
-            if len(devices) > 1:
+            if moe or len(devices) > 1 or args.get("--cuda-graph") == "1":
                 report["cache_after_generate"] = [dict(active=False, tokens=0, capacity=0, device_bytes=0)
                                                   for _ in devices]
                 report["cache_after_unload"] = [dict(item) for item in report["cache_after_generate"]]
+                if model.name == "graph_bad_release":
+                    report["cache_after_unload"][0]["active"] = True
                 if model.name == "tp_missing_release":
                     report["cache_after_generate"].pop()
                 if model.name == "tp_bool_release":

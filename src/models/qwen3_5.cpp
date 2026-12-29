@@ -12,9 +12,11 @@
 #include <atomic>
 #include <chrono>
 #include <climits>
+#include <cstdio>
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -29,6 +31,8 @@
 #ifdef USE_CUDA
 #include "models/qwen3_cuda_common.h"
 #include "models/qwen3_5_projection.h"
+#include "devices/cuda/attention/fastllm-attention-backend.h"
+#include "../distributed/worker_cuda_graph.h"
 #endif
 
 #ifdef USE_TFACC
@@ -131,6 +135,7 @@ namespace weaveinfer {
     static constexpr float QWEN35_MTP_TYPICAL_POSTERIOR_ALPHA = 0.3f;
     static constexpr int QWEN35_MTP_PREFIX_SNAPSHOT_MAX =
         QWEN35_MTP_FAST_SEQ_MAX - 1;
+    static_assert(Qwen3_5Model::ProcessVerification::maxDrafts == QWEN35_MTP_PREFIX_SNAPSHOT_MAX);
     static constexpr int QWEN35_MTP_PREFIX_SNAPSHOT_BATCH_MAX = 4;
     static constexpr int QWEN35_BATCH_PREFILL_SEQ_MAX = 4096;
 
@@ -4903,6 +4908,59 @@ namespace weaveinfer {
             }
         }
 
+        /**
+         * 用验证行已提交的同源主机与设备页表调用公共分页注意力。执行器在本次前向期间
+         * 独占本行，所有全注意力层读取同一份映射。后端失败时不能改用另一条路径重复提交。
+         * @param state 请求本轮固定输入与页表，主机镜像在写页前已核对。
+         * @param q 本卡 FP16 [H,T,D] 查询，T 为真实输入加候选数量。
+         * @param key 当前层 K 页引用。
+         * @param value 同层 V 页引用。
+         * @param output 预留的 FP16 结果，返回时按 [T,H,D] 排列。
+         * @param group 每个 KV 头对应的查询头数。
+         * @param layer 从零开始的模型层号。
+         * @param device 当前 Worker 所属设备。
+         * @param graphOwner 图预热及捕获时的计划所有者，普通验证为空。
+         */
+        static void Qwen35VerificationAttention(Qwen3_5Model::ProcessVerification &state, Data &q,
+                Data &key, Data &value, Data &output, int group, int layer, int device, const void *graphOwner) {
+            if (q.dims.size() != 3 || q.dims[1] <= 1 || q.dims[2] <= 0 || q.dataType != DataType::FLOAT16 ||
+                !q.cudaData || !output.cudaData || q.cudaData == output.cudaData || output.dataType != q.dataType ||
+                output.dataDevice != DataDevice::CUDA || output.expansionSize < q.Count(0) ||
+                output.dataDeviceIds != q.dataDeviceIds)
+                throw std::runtime_error("invalid Qwen3.5 verification attention buffers");
+            output.Resize(q.dims);
+
+            CudaAttentionInvocation call;
+            call.cacheLayout = CudaAttentionCacheLayout::PAGED;
+            call.phase = CudaAttentionPhase::PREFILL;
+            call.dataType = q.dataType;
+            call.deviceId = device;
+            call.batch = 1;
+            call.group = group;
+            call.headDim = q.dims[2];
+            call.scale = 1.0f / std::sqrt(float(call.headDim));
+            call.attentionType = 1;
+            call.inited = layer > 0;
+            call.sync = false;
+            call.hostPageTableCurrent = true;
+            call.enableCudaGraph = graphOwner != nullptr;
+            call.graphResourceOwner = graphOwner;
+            call.q = &q;
+            call.kCaches = &key;
+            call.vCaches = &value;
+            call.qSizes = &state.queries;
+            call.pageSizes = &state.pageSizes;
+            call.pageIndexs = &state.pages;
+            call.lastPageLens = &state.tail;
+            call.output = &output;
+
+            std::string backend, error;
+            if (!RunCudaAttentionBackend(call, backend, error))
+                throw std::runtime_error("Qwen3.5 verification attention: " + error);
+            if (output.dims != std::vector<int>{q.dims[1], q.dims[0], q.dims[2]})
+                throw std::runtime_error("invalid Qwen3.5 verification attention result");
+        }
+
         static void Qwen35CudaAttentionPagedBlock(
                 Qwen3CudaDirectRunner &runner,
                 Data *attenInput,
@@ -5032,6 +5090,7 @@ namespace weaveinfer {
             }
 
             if (isPrefill) {
+                auto *verify = trace ? trace->verification : nullptr;
                 bool fusedPrefill = Qwen35CudaTryQGateKVPrefill(
                     runner, *merged, *qNormWeight, *kNormWeight,
                     *allPositionIds, *q, *gate, *k, *v,
@@ -5059,16 +5118,38 @@ namespace weaveinfer {
                     Qwen35CudaApplyRotary(runner, *k, *allPositionIds,
                                           rotaryDim, mropeSections, ropeBase, ropeScale);
 
-                    Qwen3CudaPermuteSelf(runner, *q, {0, 2, 1, 3});
-                    Qwen3CudaPermuteSelf(runner, *k, {0, 2, 1, 3});
-                    Qwen3CudaPermuteSelf(runner, *v, {0, 2, 1, 3});
+                    if (verify) {
+                        // 门控已拆出，原 Q+Gate 区可承接头优先的查询。K、V 直接按位置写页。
+                        if (bsz != 1 || qgate->cudaData == q->cudaData || qgate->expansionSize < q->Count(0))
+                            throw std::runtime_error("invalid Qwen3.5 verification query scratch");
+                        Qwen3CudaPermuteTo(runner, *q, {0, 2, 1, 3}, *qgate);
+                        q = qgate;
+                    } else {
+                        Qwen3CudaPermuteSelf(runner, *q, {0, 2, 1, 3});
+                        Qwen3CudaPermuteSelf(runner, *k, {0, 2, 1, 3});
+                        Qwen3CudaPermuteSelf(runner, *v, {0, 2, 1, 3});
+                        k->Reshape({-1, seqlen, headDim});
+                        v->Reshape({-1, seqlen, headDim});
+                    }
                     q->Reshape({-1, seqlen, headDim});
-                    k->Reshape({-1, seqlen, headDim});
-                    v->Reshape({-1, seqlen, headDim});
                 }
 
                 if (trace && trace->heads) trace->heads(layerIdx, "query", *q);
-                if (batch == 1) {
+                if (verify) {
+                    Data &pastKey = *(*batchPastKeys)[0];
+                    Data &pastValue = *(*batchPastValues)[0];
+                    if (batch != 1 || !pastKey.pagedKVCacheData || !pastValue.pagedKVCacheData ||
+                        pastKey.pageIndex != verify->pages.cpuIntDatas || pastValue.pageIndex != pastKey.pageIndex ||
+                        pastKey.lastPageLen != verify->tail.cpuIntDatas.at(0) || pastValue.lastPageLen != pastKey.lastPageLen ||
+                        k->dims.size() != (fusedPrefill ? 3u : 4u) || k->dims[1] != seqlen ||
+                        seqlen != verify->queries.cpuIntDatas.at(1))
+                        throw std::runtime_error("inconsistent Qwen3.5 verification KV table");
+
+                    if (trace->beforeAppend) trace->beforeAppend(layerIdx, *k, *v);
+                    if (!FastllmCudaAppendPagedKVPairFP16(*k, *v, *pastKey.pagedKVCacheData,
+                            *pastValue.pagedKVCacheData, verify->pages, verify->pageSizes, verify->tail))
+                        throw std::runtime_error("failed to append Qwen3.5 verification KV");
+                } else if (batch == 1) {
                     Data &pastKey = *(*batchPastKeys)[0];
                     Data &pastValue = *(*batchPastValues)[0];
                     Data kCacheDesc = makeCacheDesc(*k, pastKey.dataType);
@@ -5106,18 +5187,24 @@ namespace weaveinfer {
                 Data &vCaches = *(*batchPastValues)[0];
                 Data &qForAttention =
                     preparePagedAttentionQ(*q, kCaches.dataType);
-                Qwen3CudaGeneratePagedBatchParams(
-                    runner, qForAttention, *batchPastKeys, batch,
-                    *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
-                    seqLens);
-                Qwen3CudaAttentionPagedBatch(
-                    runner, qForAttention, kCaches, vCaches,
-                    *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
-                    *attenOutput, group,
-                    1.0f / std::sqrt((float)headDim),
-                    1, layerIdx > 0,
-                    enableFlashInferCudaGraph,
-                    flashInferCudaGraph);
+                if (verify) {
+                    Qwen35VerificationAttention(*verify, qForAttention, kCaches, vCaches,
+                                                *attenOutput, group, layerIdx, runner.DeviceId(),
+                                                trace->verificationGraphOwner);
+                } else {
+                    Qwen3CudaGeneratePagedBatchParams(
+                        runner, qForAttention, *batchPastKeys, batch,
+                        *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
+                        seqLens);
+                    Qwen3CudaAttentionPagedBatch(
+                        runner, qForAttention, kCaches, vCaches,
+                        *qSizes, *pageSizes, *pageIndexs, *lastPageLens,
+                        *attenOutput, group,
+                        1.0f / std::sqrt((float)headDim),
+                        1, layerIdx > 0,
+                        enableFlashInferCudaGraph,
+                        flashInferCudaGraph);
+                }
                 attenOutput->Reshape(
                     {1, seqlen, numAttentionHeads * headDim});
             } else {
@@ -6281,7 +6368,7 @@ namespace weaveinfer {
             if (trace && trace->progress &&
                 (event == Event::Chunk || event == Event::Single || event == Event::Fused)) {
                 trace->progress->Record(layer, Qwen35CacheProgress::Write::Recurrent,
-                                        event == Event::Chunk ? tokens : 1);
+                                        tokens);
             }
             if (trace && trace->recurrent) trace->recurrent(layer, event, state);
         }
@@ -6603,8 +6690,8 @@ namespace weaveinfer {
     }
 
     void Qwen3_5Model::BindProcessLayerPlan(const std::string &order, ProcessEmbedding embedding,
-                                             ProcessProjectionSum sum) {
-        if (sum && !embedding) throw std::invalid_argument("missing Qwen3.5 process TP embedding");
+                                             ProcessProjectionSum sum, ProcessDraftSelection select) {
+        if ((sum || select) && !embedding) throw std::invalid_argument("missing Qwen3.5 process TP embedding");
         if (!processLayers.empty()) throw std::logic_error("Qwen3.5 process layers already bound");
         if (num_experts > 0 || block_cnt <= 0 || order.size() != size_t(block_cnt))
             throw std::invalid_argument("invalid Qwen3.5 dense layer count or architecture");
@@ -6634,6 +6721,7 @@ namespace weaveinfer {
         }
         processEmbedding = std::move(embedding);
         processProjectionSum = std::move(sum);
+        processSelectDraft = std::move(select);
         processLayers = std::move(layers);
     }
 
@@ -8114,6 +8202,169 @@ namespace weaveinfer {
         return this->threadTpEmptyBiases[name];
     }
 
+#ifdef USE_CUDA
+    /**
+     * 稠密进程定长批次 Decode 图。页池和权重归本模型，工作区和线性层中转张量归该图。
+     * 不把请求的地址写入计算图。当前请求的页号和单步输入每次重填，线性状态在本卡流上双向复制。
+     * 不使用线程后端的槽池、图表、捕获开关或失败重试。
+     */
+    struct Qwen3_5Model::DenseProcessGraph {
+        Qwen35CudaGraphDecodeState meta;  ///< 仅保存本规格的主机元数据，原始图句柄始终为空。
+        Qwen35CudaGraphWorkspace buffers; ///< 固定的输入、页表、计算工作区和 FP32 输出。
+        std::vector<std::pair<Data, Data>> linear; ///< 每个线性层独占 FP16 [B,C,4] 和物理 [B,H,V,K]。
+        std::vector<std::vector<std::pair<Data, Data>>> seed; ///< 各行预热专用，确认流完成后归还。失败时随隔离的实例处理。
+        std::vector<void *> addresses;    ///< 捕获时按层登记的缓存及工作区地址，回放前按原顺序逐一匹配。
+        std::vector<std::pair<int, Qwen35CacheProgress::Write>> writes; ///< 捕获算子实际提交的层序，仅回放完成后发布。
+        distributed::WorkerCudaGraph graph; ///< 唯一可执行图，销毁前必须确认本卡访问结束。
+        bool traceLaunch{}; ///< 由本次输入重置，只在多卡故障验收时输出实际提交边界。
+
+        /** 取得本轮的设备地址顺序。全注意力仅记录池首址，页号不固定。 */
+        std::vector<void *> BoundAddresses(const std::vector<std::pair<Data *, Data *>> &inputs) const {
+            std::vector<void *> result;
+            result.reserve(inputs.size() * 2 + 80);
+            Qwen35VisitCudaGraphWorkspaceData(buffers, [&](const Data &data) { result.push_back(data.cudaData); });
+            // 同层各行使用同一对页池，填充行没有请求描述符，只绑定一份层地址。
+            for (size_t i = 0; i < linear.size(); ++i) {
+                const auto &layer = linear[i];
+                if (layer.first.cudaData) {
+                    result.push_back(layer.first.cudaData);
+                    result.push_back(layer.second.cudaData);
+                } else {
+                    for (auto *cache : {inputs[i].first, inputs[i].second}) {
+                        if (!cache->pagedKVCacheData || !cache->pagedKVCacheData->cudaData)
+                            throw std::runtime_error("missing Qwen3.5 graph page pool");
+                        result.push_back(cache->pagedKVCacheData->cudaData);
+                    }
+                    for (size_t j = i + linear.size(); j < inputs.size(); j += linear.size()) {
+                        if (inputs[j].first->pagedKVCacheData != inputs[i].first->pagedKVCacheData ||
+                            inputs[j].second->pagedKVCacheData != inputs[i].second->pagedKVCacheData)
+                            throw std::runtime_error("inconsistent Qwen3.5 graph layer pool");
+                    }
+                }
+            }
+            return result;
+        }
+
+        /**
+         * 在正式回放完成后回读固定区，仅验收入口开启。核对设备页表与主机实际追加的物理页。
+         * @param row 本轮在图中的真实行号，按该行页表区间导出。
+         * @param path 本请求代次及位置对应的独占文件。依次保存 FP32 输入和位置、INT32 插入页、页内偏移及有效页表。
+         */
+        void TraceInput(const std::string &path, size_t row) const {
+            const auto &buf = buffers.buffers;
+            std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wbx"), std::fclose);
+            if (!file) throw std::runtime_error("cannot create graph input trace");
+            auto read = [&](const Data &src, void *out, size_t offset, size_t bytes) {
+                if (!src.cudaData || !bytes || offset > src.GetBytes() || bytes > src.GetBytes() - offset)
+                    throw std::runtime_error("invalid graph input storage");
+                const auto *data = static_cast<const uint8_t *>(src.cudaData) + offset;
+                distributed::RequireWorkerCuda(cudaMemcpy(out, data, bytes, cudaMemcpyDeviceToHost),
+                                               "read Qwen3.5 graph input");
+                if (std::fwrite(out, 1, bytes, file.get()) != bytes)
+                    throw std::runtime_error("cannot write graph input trace");
+            };
+
+            float id, position;
+            int page, offset;
+            const int first = meta.lastPageSizesHost.at(row);
+            const int end = meta.lastPageSizesHost.at(row + 1);
+            if (first < 0 || first >= end || size_t(end) > meta.lastPageIndexHost.size())
+                throw std::runtime_error("invalid graph page interval");
+            std::vector<int> pages(end - first);
+            read(buffers.inputIds, &id, row * sizeof(id), sizeof(id));
+            read(buffers.positionIds, &position, row * sizeof(position), sizeof(position));
+            read(buf.insertIndexs, &page, row * sizeof(page), sizeof(page));
+            read(buf.insertPositions, &offset, row * sizeof(offset), sizeof(offset));
+            read(buf.pageIndexs, pages.data(), first * sizeof(int), pages.size() * sizeof(int));
+            // insertPositions 从零计，lastPageLens 是追加后的有效长度。
+            if (meta.lastInsertIndexHost.at(row) != page || meta.lastDecodePageLensHost.at(row) - 1 != offset ||
+                !std::equal(pages.begin(), pages.end(), meta.lastPageIndexHost.begin() + first) ||
+                std::fclose(file.release()) != 0)
+                throw std::runtime_error("inconsistent graph input trace");
+        }
+
+        /**
+         * 同流搬运一行连续 FP16 状态。只有捕获前的首行可以为整批分配固定地址。
+         * @param state 请求私有卷积 [1,C,4] 或物理 VK 布局的递归矩阵 [1,H,V,K]。
+         * @param packed 本图按行连续排列的中转张量，首维等于 batch。
+         * @param row 本轮计划内行号。
+         * @param batch 图规格。
+         * @param prepare 仅用于预热建图，回放时不得换址。
+         * @param restore 回放后写回原请求，其他时候从请求读入。
+         */
+        static void Copy(Data &state, Data &packed, int row, int batch, bool prepare, bool restore) {
+            if (!state.cudaData || state.dataType != DataType::FLOAT16 || state.dims.empty() ||
+                state.dims.front() != 1 || !state.GetBytes() || row < 0 || row >= batch)
+                throw std::runtime_error("invalid Qwen3.5 graph row");
+            auto dims = state.dims;
+            dims[0] = batch;
+            if (prepare && !row) {
+                packed.dataType = state.dataType;
+                packed.UpdateUnitSize();
+                packed.dataDevice = DataDevice::CUDA;
+                packed.dataDeviceIds = state.dataDeviceIds;
+                packed.Resize(dims);
+                packed.Allocate(false);
+            }
+            const auto bytes = state.GetBytes();
+            if (!packed.cudaData || packed.cudaData == state.cudaData || packed.dims != dims ||
+                packed.dataType != state.dataType || packed.GetBytes() != bytes * batch)
+                throw std::runtime_error("invalid Qwen3.5 graph linear storage");
+
+            auto *slot = static_cast<uint8_t *>(packed.cudaData) + bytes * row;
+            distributed::RequireWorkerCuda(cudaMemcpyAsync(restore ? state.cudaData : slot,
+                restore ? slot : state.cudaData, bytes, cudaMemcpyDeviceToDevice, cudaStreamPerThread),
+                "copy Qwen3.5 graph linear state");
+        }
+    };
+#endif
+
+    void Qwen3_5Model::CaptureProcessGraph(int rows) {
+#ifndef USE_CUDA
+        throw std::logic_error("process graph requires CUDA");
+#else
+        if ((rows != 1 && rows != 2 && rows != 4) || processGraphs.count(rows) || !processEmbedding || num_experts ||
+            processLayers.empty() || processLayers.size() != size_t(block_cnt) ||
+            dataType != DataType::FLOAT16 || rope_type == RoPEType::DYMAMIC_NTK)
+            throw std::logic_error("unsupported Qwen3.5 process graph binding");
+
+        auto &processGraph = processGraphs[rows];
+        processGraph = std::make_shared<DenseProcessGraph>();
+        processGraph->linear.resize(block_cnt);
+        auto &seed = processGraph->seed;
+        seed.resize(rows);
+        // 不经过调度、缓存索引和采样。各行使用不同临时页，流完成后归还。
+        Data logits(DataType::FLOAT32);
+        std::vector<std::pair<Data *, Data *>> inputs;
+        for (auto &layers : seed) {
+            layers.reserve(block_cnt);
+            for (int i = 0; i < block_cnt; ++i) {
+                auto &pair = layers.emplace_back(std::piecewise_construct,
+                    std::forward_as_tuple(DataType::FLOAT16), std::forward_as_tuple(DataType::FLOAT16));
+                pair.first.SetKVCache();
+                pair.second.SetKVCache();
+            }
+            ForwardProcessTokens(std::vector<uint32_t>(8, 1), 0, layers, logits, true);
+            for (auto &pair : layers) inputs.emplace_back(&pair.first, &pair.second);
+        }
+        Data ids(DataType::FLOAT32, {1, rows}, std::vector<float>(rows, 1));
+        Data positions(DataType::FLOAT32, {1, rows}, std::vector<float>(rows, 8));
+        if (!ForwardSingleGPUDecodeGraph(FastllmCudaGetDevice(), {}, rows, ids, positions, std::vector<int>(rows, 1), inputs,
+                                          true, false, false, true, threadTpPagedCacheBase, logits, nullptr, true))
+            throw std::runtime_error("cannot prepare Qwen3.5 process decode graph");
+        distributed::RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "finish Qwen3.5 graph preparation");
+        seed.clear();
+#endif
+    }
+
+    void Qwen3_5Model::ReleaseProcessGraph() {
+#ifdef USE_CUDA
+        for (auto &entry : processGraphs)
+            if (entry.second) entry.second->graph.Invalidate();
+        processGraphs.clear();
+#endif
+    }
+
     bool Qwen3_5Model::ForwardSingleGPUDecodeGraph(
             int gpuId,
             std::map <int, int> ratios,
@@ -8128,15 +8379,26 @@ namespace weaveinfer {
             bool firstTensorParallelRank,
             int pagedCacheLayerOffset,
             Data &logits,
-            Data *precomputedHiddenStates) {
+            Data *precomputedHiddenStates, bool scheduledGraph, int paddingPage) {
 #ifndef USE_CUDA
         return false;
 #else
         (void)ratios;
-        const int maxCudaGraphDecodeBatch = Qwen35MaxCudaGraphDecodeBatch(this);
-        if (!Qwen35CudaGraphEnabled() || batch <= 0 || batch > maxCudaGraphDecodeBatch ||
+        if (!scheduledGraph && !processLayers.empty()) return false;
+        auto *local = scheduledGraph ? processGraphs.at(batch).get() : nullptr;
+        if (scheduledGraph) {
+            if (!local || tensorParallel || precomputedHiddenStates)
+                throw std::logic_error("invalid scheduled Qwen3.5 graph");
+            local->graph.RequireWritable(cudaStreamPerThread);
+        }
+        // 只有已捕获的四行进程图允许一个隔离尾行。预热捕获、线程和精确回放都使用完整批次。
+        if (paddingPage >= 0 && (!local || batch != 4 || !local->meta.captured))
+            throw std::logic_error("invalid decode graph padding");
+        const int realBatch = batch - int(paddingPage >= 0);
+        const int maxCudaGraphDecodeBatch = local ? batch : Qwen35MaxCudaGraphDecodeBatch(this);
+        if ((!local && !Qwen35CudaGraphEnabled()) || batch <= 0 || batch > maxCudaGraphDecodeBatch ||
             !all1 || isPrefill || (int)seqLens.size() < batch ||
-            (int)pastKeyValues.size() < batch * block_cnt || seqLens[0] != 1 ||
+            (int)pastKeyValues.size() < realBatch * block_cnt || seqLens[0] != 1 ||
             positionIds.Count(0) != (uint64_t)batch) {
             return false;
         }
@@ -8156,7 +8418,7 @@ namespace weaveinfer {
         std::vector<int> linearLayers;
         attentionLayers.reserve(block_cnt);
         linearLayers.reserve(block_cnt);
-        if ((int)threadTpLinearAttentionLayers.size() != block_cnt) {
+        if (!local && (int)threadTpLinearAttentionLayers.size() != block_cnt) {
             threadTpLinearAttentionLayers.assign(block_cnt, 0);
             for (int i = 0; i < block_cnt; i++) {
                 threadTpLinearAttentionLayers[i] =
@@ -8167,7 +8429,7 @@ namespace weaveinfer {
             }
         }
         for (int i = 0; i < block_cnt; i++) {
-            if (threadTpLinearAttentionLayers[i] != 0) {
+            if (local ? processLayers.at(i).linear : threadTpLinearAttentionLayers[i] != 0) {
                 linearLayers.push_back(i);
             } else {
                 attentionLayers.push_back(i);
@@ -8224,7 +8486,7 @@ namespace weaveinfer {
         int firstAttentionLayer = attentionLayers[0];
         int currentTokens = 0;
         for (int layer : attentionLayers) {
-            for (int b = 0; b < batch; b++) {
+            for (int b = 0; b < realBatch; b++) {
                 Data *pastKey = pastKeyValues[b * block_cnt + layer].first;
                 Data *pastValue = pastKeyValues[b * block_cnt + layer].second;
                 if (pastKey == nullptr || pastValue == nullptr ||
@@ -8247,7 +8509,7 @@ namespace weaveinfer {
         if (rope_type == RoPEType::DYMAMIC_NTK && currentTokens + 1 >= max_positions) {
             return false;
         }
-        if (currentTokens < 8) {
+        if (currentTokens < (local ? 1 : 8)) {
             return false;
         }
 
@@ -8261,7 +8523,7 @@ namespace weaveinfer {
         std::vector<const Data*> currentPastKeyHosts(batch, nullptr);
         std::vector<bool> needNewPageHost(batch, false);
         bool anyNeedNewPage = false;
-        for (int b = 0; b < batch; b++) {
+        for (int b = 0; b < realBatch; b++) {
             Data *firstKeyBeforeUpdate = pastKeyValues[b * block_cnt + firstAttentionLayer].first;
             currentPastKeyHosts[b] = firstKeyBeforeUpdate;
             needNewPageHost[b] = firstKeyBeforeUpdate->pageIndex.empty() ||
@@ -8283,16 +8545,16 @@ namespace weaveinfer {
         if (graphMaxPagesPerRequest <= 0) {
             return false;
         }
-        int graphPlanPagesPerRequest = graphMaxPagesPerRequest;
-        int graphPageLen =
-            pastKeyValues[firstAttentionLayer].first->pageLen;
+        int graphPageLen = pastKeyValues[firstAttentionLayer].first->pageLen;
+        int graphPlanPagesPerRequest = local ? std::min(graphMaxPagesPerRequest, 2048 / graphPageLen)
+                                             : graphMaxPagesPerRequest;
         if (max_positions > 0 && graphPageLen > 0) {
             int contextPages =
                 (max_positions + graphPageLen - 1) / graphPageLen;
             graphPlanPagesPerRequest = std::min(
                 graphPlanPagesPerRequest, std::max(1, contextPages));
         }
-        for (int b = 0; b < batch; b++) {
+        for (int b = 0; b < realBatch; b++) {
             Data *firstKey = pastKeyValues[b * block_cnt + firstAttentionLayer].first;
             int prospectivePages = (int)firstKey->pageIndex.size() +
                                    (needNewPageHost[b] ? 1 : 0);
@@ -8307,7 +8569,7 @@ namespace weaveinfer {
         int pageIndexCapacity = batch * graphPlanPagesPerRequest;
 
         for (int layer : linearLayers) {
-            for (int b = 0; b < batch; b++) {
+            for (int b = 0; b < realBatch; b++) {
                 Data *convCache = pastKeyValues[b * block_cnt + layer].first;
                 Data *recurrentState = pastKeyValues[b * block_cnt + layer].second;
                 if (convCache == nullptr || recurrentState == nullptr ||
@@ -8320,8 +8582,8 @@ namespace weaveinfer {
             }
         }
 
-        Qwen35CudaGraphDecodeState &state = GetQwen35CudaGraphDecodeState(this, gpuId, batch);
-        Qwen35CudaGraphWorkspace &workspace = GetQwen35CudaGraphWorkspace(this, gpuId);
+        Qwen35CudaGraphDecodeState &state = local ? local->meta : GetQwen35CudaGraphDecodeState(this, gpuId, batch);
+        Qwen35CudaGraphWorkspace &workspace = local ? local->buffers : GetQwen35CudaGraphWorkspace(this, gpuId);
         // Every captured shape shares the same device addresses. Serialize all
         // replay/capture and metadata updates on this model/GPU workspace.
         std::unique_lock<std::mutex> workspaceLock(workspace.mutex);
@@ -8336,8 +8598,7 @@ namespace weaveinfer {
         // shape first and later grow the workspace, invalidating that graph.
         // The dedicated pass captures max batch first and is the sole owner of
         // graph creation; serving only replays those prepared shapes.
-        bool allowCapture =
-            cudaGraphPreCaptureRunning.load(std::memory_order_acquire);
+        bool allowCapture = local || cudaGraphPreCaptureRunning.load(std::memory_order_acquire);
         if (!state.captured && !allowCapture) {
             return false;
         }
@@ -8349,12 +8610,38 @@ namespace weaveinfer {
         workspace.buffers.linearConvCaches.resize(batch);
         workspace.buffers.recurrentStates.resize(batch);
         std::vector<int> linearSlotIdsHost;
-        int linearSlotCapacity = Qwen35LinearSlotCapacity(this, batch);
-        if (!Qwen35CollectExistingLinearSlotCaches(
+        int linearSlotCapacity = local ? batch : Qwen35LinearSlotCapacity(this, batch);
+        if (local) {
+            for (int b = 0; b < batch; ++b) {
+                linearSlotIdsHost.push_back(b);
+                for (int layer : linearLayers) {
+                    auto &[history, recurrent] = local->linear.at(layer);
+                    if (b == realBatch) {
+                        // 上次同规格运行可能使用过四条真实请求，尾行在原地址清零，绝不写回请求槽。
+                        for (auto *packed : {&history, &recurrent}) {
+                            if (!packed->cudaData || packed->dims.empty() || packed->dims[0] != batch)
+                                throw std::runtime_error("missing Qwen3.5 graph padding storage");
+                            const auto bytes = packed->GetBytes() / batch;
+                            auto *tail = static_cast<uint8_t *>(packed->cudaData) + realBatch * bytes;
+                            distributed::RequireWorkerCuda(cudaMemsetAsync(tail, 0, bytes, cudaStreamPerThread),
+                                                           "clear graph padding state");
+                        }
+                        continue;
+                    }
+                    auto &[key, value] = pastKeyValues.at(b * block_cnt + layer);
+                    // 转置可能更换请求地址。图内仅引用固定中转区，物理布局始终为 VK。
+                    if (!Qwen35EnsureCudaLinearAttnStateTransposed(*value))
+                        throw std::runtime_error("cannot prepare graph recurrent state");
+                    DenseProcessGraph::Copy(*key, history, b, batch, !state.captured, false);
+                    DenseProcessGraph::Copy(*value, recurrent, b, batch, !state.captured, false);
+                    recurrent.isLinearAttentionTransposed = true;
+                }
+            }
+        } else if (!Qwen35CollectExistingLinearSlotCaches(
                 gpuId, batch, block_cnt, linearLayers,
                 pastKeyValues, linearSlotIdsHost)) {
             for (int layer : linearLayers) {
-                for (int b = 0; b < batch; b++) {
+                for (int b = 0; b < realBatch; b++) {
                     if (!Qwen35EnsureCudaLinearAttnStateTransposed(
                             *pastKeyValues[b * block_cnt + layer].second)) {
                         return false;
@@ -8387,7 +8674,7 @@ namespace weaveinfer {
             graphPagedMetaSnapshots.reserve(graphPagedCacheCount);
             size_t graphPagedStrideCount = 0;
             for (int layer : attentionLayers) {
-                for (int b = 0; b < batch; b++) {
+                for (int b = 0; b < realBatch; b++) {
                     graphPagedStrideCount +=
                         pastKeyValues[b * block_cnt + layer].first->strides.size();
                     graphPagedStrideCount +=
@@ -8417,7 +8704,7 @@ namespace weaveinfer {
         };
         if (!compactPagedRollback) {
             for (int layer : attentionLayers) {
-                for (int b = 0; b < batch; b++) {
+                for (int b = 0; b < realBatch; b++) {
                     snapshotGraphPagedMeta(pastKeyValues[b * block_cnt + layer].first);
                     snapshotGraphPagedMeta(pastKeyValues[b * block_cnt + layer].second);
                 }
@@ -8436,7 +8723,7 @@ namespace weaveinfer {
             graphPagedRollbackArmed = false;
             if (compactPagedRollback) {
                 for (int layer : attentionLayers) {
-                    for (int b = 0; b < batch; b++) {
+                    for (int b = 0; b < realBatch; b++) {
                         Data *caches[2] = {
                             pastKeyValues[b * block_cnt + layer].first,
                             pastKeyValues[b * block_cnt + layer].second
@@ -8492,7 +8779,7 @@ namespace weaveinfer {
             &graphPagedRollbackToken, graphPagedRollbackDeleter);
 
         for (int layer : attentionLayers) {
-            for (int b = 0; b < batch; b++) {
+            for (int b = 0; b < realBatch; b++) {
                 Data *pastKey = pastKeyValues[b * block_cnt + layer].first;
                 Data *pastValue = pastKeyValues[b * block_cnt + layer].second;
                 bool layerNeedNewPage = pastKey->pageIndex.empty() || pastKey->lastPageLen >= pastKey->pageLen;
@@ -8526,7 +8813,7 @@ namespace weaveinfer {
             }
         }
 
-        for (int b = 0; b < batch; b++) {
+        for (int b = 0; b < realBatch; b++) {
             Data *firstKey = pastKeyValues[b * block_cnt + firstAttentionLayer].first;
             Data *firstValue = pastKeyValues[b * block_cnt + firstAttentionLayer].second;
             qSizesHost[b + 1] = qSizesHost[b] + 1;
@@ -8550,21 +8837,32 @@ namespace weaveinfer {
                                 "Qwen3.5 CUDA graph requires identical page metadata across attention layers.\n");
             }
         }
+        if (paddingPage >= 0) {
+            if (paddingPage != graphMaxPagesPerRequest - 1 ||
+                std::find(pageIndexHost.begin(), pageIndexHost.end(), paddingPage) != pageIndexHost.end())
+                throw std::runtime_error("graph padding page overlaps active request");
+            // 尾行只访问独占页的第一个位置。既不构造伪请求，也不在真实页表中追加占位。
+            insertIndexHost[realBatch] = paddingPage;
+            lastPageLensHost[realBatch] = 1;
+            qSizesHost[batch] = batch;
+            pageSizesHost[batch] = pageSizesHost[realBatch] + 1;
+            pageIndexHost.push_back(paddingPage);
+        }
         // From this point a failed/exceptional preparation must force the next
         // shape to refresh all shared metadata rather than trust its host cache.
         workspace.activeState = nullptr;
         Qwen35PrepareGraphCudaTensor(workspace.positionIds, *localPositionIds, gpuId,
                                      gpuTokenHandoffLaunch);
         if (precomputedHiddenStates == nullptr) {
-            Qwen35PrepareGraphCudaTensor(workspace.inputIds, *localInputIds, gpuId,
-                                         gpuTokenHandoffLaunch);
+            if (!local || localInputIds != &workspace.inputIds)
+                Qwen35PrepareGraphCudaTensor(workspace.inputIds, *localInputIds, gpuId, gpuTokenHandoffLaunch);
         } else {
             Qwen35PrepareGraphCudaTensor(workspace.buffers.hiddenStates,
                                          *localPrecomputedHiddenStates, gpuId);
         }
 
         bool signatureChanged = false;
-        if (!state.captured) {
+        if (!local && !state.captured) {
             std::ostringstream signature;
             signature << "gpu=" << gpuId
                       << ";tp=" << (tensorParallel ? 1 : 0)
@@ -8644,7 +8942,7 @@ namespace weaveinfer {
             state.lastPageIndexHost != pageIndexHost ||
             state.lastDecodePageLensHost != insertPositionHost ||
             state.lastPastKeyHosts != currentPastKeyHosts;
-        bool needFullMetaCopy = workspaceChanged || graphMetaMissing ||
+        bool needFullMetaCopy = local || workspaceChanged || graphMetaMissing ||
                                 signatureChanged || anyNeedNewPage || metadataChanged;
         if (needFullMetaCopy) {
             AssertInFastLLM((int)pageIndexHost.size() <= pageIndexCapacity,
@@ -8697,7 +8995,10 @@ namespace weaveinfer {
             using namespace qwen3cuda;
             Qwen3CudaDirectRunner cudaRunner(gpuId);
             Qwen35ForwardSingleBuffers &buf = workspace.buffers;
-            if (precomputedHiddenStates == nullptr) {
+            if (local) {
+                local->writes.clear();
+                processEmbedding(workspace.inputIds, weight[language_prefix + "embed_tokens.weight"], buf.hiddenStates);
+            } else if (precomputedHiddenStates == nullptr) {
                 Qwen3CudaEmbeddingDirect(cudaRunner, workspace.inputIds,
                                          *requireLocal(weight[language_prefix + "embed_tokens.weight"],
                                                        language_prefix + "embed_tokens.weight"),
@@ -8706,6 +9007,18 @@ namespace weaveinfer {
             if (buf.hiddenStates.dataType != computeType) {
                 Qwen3CudaToDataType(cudaRunner, buf.hiddenStates, computeType);
             }
+
+            // 进程 TP 的权重和头数已按本卡裁好。与普通前向相同，先对局部投影求和，
+            // 再加一次残差。查表和投影均使用当前 Worker 绑定的通信组和捕获流。
+            auto project = [&](Data &input, Data &matrix, Data &bias, Data &partial) {
+                if (local && processProjectionSum) {
+                    Qwen35ProcessProjection(cudaRunner, input, matrix, bias, partial, buf.hiddenStates,
+                                            processProjectionSum);
+                } else {
+                    Qwen3CudaLinearResidualReduce(cudaRunner, input, matrix, bias, partial, buf.hiddenStates,
+                                                  tensorParallel, firstTensorParallelRank, gpuId, true);
+                }
+            };
 
             auto addPartialToResidualReduce = [&](Data &partial) {
                 if (partial.dataType != buf.hiddenStates.dataType) {
@@ -8740,7 +9053,7 @@ namespace weaveinfer {
                 std::string swigluWeightName = prefix + "mlp.gateup_proj.weight";
                 std::string downWeightName = prefix + "mlp.down_proj.weight";
                 std::string downBiasName = prefix + "mlp.down_proj.bias";
-                bool isAttentionLayer =
+                bool isAttentionLayer = local ? !processLayers.at(i).linear :
                     weight.weight.find(prefix + "self_attn.o_proj.weight") != weight.weight.end();
 
                 Data &inputRmsWeight =
@@ -8794,13 +9107,11 @@ namespace weaveinfer {
                             pagedCacheLayerOffset,
                             true, true, true, 1,
                             &inputRmsWeight);
-                        Qwen3CudaLinearResidualReduce(
-                            cudaRunner, buf.attenOutput,
+                        if (local) local->writes.emplace_back(i, Qwen35CacheProgress::Write::KV);
+                        project(buf.attenOutput,
                             *requireLocal(weight[oWeightName], oWeightName),
                             *requireLocal(GetThreadTensorParallelBias(oBiasName), oBiasName),
-                            buf.attenLastOutput, buf.hiddenStates,
-                            tensorParallel, firstTensorParallelRank, gpuId,
-                            true);
+                            buf.attenLastOutput);
                     } else {
                         Qwen35ZeroCudaLike(buf.attenLastOutput, buf.hiddenStates, gpuId);
                         addPartialToResidualReduce(buf.attenLastOutput);
@@ -8930,17 +9241,22 @@ namespace weaveinfer {
                         buf.linearConvCaches[bidx] = pastKeyValues[bidx * block_cnt + i].first;
                     }
                     bool directBatchDecodeConvSilu = false;
-                    PagedCacheManager *linearConvPool = Qwen35FindLinearSlotPool(
+                    PagedCacheManager *linearConvPool = local ? nullptr : Qwen35FindLinearSlotPool(
                         this, gpuId, i, QWEN35_LINEAR_SLOT_CONV,
                         linearSlotCapacity);
-                    if (linearConvPool != nullptr && workspace.linearSlotIds.cudaData != nullptr) {
+                    if ((local || linearConvPool) && workspace.linearSlotIds.cudaData) {
                         directBatchDecodeConvSilu =
                             FastllmCudaShiftAppendConv1DPerChannelSiluSingleTokenFloat16BatchSlots(
-                                linearConvPool->cudaData, workspace.linearSlotIds.cudaData,
+                                local ? local->linear[i].first.cudaData : linearConvPool->cudaData,
+                                workspace.linearSlotIds.cudaData,
                                 batch, *buf.linearConvCaches[0], activeQkvConvInput,
                                 *requireLocal(weight[conv1dWeightName], conv1dWeightName),
                                 *requireLocal(GetThreadTensorParallelBias(conv1dBiasName), conv1dBiasName),
                                 buf.convOutput);
+                    }
+                    if (local) {
+                        if (!directBatchDecodeConvSilu) throw std::runtime_error("graph convolution unavailable");
+                        local->writes.emplace_back(i, Qwen35CacheProgress::Write::Conv);
                     }
                     if (directBatchDecodeConvSilu) {
                         buf.convOutput.Reshape({1, batch, buf.convOutput.dims[1]});
@@ -8990,11 +9306,11 @@ namespace weaveinfer {
                     for (int rb = 0; rb < batch; rb++) {
                         buf.recurrentStates[rb] = pastKeyValues[rb * block_cnt + i].second;
                     }
-                    PagedCacheManager *linearStatePool = Qwen35FindLinearSlotPool(
+                    PagedCacheManager *linearStatePool = local ? nullptr : Qwen35FindLinearSlotPool(
                         this, gpuId, i, QWEN35_LINEAR_SLOT_RECURRENT,
                         linearSlotCapacity);
                     bool fusedBatchRecurrentFromConvBa = false;
-                    if (linearStatePool != nullptr && workspace.linearSlotIds.cudaData != nullptr) {
+                    if ((local || linearStatePool) && workspace.linearSlotIds.cudaData) {
                         float recurrentQScale = 1.0f / std::sqrt((float)head_k_dim);
                         fusedBatchRecurrentFromConvBa =
                             FastllmRecurrentGatedDeltaRuleBatchFromConvBaTransposedSlots(
@@ -9002,10 +9318,15 @@ namespace weaveinfer {
                                 *requireLocal(inv_scale_data, "linear_attn.inv_scale"),
                                 *requireLocal(weight[aLogName], aLogName),
                                 *requireLocal(weight[dtBiasName], dtBiasName),
-                                linearStatePool->cudaData, workspace.linearSlotIds.cudaData, batch,
+                                local ? local->linear[i].second.cudaData : linearStatePool->cudaData,
+                                workspace.linearSlotIds.cudaData, batch,
                                 buf.coreAttnOut,
                                 localKeyHeads, localValueHeads, head_k_dim, head_v_dim,
                                 rms_norm_eps, recurrentQScale);
+                    }
+                    if (local) {
+                        if (!fusedBatchRecurrentFromConvBa) throw std::runtime_error("graph recurrence unavailable");
+                        local->writes.emplace_back(i, Qwen35CacheProgress::Write::Recurrent);
                     }
                     if (fusedBatchRecurrentFromConvBa) {
                         for (int rb = 0; rb < batch; rb++) {
@@ -9078,18 +9399,16 @@ namespace weaveinfer {
                         Qwen35CudaMulTo(cudaRunner, buf.coreAttnOut, activeZ);
                     }
                     buf.coreAttnOut.Reshape({zShape[0], zShape[1], localVd});
-                    Qwen3CudaLinearResidualReduce(
-                        cudaRunner, buf.coreAttnOut,
+                    project(buf.coreAttnOut,
                         *requireLocal(weight[outProjWeightName], outProjWeightName),
                         *requireLocal(GetThreadTensorParallelBias(outProjWeightName + ".tp_bias"),
                                       outProjWeightName + ".tp_bias"),
-                        buf.attenLastOutput, buf.hiddenStates,
-                        tensorParallel, firstTensorParallelRank, gpuId, true);
+                        buf.attenLastOutput);
                 }
 
                 bool hasDenseMlp = weight.weight.find(swigluWeightName) != weight.weight.end() &&
                                    weight.weight.find(downWeightName) != weight.weight.end();
-                if (hasDenseMlp) {
+                if (hasDenseMlp && !(local && processProjectionSum)) {
                     Data &gateUpWeight = *requireLocal(
                         weight[swigluWeightName], swigluWeightName);
                     Data &gateUpBias = *requireLocal(
@@ -9123,6 +9442,12 @@ namespace weaveinfer {
                                                      swigluWeightName + ".tp_bias");
                     Data &downWeight = *requireLocal(weight[downWeightName], downWeightName);
                     Data &downBias = *requireLocal(GetThreadTensorParallelBias(downBiasName), downBiasName);
+                    if (local && processProjectionSum) {
+                        Qwen35ProcessGateUp(cudaRunner, buf.attenInput, gateUpWeight, gateUpBias,
+                                            buf.gateupResult, buf.swigluResult);
+                        project(buf.swigluResult, downWeight, downBias, buf.mlpPart);
+                        continue;
+                    }
                     bool fusedTpMlp =
                         Qwen3CudaTryTpSwigluLinearResidualReduce(
                             cudaRunner, buf.attenInput,
@@ -9343,6 +9668,69 @@ namespace weaveinfer {
             workspace.activeState = &state;
         };
 
+        if (local) {
+            // 此后任何异常都隔离本实例，不在本卡恢复 Eager 或重新分配已提交的页。
+            graphPagedRollbackArmed = false;
+            const auto stream = cudaStreamPerThread;
+            if (!state.captured) {
+                local->graph.Capture(stream, runGraphBody, [&] {
+                    distributed::RequireWorkerCuda(cudaStreamSynchronize(stream), "warm up Qwen3.5 graph");
+                    local->addresses = local->BoundAddresses(pastKeyValues);
+                });
+                std::string order;
+                for (const auto &layer : processLayers) order += layer.linear ? 'L' : 'F';
+                Qwen35CacheProgress capture(order, 1);
+                for (const auto &entry : local->writes) capture.Record(entry.first, entry.second, 1);
+                if (!capture.Complete() || !workspace.logits.cudaData || workspace.logits.dataType != DataType::FLOAT32 ||
+                    workspace.logits.dims.size() != 3 || workspace.logits.dims[0] != 1 ||
+                    workspace.logits.dims[1] != batch || workspace.logits.dims[2] <= 0 ||
+                    local->addresses != local->BoundAddresses(pastKeyValues))
+                    throw std::runtime_error("Qwen3.5 graph capture changed storage or missed a layer");
+                state.captured = true;
+                state.logitsDims = workspace.logits.dims;
+            } else {
+                if (local->addresses != local->BoundAddresses(pastKeyValues))
+                    throw std::runtime_error("stale Qwen3.5 graph binding");
+                if (local->traceLaunch) std::fprintf(stderr, "QWEN35_PEER ready gpu=%d\n", gpuId);
+                local->graph.Launch(stream);
+                if (local->traceLaunch) std::fprintf(stderr, "QWEN35_PEER submitted gpu=%d\n", gpuId);
+                for (int b = 0; b < realBatch; ++b) {
+                    for (int i : linearLayers) {
+                        auto &[history, recurrent] = local->linear.at(i);
+                        auto &[key, value] = pastKeyValues.at(b * block_cnt + i);
+                        DenseProcessGraph::Copy(*key, history, b, batch, false, true);
+                        DenseProcessGraph::Copy(*value, recurrent, b, batch, false, true);
+                    }
+                }
+                // 将本步分数复制到调用者的输出。采样不借用下一轮将覆盖的图工作区。
+                if (realBatch == batch) {
+                    Qwen35PrepareGraphCudaTensor(logits, workspace.logits, gpuId, true);
+                } else {
+                    // 只交付真实行。公共采样器看不到尾行，不为尾行建立随机数状态或输出槽。
+                    logits.dataDevice = DataDevice::CUDA;
+                    logits.dataDeviceIds = {gpuId};
+                    logits.expansionDims.clear();
+                    const int vocab = workspace.logits.dims.at(2);
+                    logits.Resize({1, realBatch, vocab});
+                    logits.Allocate(false);
+                    const auto bytes = size_t(realBatch) * vocab * sizeof(float);
+                    if (!logits.cudaData || logits.GetBytes() != bytes || logits.expansionBytes < bytes)
+                        throw std::runtime_error("invalid graph output storage");
+                    distributed::RequireWorkerCuda(cudaMemcpyAsync(logits.cudaData, workspace.logits.cudaData,
+                        bytes, cudaMemcpyDeviceToDevice, stream), "copy real graph logits");
+                }
+                distributed::RequireWorkerCuda(cudaStreamSynchronize(stream), "complete Qwen3.5 graph");
+                local->graph.Confirm();
+            }
+            // 每次重填元数据，不能保存临时预热请求或已归还请求的主机描述符。
+            state.lastPastKeyHosts.clear();
+            workspace.buffers.batchPastKeys.assign(batch, nullptr);
+            workspace.buffers.batchPastValues.assign(batch, nullptr);
+            workspace.buffers.linearConvCaches.assign(batch, nullptr);
+            workspace.buffers.recurrentStates.assign(batch, nullptr);
+            return true;
+        }
+
         auto runWithoutGraph = [&]() -> bool {
             FastllmCudaMergeMOEClearGraphUnsafeFallbackFlag();
             runGraphBody();
@@ -9551,6 +9939,57 @@ namespace weaveinfer {
 #endif
     }
 
+#ifdef USE_CUDA
+    /**
+     * 借用单请求验证工作区中的一行，供逐位置递归核读取或直接写入。视图不拥有显存，
+     * 当前流完成前原存储必须有效。禁止用张量的最大预留长度推算本轮行距。
+     * @param row 尚未分配的临时视图，按 [1,1,C] 绑定，输出核可重排为 [1,H,1,D]。
+     * @param buffer 连续 FP16 [1,T,C] 或 [1,T,H,D]，由当前 Worker 独占。
+     * @param index 本轮从零开始的逻辑位置。
+     * @param length 验证宽度 T，包含上一轮真实输入。
+     * @param channels 单行元素数 C，递归输出为 H 乘 D。
+     */
+    static void Qwen35BindVerificationRow(Data &row, const Data &buffer, int index, int length, int channels) {
+        if (index < 0 || index >= length || channels <= 0 || row.cudaData || row.cpuData ||
+            !buffer.cudaData || buffer.dataDevice != DataDevice::CUDA || buffer.dataType != DataType::FLOAT16 ||
+            (buffer.dims.size() != 3 && buffer.dims.size() != 4) || buffer.dims[0] != 1 ||
+            buffer.dims[1] != length || buffer.strides.size() != buffer.dims.size() ||
+            buffer.strides.back() != 1 || buffer.strides[1] != uint64_t(channels) ||
+            buffer.dims[2] <= 0 || buffer.dims.back() <= 0 ||
+            (buffer.dims.size() == 3 && buffer.dims[2] != channels) ||
+            (buffer.dims.size() == 4 && (buffer.strides[2] != uint64_t(buffer.dims[3]) ||
+                uint64_t(buffer.dims[2]) * buffer.dims[3] != uint64_t(channels))) ||
+            uint64_t(length) * channels > buffer.expansionBytes / sizeof(uint16_t))
+            throw std::runtime_error("invalid Qwen3.5 recurrent verification row");
+
+        row.FakeFrom(buffer, size_t(index) * channels * sizeof(uint16_t));
+        row.dataDeviceIds = buffer.dataDeviceIds;
+        row.Resize({1, 1, channels});
+        row.expansionSize = channels;
+        row.expansionBytes = size_t(channels) * sizeof(uint16_t);
+    }
+
+    /**
+     * 在当前计算流上把完整 FP16 结果写入进程验证槽，避免通用深拷贝重新分配 GPU 地址。
+     * @param to 已按本轮形状设置的独占张量，物理容量可以大于本轮长度。
+     * @param from 单请求连续的递归状态矩阵，首维为 1，内部各维步长必须与目标一致。
+     */
+    static void Qwen35WriteVerificationState(Data &to, const Data &from) {
+        if (!to.cudaData || !from.cudaData || to.cudaData == from.cudaData ||
+            to.dataDevice != DataDevice::CUDA || from.dataDevice != DataDevice::CUDA ||
+            to.dataType != DataType::FLOAT16 || from.dataType != DataType::FLOAT16 ||
+            to.dims.empty() || to.dims.front() != 1 || to.dims != from.dims || to.strides.size() != to.dims.size() ||
+            from.strides.size() != to.strides.size() || to.GetBytes() > to.expansionBytes ||
+            !std::equal(to.strides.begin() + 1, to.strides.end(), from.strides.begin() + 1))
+            throw std::runtime_error("invalid Qwen3.5 fixed verification copy");
+
+        distributed::RequireWorkerCuda(cudaMemcpyAsync(to.cudaData, from.cudaData, to.GetBytes(),
+            cudaMemcpyDeviceToDevice, cudaStreamPerThread), "store Qwen3.5 verification state");
+        to.isLinearAttentionTransposed = from.isLinearAttentionTransposed;
+        to.cacheUid = from.cacheUid;
+    }
+#endif
+
     void Qwen3_5Model::ForwardSingleGPU(
             int gpuId,
             std::map <int, int> ratios,
@@ -9648,7 +10087,15 @@ namespace weaveinfer {
         Data *hiddenStatesPtr = nullptr;
         if (processProjectionSum && (tensorParallel || precomputedHiddenStates))
             throw std::logic_error("invalid Qwen3.5 process TP forward mode");
-        if (!processProjectionSum && !speculativeCollectAllLogits &&
+        auto *verify = trace ? trace->verification : nullptr;
+        if (verify && (!trace->work || precomputedHiddenStates || tensorParallel || processLayers.empty() ||
+                       computeType != DataType::FLOAT16 || !verify->hidden.cudaData ||
+                       verify->hidden.dataType != computeType || verify->hidden.dataDevice != DataDevice::CUDA ||
+                       verify->hidden.expansionSize < uint64_t(inputIds.Count(0)) * embed_dim))
+            throw std::logic_error("invalid Qwen3.5 verification workspace");
+        const bool collectRows = verify || speculativeCollectAllLogits;
+        const bool captureHidden = (trace && trace->hidden) || speculativeCaptureAllHiddenStates;
+        if (!processProjectionSum && !collectRows && !(trace && trace->hidden) &&
             ForwardSingleGPUDecodeGraph(gpuId, ratios, batch, inputIds, positionIds,
                                         seqLens, pastKeyValues, all1, isPrefill,
                                         tensorParallel, firstTensorParallelRank,
@@ -9662,9 +10109,10 @@ namespace weaveinfer {
             if (!processEmbedding || tensorParallel)
                 throw std::logic_error("invalid Qwen3.5 process embedding binding");
             const auto name = language_prefix + "embed_tokens.weight";
+            // 验证时直接在请求独占的槽中更新残差，最终归一化后供预测层校准使用。
+            hiddenStatesPtr = verify ? &verify->hidden : &localHiddenStates;
             processEmbedding(*requireLocal((Data&)inputIds, "inputIds"),
-                             *requireLocal(weight[name], name), localHiddenStates);
-            hiddenStatesPtr = &localHiddenStates;
+                             *requireLocal(weight[name], name), *hiddenStatesPtr);
         } else {
             Qwen3CudaEmbeddingDirect(cudaRunner,
                                      *requireLocal((Data&)inputIds, "inputIds"),
@@ -9679,16 +10127,24 @@ namespace weaveinfer {
         }
         mtpWorkerProfileSyncMark(mtpWorkerProfileSetupUs);
 
-        Data attenInput, merged, qgate, gate, q, k, v, attenOutput, attenLastOutput;
+        std::optional<ProcessVerificationWork> localWork;
+        auto &work = verify ? *trace->work : localWork.emplace();
+        Data &attenInput = work.attenInput, &merged = work.merged, &qgate = work.qgate, &gate = work.gate;
+        Data &q = work.q, &k = work.k, &v = work.v;
+        Data &attenOutput = work.attenOutput, &attenLastOutput = work.attenLastOutput;
+        Data &gateupResult = work.gateupResult, &swigluResult = work.swigluResult, &mlpPart = work.mlpPart;
+        Data &gdnMerged = work.gdnMerged, &baMerged = work.baMerged;
+        Data &qkvConvInput = work.qkvConvInput, &qkvConvInputPermuted = work.qkvConvInputPermuted;
+        Data &z = work.z, &convOutput = work.convOutput, &convOutputPermuted = work.convOutputPermuted;
+        Data &coreAttnOut = work.coreAttnOut;
+
         Data qForAttentionHolder;
-        Data gateupResult, swigluResult, mlpPart;
         Data routerLogits, routerLogitsTemp, expertIndex, expertScore;
         Data w1, w2, w3, tempInput, tempOutput, moeInputTemp, moeOutputTemp;
         Data moeFinal, sharedGate, sharedOutput;
         Data qSizes, pageSizes, pageIndexs, lastPageLens, insertIndexs, insertPositions;
-        Data gdnMerged, baMerged, qkvConvInput, qkvConvInputPermuted;
-        Data z, b, a, g, conv, convOutput, convOutputPermuted;
-        Data coreAttnOut, coreTemp, gatedCoreAttnOut;
+        Data b, a, g, conv;
+        Data coreTemp, gatedCoreAttnOut;
         Data convInputWithCache;
         Data convToken0, convToken1, convOutput0, convOutput1;
         Data convRow0, convRow1, baRow0, baRow1;
@@ -9701,7 +10157,7 @@ namespace weaveinfer {
         bool generatedDecodeParams = false;
         bool freshBatchPrefill =
             isPrefill && batch > 1 && !all1 &&
-            !speculativeCollectAllLogits &&
+            !collectRows &&
             (int)seqLens.size() == batch;
         int freshBatchPrefillTokens = 0;
         if (freshBatchPrefill) {
@@ -9951,14 +10407,17 @@ namespace weaveinfer {
                         localQkvDim, localQkvDim + localVd, z);
                     projectedZSplitReady = true;
                 };
-                bool captureLinearState =
-                    speculativeCaptureFirstTokenLinearState;
-                int linearStateCaptureSlots =
-                    speculativeLinearStateCaptureSlots > 0 ?
-                    speculativeLinearStateCaptureSlots : 1;
+                const bool captureLinearState = verify || speculativeCaptureFirstTokenLinearState;
+                const int linearStateCaptureSlots = verify ? seqlen - 1 :
+                    std::max(1, speculativeLinearStateCaptureSlots);
                 auto getLinearCaptureSlot = [&](int tokenIndex, bool keyState) -> Data* {
                     if (!captureLinearState || tokenIndex < 0) {
                         return nullptr;
+                    }
+                    if (verify) {
+                        if (tokenIndex >= linearStateCaptureSlots) return nullptr;
+                        auto &state = verify->states.at(i).at(tokenIndex);
+                        return keyState ? &state.first : &state.second;
                     }
                     if (speculativeLinearStateCaptureSlots > 0 &&
                         i < (int)speculativeLinearStates.size() &&
@@ -9988,6 +10447,10 @@ namespace weaveinfer {
                         nullptr : slotIt->second;
                 };
                 auto markLinearCaptured = [&](int tokenIndex, int mask) {
+                    if (verify) {
+                        verify->written.at(i).at(tokenIndex) |= mask;
+                        return;
+                    }
                     if (!tensorParallel && speculativeLinearStateCaptureSlots > 0 &&
                         i < (int)speculativeLinearCaptureMask.size() &&
                         tokenIndex >= 0 &&
@@ -10010,23 +10473,23 @@ namespace weaveinfer {
                     markLinearCaptured(0, mask);
                 };
                 bool keepCombinedBaForTwoToken =
-                    speculativeCaptureFirstTokenLinearState && batch == 1 && bsz == 1 && seqlen == 2;
+                    captureLinearState && batch == 1 && bsz == 1 && seqlen == 2;
                 bool keepCombinedBaForSmallDecode =
-                    speculativeCaptureFirstTokenLinearState && batch == 1 && bsz == 1 &&
+                    captureLinearState && batch == 1 && bsz == 1 &&
                     seqlen > 1 && seqlen <= QWEN35_MTP_FAST_SEQ_MAX;
                 bool keepCombinedBaForBatchSpeculative =
-                    speculativeCollectAllLogits &&
-                    speculativeCaptureFirstTokenLinearState &&
+                    collectRows &&
+                    captureLinearState &&
                     batch > 1 && !all1 && bsz == 1;
                 bool singleUniformPrefill =
                     isPrefill && batch == 1 && !all1 &&
-                    !speculativeCollectAllLogits &&
+                    !collectRows &&
                     computeType == DataType::FLOAT16 &&
                     (int)seqLens.size() == 1 && bsz == 1 &&
                     seqLens[0] == seqlen && seqlen > 1 &&
                     seqlen <= QWEN35_BATCH_PREFILL_SEQ_MAX;
                 bool batchedUniformPrefill =
-                    batch > 1 && !all1 && !speculativeCollectAllLogits &&
+                    batch > 1 && !all1 && !collectRows &&
                     (int)seqLens.size() == batch && bsz == 1;
                 int uniformPrefillSeqLen = singleUniformPrefill ?
                     seqlen : (batchedUniformPrefill ? seqLens[0] : 0);
@@ -10042,7 +10505,7 @@ namespace weaveinfer {
                 }
                 bool batchedRaggedPrefill =
                     isPrefill && batch > 1 && !all1 &&
-                    !speculativeCollectAllLogits &&
+                    !collectRows &&
                     (int)seqLens.size() == batch && bsz == 1 &&
                     !batchedUniformPrefill;
                 int raggedPrefillTotalTokens = 0;
@@ -10377,7 +10840,7 @@ namespace weaveinfer {
                     for (int bidx = 0; bidx < batch; bidx++) {
                         Qwen35PrepareLinearAttentionCache(*linearConvCaches[bidx], computeType);
                     }
-                } else if ((speculativeCaptureFirstTokenLinearState || bound) &&
+                } else if ((captureLinearState || bound) &&
                            batch == 1 && pastKey.dims.size() == 3 &&
                            pastKey.dims[0] == 1 && pastKey.dims[1] == qkvConvInputForConv->dims[1] &&
                            pastKey.dims[2] == 4 && qkvConvInputForConv->dims[2] > 0) {
@@ -10417,6 +10880,8 @@ namespace weaveinfer {
                         }
                     }
                     if (!fusedMultiTokenConvSilu) {
+                        if (verify && trace->verificationGraphOwner)
+                            throw std::runtime_error("verification graph requires fixed convolution storage");
                         Qwen3CudaCat(cudaRunner, pastKey, *qkvConvInputForConv, -1, convInputWithCache);
                         Qwen35CudaConv1DPerChannel(cudaRunner, convInputWithCache,
                                                    *requireLocal(weight[conv1dWeightName], conv1dWeightName),
@@ -10656,13 +11121,13 @@ namespace weaveinfer {
                 bool isSingleTokenLinearDecode = bsz == 1 && seqlen == 1 &&
                                                  !firstProcessWindow && !pastKey.dims.empty();
                 bool canTryTwoTokenLinearDecode =
-                    speculativeCaptureFirstTokenLinearState &&
+                    captureLinearState &&
                     bsz == 1 && seqlen == 2 && batch == 1 &&
                     pastKey.dims.size() == 3 && pastKey.dims[0] == 1 &&
                     pastKey.dims[2] == 4 && pastValue.dims.size() > 0;
                 bool canTrySmallSpeculativeLinearDecode =
-                    speculativeCaptureFirstTokenLinearState &&
-                    bsz == 1 && seqlen > 2 &&
+                    captureLinearState &&
+                    bsz == 1 && (seqlen > 2 || (verify && seqlen == 2)) &&
                     seqlen <= QWEN35_MTP_FAST_SEQ_MAX && batch == 1 &&
                     pastKey.dims.size() == 3 && pastKey.dims[0] == 1 &&
                     pastKey.dims[2] == 4 && pastValue.dims.size() > 0;
@@ -11167,8 +11632,7 @@ namespace weaveinfer {
                     }
                 } else if (canTrySmallSpeculativeLinearDecode) {
                     bool fusedSmallDecode = false;
-                    bool needLinearStateSnapshots =
-                        speculativeLinearStateCaptureSlots > 0;
+                    bool needLinearStateSnapshots = verify || speculativeLinearStateCaptureSlots > 0;
                     if (keepCombinedBaForSmallDecode && !baMerged.dims.empty() &&
                         convOutputForRecurrent->dims.size() >= 3 &&
                         convOutputForRecurrent->dims[0] == 1 &&
@@ -11222,12 +11686,19 @@ namespace weaveinfer {
                         }
                         if (!fusedSmallDecode) {
                             Data fusedRows;
+                            if (verify) coreAttnOut.Resize({1, seqlen, localValueHeads, head_v_dim});
                             fusedSmallDecode = true;
                             for (int row = 0; row < seqlen; row++) {
                                 Data convRow, baRow, rowOut;
-                                Qwen3CudaSplit(cudaRunner, *convOutputForRecurrent,
-                                               1, row, row + 1, convRow);
-                                Qwen3CudaSplit(cudaRunner, baMerged, 1, row, row + 1, baRow);
+                                if (verify) {
+                                    Qwen35BindVerificationRow(convRow, *convOutputForRecurrent, row, seqlen, localQkvDim);
+                                    Qwen35BindVerificationRow(baRow, baMerged, row, seqlen, localValueHeads * 2);
+                                    Qwen35BindVerificationRow(rowOut, coreAttnOut, row, seqlen, localVd);
+                                } else {
+                                    Qwen3CudaSplit(cudaRunner, *convOutputForRecurrent,
+                                                   1, row, row + 1, convRow);
+                                    Qwen3CudaSplit(cudaRunner, baMerged, 1, row, row + 1, baRow);
+                                }
                                 bool rowOk =
                                     FastllmRecurrentGatedDeltaRuleFromConvBaTransposedFloat16(
                                         convRow, baRow,
@@ -11238,6 +11709,7 @@ namespace weaveinfer {
                                         localKeyHeads, localValueHeads, head_k_dim, head_v_dim,
                                         rms_norm_eps, 1.0f / std::sqrt((float)head_k_dim));
                                 if (!rowOk) {
+                                    if (verify) throw std::runtime_error("Qwen3.5 verification recurrence failed");
                                     if (row == 0) {
                                         fusedSmallDecode = false;
                                         Qwen35EnsureCudaLinearAttnStateKVLayout(pastValue);
@@ -11249,8 +11721,14 @@ namespace weaveinfer {
                                 Data *tokenValueState =
                                     getLinearCaptureSlot(row, false);
                                 if (tokenValueState != nullptr) {
-                                    tokenValueState->CopyFrom(pastValue);
+                                    if (verify) Qwen35WriteVerificationState(*tokenValueState, pastValue);
+                                    else tokenValueState->CopyFrom(pastValue);
                                     markLinearCaptured(row, 2);
+                                }
+                                if (verify) {
+                                    // 每个单步核已将 [1,H,1,D] 写到对应的 [1,T,H,D] 切片。
+                                    ++verify->recurrentRows;
+                                    continue;
                                 }
                                 SwapSingleTokenSeqHeadByReshape(rowOut);
                                 if (row == 0) {
@@ -11261,12 +11739,14 @@ namespace weaveinfer {
                                     fusedRows.CopyFrom(catRows);
                                 }
                             }
-                            if (fusedSmallDecode) {
-                                coreAttnOut.CopyFrom(fusedRows);
-                            }
+                            if (fusedSmallDecode && !verify) coreAttnOut.CopyFrom(fusedRows);
                         }
                     }
-                    if (!fusedSmallDecode) {
+                    if (verify) {
+                        if (!fusedSmallDecode || !recurrentStep)
+                            throw std::runtime_error("missing Qwen3.5 verification recurrence");
+                        recurrentStep->Record(RecurrentEvent::Fused, pastValue);
+                    } else if (!fusedSmallDecode) {
                         runChunkLinearAttention();
                     }
                 } else if (canTryTwoTokenLinearDecode) {
@@ -11778,8 +12258,8 @@ namespace weaveinfer {
         mtpWorkerProfileSyncMark(mtpWorkerProfileLayersUs);
         if (speculativeCacheOnlyForward ||
             (isIntermediateChunkedPrefill &&
-             !speculativeCaptureAllHiddenStates &&
-             !speculativeCollectAllLogits &&
+             !captureHidden &&
+             !collectRows &&
              Qwen35SkipIntermediateChunkHeadEnabled())) {
             logits.FreeSpace();
             logits.dims.clear();
@@ -11790,8 +12270,8 @@ namespace weaveinfer {
         Data lastHiddenStates;
         Data *headInput = &hiddenStates;
         bool keepAllRowsForSpeculative =
-            speculativeCollectAllLogits ||
-            (speculativeCaptureAllHiddenStates && batch == 1);
+            collectRows ||
+            (captureHidden && batch == 1);
         if (!all1 && !keepAllRowsForSpeculative) {
             int total = 0;
             std::vector<Data> lastToks(seqLens.size());
@@ -11815,10 +12295,17 @@ namespace weaveinfer {
         Qwen3CudaRMSNorm(cudaRunner, *headInput, headWeight, rms_norm_eps, *headInput);
         if (trace && trace->normalization) trace->normalization(block_cnt, "final_out", *headInput);
         if (keepAllRowsForSpeculative && (!tensorParallel || firstTensorParallelRank)) {
-            speculativeHiddenStates.CopyFrom(*headInput);
+            if (verify) {
+                if (headInput != &verify->hidden || headInput->dataType != DataType::FLOAT16 ||
+                    headInput->dims != std::vector<int>{1, int(inputIds.Count(0)), embed_dim} ||
+                    headInput->strides.at(1) != size_t(embed_dim) || headInput->strides.at(2) != 1)
+                    throw std::runtime_error("invalid Qwen3.5 verification hidden state");
+                verify->hiddenWritten = true;
+            } else if (trace && trace->hidden) trace->hidden->CopyFrom(*headInput);
+            else speculativeHiddenStates.CopyFrom(*headInput);
         }
-        if (!all1 && speculativeCaptureAllHiddenStates &&
-            !speculativeCollectAllLogits) {
+        if (!all1 && captureHidden &&
+            !collectRows) {
             Qwen3CudaSplit(cudaRunner, *headInput, 1,
                            headInput->dims[1] - 1, headInput->dims[1],
                            lastHiddenStates);
@@ -11829,7 +12316,8 @@ namespace weaveinfer {
                         *requireLocal(GetThreadTensorParallelBias("lm_head.weight.tp_bias"),
                                       "lm_head.weight.tp_bias"),
                         logits);
-        Qwen3CudaToDataType(cudaRunner, logits, DataType::FLOAT32);
+        // 验证输出直接保留本卡 FP16 投影。原地转换会替换投影地址，批次行偏移也不属于模型。
+        if (!verify) Qwen3CudaToDataType(cudaRunner, logits, DataType::FLOAT32);
         mtpWorkerProfileSyncMark(mtpWorkerProfileHeadUs);
         mtpWorkerProfileRecord();
 #endif
@@ -11850,25 +12338,122 @@ namespace weaveinfer {
             pastKeyValues, generationConfigs, lastTokens, retLogits, nullptr);
     }
 
+    void Qwen3_5Model::ForwardProcessDecodeGraph(const std::vector<ProcessDecodeRow> &rows, Data &logits,
+                                                 Qwen35CacheProgress &writes, int paddingPage) {
+#ifndef USE_CUDA
+        throw std::logic_error("process graph requires CUDA");
+#else
+        if (rows.empty() || rows.size() > 4 || (rows.size() == 3) != (paddingPage >= 0) ||
+            !CanUseGPUForward() || processLayers.empty() || processLayers.size() != size_t(block_cnt))
+            throw std::invalid_argument("invalid process decode batch");
+        const int batch = int(rows.size()) + int(paddingPage >= 0);
+        const auto &binding = processGraphs.at(batch);
+        if (!binding) throw std::logic_error("missing Qwen3.5 graph binding");
+        auto &spec = *binding;
+        auto &ids = spec.buffers.inputIds;
+        spec.traceLaunch = rows.front().traceLaunch;
+        if (rows.front().unavailable || !spec.graph.Active() || !ids.cudaData || ids.dataType != DataType::FLOAT32 ||
+            ids.dims != std::vector<int>{1, batch})
+            throw std::runtime_error("scheduled Qwen3.5 decode graph unavailable");
+        spec.graph.RequireWritable(cudaStreamPerThread);
+
+        std::vector<std::pair<Data *, Data *>> inputs;
+        std::vector<float> positions;
+        for (const auto &row : rows) {
+            if (!row.token || !row.start || row.start >= 2048 || !row.layers ||
+                row.layers->size() != size_t(block_cnt))
+                throw std::invalid_argument("invalid process decode row");
+            positions.push_back(float(row.start));
+            for (auto &layer : *row.layers) inputs.emplace_back(&layer.first, &layer.second);
+        }
+
+        // 本轮只执行普通 Decode。用已确认的 X 补上预测层缺少的位置，禁止为填充行分配历史。
+        bool hasDraft = false;
+        for (const auto &row : rows) {
+            if (!row.draft) continue;
+            PredictProcessTokens(*row.draft, row.start, row.token, 0);
+            hasDraft = true;
+        }
+
+        // 采样槽属于请求，不依赖上一批的行号。按本次计划直接在设备端收集各行。
+        if (paddingPage >= 0) {
+            positions.push_back(0);
+            distributed::RequireWorkerCuda(cudaMemsetAsync(static_cast<float *>(ids.cudaData) + rows.size(), 0,
+                sizeof(float), cudaStreamPerThread), "clear graph padding token");
+        }
+        Data positionIds(DataType::FLOAT32, {1, batch}, positions);
+        for (size_t b = 0; b < rows.size(); ++b)
+            distributed::RequireWorkerCuda(cudaMemcpyAsync(static_cast<float *>(ids.cudaData) + b, rows[b].token,
+                sizeof(float), cudaMemcpyDeviceToDevice, cudaStreamPerThread), "gather Qwen3.5 decode input");
+        if (!ForwardSingleGPUDecodeGraph(FastllmCudaGetDevice(), {}, batch, ids, positionIds,
+                                         std::vector<int>(batch, 1), inputs, true, false, false, true,
+                                         threadTpPagedCacheBase, logits, nullptr, true, paddingPage))
+            throw std::runtime_error("scheduled Qwen3.5 decode graph failed");
+
+        if (hasDraft) {
+            // 回放已经完成。最后一层归一化结果按本批行序排列，只在固定缓冲区再次使用前借读。
+            auto &hidden = spec.buffers.buffers.hiddenStates;
+            const auto device = FastllmCudaGetDevice();
+            if (!Qwen35LocalMatrix(hidden, device) || hidden.dims != std::vector<int>{1, batch, embed_dim})
+                throw std::runtime_error("invalid Qwen3.5 decode graph hidden state");
+            for (size_t b = 0; b < rows.size(); ++b) {
+                if (!rows[b].draft) continue;
+                auto *address = static_cast<uint16_t *>(hidden.cudaData) + b * embed_dim;
+                Data view(DataType::FLOAT16, {1, 1, embed_dim}, DataDevice::CUDA, address);
+                view.dataDeviceIds = {device};
+                AlignProcessDraft(*rows[b].draft, rows[b].start, view, {}, true);
+            }
+            distributed::RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread),
+                                            "confirm Qwen3.5 graph draft alignment");
+        }
+
+        for (size_t i = 0; i < rows.size(); ++i)
+            if (!rows[i].tracePath.empty()) spec.TraceInput(rows[i].tracePath, i);
+        if (paddingPage >= 0 && !rows.front().tracePath.empty())
+            spec.TraceInput(rows.front().tracePath + ".padding", rows.size());
+        for (const auto &entry : spec.writes) writes.Record(entry.first, entry.second, 1);
+#endif
+    }
+
     void Qwen3_5Model::ForwardProcessTokens(const std::vector<uint32_t> &tokens, uint32_t start,
                                             std::vector<std::pair<Data, Data>> &layers, Data &logits, bool intermediate,
                                             ProcessTrace *trace, const float *deviceToken) {
         if (processLayers.empty() || processLayers.size() != size_t(block_cnt))
             throw std::logic_error("missing or inconsistent Qwen3.5 process layer plan");
         if (trace) trace->visited.clear();
-        const size_t length = deviceToken ? 1 : tokens.size();
+        auto *verify = trace ? trace->verification : nullptr;
+        if (verify && (!deviceToken || !trace->work || trace->hidden != &verify->hidden || &logits != &verify->projection ||
+                       logits.dataType != DataType::FLOAT16 || !logits.cudaData || tokens.empty() ||
+                       tokens.size() > QWEN35_MTP_PREFIX_SNAPSHOT_MAX || verify->states.size() != size_t(block_cnt) ||
+                       verify->written.size() != size_t(block_cnt)))
+            throw std::invalid_argument("invalid Qwen3.5 verification input");
+        const size_t length = tokens.size() + size_t(deviceToken != nullptr);
         if (!CanUseGPUForward() || !length || length > 2048 || start > 2048 - length ||
-            (deviceToken && (!tokens.empty() || intermediate || !start)) ||
+            (deviceToken && ((!verify && !tokens.empty()) || intermediate || !start)) ||
             layers.size() != size_t(block_cnt)) {
             throw std::invalid_argument("invalid process forward context");
         }
 
         const int count = int(length);
-        std::vector<float> positions(count);
-        for (int i = 0; i < count; ++i) positions[i] = float(start + i);
-        Data ids = deviceToken ? Data(DataType::FLOAT32) :
+        std::vector<float> positions;
+        if (!verify) {
+            positions.resize(count);
+            for (int i = 0; i < count; ++i) positions[i] = float(start + i);
+        }
+        Data localIds = deviceToken ? Data(DataType::FLOAT32) :
             Data(DataType::FLOAT32, {1, count}, std::vector<float>(tokens.begin(), tokens.end()));
-        if (deviceToken) {
+        Data &ids = verify ? verify->ids : localIds;
+        if (verify) {
+#ifdef USE_CUDA
+            // 捕获范围以外准备输入。首项始终由本卡采样槽提供，候选和页号通过内核参数传递。
+            if (!trace->verificationGraphOwner &&
+                !FastllmCudaPreparePagedVerification(ids, verify->positions, verify->queries,
+                    verify->pageSizes, verify->pages, verify->tail, start, deviceToken, tokens))
+                throw std::runtime_error("invalid Qwen3.5 verification inputs");
+#else
+            throw std::logic_error("process verification requires CUDA");
+#endif
+        } else if (deviceToken) {
 #ifdef USE_CUDA
             // 只建立本步嵌入输入视图。底层地址由 Worker 的采样槽持有，模型不得释放或改写。
             ids.isFake = true;
@@ -11884,7 +12469,8 @@ namespace weaveinfer {
             throw std::logic_error("process decode requires CUDA");
 #endif
         }
-        Data positionIds(DataType::FLOAT32, {1, count}, positions);
+        Data localPositions = verify ? Data() : Data(DataType::FLOAT32, {1, count}, positions);
+        Data &positionIds = verify ? verify->positions : localPositions;
         std::vector<std::pair<Data*, Data*>> caches;
         caches.reserve(block_cnt);
         for (auto &kv : layers) caches.emplace_back(&kv.first, &kv.second);
@@ -12157,12 +12743,22 @@ namespace weaveinfer {
         bool gpuTokenHandoffLaunch =
             qwen35GpuTokenHandoffControl != nullptr &&
             qwen35GpuTokenHandoffControl->launchActive;
-        Data allPositionIds = gpuTokenHandoffLaunch ?
+        const bool verify = processLogits && trace && trace->verification && batch == 1 && seqLens.size() == 1;
+        Data allPositionIds = (gpuTokenHandoffLaunch || verify) ?
             Data() : BuildFlattenedPositionIds(positionIds, seqLens, all1);
         Data gpuInputIds;
+        if (verify) {
+            const auto &pos = trace->verification->positions;
+            if (positionIds[0] != &pos || pos.dataDeviceIds != devices || pos.dataType != DataType::FLOAT32 ||
+                pos.dims != inputIds.dims || &inputIds != &trace->verification->ids ||
+                inputIds.dataDevice != DataDevice::CUDA || pos.cudaData == inputIds.cudaData)
+                throw std::logic_error("invalid Qwen3.5 verification positions");
+            Qwen35BorrowLocalCudaTensor(allPositionIds, pos);
+        }
         if (processLogits && inputIds.dataDevice == DataDevice::CUDA) {
-            if (gpuTokenHandoffLaunch || !all1 || useCpuEmbedding || inputIds.dataDeviceIds != devices ||
-                inputIds.dataType != DataType::FLOAT32 || inputIds.Count(0) != 1 || !inputIds.cudaData)
+            if (gpuTokenHandoffLaunch || (!all1 && !verify) || useCpuEmbedding || inputIds.dataDeviceIds != devices ||
+                inputIds.dataType != DataType::FLOAT32 || inputIds.Count(0) != (verify ? seqLens[0] : 1) ||
+                !inputIds.cudaData)
                 throw std::runtime_error("invalid Qwen3.5 process decode input");
             Qwen35BorrowLocalCudaTensor(gpuInputIds, inputIds);
         } else if (gpuTokenHandoffLaunch) {
@@ -20749,6 +21345,16 @@ namespace weaveinfer {
         if (weight.weight.find(denseGateupName) != weight.weight.end() &&
             weight.weight.find(denseDownName) != weight.weight.end()) {
             Data gateupResult, swigluResult;
+            if (processProjectionSum) {
+                // Gate/Up 沿中间维切分。Down 的局部乘积必须先规约，再加入一次完整残差。
+                Qwen3CudaDirectRunner runner(device);
+                Data partial;
+                Qwen35ProcessGateUp(runner, mlpInput, weight[denseGateupName], *GetEmptyData(),
+                                    gateupResult, swigluResult);
+                Qwen35ProcessProjection(runner, swigluResult, weight[denseDownName], *GetEmptyData(),
+                                        partial, hiddenStates, processProjectionSum);
+                return;
+            }
             MLPBlock(&mlpInput, &weight[denseGateupName], &weight[denseDownName],
                      &gateupResult, &swigluResult, &hiddenStates);
             return;
@@ -21410,13 +22016,88 @@ namespace weaveinfer {
 #endif
     }
 
+    std::vector<uint32_t> Qwen3_5Model::PredictProcessTokens(
+            ProcessDraft &draft, uint32_t start, const float *token, uint32_t count) {
+#ifndef USE_CUDA
+        throw std::logic_error("Qwen3.5 prediction requires CUDA");
+#else
+        if (!processSelectDraft || !start || start > 2048 || !token || count > QWEN35_MTP_PREFIX_SNAPSHOT_MAX ||
+            count >= 2048 - start || draft.kv.tokens != int(start - 1) ||
+            draft.last.dims != std::vector<int>{1, 1, embed_dim} || !draft.last.cudaData)
+            throw std::logic_error("unaligned Qwen3.5 prediction inputs");
+
+        const int device = FastllmCudaGetDevice();
+        std::vector<uint32_t> ids;
+        Data next[2];
+        for (uint32_t i = 0; i < std::max(count, 1u); ++i) {
+            const auto &hidden = i ? next[(i - 1) % 2] : draft.last;
+            Data positions(DataType::FLOAT32, {1, 1}, std::vector<float>{float(start - 1 + i)});
+            const int id = RunMtpGreedyDraft(device, {device}, draft.kv, hidden,
+                {i ? int(ids.back()) : 0}, positions, 0, i + 1 < count ? &next[i % 2] : nullptr,
+                !count, i ? nullptr : token);
+            if (count) {
+                // 候选属于完整词表，可能落在其他卡的输出分片。公共采样器已检查全局上界。
+                if (id < 0)
+                    throw std::runtime_error("invalid Qwen3.5 draft ID");
+                ids.push_back(uint32_t(id));
+            }
+        }
+
+        // 只有第一个输入来自真实采样槽。其后的预测隐状态不能替代主模型隐状态。
+        if (draft.kv.tokens != int(start + (count ? count - 1 : 0)))
+            throw std::runtime_error("unexpected Qwen3.5 draft length");
+        for (auto *part : {&draft.kv.key, &draft.kv.value}) {
+            if (part->dims.size() != 3 || part->dims[1] != draft.kv.tokens ||
+                part->expansionDims.size() != 3 || part->expansionDims[1] < draft.kv.tokens)
+                throw std::runtime_error("invalid Qwen3.5 draft KV");
+            part->dims[1] = int(start);
+        }
+        draft.kv.tokens = int(start);
+        return ids;
+#endif
+    }
+
+    void Qwen3_5Model::AlignProcessDraft(ProcessDraft &draft, uint32_t start, Data &hidden,
+                                         const std::vector<uint32_t> &shifted, bool pending) {
+#ifndef USE_CUDA
+        throw std::logic_error("Qwen3.5 prediction requires CUDA");
+#else
+        const auto keep = shifted.size() + size_t(pending);
+        if (!keep || start > 2048 || keep > 2048 - start || draft.kv.tokens != int(start) ||
+            !hidden.cudaData || hidden.dataDevice != DataDevice::CUDA || hidden.dataType != DataType::FLOAT16 ||
+            hidden.dims.size() != 3 || hidden.dims[0] != 1 || hidden.dims[1] < int(keep) ||
+            hidden.dims[2] != embed_dim || hidden.strides.at(1) != size_t(embed_dim) || hidden.strides.at(2) != 1)
+            throw std::logic_error("invalid Qwen3.5 prediction alignment");
+
+        const auto device = FastllmCudaGetDevice();
+        if (!shifted.empty()) {
+            const int n = int(shifted.size());
+            std::vector<float> positions(n);
+            for (int i = 0; i < n; ++i) positions[i] = float(start + i);
+            Data pos(DataType::FLOAT32, {1, n}, positions);
+            Data input(DataType::FLOAT16, {1, n, embed_dim}, DataDevice::CUDA, hidden.cudaData);
+            input.dataDeviceIds = {device};
+            RunMtpGreedyDraft(device, {device}, draft.kv, input, std::vector<int>(shifted.begin(), shifted.end()),
+                              pos, 0, nullptr, true);
+        }
+        if (pending) {
+            auto *last = static_cast<uint16_t *>(hidden.cudaData) + shifted.size() * embed_dim;
+            Data view(DataType::FLOAT16, {1, 1, embed_dim}, DataDevice::CUDA, last);
+            view.dataDeviceIds = {device};
+            draft.last.CopyFrom(view);
+        }
+        if (draft.kv.tokens != int(start + shifted.size()))
+            throw std::runtime_error("failed to align Qwen3.5 prediction history");
+#endif
+    }
+
     int Qwen3_5Model::RunMtpGreedyDraft(int device, const std::vector<int> &devices,
                                         MtpKvCache &cache,
                                         const Data &targetHiddenStates,
                                         const std::vector<int> &inputTokens,
                                         const Data &positionIds, int sampleRow,
                                         Data *sampledHiddenStates,
-                                        bool cacheOnly) {
+                                        bool cacheOnly, const float *processToken) {
 #ifndef USE_CUDA
         (void)device;
         (void)devices;
@@ -21427,6 +22108,7 @@ namespace weaveinfer {
         (void)sampleRow;
         (void)sampledHiddenStates;
         (void)cacheOnly;
+        (void)processToken;
         return -1;
 #else
         std::vector<int> draftDevices = devices.empty() ? std::vector<int>{device} : devices;
@@ -21472,7 +22154,18 @@ namespace weaveinfer {
             embedWeightForMtp->cudaData != nullptr &&
             !embedWeightForMtp->dataDeviceIds.empty() &&
             embedWeightForMtp->dataDeviceIds[0] == device;
-        if (!useCudaEmbeddingForMtp) {
+        if (!processLayers.empty()) {
+            if (!processEmbedding || tensorParallelDraft || (processToken && seqLen != 1))
+                throw std::runtime_error("invalid Qwen3.5 process draft embedding");
+            if (processToken) {
+                Data borrowed(DataType::FLOAT32, {1, 1}, DataDevice::CUDA, const_cast<float *>(processToken));
+                borrowed.dataDeviceIds = {device};
+                processEmbedding(borrowed, embedWeight, inputEmbeds);
+            } else {
+                tokenIds.ToDevice(DataDevice::CUDA, {device}, true);
+                processEmbedding(tokenIds, embedWeight, inputEmbeds);
+            }
+        } else if (!useCudaEmbeddingForMtp) {
             Qwen35CpuEmbeddingDirect(tokenIds, embedWeight, inputEmbeds, hiddenInput->dataType);
             inputEmbeds.ToDevice(DataDevice::CUDA, {device}, true);
         } else {
@@ -21529,7 +22222,8 @@ namespace weaveinfer {
                 past.dataDevice = DataDevice::CUDA;
                 past.dataDeviceIds = {device};
             }
-            int unitLen = 128;
+            // 进程部署已按完整上下文计入独占预测 KV，避免跨页扩容期间同时持有新旧分配。
+            const int unitLen = processLayers.empty() ? 128 : 2048;
             auto needsExpansion = [&]() {
                 if (past.dims.empty()) {
                     return past.expansionDims.size() != cur.dims.size() ||
@@ -21566,8 +22260,14 @@ namespace weaveinfer {
             ToDataType(gate, attenOutput.dataType);
         }
         MulTo(attenOutput, gate);
-        Linear(attenOutput, weight[prefix + "self_attn.o_proj.weight"], *GetEmptyData(), projected);
-        AddTo(hiddenStates, projected);
+        if (processProjectionSum) {
+            Qwen3CudaDirectRunner runner(device);
+            Qwen35ProcessProjection(runner, attenOutput, weight[prefix + "self_attn.o_proj.weight"],
+                                    *GetEmptyData(), projected, hiddenStates, processProjectionSum);
+        } else {
+            Linear(attenOutput, weight[prefix + "self_attn.o_proj.weight"], *GetEmptyData(), projected);
+            AddTo(hiddenStates, projected);
+        }
 
         RunMtpFeedForward(device, hiddenStates);
 
@@ -21605,6 +22305,14 @@ namespace weaveinfer {
         Data &lmHead = weight["lm_head.weight"];
         if (!tensorParallelDraft) {
             Linear(*sampleHiddenPtr, lmHead, *GetEmptyData(), logits);
+            if (!processLayers.empty()) {
+                ToDataType(logits, DataType::FLOAT32);
+                if (!processSelectDraft || logits.dataDevice != DataDevice::CUDA || !logits.cudaData ||
+                    logits.dataType != DataType::FLOAT32 || logits.dims != std::vector<int>{1, 1, lmHead.dims.at(0)} ||
+                    logits.strides.at(2) != 1 || logits.dims.back() <= 0)
+                    throw std::runtime_error("invalid Qwen3.5 process draft scores");
+                return int(processSelectDraft(static_cast<const float *>(logits.cudaData), uint32_t(logits.dims.back())));
+            }
             return sampleGreedyFromCudaLogits(logits);
         }
 

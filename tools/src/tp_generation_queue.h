@@ -149,11 +149,11 @@ inline void ValidateSessionMessage(const Json &message, bool legacy) {
  * @return 逐卡可用页数和最高占用比例。版本 2 的可用页包含无活动引用的可回收页。
  */
 inline Json::object ResidentLoad(const ProcessGeneration &executor) {
-    const auto used = executor.ActivePages();
     Json::array workers;
     double pressure = 0;
     for (size_t rank = 0; rank < executor.Participants(); ++rank) {
         const auto total = executor.ResidentCapacity(rank);
+        const auto used = executor.WorkerPages(rank);
         if (!total || total > std::numeric_limits<int>::max() || used > total)
             throw std::logic_error("invalid resident KV pool");
         workers.push_back(Json::object{{"rank", int(rank)}, {"total_pages", int(total)},

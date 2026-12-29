@@ -1,8 +1,11 @@
+#include "distributed/mtp.h"
 #include "executor_worker.h"
-#include "executor_protocol.h"
+#include "expert_batch.h"
 #include "distributed/process_sampling.h"
 #include "qwen35_executor.h"
+#include "qwen35_moe_executor.h"
 #include "worker_collective.h"
+#include "worker_cuda.h"
 #include <cuda_runtime_api.h>
 #include <cstdio>
 #include <cstdlib>
@@ -12,23 +15,70 @@ using sync_worker::Require;
 
 /** 仅本卡 Worker 持有的执行器预读任务，通信层不解读模型布局。 */
 struct ExecutorWorker::Startup {
+    std::shared_ptr<qwen35_moe::Prepared> moe; ///< MoE 独立读取索引，仅交给同目录和相同并行身份的加载。
     qwen35::DenseReader dense; ///< Qwen3.5 稠密文本的单次读取器，其他架构不得借用。
 };
 
 std::shared_ptr<ExecutorWorker::Startup> ExecutorWorker::Prepare(const LoadParams &hint) {
-    if (hint.modelType != "qwen3_5") throw std::invalid_argument("unsupported startup model type");
     auto startup = std::make_shared<Startup>();
-    startup->dense = qwen35::PrepareDense(hint);
+    if (hint.modelType == "qwen3_5") startup->dense = qwen35::PrepareDense(hint);
+    else if (hint.modelType == "qwen3_5_moe") startup->moe = qwen35_moe::Prepare(hint);
+    else throw std::invalid_argument("unsupported startup model type");
     return startup;
 }
 
 ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host,
-                               std::shared_ptr<Startup> startup)
-    : parallel(parallel), comm(comm), group(parallel, comm), memory(CudaMemoryDriver(parallel.device)) {
-    RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
-    if (!parallel.rank) {
-        if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")) sampleTraceDir = dir;
+                               std::shared_ptr<Startup> startup, bool graph, bool padding, bool expertParallel)
+    : parallel(parallel), comm(comm), expertParallel(expertParallel),
+      vocabularyGroup(expertParallel ? ParallelConfig{parallel.device, 0, 1} : parallel),
+      graphRequested(graph), graphPadding(padding), group(vocabularyGroup, expertParallel ? nullptr : comm),
+      memory(CudaMemoryDriver(parallel.device)) {
+    if (expertParallel) {
+        if (host || graph || parallel.world < 2 || !startup || !startup->moe ||
+            !WorkerCollective(parallel.device, parallel.rank, parallel.world, comm))
+            throw std::invalid_argument("invalid expert worker configuration");
+        qwen35_moe::Register(registry, std::move(startup->moe), comm);
+    } else {
+        RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
+        if (!host && !graph && parallel.world == 1)
+            qwen35_moe::Register(registry, startup ? std::move(startup->moe) : nullptr);
     }
+    if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"); dir && *dir) {
+        if (!vocabularyGroup.rank) sampleTraceDir = dir;
+        const auto *trace = std::getenv("WEAVEINFER_TRACE_VOCAB_SHARDS");
+        if (trace && trace[0] == '1' && !trace[1]) vocabularyTraceDir = dir;
+    }
+}
+
+/**
+ * 逐卡保存本次实际参与词表汇总的本地 FP32 有效列，供诊断分片边界与全局 Token 的映射。
+ * 仅在同步采样已确认而模型输出仍由当前批次持有时读取，不从汇总结果反向切片。
+ * @param dir 当前会话独占的采样目录，文件名包含 Rank、上下文、代次和生成步。
+ * @param rank 本 Worker 在副本内的编号。
+ * @param item 输入行所属的请求，UUID 与代次由协调器下发。
+ * @param view 当前批次的本卡分数矩阵，行宽为 stride，尾部填充不写出。
+ * @param shard 传给本轮集合通信的本卡原始地址，采样结束后仍由 view 保持有效。
+ * @param step 已核对行归属后的实际生成步。
+ * @param token 本卡确认的广播结果。
+ */
+static void TraceVocabulary(const std::string &dir, uint32_t rank, const BatchItem &item,
+                            const LogitsView &view, const float *shard, uint64_t step, uint32_t token) {
+    std::vector<float> local(view.vocabCount);
+    RequireWorkerCuda(cudaMemcpy(local.data(), shard, local.size() * sizeof(float), cudaMemcpyDeviceToHost),
+                      "cannot read local vocabulary row");
+
+    std::vector<uint8_t> header;
+    protocol::PutKey(header, item.key);
+    protocol::Put64(header, item.context);
+    protocol::Put64(header, step);
+    for (auto field : {rank, view.vocabBegin, view.vocabCount, view.stride, token}) protocol::Put32(header, field);
+    const auto path = dir + "/vocab_" + std::to_string(rank) + "_" + std::to_string(item.context) + "_" +
+                      std::to_string(item.key.generation) + "_" + std::to_string(step) + ".bin";
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wbx"), std::fclose);
+    if (!file || std::fwrite(header.data(), 1, header.size(), file.get()) != header.size() ||
+        std::fwrite(local.data(), sizeof(float), local.size(), file.get()) != local.size() ||
+        std::fclose(file.release()) != 0)
+        throw std::runtime_error("cannot record local vocabulary row");
 }
 
 /**
@@ -42,11 +92,13 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
  * @param uniform 本步已使用的随机数，贪心时为零。复核不能再次推进随机流。
  * @param source 本次 Decode 借用的设备位置，Prefill 记为 -1。
  * @param slot 本步实际写入的设备位置，不记录设备地址。
+ * @param expertRank 专家组的物理 Rank。各卡独立签发上下文，文件须按卡隔离。普通 TP 留空。
  */
 static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t token,
                         const std::vector<float> &scores, const SamplingParameters &sampling,
-                        double uniform, int source, uint32_t slot) {
-    const auto stem = std::to_string(item.context) + "_" + std::to_string(item.key.generation) + "_" +
+                        double uniform, int source, uint32_t slot, std::optional<uint32_t> expertRank) {
+    const auto prefix = expertRank ? "rank" + std::to_string(*expertRank) + "_" : std::string{};
+    const auto stem = prefix + std::to_string(item.context) + "_" + std::to_string(item.key.generation) + "_" +
                       std::to_string(*item.sampleStep);
     const auto path = dir + "/sample_" + stem + ".bin";
     std::unique_ptr<std::FILE, decltype(&std::fclose)> file(std::fopen(path.c_str(), "wbx"), std::fclose);
@@ -103,25 +155,47 @@ static void TraceSample(const std::string &dir, const BatchItem &item, uint32_t 
  * @param prefetch 仅普通批次有资格接收一个后继计划，不执行后继计算。
  * @param original 提前批次的完整原始消息，普通批次为空。
  * @param skipped 提前批次中已跳过的位置掩码。
+ * @param graphRows 协调器已选定的本卡图规格，提前续算尾批固定为零。
+ * @param expertRows EP 组内的固定通信行数，普通 TP 批次为零。
  * @return 已完成的逐请求应答，仍在进行时返回空并由本卡事件循环继续检查。
  */
 std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
                                               const std::function<void()> &prefetch,
-                                              std::vector<ExecutorCommand> original, uint32_t skipped) {
+                                              std::vector<ExecutorCommand> original, uint32_t skipped,
+                                              uint32_t graphRows, uint32_t expertRows) {
+    const bool verify = protocol::CheckMtpPlans(plans, mtpLimit);
+    if (graphRows && (verify ? graphRows != plans.size() || !graphs.SelectVerification(plans)
+                             : !graphs.Supports(plans.size(), graphRows)))
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
+                               verify ? "unavailable mtp verification graph" : "unavailable decode graph"});
+
     auto *results = static_cast<float *>(memory.Address(output));
-    auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots);
-    const bool eligible = prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
+    auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots, mtpLimit);
+    const bool eligible = !mtpLimit && !verify && prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
         return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
     });
-    // 提前计划可能已经引用本批次的结果槽。跨卡路径不得单方面跳过集合通信。
-    submitted.allowInputRejection = parallel.world == 1 && plans.size() > 1 && !eligible &&
+    // 图行数已经固定。提前计划也可能引用本批次的结果槽。两者都不能在本卡单独删行。
+    // 跨卡路径不得单方面跳过集合通信。
+    submitted.graphRows = graphRows;
+    submitted.expertRows = expertRows;
+    submitted.allowInputRejection = !verify && !graphRows && parallel.world == 1 && plans.size() > 1 && !eligible &&
                                     original.empty() && !releasing;
     auto submission = Require(executor->ExecuteBatch(submitted));
     return pending.Start(std::move(submission.completion),
         [this, plans = std::move(plans), original = std::move(original), skipped,
          submitted = std::move(submitted), logits = std::move(submission.logits)](BatchReport report) {
+            if (submitted.expertRows) {
+                const protocol::ExpertLayout layout{parallel.rank, parallel.world, submitted.expertRows};
+                if (plans.empty()) {
+                    if (logits || !report.items.empty() || report.release || report.readyPages ||
+                        report.safePages || report.retainedRoom)
+                        throw std::runtime_error("idle expert worker returned local progress");
+                    return protocol::EncodeExpertReplies(layout, plans, {});
+                }
+                return protocol::EncodeExpertReplies(layout, plans, Finish(plans, submitted, std::move(report), logits));
+            }
             auto replies = Finish(plans, submitted, std::move(report), logits);
-            if (!original.empty()) return protocol::EncodeAheadReplies(original, skipped, replies);
+            if (!original.empty()) return protocol::EncodeAheadReplies(original, skipped, replies, parallel.rank);
             return protocol::EncodePlanReplies(plans, replies, parallel.rank);
         }, eligible ? prefetch : nullptr);
 }
@@ -162,19 +236,24 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
             DeviceBuffer buffer{std::shared_ptr<const void>(view.buffer.data, scores), sizeof(float) * model.vocabSize, {}};
             LogitsView single{std::move(buffer), model.vocabSize, 0, model.vocabSize, {view.rows[row]}};
             std::vector<float> local;
-            auto *trace = !parallel.rank && plans[index].trace ? &reply.logits :
+            auto *trace = !vocabularyGroup.rank && plans[index].trace ? &reply.logits :
                           (sampleTraceDir.empty() ? nullptr : &local);
             const double uniform = request.random ? request.random->Draw(*item.sampleStep) : 0.0;
             const auto token = SampleDeviceRow(group, single, results + slot, request.sampling, uniform,
                                                sampling, request.random ? memory.Address(scratch) : nullptr, trace);
+            if (!vocabularyTraceDir.empty())
+                TraceVocabulary(vocabularyTraceDir, parallel.rank, item, view, shard, view.rows[row].step, token);
             if (!sampleTraceDir.empty()) {
                 const int source = item.decodeToken ? int(item.decodeToken - results) : -1;
-                TraceSample(sampleTraceDir, item, token, *trace, request.sampling, uniform, source, slot);
+                auto sampled = item;
+                sampled.sampleStep = view.rows[row].step;
+                TraceSample(sampleTraceDir, sampled, token, *trace, request.sampling, uniform, source, slot,
+                            expertParallel ? std::optional<uint32_t>{parallel.rank} : std::nullopt);
             }
             return token;
         }, isolateSampling, [this] {
             if (parallel.world > 1) ConfirmWorkerCollective(comm);
-        });
+        }, mtpLimit);
 }
 
 /**
@@ -196,15 +275,22 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
     if (pending.Pending()) throw std::logic_error("command during pending execution");
     if (protocol::Get32(payload, 0) == uint32_t(ExecutorOp::ExecuteBatch) && protocol::Get32(payload, 4)) {
         if (!executor) throw ExecutorFailure({ExecutorCode::NOT_READY, ErrorScope::Operation, "no model loaded"});
+        if (expertParallel) {
+            auto batch = protocol::DecodeExpertBatch(payload);
+            if (batch.layout.rank != parallel.rank || batch.layout.world != parallel.world || releasing)
+                throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Group, "expert batch mismatch"});
+            return Execute(std::move(batch.plans), {}, {}, 0, 0, batch.layout.rows);
+        }
         const bool ahead = protocol::IsAhead(payload);
-        auto plans = protocol::DecodePlans(payload, ahead);
+        uint32_t graphRows = 0;
+        auto plans = protocol::DecodePlans(payload, ahead, &graphRows);
         if (releasing && (ahead || std::any_of(plans.begin(), plans.end(), [&](const ExecutorCommand &plan) {
             return releasing->Owns(plan.key);
         }))) throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Batch, "batch conflicts with pending release"});
-        if (!ahead) return Execute(std::move(plans), prefetch, {}, 0);
-        if (parallel.world != 1)
+        if (!ahead) return Execute(std::move(plans), prefetch, {}, 0, graphRows);
+        if (mtpLimit)
             throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Batch,
-                                   "ahead decode requires a single worker"});
+                                   "cannot submit ahead of unconfirmed verification"});
 
         // 即使整批均已取消，错代、位置或设备结果映射错误也不能隐藏。
         sync_worker::PrepareBatch(plans, active, static_cast<float *>(memory.Address(output)), model.capacity.slots);
@@ -213,11 +299,19 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         const auto now = protocol::Clock::now().time_since_epoch();
         skipped |= sync_worker::StoppedRows(plans, active,
                                             std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+        if (parallel.world > 1) {
+            // 确认首轮采样后才借用词表汇总区。开始协商即固定本次提交，迟到的撤销在交付前处理。
+            if (!gathered || !vocabulary) throw std::logic_error("missing TP continuation workspace");
+            skipped = sync_worker::AgreeContinuation(plans.size(), skipped, [&](uint8_t *flags, size_t count) {
+                IntersectWorkerFlags(comm, flags, count, memory.Address(gathered), vocabulary->Bytes());
+            });
+        }
+
         std::vector<ExecutorCommand> ready;
         for (size_t i = 0; i < plans.size(); ++i)
             if (!(skipped & (1u << i))) ready.push_back(plans[i]);
-        if (ready.empty()) return protocol::EncodeAheadReplies(plans, skipped, {});
-        return Execute(std::move(ready), {}, std::move(plans), skipped);
+        if (ready.empty()) return protocol::EncodeAheadReplies(plans, skipped, {}, parallel.rank);
+        return Execute(std::move(ready), {}, std::move(plans), skipped, 0);
     }
     auto cmd = protocol::DecodeCommand(payload);
     if (!executor && cmd.op != ExecutorOp::LoadModel)
@@ -234,13 +328,35 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         case ExecutorOp::LoadModel: {
             if (!active.empty())
                 throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "orphaned worker requests"});
+            if (expertParallel && (cmd.mtp || cmd.prefix))
+                throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Group, "unsupported expert features"});
             auto candidate = Require(registry.Create(cmd.modelType));
             const auto device = parallel.device;
             LoadParams params{cmd.modelDir, cmd.modelType, parallel, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
-            const size_t resultBytes = sizeof(float) * cmd.requestSlots;
+            if (expertParallel) params.required.push_back("expert_parallel");
+            // 预测链逐候选串行消费，整卡共享一个临时槽，不能覆盖仍待主模型读取的上轮输出。
+            const size_t resultBytes = sizeof(float) * (size_t(cmd.requestSlots) + (cmd.mtp ? 1 : 0));
             auto startup = memory.BeginLoad(resultBytes, cmd.gpuMemoryUtilization);
             params.options.modelStorageLimit = startup.modelStorageLimit;
             params.options.prefillLimit = cmd.prefillLimit;
+            params.options.mtp = cmd.mtp;
+            if (cmd.mtp) {
+                params.required.push_back("mtp");
+                params.options.selectDraft = [this, slot = cmd.requestSlots](const float *shard, uint32_t columns) {
+                    if (!vocabulary || !output || !mtpLimit || model.capacity.slots != slot ||
+                        model.vocabSize != vocabulary->Local().total ||
+                        columns != vocabulary->Local().count || (parallel.world > 1 && !group.Broadcasts()))
+                        throw std::logic_error("invalid prediction sampling workspace");
+
+                    // 与最终采样共用逐行词表汇总区。调用返回前确认候选，后续预测才可复用该区。
+                    const auto *scores = vocabulary->Gather(shard, columns, gathered ? memory.Address(gathered) : nullptr,
+                                                            vocabulary->Bytes());
+                    auto *temporary = static_cast<float *>(memory.Address(output)) + slot;
+                    return SelectDraftToken(group, scores, model.vocabSize, temporary);
+                };
+            }
+            params.options.graph = graphRequested;
+            params.options.graphPadding = graphPadding;
             if (cmd.prefix) {
                 params.options.prefixCache = true;
                 params.options.snapshotTokens = cmd.prefix->tokens;
@@ -250,13 +366,14 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     // 只捕获长寿命的 Worker。初始化与逐行采样串行，采样返回前已完成通信区消费。
                     params.options.intersectPrefixes = [this](uint8_t *flags, size_t count) {
                         if (!gathered || !vocabulary) throw std::logic_error("missing TP prefix workspace");
-                        IntersectPrefixPositions(comm, flags, count, memory.Address(gathered), vocabulary->Bytes());
+                        IntersectWorkerFlags(comm, flags, count, memory.Address(gathered), vocabulary->Bytes());
                     };
                 }
             }
             params.options.recordWarmup = [&](const WarmupMemory &sample) {
                 sampling = group.Samples() ? PlanSampling(sample.vocab) : SamplingWorkspace{sample.vocab};
-                vocabulary.emplace(sample.vocab, device, parallel.rank, parallel.world, comm);
+                vocabulary.emplace(sample.vocab, device, vocabularyGroup.rank, vocabularyGroup.world,
+                                   expertParallel ? nullptr : comm);
                 if (sampling.Bytes() > SIZE_MAX - vocabulary->Bytes())
                     throw std::overflow_error("sampling and vocabulary workspace overflow");
                 startup.RecordWarmup(sample, sampling.Bytes() + vocabulary->Bytes());
@@ -288,15 +405,31 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     next.capacity.slots != params.limits.slots || next.capacity.pages < params.limits.pages)
                     throw std::runtime_error("inconsistent worker model plan");
 
+                mtpLimit = std::min(cmd.mtp, LocalMtpLimit(next.enabled, cmd.mtp));
+                graphs = DecodeGraphs::Read(next.enabled, cmd.requestSlots, graphPadding, mtpLimit);
+                if (graphRequested == graphs.Empty()) throw std::runtime_error("unexpected model graph capabilities");
                 StateQuery query{QueryScope::Resources};
                 query.cacheStorage = true;
                 const auto state = Require(candidate->QueryState(query));
                 if (!state.loaded || !state.storage) throw std::runtime_error("missing startup cache storage");
                 const auto pools = StatePoolPlan::Plan(next);
+                const auto warmupScratch = startup.residentScratch;
+                const auto reservedScratch = startup.batchScratch;
+                startup.ConfirmScratch(next.residentScratch);
                 const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage, pools);
-                output = memory.Allocate(resultBytes);
-                if (sampling.Bytes()) scratch = memory.Allocate(sampling.Bytes());
-                if (vocabulary->Bytes()) gathered = memory.Allocate(vocabulary->Bytes());
+                if (startup.residentScratch)
+                    std::fprintf(stderr, "WORKER_BATCH_WORKSPACE rank=%u warmup=%zu reserved=%zu resident=%zu pending=%zu\n",
+                                 parallel.rank, warmupScratch, reservedScratch, startup.residentScratch, startup.batchScratch);
+
+                const auto missing = pools.Additional(*state.storage);
+                output = memory.AllocateForLoad(startup, missing, resultBytes);
+                if (sampling.Bytes()) scratch = memory.AllocateForLoad(startup, missing, sampling.Bytes());
+                if (vocabulary->Bytes()) gathered = memory.AllocateForLoad(startup, missing, vocabulary->Bytes());
+                const auto ready = memory.ConfirmLoad(startup, missing);
+                std::fprintf(stderr, "WORKER_MANAGED_READY rank=%u gpu=%d free=%zu result=%zu sampling=%zu "
+                             "logits=%zu scratch=%zu reserved=%zu\n",
+                             parallel.rank, device, ready.free, resultBytes, sampling.Bytes(),
+                             vocabulary->Bytes(), startup.batchScratch, size_t(missing));
                 std::fprintf(stderr, "WORKER_MEMORY gpu=%d total=%zu before=%zu after=%zu engine=%zu "
                              "weights=%zu kv=%zu conv=%zu recurrent=%zu managed=%zu remaining=%zu "
                              "slots=%zu conv_slot=%zu recurrent_slot=%zu conv_temp=%zu recurrent_temp=%zu "
@@ -306,7 +439,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                              size_t(state.storage->recurrent), memory.AllocatedBytes(), memory.RemainingBytes(),
                              size_t(next.capacity.slots), size_t(next.convolution.perSlot), size_t(next.recurrent.perSlot),
                              size_t(next.convolution.temporary), size_t(next.recurrent.temporary),
-                             size_t(pools.Additional(*state.storage)));
+                             size_t(missing));
             } catch (const std::exception &error) {
                 std::string reason = "LOAD_FAILED scope=Worker gpu=" + std::to_string(device) +
                                      " rank=" + std::to_string(parallel.rank) + " " + error.what();
@@ -338,9 +471,6 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             break;
         }
         case ExecutorOp::BeginRequest: {
-            if (parallel.world > 1 && cmd.guard)
-                throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Request,
-                                       "continuation guard requires a single worker", cmd.key});
             const auto current = active.find(cmd.key.uuid);
             uint32_t slot = 0;
             if (cmd.retryPrefix) {
@@ -486,5 +616,7 @@ void ExecutorWorker::Unload() {
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "outstanding worker memory"});
     executor.reset();
     model = {};
+    graphs = {};
+    mtpLimit = 0;
 }
 }

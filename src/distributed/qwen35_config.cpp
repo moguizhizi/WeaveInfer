@@ -163,6 +163,13 @@ DenseConfig ReadDenseConfig(const LoadParams &p) {
     const auto tie = Unique("tie_word_embeddings", {root["tie_word_embeddings"], text["tie_word_embeddings"]});
     Require(tie.is_null() || tie.is_bool(), "invalid tie_word_embeddings");
     c.tied = tie.bool_value();
+    if (p.options.mtp) {
+        const auto layers = Unique("mtp_num_hidden_layers", {root["mtp_num_hidden_layers"],
+                                                             text["mtp_num_hidden_layers"]});
+        Require(layers.is_number() && checkpoint::Integer(layers, "mtp_num_hidden_layers") == 1,
+                "Qwen3.5 MTP requires one dense prediction layer");
+        c.mtp = true;
+    }
     c.layers = LayerOrder(text);
     ParseRope(root, text, c);
     return c;

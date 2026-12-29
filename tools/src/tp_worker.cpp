@@ -784,7 +784,10 @@ int main(int argc, char **argv) {
             }
         }
         if (args.size() != 10 + args.count("--page-size") + args.count("--tokens") + args.count("--batch-invariant") +
-                           args.count("--report-device-memory") || args.at("--control-fd") != uint64_t(kWorkerFd) ||
+                           args.count("--report-device-memory") + args.count("--cuda-graph-padding") +
+                           args.count("--executor-ep") ||
+            args.at("--control-fd") != uint64_t(kWorkerFd) ||
+            (args.count("--cuda-graph-padding") && (!args.at("--cuda-graph") || args.at("--cuda-graph-padding") > 1)) ||
             (args.count("--report-device-memory") && (args.at("--report-device-memory") != 1 || args.at("--control-only"))) ||
             args.at("--world-size") == 0 || args.at("--world-size") > 1024 ||
             args.at("--rank") >= args.at("--world-size") || args.at("--device") > INT_MAX ||
@@ -801,6 +804,10 @@ int main(int argc, char **argv) {
         if (args.count("--batch-invariant") && (args.at("--batch-invariant") > 1 ||
             (args.at("--batch-invariant") && args.at("--control-only"))))
             throw std::runtime_error("invalid batch-invariant worker mode");
+        if (args.count("--executor-ep") && (args.at("--executor-ep") != 1 || args.at("--world-size") < 2 ||
+            args.at("--control-only") || args.at("--cuda-graph") || args.at("--custom-allreduce") ||
+            args.at("--prefix-cache") || args.count("--batch-invariant") || modelType != "qwen3_5_moe"))
+            throw std::runtime_error("invalid expert executor configuration");
         session = args.at("--session");
         rank = static_cast<int>(args.at("--rank"));
         pid_t parentPid = static_cast<pid_t>(args.at("--parent-pid"));
@@ -1005,7 +1012,7 @@ int main(int argc, char **argv) {
                     execution = weaveinfer::distributed::ExecutorOrigin{session, sequence, uint32_t(rank),
                         static_cast<weaveinfer::distributed::ExecutorOp>(Get32(message.payload, retryControl ? 12 : 0))};
                     if (!initialized || runtime.controlOnly || !runtime.comm || runtime.weights ||
-                        runtime.cudaGraph || runtime.customAllReduce || runtime.prefixCache ||
+                        runtime.customAllReduce || runtime.prefixCache ||
                         runtime.batchInvariant ||
                         std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") ||
                         (args.count("--tokens") && args.at("--tokens") != 2048) ||
@@ -1013,7 +1020,10 @@ int main(int argc, char **argv) {
                         throw std::runtime_error("unsupported executor worker configuration");
                     if (!executor)
                         executor.emplace(weaveinfer::distributed::ParallelConfig{device, uint32_t(rank), uint32_t(world)},
-                                         runtime.comm, runtime.hierarchicalCache.get(), std::move(startup));
+                                         runtime.comm, runtime.hierarchicalCache.get(), std::move(startup),
+                                         runtime.cudaGraph, !args.count("--cuda-graph-padding") ||
+                                                            args.at("--cuda-graph-padding") != 0,
+                                         args.count("--executor-ep") != 0);
                     if (retryControl) {
                         payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
                         response = Kind::ExecutorReply;
@@ -1028,8 +1038,10 @@ int main(int argc, char **argv) {
                         Validate(next, Kind::ExecutorCommand, session, sequence + 1);
                         if (!IsAhead(next.payload)) throw std::runtime_error("unexpected prefetched command");
                         queued = std::move(next);
-                        if (traceAhead) std::fprintf(stderr, "WEAVEINFER_AHEAD queued %llu %u\n",
+                        if (traceAhead && world == 1) std::fprintf(stderr, "WEAVEINFER_AHEAD queued %llu %u\n",
                             static_cast<unsigned long long>(sequence + 1), Get32(queued->payload, 8));
+                        if (traceAhead && world > 1) std::fprintf(stderr, "WEAVEINFER_TP_AHEAD %d queued %llu %u\n",
+                            int(rank), static_cast<unsigned long long>(sequence + 1), Get32(queued->payload, 8));
                     };
                     auto cancellations = [&] {
                         Message notice{};
@@ -1067,9 +1079,12 @@ int main(int argc, char **argv) {
                                 if (ahead) cancellations();
                             });
                     }
-                    if (traceAhead && ahead)
+                    if (traceAhead && ahead && world == 1)
                         std::fprintf(stderr, "WEAVEINFER_AHEAD completed %llu %u %u\n",
                             static_cast<unsigned long long>(sequence), aheadCount, Get32(payload, 8));
+                    if (traceAhead && ahead && world > 1)
+                        std::fprintf(stderr, "WEAVEINFER_TP_AHEAD %d completed %llu %u %u\n",
+                            int(rank), static_cast<unsigned long long>(sequence), aheadCount, Get32(payload, 8));
                     break;
                 }
 #endif
@@ -1162,6 +1177,10 @@ int main(int argc, char **argv) {
                     break;
                 case Kind::LoadQwenMoe:
                 case Kind::LoadQwen3:
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+                    if (runtime.hierarchicalCache && runtime.hierarchicalCache->config.diskBytes)
+                        throw std::runtime_error("disk prefixes require the Qwen3.5 dense executor");
+#endif
                     if (!initialized) {
                         throw std::runtime_error("LoadQwen3 before Initialize");
                     }
@@ -1277,7 +1296,7 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (allowAhead) {
-                const bool probe = queued && Get32(queued->payload, 8) > 1 && TestReplyPressure();
+                const bool probe = world == 1 && queued && Get32(queued->payload, 8) > 1 && TestReplyPressure();
                 const bool blocked = previous.Start(kWorkerFd, {response, session, sequence, std::move(payload)},
                                                     deadline, probe);
                 if (probe && blocked)

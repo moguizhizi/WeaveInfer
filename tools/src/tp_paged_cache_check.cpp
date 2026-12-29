@@ -1,6 +1,9 @@
 #include "fastllm.h"
 #include "executor.h"
+#include "distributed/worker_cuda_graph.h"
+#include "devices/cuda/attention/fastllm-attention-backend.h"
 #include "json11.hpp"
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <iostream>
@@ -36,11 +39,79 @@ static void Fill(Data &cache, PagedCacheManager &pool, int tokens) {
     cache.Resize({1, tokens, 2});
 }
 
-/** 记录实际输出与独立数学参照的逐元素误差。 */
+/** 单个分页测试独占的逐元素误差与原始数值，写完报告后释放。 */
 struct ErrorMetrics {
-    double maximum = 0, sum = 0;
-    int count = 0, failed = 0;
+    double maximum = 0; ///< 最大绝对误差。
+    double sum = 0; ///< 绝对误差和，用于计算均值。
+    int count = 0; ///< 实际比较元素数，预期拒绝用例为零。
+    int failed = 0; ///< 超过绝对及相对组合阈值的元素数。
+    Json::array values; ///< 多位置页表核对的实际输出，按位置、头、通道排列。
 };
+
+/**
+ * 用正式分页后端校验末四个位置的因果输出，并检查主机表过期时的处理。
+ * Q 和 K 为零，V[h,t,d] = 2h + d/8 + t。逻辑长度为 7，页长 4。
+ * @param key 由公开入口追加的 FP16 K 张量。
+ * @param value 和 K 独立分配、同序的 V 页。
+ * @param mode current 表示镜像有效，device 表示只信任设备尾长，其他用例分别破坏一项。
+ * @param metrics 正例记录 [4,2,8] 全部元素的误差，负例检查是否拒绝。
+ */
+static void CheckSinglePageTable(Data &key, Data &value, const std::string &mode, ErrorMetrics &metrics) {
+    Data q(DataType::FLOAT16, {2, 4, 8}, std::vector<float>(64, 0));
+    Data output(DataType::FLOAT16, {2, 4, 8}), queries, sizes, pages, tail;
+    q.ToDevice(DataDevice::CUDA, {0});
+    output.dataDevice = DataDevice::CUDA;
+    output.dataDeviceIds = {0};
+    output.Allocate(false);
+    GeneratePagedBatchParams(q, {&key}, 1, queries, sizes, pages, tail, {4}, false);
+
+    if (mode == "queries") queries.cpuIntDatas.at(1) = 3;
+    if (mode == "sizes") sizes.cpuIntDatas.at(1) = 1;
+    if (mode == "pages") pages.cpuIntDatas.at(1) = pages.cpuIntDatas.at(0);
+    if (mode == "tail" || mode == "device") tail.cpuIntDatas.at(0) = 1;
+
+    CudaAttentionInvocation call;
+    call.cacheLayout = CudaAttentionCacheLayout::PAGED;
+    call.phase = CudaAttentionPhase::PREFILL;
+    call.dataType = DataType::FLOAT16;
+    call.deviceId = 0;
+    call.batch = 1;
+    call.headDim = 8;
+    call.attentionType = 1;
+    call.hostPageTableCurrent = mode != "device";
+    call.q = &q;
+    call.kCaches = &key;
+    call.vCaches = &value;
+    call.qSizes = &queries;
+    call.pageSizes = &sizes;
+    call.pageIndexs = &pages;
+    call.lastPageLens = &tail;
+    call.output = &output;
+    std::string backend, error;
+    const bool ok = RunCudaAttentionBackend(call, backend, error);
+    Require(backend == "native_paged", "expected native paged backend");
+    if (mode != "current" && mode != "device") {
+        Require(!ok && !error.empty(), "stale host page metadata accepted");
+        return;
+    }
+
+    Require(ok && output.dims == std::vector<int>{4, 2, 8}, "single table output shape");
+    output.ToDevice(DataDevice::CPU);
+    ToDataTypeForceCPU(output, DataType::FLOAT32);
+    const auto *actual = reinterpret_cast<const float *>(output.cpuData);
+    for (int t = 0; t < 4; ++t) for (int h = 0; h < 2; ++h) for (int d = 0; d < 8; ++d) {
+        const auto result = actual[(t * 2 + h) * 8 + d];
+        Require(std::isfinite(result), "nonfinite paged verification result");
+        metrics.values.emplace_back(double(result));
+        const auto expected = h * 2 + d * 0.125 + (3 + t) * 0.5;
+        const auto delta = std::abs(result - expected);
+        metrics.maximum = std::max(metrics.maximum, delta);
+        metrics.sum += delta;
+        ++metrics.count;
+        metrics.failed += delta > 0.008 + 0.008 * std::abs(expected);
+    }
+    Require(metrics.count == 64, "missing paged verification rows");
+}
 
 /**
  * 回归FT原公开分页追加、恢复和Attention入口，包括共享页后的活动清理。
@@ -48,9 +119,10 @@ struct ErrorMetrics {
  * 输入使用HND布局，H=2、D=8、P=4，Q/K为零，因此Attention输出是历史V的均值。
  * 原请求与恢复后的请求各自追加不同尾部；CPU均值同时检查共享完整页未被覆盖。
  * @param type 原FT分页路径支持的FP16或BF16类型。
- * @param metrics 返回32个实际输出元素的误差；页面或数值不符时抛异常。
+ * @param metrics 返回实际输出元素的误差，拒绝用例无数值结果。
+ * @param table 非空时在同一初始化流程中检查多位置页表，否则检查前缀恢复。
  */
-static void CheckPublicCudaPaged(DataType type, ErrorMetrics &metrics) {
+static void CheckPublicCudaPaged(DataType type, ErrorMetrics &metrics, const std::string &table = "") {
     Require(HasDeviceType("cuda"), "CUDA FT backend unavailable");
     static_cast<Executor*>(GetExecutor())->SetFirstDevice("cuda:0");
     SetAttentionBackend("native_paged");
@@ -73,6 +145,11 @@ static void CheckPublicCudaPaged(DataType type, ErrorMetrics &metrics) {
         keys.ToDevice(DataDevice::CUDA, {0}); vals.ToDevice(DataDevice::CUDA, {0});
         AppendPagedCache(*km, key, keys); AppendPagedCache(*vm, value, vals);
     };
+    if (!table.empty()) {
+        append(k, v, 7, 0);
+        CheckSinglePageTable(k, v, table, metrics);
+        return;
+    }
     append(k, v, 5, 0);
     RecordPagedCachePrefix(k, {1,2,3,4,5}); RecordPagedCachePrefix(v, {1,2,3,4,5});
     std::vector<int> kp, vp;
@@ -105,8 +182,118 @@ static void CheckPublicCudaPaged(DataType type, ErrorMetrics &metrics) {
     Require(metrics.failed == 0, "FT public paged Attention differs from CPU mean");
 }
 
+/**
+ * 同一张真实验证图按两页、单页、逆序两页连续回放。Q、K 均为零，V 的物理两页
+ * 分别写 0 和 32，逻辑位置的因果均值与页号、页数及尾长均有关。
+ * @param backend 要求实际命中的分页后端，不允许回退。
+ * @param metrics 按回放顺序记录三份 [4,1,128] 的 FP16 输出及误差。
+ */
+static void CheckVerificationGraph(const std::string &backend, ErrorMetrics &metrics) {
+    using namespace weaveinfer::distributed;
+    Require(HasDeviceType("cuda"), "CUDA FT backend unavailable");
+    static_cast<Executor *>(GetExecutor())->SetFirstDevice("cuda:0");
+    SetAttentionBackend(backend);
+    SetAttentionBackendStrict(true);
+    SetAttentionBackendTrace(true);
+    constexpr int width = 4, dim = 128, page = 128;
+    constexpr auto type = DataType::FLOAT16;
+    Data desc(type, {1, 0, dim});
+    desc.dataDevice = DataDevice::CUDA;
+    desc.dataDeviceIds = {0};
+    auto *km = AllocatePagedCacheManager(990003, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, page, 2);
+    auto *vm = AllocatePagedCacheManager(990004, PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, page, 2);
+    std::vector<float> values(2 * page * dim, 0);
+    Data keys(type, {1, 2 * page, dim}, values);
+    std::fill(values.begin() + page * dim, values.end(), 32);
+    Data vals(type, {1, 2 * page, dim}, values);
+    keys.ToDevice(DataDevice::CUDA, {0});
+    vals.ToDevice(DataDevice::CUDA, {0});
+    Data k(type), v(type);
+    AppendPagedCache(*km, k, keys);
+    AppendPagedCache(*vm, v, vals);
+    Require(k.pageIndex.size() == 2 && k.pageIndex == v.pageIndex, "verification graph seed pages");
+
+    Data q(type, {1, width, dim}, std::vector<float>(width * dim, 0));
+    Data output(type, q.dims), queries, sizes, pages, tail;
+    q.ToDevice(DataDevice::CUDA, {0});
+    output.dataDevice = DataDevice::CUDA;
+    output.dataDeviceIds = {0};
+    output.Allocate(false);
+    GeneratePagedBatchParams(q, {&k}, 1, queries, sizes, pages, tail, {width}, false);
+    Require(pages.expansionSize >= 2 && output.cudaData, "verification graph allocation");
+    WorkerCudaGraph graph;
+    CudaAttentionInvocation call;
+    call.cacheLayout = CudaAttentionCacheLayout::PAGED;
+    call.phase = CudaAttentionPhase::PREFILL;
+    call.dataType = type;
+    call.deviceId = 0;
+    call.batch = 1;
+    call.headDim = dim;
+    call.attentionType = 1;
+    call.hostPageTableCurrent = true;
+    call.enableCudaGraph = true;
+    call.sync = false;
+    call.graphResourceOwner = &graph;
+    call.q = &q;
+    call.kCaches = &k;
+    call.vCaches = &v;
+    call.qSizes = &queries;
+    call.pageSizes = &sizes;
+    call.pageIndexs = &pages;
+    call.lastPageLens = &tail;
+    call.output = &output;
+    auto run = [&] {
+        output.Resize(q.dims);
+        std::string actual, error;
+        if (!RunCudaAttentionBackend(call, actual, error))
+            throw std::runtime_error("verification graph backend failed: " + error);
+        Require(actual == backend && output.dims == std::vector<int>{width, 1, dim}, "verification graph path");
+    };
+    auto finish = [] {
+        RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "finish verification graph");
+    };
+    graph.Capture(cudaStreamPerThread, run, finish);
+    for (int stage = 0; stage < 3; ++stage) {
+        graph.RequireWritable(cudaStreamPerThread);
+        const int n = stage == 1 ? 1 : 2;
+        const int valid = stage == 2 ? 8 : page;
+        const int logical[] = {k.pageIndex[stage == 0 ? 0 : 1], k.pageIndex[stage == 0 ? 1 : 0]};
+        const int bounds[] = {0, n};
+        auto put = [](Data &target, const int *source, size_t length) {
+            RequireWorkerCuda(cudaMemcpyAsync(target.cudaData, source, length * sizeof(int),
+                cudaMemcpyHostToDevice, cudaStreamPerThread), "write graph page metadata");
+        };
+        put(sizes, bounds, 2);
+        put(pages, logical, n);
+        put(tail, &valid, 1);
+        graph.Launch(cudaStreamPerThread);
+        Data result(type, output.dims, std::vector<float>(width * dim, 0));
+        RequireWorkerCuda(cudaMemcpyAsync(result.cpuData, output.cudaData, width * dim * sizeof(uint16_t),
+            cudaMemcpyDeviceToHost, cudaStreamPerThread), "read graph verification rows");
+        finish();
+        graph.Confirm();
+        ToDataTypeForceCPU(result, DataType::FLOAT32);
+        const auto *actual = reinterpret_cast<const float *>(result.cpuData);
+        for (int i = 0; i < width * dim; ++i) {
+            const int visible = valid - width + i / dim + 1;
+            const double expected = stage == 1 ? 32.0 : 32.0 * (stage == 0 ? visible : page) / (page + visible);
+            Require(std::isfinite(actual[i]), "nonfinite graph verification result");
+            metrics.values.emplace_back(double(actual[i]));
+            const auto delta = std::abs(actual[i] - expected);
+            metrics.maximum = std::max(metrics.maximum, delta);
+            metrics.sum += delta;
+            ++metrics.count;
+            metrics.failed += delta > 0.008 + 0.008 * expected;
+        }
+    }
+    graph.Invalidate();
+    ReleaseCudaAttentionGraphResources(&graph);
+    Require(metrics.count == 3 * width * dim, "incomplete verification replay");
+}
+
 int main(int argc, char **argv) {
-    const bool cuda = argc == 2 && std::string(argv[1]) == "--cuda";
+    const bool flash = argc == 3 && std::string(argv[2]) == "--flashinfer";
+    const bool cuda = (argc == 2 || flash) && std::string(argv[1]) == "--cuda";
     if (argc != 1 && !cuda) return 2;
 
     Json::array rows;
@@ -280,6 +467,45 @@ int main(int argc, char **argv) {
         row["failed_elements"] = metrics.failed;
         row["compared_elements"] = metrics.count;
         rows.back() = row;
+    }
+    if (cuda) for (const std::string mode : {"current", "device", "queries", "sizes", "pages", "tail"}) {
+        ErrorMetrics metrics;
+        const std::string name = "ft_paged_mirror_" + mode;
+        run(name.c_str(), [&] { CheckPublicCudaPaged(DataType::FLOAT16, metrics, mode); });
+        auto row = rows.back().object_items();
+        row["backend"] = "FT/public/strict-native_paged";
+        row["input_shape"] = "FP16 H=2,D=8,P=4,T=4,KV=7";
+        row["max_abs_error"] = metrics.maximum;
+        row["mean_abs_error"] = metrics.count ? metrics.sum / metrics.count : 0.0;
+        row["failed_elements"] = metrics.failed;
+        row["compared_elements"] = metrics.count;
+        row["values"] = metrics.values;
+        row["atol"] = 0.008;
+        row["rtol"] = 0.008;
+        row["numeric_status"] = row.at("status").string_value() != "PASS" || !metrics.count
+            ? "SKIP" : (metrics.failed ? "WARNING" : "PASS");
+        rows.back() = row;
+    }
+    if (cuda) for (const std::string backend : {"native_paged", "flashinfer_paged"}) {
+        if (!flash && backend == "flashinfer_paged") continue;
+        ErrorMetrics metrics;
+        const auto name = "ft_verification_graph_" + backend;
+        run(name.c_str(), [&] { CheckVerificationGraph(backend, metrics); });
+        auto row = rows.back().object_items();
+        row["backend"] = "FT/public/strict-" + backend;
+        row["input_shape"] = "FP16 H=1,D=128,P=128,T=4,KV=256/128/136";
+        row["max_abs_error"] = metrics.maximum;
+        row["mean_abs_error"] = metrics.count ? metrics.sum / metrics.count : 0.0;
+        row["failed_elements"] = metrics.failed;
+        row["compared_elements"] = metrics.count;
+        row["values"] = metrics.values;
+        row["atol"] = 0.008;
+        row["rtol"] = 0.008;
+        row["numeric_status"] = row.at("status").string_value() != "PASS"
+            ? "SKIP" : (metrics.failed ? "WARNING" : "PASS");
+        rows.back() = row;
+        if (!passed) break;
+        ClearAllPagedCacheManagers();
     }
     std::cout << Json(Json::object{{"status", passed ? "PASS" : "FAIL"}, {"results", rows}}).dump() << '\n';
     return passed ? 0 : 1;

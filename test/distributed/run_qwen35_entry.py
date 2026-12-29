@@ -36,11 +36,11 @@ REJECT = {
     "wrong_coordinator": ([], "coordinator identity"),
     "switched_worker": ([], "worker changed during shutdown"),
     "tp_duplicate": (["--tp", "1,1"], "TP devices must be distinct"),
-    "graph": (["--cuda-graph"], "requires FP16 Eager"),
+    "graph": (["--cuda-graph", "--tp", "0,0"], "TP devices must be distinct"),
     "prefix_unaligned_tp2": (["--prefix-cache", "true", "--tp", "2",
                               "--prefix-cache-snapshot-interval-tokens", "127"], "invalid Qwen3.5 snapshot interval"),
-    "page": (["--page_size", "16"], "requires FP16 Eager"),
-    "capacity": (["--tokens", "4096"], "requires FP16 Eager"),
+    "page": (["--page_size", "16"], "requires FP16, page=128"),
+    "capacity": (["--tokens", "4096"], "requires FP16, page=128"),
     "moe": ([], "expected unquantized dense"),
     "quant": ([], "expected unquantized dense"),
 }
@@ -93,13 +93,19 @@ def check_budget(report, root, expected, simulated, *, online=False, batch=-1, t
             (online and command[command.index("--schedule-mode") + 1] != mode) or candidate["mode"] != mode):
         raise ValueError("incorrect scheduling mode")
     total = int(candidate["device_total_bytes"])
-    models = set(re.findall(r"[A-Z0-9]+", report["workers"][0]["gpu"].upper()))
-    if total >= 160 << 30:
-        limits = (1024, 16384)
-    elif total >= 70 << 30 and not models.intersection({"A100", "GB10"}):
-        limits = (1024, 8192 if online else 16384)
-    else:
-        limits = (256, 2048 if online else 8192)
+    workers = report["workers"]
+    totals = {w["device"]: int(w.get("device_total_bytes", total)) for w in workers}
+    profiles = []
+    for worker in workers:
+        models = set(re.findall(r"[A-Z0-9]+", worker["gpu"].upper()))
+        physical = totals[worker["device"]]
+        if physical >= 160 << 30:
+            profiles.append((1024, 16384))
+        elif physical >= 70 << 30 and not models.intersection({"A100", "GB10"}):
+            profiles.append((1024, 8192 if online else 16384))
+        else:
+            profiles.append((256, 2048 if online else 8192))
+    limits = tuple(map(min, zip(*profiles, strict=True)))
     for key, value in (("--max-batch", batch), ("--max-batched-tokens", tokens)):
         if command.count(key) != int(value != -1) or (key in command and command[command.index(key) + 1] != str(value)):
             raise ValueError(f"incorrect native option {key}")
@@ -114,17 +120,41 @@ def check_budget(report, root, expected, simulated, *, online=False, batch=-1, t
     if simulated:
         return
     lines = (root / "native.stderr.log").read_text(errors="replace").splitlines()
-    record, = [line for line in lines if line.startswith("WORKER_MEMORY ")]
-    data = {k: int(v) for k, v in (field.split("=") for field in record.split()[1:])}
-    if total != data["total"]:
-        raise ValueError("wrong single-device total")
+    records = worker_budgets(lines, totals, expected)
+    report["worker_memory"] = records[0] if len(records) == 1 else records
+
+
+def worker_budgets(lines, totals, expected):
+    """/**
+     * 用各卡报告的独立总量复算预算，重复卡号或同一行重复字段均拒绝。
+     * @param lines 协调进程启动日志。
+     * @param totals 设备号到本卡物理总显存字节数的映射。
+     * @param expected 本次启动要求的显存使用比例。
+     * @return 按日志出现顺序保存的逐卡读数。
+     */"""
+    records = []
+    for line in lines:
+        if not line.startswith("WORKER_MEMORY "):
+            continue
+        fields = line.split()[1:]
+        if any(not re.fullmatch(r"[a-z_]+=[0-9]+", field) for field in fields):
+            raise ValueError("invalid worker memory field")
+        data = {k: int(v) for k, v in (field.split("=") for field in fields)}
+        if len(data) != len(fields) or not {"gpu", "total", "engine"} <= data.keys():
+            raise ValueError("invalid worker memory field")
+        records.append(data)
+    if not totals or sorted(d["gpu"] for d in records) != sorted(totals):
+        raise ValueError("missing or duplicate worker memory record")
     numerator, denominator = (9, 10) if expected == 0.9 else expected.as_integer_ratio()
-    if total <= 0 or data["gpu"] != 0 or data["engine"] != total * numerator // denominator:
-        raise ValueError("wrong worker memory budget")
-    report["worker_memory"] = data
+    for data in records:
+        physical = totals[data["gpu"]]
+        if physical <= 0 or data["total"] != physical or data["engine"] != physical * numerator // denominator:
+            raise ValueError("wrong worker memory budget")
+    return records
 
 
-def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-1, tokens=-1, extra=()):
+def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-1, tokens=-1, extra=(),
+             graph=False, padding=True, world=1, moe=False, expert=False):
     """/**
      * 通过正式命令分发与模型工厂检查显式选择、请求或监听前服务状态、进程回收。
      * @param name 入口名称或提前拒绝场景。
@@ -136,15 +166,25 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
      * @param simulated 为真时额外核对固定输出及模拟进程的退出证据。
      * @param batch 期望的显式并发数，-1 表示按设备自动选择。
      * @param tokens 期望的每轮 Token 预算，-1 表示按设备自动选择。
+     * @param padding 关闭后仅按实际请求数精确选图。
+     * @param graph 显式启用普通 Decode 图，预期后端和实际启动参数必须一致。
+     * @param moe 本用例预期为 MoE，按参数核对执行器，不从返回值推导。
+     * @param expert 显式建立一个 TP=1 专家组，world 为组内卡数。
+     * @param world 实际参与推理的进程数，使用从零开始的逻辑设备编号。
      * @param extra 传给正式命令入口的附加选项，独立于应答期望值。
      * @return 本次启动的服务、协调器和 Worker 身份，或预期拒绝原因。
      */"""
+    backend = f"qwen35_process_tp{world}_" + ("decode_graph" if graph else "eager")
+    if moe:
+        backend = f"qwen35_moe_process_ep{world}_eager" if expert else "qwen35_moe_process_tp1_eager"
+    devices = ",".join(map(str, range(world)))
+    execution = "decode_cuda_graph" if graph else "eager"
     ratio = RATIOS.get(name, (None, None, 0.9))[2]
     if name in ("single", "single_wrong_coordinator", "single_custom"):
         request = prepare_request(model, tokenizer, "你好", max_new_tokens=1)
         try:
-            report = run_native(binary, worker, model, request, "0", root, timeout=600, utilization=ratio,
-                                max_batch=batch, max_batched_tokens=tokens)
+            report = run_native(binary, worker, model, request, devices, root, timeout=600, utilization=ratio,
+                                max_batch=batch, max_batched_tokens=tokens, cuda_graph=graph, cuda_graph_padding=padding)
         except RuntimeError as error:
             if name == "single_wrong_coordinator" and "coordinator identity" in str(error):
                 return dict(observed_error=str(error))
@@ -168,10 +208,16 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
 
     command = name if name in ENTRY else ("run" if name in ("graph", "tp_duplicate", "capacity", "moe", "switched_worker") else "serve")
     flags, reason = REJECT.get(name, ([], None))
+    if graph:
+        flags = [*flags, "--cuda-graph"]
+    if not padding:
+        flags = [*flags, "--no-cuda-graph-padding"]
     if name in RATIOS:
         command, option, ratio = RATIOS[name]
         flags = [option, str(ratio)]
-    argv = ["weaveinfer", command, str(model), "--tp-backend", "process", "--tp", "1",
+    if expert:
+        flags = [*flags, "--attention-dp", str(world), "--ep", str(world)]
+    argv = ["weaveinfer", command, str(model), "--tp-backend", "process", "--tp", "1" if expert else str(world),
             "--tp-binary", str(binary), "--tp-worker", str(worker), "--tp-output", str(root / "logs"),
             "--tp-timeout", "600", *flags, *extra]
     if command in ("run", "chat"):
@@ -200,11 +246,11 @@ def exercise(name, root, model, binary, worker, tokenizer, simulated, *, batch=-
     if float(shutdown["gpu_memory_utilization"]) != ratio:
         raise ValueError("wrong shutdown GPU memory utilization")
     if (shutdown["shutdown_complete"] is not True or report["workers"] != shutdown["workers"]
-            or report["coordinator_pid"] != shutdown["coordinator_pid"] or report["backend"] != QWEN35_BACKEND
-            or report["model_type"] != "qwen3_5" or report["execution"] != "eager"):
+            or report["coordinator_pid"] != shutdown["coordinator_pid"] or report["backend"] != backend
+            or report["model_type"] != ("qwen3_5_moe" if moe else "qwen3_5") or report["execution"] != execution):
         raise ValueError("wrong execution or incomplete shutdown")
     if command in ("serve", "server"):
-        if (result["status"] != "ready" or result["backend"] != QWEN35_BACKEND
+        if (result["status"] != "ready" or result["backend"] != backend
                 or result["workers"] != report["workers"] or result["model_load_count"] != 1):
             raise ValueError("different workers in health response")
         report["health"] = result
@@ -229,7 +275,7 @@ def run_entry(args, root, name, **options):
         if args.fixtures_only:
             model = root
             binary = worker = Path(__file__).with_name("qwen35_entry_fixture.py").resolve()
-            os.environ["CUDA_VISIBLE_DEVICES"] = "0,1"
+            os.environ["CUDA_VISIBLE_DEVICES"] = "0,1,2,3" if options.get("world") == 4 else "0,1"
             text = dict(model_type="qwen3_5_text", vocab_size=16, eos_token_id=15)
             if name == "moe":
                 text["num_experts"] = 16
@@ -251,8 +297,8 @@ def run_entry(args, root, name, **options):
         launched = model / "started.json"
         evidence = json.loads(launched.read_text()) if args.fixtures_only and launched.exists() else result
         if "coordinator_pid" in evidence:
-            pids = [evidence["coordinator_pid"], evidence["workers"][0]["pid"]]
-            if len({os.getpid(), *pids}) != 3 or any(Path(f"/proc/{pid}").exists() for pid in pids):
+            pids = [evidence["coordinator_pid"], *(w["pid"] for w in evidence["workers"])]
+            if len({os.getpid(), *pids}) != options.get("world", 1) + 2 or any(Path(f"/proc/{pid}").exists() for pid in pids):
                 raise ValueError("process identity collision or leaked process")
             result.update(service_pid=os.getpid(), reaped_processes=pids)
         return result

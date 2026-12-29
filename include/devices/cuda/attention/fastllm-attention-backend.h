@@ -19,7 +19,8 @@ namespace weaveinfer {
     };
 
     /**
-     * 描述一次CUDA Attention调用的统一逻辑参数。
+     * 描述一次CUDA Attention调用的统一逻辑参数。张量与元数据均由调用方持有，
+     * 本结构仅在派发期间借用，设备存储须保留到相关流访问结束。
      *
      * 连续KV Cache路径使用qs、ks、vs、masks和outputs；分页KV Cache路径
      * 使用q、kCaches、vCaches及分页元数据。Backend必须先检查cacheLayout，
@@ -56,6 +57,10 @@ namespace weaveinfer {
         Data *pageIndexs = nullptr;
         Data *lastPageLens = nullptr;
         Data *output = nullptr;
+
+        // 仅单请求多位置分页调用可声明。四份主机镜像与当前流上的设备表由同一计划生成，
+        // 在本次调用期间不可修改。默认关闭，尤其不能用于仅更新设备尾长的普通解码。
+        bool hostPageTableCurrent = false;
     };
 
     struct CudaAttentionSupportResult {

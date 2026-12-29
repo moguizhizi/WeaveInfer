@@ -10,6 +10,8 @@
 #define WEAVEINFER_ENABLE_FLASHINFER
 #endif
 
+#include <iterator>
+
 // FlashInfer includes
 #ifdef WEAVEINFER_ENABLE_FLASHINFER
 #include "attention_impl.cuh"
@@ -2200,6 +2202,164 @@ bool FastllmCudaPreparePagedBatchParamsSingle(
     return true;
 }
 
+/**
+ * 同一线程块生成验证所需的设备页表、输入和位置。每个线程各写一个页号和一个输入位置。
+ * @param ids 验证输入 FP32 [1,L]，L 包含首个真实位置。
+ * @param positions 本请求的 FP32 [1,L] 绝对位置。
+ * @param queries 查询范围 [0,L]。
+ * @param sizes 页区间 [0,N]。
+ * @param pages 长度 N 的物理页号表。
+ * @param tail 本次末页有效长度。
+ * @param start 主模型已确认的输入个数。
+ * @param token 只读设备采样槽。
+ * @param list 前 N 项是页号，接下来的 L-1 项是候选 ID。
+ * @param n 逻辑页数 N。
+ * @param length 本次验证宽度 L。
+ * @param last 包含验证后缀的尾页长度。
+ */
+static __global__ void FastllmPreparePagedVerificationKernel(
+        float *ids, float *positions, int32_t *queries, int32_t *sizes, int32_t *pages, int32_t *tail,
+        uint32_t start, const float *token, FastllmPagedCacheCopyPageList list, int n, int length, int last) {
+    const int i = threadIdx.x;
+    if (i < n) pages[i] = list.pageIdx[i];
+    if (i < length) {
+        ids[i] = i ? float(list.pageIdx[n + i - 1]) : token[0];
+        positions[i] = float(start + i);
+    }
+    if (!i) {
+        queries[0] = sizes[0] = 0;
+        queries[1] = length;
+        sizes[1] = n;
+        tail[0] = last;
+    }
+}
+
+bool FastllmCudaPreparePagedVerification(
+        weaveinfer::Data &ids, weaveinfer::Data &positions, weaveinfer::Data &queries, weaveinfer::Data &sizes,
+        weaveinfer::Data &pages, weaveinfer::Data &tail, uint32_t start, const float *token,
+        const std::vector<uint32_t> &candidates) {
+    using namespace weaveinfer;
+    const auto count = pages.cpuIntDatas.size();
+    if (!token || !count || count >= WEAVEINFER_PAGED_CACHE_COPY_MULTI_MAX_PAGES || candidates.empty() ||
+        candidates.size() > WEAVEINFER_PAGED_CACHE_COPY_MULTI_MAX_PAGES - count ||
+        start > (1u << 24) - candidates.size() || tail.cpuIntDatas.size() != 1 || tail.cpuIntDatas[0] <= 0)
+        return false;
+
+    const int n = int(count), length = int(candidates.size()) + 1;
+    auto range = [](const Data &data, int end) {
+        return data.dims.size() == 1 && data.dims[0] == 2 && data.cpuIntDatas.size() == 2 &&
+               data.cpuIntDatas[0] == 0 && data.cpuIntDatas[1] == end;
+    };
+    if (!range(queries, length) || !range(sizes, n) || ids.dims.size() != 2 || ids.dims[0] != 1 ||
+        ids.dims[1] != length || positions.dims != ids.dims || tail.dims.size() != 1 || tail.dims[0] != 1 ||
+        pages.dims.size() != 1 || pages.dims[0] != n || ids.dataDeviceIds.size() != 1)
+        return false;
+    const Data *outputs[] = {&ids, &positions, &queries, &sizes, &pages, &tail};
+    for (auto ptr = outputs; ptr != std::end(outputs); ++ptr) {
+        const auto *dst = *ptr;
+        const auto type = dst == &ids || dst == &positions ? DataType::FLOAT32 : DataType::INT32;
+        if (!dst->cudaData || dst->cudaData == token || dst->dataDevice != DataDevice::CUDA || dst->dataType != type ||
+            dst->strides.size() != dst->dims.size() || dst->strides.back() != 1 ||
+            dst->dataDeviceIds != ids.dataDeviceIds || dst->expansionBytes < dst->dims.back() * sizeof(int32_t))
+            return false;
+        for (auto prev = outputs; prev != ptr; ++prev)
+            if ((*prev)->cudaData == dst->cudaData) return false;
+    }
+
+    FastllmPagedCacheCopyPageList list = {};
+    for (int i = 0; i < n; ++i) {
+        if (pages.cpuIntDatas[i] < 0) return false;
+        list.pageIdx[i] = pages.cpuIntDatas[i];
+    }
+    for (int i = 0; i < length - 1; ++i) {
+        if (candidates[i] > (1u << 24)) return false;
+        list.pageIdx[n + i] = int(candidates[i]);
+    }
+    FastllmPreparePagedVerificationKernel<<<1, WEAVEINFER_PAGED_CACHE_COPY_MULTI_MAX_PAGES, 0, cudaStreamPerThread>>>(
+        static_cast<float *>(ids.cudaData), static_cast<float *>(positions.cudaData),
+        static_cast<int32_t *>(queries.cudaData), static_cast<int32_t *>(sizes.cudaData),
+        static_cast<int32_t *>(pages.cudaData), static_cast<int32_t *>(tail.cudaData),
+        start, token, list, n, length, tail.cpuIntDatas[0]);
+    return cudaGetLastError() == cudaSuccess;
+}
+
+/**
+ * 每个线程块搬运一个位置中一个头的 K 和 V。页表、页数和尾长都在执行时读取，
+ * 跨页时无需把新页号或尾页偏移固化到图节点。两个池使用同一映射，寻址以 FP16 元素为单位。
+ * @param key 连续源 K [H,L,D] 或 [1,L,H,D]，仅借用到当前流完成。
+ * @param value 与 K 同布局的源 V。
+ * @param keys 本卡 K 页池 [P,T,H,D]，调用者已保留可写后缀。
+ * @param values 与 K 同布局的独立 V 页池。
+ * @param pages 本卡 INT32 物理页号。
+ * @param sizes INT32 页数前缀和 [0, N]。
+ * @param tail INT32 末页有效长度，范围为 [1, T]。
+ * @param pageLen 页长 T，网格沿 x、y 依次覆盖 H 和 L。
+ * @param width 头宽 D。
+ * @param headStride 源张量相邻头之间的 FP16 元素数。
+ * @param tokenStride 源张量相邻位置之间的 FP16 元素数。
+ */
+static __global__ void FastllmAppendPagedKVPairKernel(
+        const uint16_t *key, const uint16_t *value, uint16_t *keys, uint16_t *values,
+        const int32_t *pages, const int32_t *sizes, const int32_t *tail, int pageLen, int width,
+        size_t headStride, size_t tokenStride) {
+    const size_t end = size_t(sizes[1] - 1) * pageLen + tail[0];
+    const size_t position = end - gridDim.y + blockIdx.y;
+    const size_t slot = size_t(pages[position / pageLen]) * pageLen + position % pageLen;
+    const size_t src = blockIdx.x * headStride + blockIdx.y * tokenStride;
+    const size_t dst = (slot * gridDim.x + blockIdx.x) * width;
+
+    for (unsigned d = threadIdx.x; d < unsigned(width); d += blockDim.x) {
+        keys[dst + d] = key[src + d];
+        values[dst + d] = value[src + d];
+    }
+}
+
+bool FastllmCudaAppendPagedKVPairFP16(const weaveinfer::Data &key, const weaveinfer::Data &value,
+                                      weaveinfer::Data &keys, weaveinfer::Data &values,
+                                      const weaveinfer::Data &pages, const weaveinfer::Data &sizes,
+                                      const weaveinfer::Data &tail) {
+    using namespace weaveinfer;
+    auto dense = [](const Data &data, DataType type, size_t rank) {
+        if (!data.cudaData || data.dataDevice != DataDevice::CUDA || data.dataType != type ||
+            data.dims.size() != rank || data.strides.size() != rank) return false;
+        uint64_t stride = 1;
+        for (size_t i = rank; i-- > 0;) {
+            if (data.dims[i] <= 0 || data.strides[i] != stride) return false;
+            stride *= data.dims[i];
+        }
+        return true;
+    };
+    const size_t rank = key.dims.size();
+    if (rank != 3 && (rank != 4 || key.dims[0] != 1)) return false;
+    const size_t head = rank == 4 ? 2 : 0;
+    if (!dense(key, DataType::FLOAT16, rank) || !dense(value, DataType::FLOAT16, rank) ||
+        !dense(keys, DataType::FLOAT16, 4) || !dense(values, DataType::FLOAT16, 4) ||
+        !dense(pages, DataType::INT32, 1) || !dense(sizes, DataType::INT32, 1) || !dense(tail, DataType::INT32, 1) ||
+        key.dims != value.dims || keys.dims != values.dims || keys.cudaData == values.cudaData ||
+        key.dims[head] != keys.dims[2] || key.dims.back() != keys.dims[3] || key.dims[1] > 65535 ||
+        sizes.dims[0] != 2 || tail.dims[0] != 1 || key.cudaData == keys.cudaData ||
+        key.cudaData == values.cudaData || value.cudaData == keys.cudaData || value.cudaData == values.cudaData)
+        return false;
+
+    // 主机镜像与设备元数据来自同一次页表准备。提交前排除负偏移和超出页池的地址。
+    if (sizes.cpuIntDatas.size() != 2 || sizes.cpuIntDatas[0] != 0 || sizes.cpuIntDatas[1] != pages.dims[0] ||
+        pages.cpuIntDatas.size() != size_t(pages.dims[0]) || tail.cpuIntDatas.size() != 1 ||
+        tail.cpuIntDatas[0] <= 0 || tail.cpuIntDatas[0] > keys.dims[1] ||
+        size_t(pages.dims[0] - 1) * keys.dims[1] + tail.cpuIntDatas[0] < size_t(key.dims[1]))
+        return false;
+    for (int page : pages.cpuIntDatas)
+        if (page < 0 || page >= keys.dims[0]) return false;
+
+    const dim3 grid(key.dims[head], key.dims[1]);
+    FastllmAppendPagedKVPairKernel<<<grid, 128, 0, cudaStreamPerThread>>>(
+        static_cast<const uint16_t *>(key.cudaData), static_cast<const uint16_t *>(value.cudaData),
+        static_cast<uint16_t *>(keys.cudaData), static_cast<uint16_t *>(values.cudaData),
+        static_cast<const int32_t *>(pages.cudaData), static_cast<const int32_t *>(sizes.cudaData),
+        static_cast<const int32_t *>(tail.cudaData), keys.dims[1], key.dims.back(),
+        key.strides[head], key.strides[1]);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 // CUDA kernel for batch copying data from input to paged KV cache
 // input: [batch, numHeads, headDim], pagedData: [maxPages, pageLen, numHeads, headDim]
 // Each batch has 1 token, so we copy [numHeads, headDim] for each batch
@@ -3208,14 +3368,14 @@ bool FastllmCudaHalfPagedAttentionBatch(
     if (q0 % num_qo_heads_per_batch != 0) {
         printf("FastllmCudaHalfPagedAttentionBatch: q0 (%d) is not divisible by num_qo_heads_per_batch (%u)\n", 
                q0, num_qo_heads_per_batch);
-        exit(0);
+        return false;
     }
     
     // 从 qSizes 获取 batch size
     int32_t *qSizesData = (int32_t*)qSizes.cudaData;
     if (qSizesData == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatch: qSizes.cudaData is nullptr\n");
-        exit(0);
+        return false;
     }
     
     if (qSizes.dims.empty() || qSizes.dims[0] <= 1) {
@@ -3227,7 +3387,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
     uint32_t batch_size = qSizes.dims[0] - 1;
     if (batch_size == 0) {
         printf("FastllmCudaHalfPagedAttentionBatch: batch_size is 0\n");
-        exit(0);
+        return false;
     }
     
     // 获取 paged KV cache 信息
@@ -3235,7 +3395,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
     weaveinfer::Data *pagedKVCacheV = vCaches.pagedKVCacheData;
     if (pagedKVCacheK == nullptr || pagedKVCacheV == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatch: pagedKVCacheData is nullptr\n");
-        exit(0);
+        return false;
     }
     
     int pageLen = kCaches.pageLen;
@@ -3265,18 +3425,18 @@ bool FastllmCudaHalfPagedAttentionBatch(
     if (q2 != headDim || v2 != valueHeadDim || headDim != valueHeadDim) {
         printf("FastllmCudaHalfPagedAttentionBatch: head_dim mismatch, got q2=%d, v2=%d, kHeadDim=%d, vHeadDim=%d\n",
                q2, v2, headDim, valueHeadDim);
-        exit(0);
+        return false;
     }
     
     // 检查指针有效性
     if (q.cudaData == nullptr || output.cudaData == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatch: q or output cudaData is nullptr\n");
-        exit(0);
+        return false;
     }
     
     if (pagedKVCacheK->cudaData == nullptr || pagedKVCacheV->cudaData == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatch: pagedKVCacheData cudaData is nullptr\n");
-        exit(0);
+        return false;
     }
     
     // 从 pageSizes 和 pageIndexs 构造 indptr 和 indices
@@ -3286,7 +3446,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
     
     if (pageSizesData == nullptr || pageIndexsData == nullptr || lastPageLensData == nullptr) {
         printf("FastllmCudaHalfPagedAttentionBatch: pageSizes, pageIndexs or lastPageLens cudaData is nullptr\n");
-        exit(0);
+        return false;
     }
 
     cudaError_t status = cudaSuccess;
@@ -3332,6 +3492,18 @@ bool FastllmCudaHalfPagedAttentionBatch(
         static std::mutex plan_cache_mutex;
         int current_device_id = -1;
         cudaGetDevice(&current_device_id);
+
+        // 验证图固定单条请求的查询数，历史页数和尾长随回放变化。复用设备端
+        // split-KV 计划生成器，按所有查询位置生成合并边界，不沿用预热时的页数。
+        if (graphResourceOwner && enableCudaGraph && batch_size == 1 && q1 > 1) {
+            if (!useFlashInferCudaGraph || windowLeft >= 0 || q0 != num_qo_heads_per_batch ||
+                qSizes.cpuIntDatas[0] != 0 || total_num_rows != uint32_t(q1) ||
+                pageSizes.cpuIntDatas[0] != 0 || pageSizes.cpuIntDatas[1] <= 0) {
+                status = cudaErrorInvalidValue;
+                return;
+            }
+            dynamic_decode_plan = true;
+        }
 
         std::vector<uint32_t> plan_key;
         plan_key.reserve(18 + (batch_size + 1) * 2);
@@ -3477,7 +3649,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
 
             if (plan_status != cudaSuccess) {
                 printf("FastllmCudaHalfPagedAttentionBatch: PrefillPlan failed: %s\n", cudaGetErrorString(plan_status));
-                exit(0);
+                status = plan_status;
+                return nullptr;
             }
             if (entry == nullptr) {
                 entry = std::make_shared<PrefillPlanCacheEntry>();
@@ -3493,7 +3666,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
                     if (prior_status != cudaSuccess) {
                         printf("FastllmCudaHalfPagedAttentionBatch: plan resize synchronization failed: %s\n",
                                cudaGetErrorString(prior_status));
-                        exit(0);
+                        status = prior_status;
+                        return nullptr;
                     }
                     FastllmCudaFree(entry->d_int_plan);
                 }
@@ -3503,7 +3677,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
             if (entry->d_int_plan == nullptr) {
                 printf("FastllmCudaHalfPagedAttentionBatch: plan allocation failed (%zu bytes)\n",
                        required_bytes);
-                exit(0);
+                status = cudaErrorMemoryAllocation;
+                return nullptr;
             }
             cudaError_t copy_status = cudaMemcpyAsync(
                 entry->d_int_plan, workspace.d_int_workspace,
@@ -3511,7 +3686,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
             if (copy_status != cudaSuccess) {
                 printf("FastllmCudaHalfPagedAttentionBatch: plan copy failed: %s\n",
                        cudaGetErrorString(copy_status));
-                exit(0);
+                status = copy_status;
+                return nullptr;
             }
             if (dynamic_decode_plan) {
                 int num_sm = 0;
@@ -3520,7 +3696,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
                 if (attribute_status != cudaSuccess || num_sm <= 0 || numHeads <= 0) {
                     printf("FastllmCudaHalfPagedAttentionBatch: failed to get dynamic plan capacity: %s\n",
                            cudaGetErrorString(attribute_status));
-                    exit(0);
+                    status = cudaErrorInvalidValue;
+                    return nullptr;
                 }
                 entry->max_batch_size_if_split =
                     uint32_t((2 * num_sm) / numHeads);
@@ -3531,14 +3708,16 @@ bool FastllmCudaHalfPagedAttentionBatch(
                     created_plan_info.padded_batch_size <
                         entry->max_batch_size_if_split) {
                     printf("FastllmCudaHalfPagedAttentionBatch: unsupported dynamic graph plan layout.\n");
-                    exit(0);
+                    status = cudaErrorNotSupported;
+                    return nullptr;
                 }
                 if (entry->d_dynamic_status == nullptr) {
                     entry->d_dynamic_status = FastllmCudaMalloc(sizeof(uint32_t));
                 }
                 if (entry->d_dynamic_status == nullptr) {
                     printf("FastllmCudaHalfPagedAttentionBatch: dynamic plan status allocation failed.\n");
-                    exit(0);
+                    status = cudaErrorMemoryAllocation;
+                    return nullptr;
                 }
             }
             // Keep the workspace mutex until both its staging copy and the
@@ -3548,7 +3727,8 @@ bool FastllmCudaHalfPagedAttentionBatch(
             if (ready_status != cudaSuccess) {
                 printf("FastllmCudaHalfPagedAttentionBatch: plan synchronization failed: %s\n",
                        cudaGetErrorString(ready_status));
-                exit(0);
+                status = ready_status;
+                return nullptr;
             }
             return entry;
         };
@@ -3755,7 +3935,7 @@ bool FastllmCudaHalfPagedAttentionBatch(
     
     if (status != cudaSuccess) {
         printf("FastllmCudaHalfPagedAttentionBatch: FlashInfer error: %s\n", cudaGetErrorString(status));
-        exit(0);
+        return false;
     }
     
 // 仅更新 output 的 shape 为 [seqlen, num_heads_total, head_dim]，与 FlashInfer 输出布局一致，

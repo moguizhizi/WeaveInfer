@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""验证正式稠密 DP 服务可把多个请求交给同一个原生副本，按原提交处理乱序应答。"""
+"""验证正式普通 DP 服务可把多个请求交给同一个原生副本，按原提交处理乱序应答。"""
 
 import json
 import math
@@ -20,6 +20,8 @@ from weaveinfer.util import make_normal_llm_model
 PAIRS = ("load", "rr", "tp1", "cancel", "priority", "limit", "stream", "failure")
 CASES = tuple("resident_load_dp_pair_" + k for k in PAIRS) + tuple(
     "resident_load_dp_" + k for k in ("relay", "auth", "invalid", "fallback", "invalid_priority"))
+
+MOE_CASES = tuple("resident_load_dp_pair_moe_" + k for k in PAIRS if k != "tp1")
 
 
 def snapshot(model, expected, row):
@@ -135,13 +137,14 @@ def fixture(directory, name, row):
     kind = name.rsplit("_", 1)[-1]
     if name.endswith("_invalid_priority"):
         kind = "invalid_priority"
-    tp = 1 if kind == "tp1" else 2
+    moe = name.startswith("resident_load_dp_pair_moe_")
+    tp = 1 if moe or kind == "tp1" else 2
     flags = ["--dp", "2"]
     if kind == "rr":
         flags += ["--dp-routing", "round_robin"]
     if kind in ("priority", "auth"):
         flags += ["--scheduling-policy", "priority", "--admission-lookahead", "2"]
-    args = factory(directory, tp, *flags)
+    args = factory(directory, tp, *flags, moe=moe)
     with environment(), patch.dict(os.environ, {PRIORITY_KEY: "fixture-key"}):
         with make_normal_llm_model(args) as model, serving(directory, model, 4) as (service, server):
             if kind in PAIRS:
@@ -154,4 +157,4 @@ def fixture(directory, name, row):
 if __name__ == "__main__":
     if "--fixtures-only" not in sys.argv:
         sys.exit("仅使用本地模拟协调器")
-    sys.exit(run_suite("稠密多副本并发提交与独立收尾", CASES, (), (), fixture, None))
+    sys.exit(run_suite("普通多副本并发提交与独立收尾", (*CASES, *MOE_CASES), (), (), fixture, None))

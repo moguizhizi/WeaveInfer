@@ -1,3 +1,4 @@
+#include "distributed/qwen35_moe_shard_loader.h"
 #include "distributed/qwen3_shard_loader.h"
 #include "json11.hpp"
 
@@ -28,12 +29,59 @@ Json Count(uint64_t n) {
     }
     return Json(static_cast<long long>(n));
 }
+
+/** 共享导出逻辑，保留各读取器自己的形状、来源区间和字节计数。 */
+template <class Loader>
+void Export(const Loader &loader, const std::string &output, const std::string &changeCwd,
+            uint64_t maxBytes, Json::object &report, Json::array &tensors) {
+    if (!changeCwd.empty()) fs::current_path(changeCwd);
+    const auto &plan = loader.Plan();
+    report["tensor_bytes"] = Count(plan.tensorBytes);
+    report["plan_only"] = output.empty();
+    if (!output.empty() && !fs::create_directory(output)) {
+        throw std::runtime_error("output directory must not exist: " + output);
+    }
+
+    uint64_t totalRead = 0, maxBuffer = 0;
+    for (const auto &tensor : plan.tensors) {
+        Json::array shape, slices;
+        for (uint64_t dim : tensor.shape) {
+            shape.push_back(Count(dim));
+        }
+        for (const auto &slice : tensor.slices) {
+            slices.push_back(Json::object{{"source", slice.source}, {"row_begin", Count(slice.rowBegin)},
+                {"row_end", Count(slice.rowEnd)}, {"column_begin", Count(slice.columnBegin)},
+                {"column_end", Count(slice.columnEnd)}});
+        }
+        Json::object entry{{"name", tensor.name}, {"dtype", tensor.dtype}, {"shape", shape},
+            {"bytes", Count(tensor.bytes)}, {"zero_fill", tensor.zeroFill}, {"slices", slices}};
+        if (!output.empty()) {
+            LoadedShardTensor loaded = loader.LoadTensor(tensor.name, maxBytes);
+            std::string filename = std::to_string(tensors.size()) + ".bin";
+            std::ofstream file(fs::path(output) / filename, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(loaded.data.data()), loaded.data.size());
+            file.close();
+            if (!file) {
+                throw std::runtime_error("failed to write tensor: " + tensor.name);
+            }
+            entry["file"] = filename;
+            entry["bytes_read"] = Count(loaded.bytesRead);
+            totalRead += loaded.bytesRead;
+            maxBuffer = std::max<uint64_t>(maxBuffer, loaded.data.size());
+        }
+        tensors.push_back(entry);
+    }
+    report["payload_bytes_read"] = Count(totalRead);
+    report["max_tensor_buffer_bytes"] = Count(maxBuffer);
+    report["status"] = "PASS";
+}
 } // namespace
 
 /**
  * 通过正式读取器导出单个 rank 的计划和可选原始权重，供独立参考实现验证。
  * @param argc 命令行参数数量。
  * @param argv --model、--rank、--world-size 必填；--output 触发实际读取并保存逐张量二进制。
+ *             --model-type qwen3_5_moe 时 rank 和 world-size 表示 EP 组内身份，Attention TP=1。
  *             无 --output 时仅检查 metadata；--max-bytes 限制每个目标张量的内存分配；
  *             --change-cwd 在构造读取器后切换目录，用于验证相对模型路径的生命周期。
  * @return 成功为 0，任一参数/读取/写出错误为 1；stdout 始终输出含错误原因的 JSON。
@@ -42,7 +90,7 @@ int main(int argc, char **argv) {
     Json::object report{{"status", "FAIL"}, {"backend", "qwen3_rank_local_safetensors"}};
     Json::array tensors;
     try {
-        std::string directory, output, changeCwd;
+        std::string directory, output, changeCwd, modelType;
         int rank = -1, world = 0;
         uint64_t maxBytes = 512ULL * 1024 * 1024;
         for (int i = 1; i < argc; ++i) {
@@ -53,6 +101,9 @@ int main(int argc, char **argv) {
             std::string value = argv[i];
             if (key == "--model") {
                 directory = value;
+            } else if (key == "--model-type") {
+                if (value != "qwen3_5_moe") throw std::runtime_error("unsupported model type: " + value);
+                modelType = value;
             } else if (key == "--output") {
                 output = value;
             } else if (key == "--change-cwd") {
@@ -75,59 +126,31 @@ int main(int argc, char **argv) {
         if (!output.empty()) {
             output = fs::absolute(output).string();
         }
-        Qwen3ShardLoader loader(directory, rank, world);
-        if (!changeCwd.empty()) {
-            fs::current_path(changeCwd);
-        }
-        const auto &plan = loader.Plan();
         report["rank"] = rank;
         report["world_size"] = world;
-        report["query_head_begin"] = Count(plan.queryHeadBegin);
-        report["query_head_count"] = Count(plan.queryHeadCount);
-        report["kv_head_begin"] = Count(plan.kvHeadBegin);
-        report["kv_head_count"] = Count(plan.kvHeadCount);
-        report["intermediate_begin"] = Count(plan.intermediateBegin);
-        report["intermediate_count"] = Count(plan.intermediateCount);
-        report["vocab_begin"] = Count(plan.vocabBegin);
-        report["vocab_count"] = Count(plan.vocabCount);
-        report["tensor_bytes"] = Count(plan.tensorBytes);
-        report["plan_only"] = output.empty();
-        if (!output.empty() && !fs::create_directory(output)) {
-            throw std::runtime_error("output directory must not exist: " + output);
+        if (modelType == "qwen3_5_moe") {
+            report["backend"] = "qwen35_moe_ep_safetensors";
+            Qwen35MoeShardLoader loader(directory, rank, world);
+            const auto &plan = loader.Plan();
+            Json::array ids;
+            for (auto id : plan.localExperts) ids.push_back(Count(id));
+            report["experts"] = ids;
+            report["vocab_count"] = Count(plan.vocab);
+            report["output_weight"] = plan.output;
+            Export(loader, output, changeCwd, maxBytes, report, tensors);
+        } else {
+            Qwen3ShardLoader loader(directory, rank, world);
+            const auto &plan = loader.Plan();
+            report["query_head_begin"] = Count(plan.queryHeadBegin);
+            report["query_head_count"] = Count(plan.queryHeadCount);
+            report["kv_head_begin"] = Count(plan.kvHeadBegin);
+            report["kv_head_count"] = Count(plan.kvHeadCount);
+            report["intermediate_begin"] = Count(plan.intermediateBegin);
+            report["intermediate_count"] = Count(plan.intermediateCount);
+            report["vocab_begin"] = Count(plan.vocabBegin);
+            report["vocab_count"] = Count(plan.vocabCount);
+            Export(loader, output, changeCwd, maxBytes, report, tensors);
         }
-
-        uint64_t totalRead = 0, maxBuffer = 0;
-        for (const auto &tensor : plan.tensors) {
-            Json::array shape, slices;
-            for (uint64_t dim : tensor.shape) {
-                shape.push_back(Count(dim));
-            }
-            for (const auto &slice : tensor.slices) {
-                slices.push_back(Json::object{{"source", slice.source}, {"row_begin", Count(slice.rowBegin)},
-                    {"row_end", Count(slice.rowEnd)}, {"column_begin", Count(slice.columnBegin)},
-                    {"column_end", Count(slice.columnEnd)}});
-            }
-            Json::object entry{{"name", tensor.name}, {"dtype", tensor.dtype}, {"shape", shape},
-                {"bytes", Count(tensor.bytes)}, {"zero_fill", tensor.zeroFill}, {"slices", slices}};
-            if (!output.empty()) {
-                LoadedShardTensor loaded = loader.LoadTensor(tensor.name, maxBytes);
-                std::string filename = std::to_string(tensors.size()) + ".bin";
-                std::ofstream file(fs::path(output) / filename, std::ios::binary);
-                file.write(reinterpret_cast<const char*>(loaded.data.data()), loaded.data.size());
-                file.close();
-                if (!file) {
-                    throw std::runtime_error("failed to write tensor: " + tensor.name);
-                }
-                entry["file"] = filename;
-                entry["bytes_read"] = Count(loaded.bytesRead);
-                totalRead += loaded.bytesRead;
-                maxBuffer = std::max<uint64_t>(maxBuffer, loaded.data.size());
-            }
-            tensors.push_back(entry);
-        }
-        report["payload_bytes_read"] = Count(totalRead);
-        report["max_tensor_buffer_bytes"] = Count(maxBuffer);
-        report["status"] = "PASS";
     } catch (const std::exception &error) {
         report["reason"] = error.what();
     }

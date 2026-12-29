@@ -27,7 +27,7 @@ from . import process_admission
 from .process_dp import ReplicaUnavailable
 from .worker_recovery import RequestRecoveryFailed, WorkerUnavailable
 from .qwen3_limits import MAX_CONTEXT_TOKENS
-from .qwen3_process_chat import ROOT, QWEN35_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request
+from .qwen3_process_chat import ROOT, QWEN35_EXECUTORS, DEFAULT_GPU_MEMORY_UTILIZATION, model_backend, prepare_request
 from .qwen3_process_session import (BACKEND, GenerationCancelled, GenerationInterrupted, GenerationObserverError,
                                     GenerationRejected, GenerationTimedOut, Qwen3ProcessSession)
 
@@ -480,7 +480,8 @@ class ChatService:
         try:
             if self._dp_identity and job.reservation is None:
                 job.reservation = self.session._reserve_accepted(job.cancel, job.deadline, request, job.internal_uuid)
-            identified = self._direct or self._dp_identity or getattr(self.session, "backend", None) == QWEN35_BACKEND
+            identified = (self._direct or self._dp_identity or getattr(self.session, "_dense_qwen35", False)
+                          or getattr(self.session, "backend", None) in QWEN35_EXECUTORS)
             extra = {"_uuid": job.internal_uuid} if identified else {}
             if job.payload.get("priority", 0):
                 extra["priority"] = job.payload["priority"]
@@ -947,6 +948,10 @@ def main():
     parser.add_argument("--model-name", default="qwen3")
     parser.add_argument("--binary", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_generate")
     parser.add_argument("--worker", type=Path, default=ROOT / "build-process-tp-cu126/weaveinfer_tp_worker")
+    parser.add_argument("--mtp", type=int, default=0, help="每请求每轮预测上限，0 关闭，正数要求执行器支持")
+    parser.add_argument("--no-cuda-graph-padding", dest="cuda_graph_padding", action="store_false",
+                        help="仅按实际批次精确选图")
+    parser.add_argument("--cuda-graph", action="store_true", help="显式启用普通 Decode 图，Qwen3.5 稠密模型按 TP 组共同规格执行")
     parser.add_argument("--devices", help="逻辑设备列表，Qwen3.5 稠密模型需显式指定")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
@@ -961,7 +966,7 @@ def main():
     parser.add_argument("--output", type=Path, default=ROOT / "test/distributed/results/http-server")
     args = parser.parse_args()
     if args.devices is None:
-        if model_backend(args.model.resolve()) == QWEN35_BACKEND:
+        if model_backend(args.model.resolve()) in QWEN35_EXECUTORS:
             parser.error("Qwen3.5 requires explicit --devices")
         args.devices = "0,1"
     if (not 0 <= args.port <= 65535 or args.queue_size < 1 or not args.model_name or
@@ -977,8 +982,8 @@ def main():
         from transformers import AutoTokenizer
         tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True, trust_remote_code=False)
         with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
-                                timeout=args.session_timeout, utilization=args.gpu_memory_utilization,
-                                online=True, max_batch=args.max_batch,
+                                timeout=args.session_timeout, utilization=args.gpu_memory_utilization, cuda_graph=args.cuda_graph,
+                                online=True, max_batch=args.max_batch, mtp=args.mtp, cuda_graph_padding=args.cuda_graph_padding,
                                 max_batched_tokens=args.max_batched_tokens, **process_admission.options(args)) as session:
             return serve_model(session, tokenizer, args.model.resolve(), args.model_name, output,
                                host=args.host, port=args.port, queue_size=args.queue_size,

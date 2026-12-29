@@ -20,7 +20,8 @@ _SWITCHES = ("enable_hierarchical_cache", "enable_metrics")
 _FRACTION = "hicache_host_memory_fraction"
 _INTERVAL = "prefix_cache_snapshot_interval_tokens"
 _BUFFER_ONLY_ERROR = "invalid choice: 'buffer_only' requires L3 support (choose 'cache')"
-OPTIONS = (*_SWITCHES, _FRACTION, _INTERVAL, *_CHOICES)
+DISK_OPTIONS = ("hicache_disk_dir", "hicache_disk_bytes")
+OPTIONS = (*_SWITCHES, _FRACTION, _INTERVAL, *_CHOICES, *DISK_OPTIONS)
 
 
 def _fraction(value):
@@ -54,6 +55,8 @@ def add_arguments(parser):
     group.add_argument("--enable-metrics", action="store_true", help="独立的服务指标开关，默认关闭")
     group.add_argument("--hicache-host-memory-fraction", type=_fraction, default=0.8,
                        help="预留 10 GiB 后的本机合计预算占比，默认 0.8")
+    group.add_argument("--hicache-disk-dir", help="稠密 Qwen3.5 进程后端临时前缀文件所在的已有绝对目录")
+    group.add_argument("--hicache-disk-bytes", type=int, help="本实例磁盘前缀数据总字节上限，须与目录一起设置")
     for key, choices in _CHOICES.items():
         group.add_argument("--" + key.replace("_", "-"), choices=choices, default=choices[0],
                            type=_host_mode if key == "hicache_host_memory_mode" else None,
@@ -87,6 +90,17 @@ def configuration(args):
                 raise ValueError(f"--hicache-host-memory-mode: {_BUFFER_ONLY_ERROR}")
             raise ValueError(f"--{key.replace('_', '-')} must be one of {choices}")
         result[key] = value
+
+    directory, capacity = (getattr(args, key, None) for key in DISK_OPTIONS)
+    if directory is not None or capacity is not None:
+        if not result["enable_hierarchical_cache"] or result["hicache_write_policy"] == "write_back":
+            raise ValueError("disk prefixes require write-through hierarchical caching")
+        if not isinstance(directory, str) or "\0" in directory or not os.path.isabs(directory) or not os.path.isdir(directory):
+            raise ValueError("--hicache-disk-dir must be an existing absolute directory")
+        if type(capacity) is not int or not 0 < capacity < 1 << 63:
+            raise ValueError("--hicache-disk-bytes must be a positive int64")
+        result["hicache_disk_dir"] = directory
+        result["hicache_disk_bytes"] = str(capacity)
 
     tokens = getattr(args, _INTERVAL, None)
     if tokens is not None:
@@ -149,11 +163,16 @@ def available_host_bytes(root=Path("/")):
     return available
 
 
-def startup_config(args, local_processes=1):
+def startup_config(args, local_processes=1, *, allow_disk=False):
     """每个实例调用一次。线程后端在同一进程共用预算，进程后端按本机所有 worker 均分。"""
     config = configuration(args)
     if type(local_processes) is not int or not 1 <= local_processes <= 2147483647:
         raise ValueError("invalid local process count")
+    if "hicache_disk_bytes" in config:
+        if not allow_disk:
+            raise ValueError("disk prefixes require the dense Qwen3.5 process backend")
+        if int(config["hicache_disk_bytes"]) < local_processes:
+            raise ValueError("disk prefix budget must cover all local workers")
     enabled = config["enable_hierarchical_cache"]
     if not enabled and not config["enable_metrics"] and _INTERVAL not in config:
         return None

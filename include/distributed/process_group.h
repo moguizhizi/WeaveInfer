@@ -43,6 +43,9 @@ struct ProcessGroupOptions {
     ControlRetryPolicy queryRetry{};   ///< 定向只读查询的独立配置，不适用于批次及其他控制命令。
     std::string startupModelType; ///< 允许异步预读的执行器注册键，空值表示等待正式加载。
     std::string startupModelDir;  ///< 与注册键一起传给本组及重建组的本地快照绝对路径。
+    bool graphPadding = true; ///< 普通执行器仅可向上补齐到所有卡都确认隔离的规格。关闭后只精确选图。
+    bool expertParallel = false; ///< 显式创建 Attention TP=1 的专家组，普通 TP 和独立 DP 副本保持关闭。
+    bool expertRoundRobin = false; ///< EP 默认按已分配请求数选择归属卡，同分轮转。显式轮转时忽略负载。
 };
 
 /** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */
@@ -180,6 +183,7 @@ public:
 
     /**
      * 向本组的通信线程提交一次心跳，不等待其他事务返回。
+     * 普通 TP 多卡批次中已回复的卡可先探测，所有卡通过同一序号校验才完成本次心跳。
      * @return 整组应答的完成事件。停止后拒绝新提交，尚未下发的任务通过事件报告取消。
      */
     std::future<void> PingAsync();
@@ -209,7 +213,40 @@ public:
     ExecutorReply QueryWorker(size_t rank, const ExecutorCommand &query);
 
     /**
+     * 将初始化、抢占归还或结束操作只提交给请求归属卡。普通查询使用 QueryWorkerAsync。
+     * @param rank 指定归属卡，留空时首次准入自动选择，后续操作查已确认的归属。
+     * @param receipt 结果或故障就绪后通知调度线程，可为空。
+     * @param command 单个请求的控制指令，禁止通过此入口提交前向。
+     * @return 归属卡确认的回执。非确定失败时隔离整个通信组。
+     */
+    std::future<ExecutorReply> ExecuteExpertControlAsync(std::optional<size_t> rank, ExecutorCommand command,
+                                                          std::shared_ptr<WorkerReceipt> receipt = nullptr);
+
+    /** 读取本次启动选择的拓扑，构造调度后端时调用一次，不用于逐轮查询。 */
+    bool ExpertParallel() const;
+
+    /**
+     * 按本代已确认归属分发调度器的混合批次，所有卡完成后按原请求顺序交付。
+     * @param plans 公共调度器的实际行，不含空闲卡占位行。
+     * @param receipt 可选的完成通知，禁止借用调用者的栈对象。
+     * @return 一项输入对应一项输出，缺卡或丢行时整轮失败。
+     */
+    std::future<std::vector<ExecutorReply>> ExecuteRoutedBatchAsync(std::vector<ExecutorCommand> plans,
+                                                                   std::shared_ptr<WorkerReceipt> receipt = nullptr);
+
+    /**
+     * 在同一轮对所有卡下发不同本地请求，不向其他卡复制 Token、采样参数或请求资源。
+     * @param plans 按连接编号排列的本地批次，空闲卡传空向量。
+     * @return 按原卡和原行排列的真实结果，所有空闲卡完成后对应向量仍为空。
+     */
+    std::future<std::vector<std::vector<ExecutorReply>>> ExecuteExpertBatchAsync(
+        std::vector<std::vector<ExecutorCommand>> plans);
+
+    /**
      * 提交一次定向诊断，控制线程可继续处理不依赖查询结果的操作。
+     * 普通多卡批次、归还和归还期间的独立计算中，队首查询可在目标卡的相关回执
+     * 全部校验后独立收发，无需等待其余卡。在途归还通知不算最终回执。
+     * 启用查询补发或使用提前续算窗口时仍按事务顺序执行。
      * @param rank 当前副本内的目标编号，其他卡不参与收发。
      * @param query 按值持有查询范围、请求 UUID 及代次。
      * @param receipt 与本次通信关联的可选通知，结果或异常就绪后发布一次。

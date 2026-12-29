@@ -1531,7 +1531,7 @@ ExecutorReply ReplicaControl(const ExecutorCommand &cmd, const ExecutorReply &lo
  * @param mode 在恢复重试用例中指定需模拟的位置失效、通信错误或同批共享来源。
  * @param mismatch 最后一个恢复位置与其余卡不一致。
  * @param stale 最后一个批次回执沿用上一条指令的序号。
- * @param report 保留在最后一张卡确认前收到任务的真实连接序号。
+ * @param report 分别记录末卡确认前收到任务、交回完整进度的连接序号。
  * @return 正式协议解码结果。任何等待顺序错误均在有界期限内失败。
  */
 RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const std::vector<ExecutorCommand> &plans,
@@ -1549,8 +1549,10 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
 
     uint64_t sequence = 50;
     const auto deadline = protocol::Clock::now() + 5s;
+    auto wake = std::make_shared<SchedulerWake>();
+    WorkerReceipt progress(wake);
     auto transaction = std::async(std::launch::async, [&] {
-        return ExchangeRestoreBatch(watch, sequence, 4s, begin, plans);
+        return ExchangeRestoreBatch(watch, sequence, 4s, begin, plans, DecodeGraphs{}, &progress);
     });
     for (const auto &pair : channels) {
         const auto message = Receive(pair->fds[1], deadline);
@@ -1558,7 +1560,7 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
         Require(message.payload == EncodeCommand(begin), "unexpected restore frame");
     }
 
-    json11::Json::array early;
+    json11::Json::array early, observed;
     const bool restart = !begin.restoreLimit;
     const bool retry = mode.rfind("tp_retry_", 0) == 0;
     const std::vector<int> order = restart ? std::vector<int>{0, 3, 1, 2} : std::vector<int>{2, 0, 1, 3};
@@ -1580,6 +1582,9 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
         Validate(message, Kind::ExecutorCommand, watch.session, 52);
         Require(message.payload == EncodePlans(plans), "changed batch during readmission");
         if (rank != order.back()) early.emplace_back(rank);
+        // 恢复位置冲突必须先于独立批次超时报错。该用例特意不提供最后一张卡的计算回执。
+        if (mismatch && rank == order.back()) continue;
+
         std::vector<ExecutorReply> completed;
         for (const auto &plan : DecodePlans(message.payload)) {
             ExecutorReply reply{64};
@@ -1592,8 +1597,26 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
         const uint64_t replySequence = rank == order.back() && stale ? 51 : 52;
         Send(fd, {Kind::ExecutorReply, watch.session, replySequence, EncodePlanReplies(plans, completed, rank)},
              deadline);
+        if (rank == order.back()) continue;
+
+        // 在末卡尚未确认的条件下检查本卡进度。未观察到进度前不允许下一张卡给出回执。
+        std::unique_lock<std::mutex> lock(wake->mutex);
+        Require(wake->available.wait_until(lock, deadline, [&] { return progress.HasBatches(lock); }) &&
+                !progress.Ready(lock), "restore blocked independent progress");
+        lock.unlock();
+        const auto events = progress.TakeBatches();
+        Require(events.size() == 1 && events.front().rank == size_t(rank) && events.front().vocab == 64 &&
+                events.front().rows.size() == plans.size(), "incorrect early restore rank");
+        for (size_t i = 0; i < plans.size(); ++i) {
+            const auto &row = events.front().rows[i];
+            Require(row.key == plans[i].key && !row.skipped && row.start == plans[i].start &&
+                    row.computed == completed[i].computed && row.usage.pages == completed[i].usage.pages &&
+                    row.usage.slots == 1, "wrong row during independent progress");
+        }
+        observed.emplace_back(int(events.front().rank));
     }
     report["early_ranks"] = early;
+    report["progress_ranks"] = observed;
     json11::Json::array limits;
     if (retry && !stale) {
         // 独立批次不能再次出现。每张卡仅接收带相同代次的缩短指令，第二次故障换一张卡。
@@ -1636,6 +1659,7 @@ RestoreBatchReply CheckIndependentExchange(const ExecutorCommand &begin, const s
 
     auto drained = [&] {
         Require(sequence == 52 + limits.size(), "wrong restore command sequence");
+        Require(progress.TakeBatches().empty(), "duplicate independent progress");
         for (const auto &pair : channels) {
             Message extra{};
             Require(!TryReceive(pair->fds[1], extra), "duplicate batch after recovery");

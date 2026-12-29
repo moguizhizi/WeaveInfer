@@ -1,6 +1,6 @@
 #pragma once
 
-#include "executor_protocol.h"
+#include "expert_batch.h"
 
 namespace weaveinfer::distributed::protocol {
 
@@ -159,17 +159,18 @@ inline Message EncodeBeginRejection(const BeginRejected &rejection, ExecutorOrig
  * @param session 启动会话号。
  * @param sequence 本次初始化发出的指令号。
  * @param ranks 当前参与卡数。
+ * @param firstRank 普通 TP 从零开始，EP 初始化仅核对归属卡的实际连接。
  * @return 仅全组拒绝同一输入且原因一致时返回请求级异常，否则必须隔离。
  */
 inline BeginRejected ConfirmBeginRejection(const ExecutorCommand &cmd, const std::vector<Message> &replies,
-                                           uint64_t session, uint64_t sequence, size_t ranks) {
+                                           uint64_t session, uint64_t sequence, size_t ranks, uint32_t firstRank = 0) {
     if (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix || cmd.key.generation != 1 ||
-        !ranks || ranks > UINT32_MAX || replies.size() != ranks)
+        !ranks || ranks > UINT32_MAX || replies.size() != ranks || (firstRank && ranks != 1))
         throw std::runtime_error("incomplete initial request rejection");
 
     std::optional<ExecutorError> first;
     for (size_t i = 0; i < ranks; ++i) {
-        const auto failure = DecodeExecutorFailure(replies[i], session, sequence, uint32_t(i), Kind::ExecutorRejected);
+        const auto failure = DecodeExecutorFailure(replies[i], session, sequence, firstRank + uint32_t(i), Kind::ExecutorRejected);
         const auto &detail = failure.detail;
         if (failure.origin->op != cmd.op || !detail.key || !(*detail.key == cmd.key) ||
             detail.scope != ErrorScope::Request || detail.usage || detail.nativeCode || detail.message.empty() ||
@@ -195,6 +196,12 @@ inline bool FailureMatches(const ExecutorFailure &failure, const std::vector<Exe
 
 /** 仅在异常路径回读本地已发消息，正常热路径不重复解析请求内容。 */
 inline bool FailureMatches(const ExecutorFailure &failure, const std::vector<uint8_t> &body) {
+    if (IsExpertBatch(body)) {
+        const auto batch = DecodeExpertBatch(body);
+        if (!failure.origin || failure.origin->rank != batch.layout.rank) return false;
+        if (batch.plans.empty()) return failure.origin->op == ExecutorOp::ExecuteBatch && !failure.detail.key;
+        return FailureMatches(failure, batch.plans);
+    }
     if (Get32(body, 0) == uint32_t(ExecutorOp::ExecuteBatch) && Get32(body, 4))
         return FailureMatches(failure, DecodePlans(body, IsAhead(body)));
     return FailureMatches(failure, DecodeCommand(body));

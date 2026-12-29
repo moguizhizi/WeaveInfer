@@ -10,8 +10,9 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 from run_qwen35_index import audit_reentry, reentry_fixture
 
-# (活动槽位、逻辑页数、已经完成前向的上下文数)。物理页池只计算一次。
-POINTS = ((2, 0, 0), (2, 2, 1), (2, 4, 2), (1, 2, 1), (2, 3, 2), (2, 4, 2), (0, 0, 0))
+# (活动槽位、逻辑页数、常驻线性状态份数)。已归还的槽位在卸载前仍持有实际分配。
+POINTS = ((2, 0, 0), (2, 2, 1), (2, 4, 2), (1, 2, 2), (2, 2, 2),
+          (2, 3, 2), (2, 4, 2), (0, 0, 2), (1, 0, 2), (0, 0, 2))
 HOST = ("memory_roundtrip", "memory_legacy", "memory_request", "memory_marker", "memory_batch",
         "memory_truncated", "memory_missing", "memory_extra", "memory_overflow", "memory_budget", "memory_free",
         "memory_limit_exact", "memory_limit_driver", "memory_limit_cards", "memory_limit_resize",
@@ -38,16 +39,28 @@ def audit(directory, layout, row):
      * @param row 保存原始数值，方便核对失败时点。
      */"""
     samples = [list(map(int, line.split())) for line in (directory / "results.txt.memory").read_text().splitlines()]
+    audit_snapshots(samples, layout, POINTS, row)
+
+
+def audit_snapshots(samples, layout, points, row, minimum_managed=8):
+    """/**
+     * 对照单卡各次查询的实际存储与期望槽数，活动请求和物理快照分别计数。
+     * @param samples 逐次读取的九项设备统计。
+     * @param layout 每页、每份卷积和递归状态的实际字节数。
+     * @param points 逐次预期的逻辑槽、逻辑页、物理线性状态份数。
+     * @param row 保存原始数值和字段顺序。
+     * @param minimum_managed 结果槽等必要的最低托管字节数。
+     */"""
     row["snapshot_columns"] = ["slots", "pages", "total_bytes", "free_bytes", "managed_bytes",
                                "remaining_bytes", "pool_bytes", "conv_bytes", "state_bytes"]
     row["snapshots"] = samples
-    if len(samples) != len(POINTS):
+    if len(samples) != len(points):
         raise ValueError("missing snapshot")
     page_bytes, conv_bytes, state_bytes = layout
     if min(layout) <= 0:
         raise ValueError("invalid model layout")
     pool = None
-    for i, (sample, point) in enumerate(zip(samples, POINTS)):
+    for i, (sample, point) in enumerate(zip(samples, points)):
         if len(sample) != 9 or min(sample) < 0:
             raise ValueError(f"invalid snapshot at {i}")
         slots, pages, total, free, managed, remaining, kv, conv, state = sample
@@ -55,7 +68,7 @@ def audit(directory, layout, row):
             raise ValueError(f"logical usage at {i}")
         if not total or total != samples[0][2] or free > total:
             raise ValueError(f"device readings at {i}")
-        if managed < 8 or managed != samples[0][4] or remaining != samples[0][5] or managed + remaining > total:
+        if managed < minimum_managed or managed != samples[0][4] or remaining != samples[0][5] or managed + remaining > total:
             raise ValueError(f"managed allocation at {i}")
         if managed + kv + conv + state > total:
             raise ValueError(f"storage exceeds device at {i}")
@@ -199,7 +212,7 @@ def check_fixture(directory, name, row):
         "lazy_pool": (0, 6, 0), "negative": (3, 2, -1), "device": (3, 3, 32769),
         "managed": (4, 4, 4), "budget": (3, 5, 2048), "duplicate": (2, 6, 24576),
         "premature": (6, 6, 0), "slots": (3, 0, 2), "pages": (4, 1, 4),
-        "conv": (2, 7, 128), "matrix": (3, 8, 512), "retained": (6, 8, 256),
+        "conv": (2, 7, 128), "matrix": (3, 8, 256), "retained": (9, 8, 256),
         "overflow": (1, 6, 2**64 - 1), "small_pool": (0, 6, 1024),
     }
     if name == "missing":

@@ -1,4 +1,5 @@
 #pragma once
+#include "decode_graph_plan.h"
 #include "executor_batch.h"
 #include "executor_pending.h"
 #include "executor_sampling.h"
@@ -29,9 +30,13 @@ public:
      * @param comm 借用至最后一次模型卸载，组的销毁仍由 Worker 负责。
      * @param host 可选的本进程主机缓存预算，寿命覆盖注册表和模型实例。
      * @param startup 本卡可选的预读任务，首次加载移交后不再复用旧数据。
+     * @param graph 本进程组的图选项，决定是否要求执行器在启动时捕获。
+     * @param padding 是否允许为非精确规格预留本地隔离资源。
+     * @param expertParallel 显式选择 Attention TP=1 的专家组，采样仅使用本地词表。
      */
     ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const hicache::Runtime *host = nullptr,
-                   std::shared_ptr<Startup> startup = nullptr);
+                   std::shared_ptr<Startup> startup = nullptr, bool graph = false, bool padding = true,
+                   bool expertParallel = false);
     ExecutorWorker(const ExecutorWorker &) = delete;
     ExecutorWorker &operator=(const ExecutorWorker &) = delete;
 
@@ -51,25 +56,33 @@ public:
     bool Loaded() const { return executor != nullptr; }
 
 private:
-    const ParallelConfig parallel;               ///< 当前进程绑定的设备、Rank 和 TP 组大小。
-    ncclComm_t comm;                            ///< 借用到 Worker 退出，公共采样和执行器使用同一组。
+    const ParallelConfig parallel;               ///< 当前进程绑定的设备和模型并行身份。
+    ncclComm_t comm;                            ///< 由 Worker 持有至退出，EP 只用于专家通信。
+    const bool expertParallel;                  ///< 启动时显式指定，拒绝在同一组混用 TP 计划与 EP 计划。
+    const ParallelConfig vocabularyGroup;       ///< EP 每卡为独立词表和采样源，普通 TP 沿用组内身份。
+    const bool graphRequested;                   ///< 进程组创建后保持不变，重载时需再次确认图规格。
+    const bool graphPadding;                     ///< 创建时确定，关闭后拒绝所有含补齐行的批次。
     const SamplingGroup group;                  ///< 本组固定的计算和广播职责，不随批次更换。
     std::optional<VocabularyLogits> vocabulary;   ///< 预热时建立，加载后核对本卡词表，卸载时清空。
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。
     std::unique_ptr<IModelExecutor> executor;     ///< 成功加载后持有至卸载确认。
+    uint32_t mtpLimit{};                         ///< 本卡加载时确认的预测上限，卸载时清零。
+    DecodeGraphs graphs;                         ///< 当前实例实际预热的本卡图，卸载后清空。
     ModelInfo model;                             ///< 实际词表和容量。
     sync_worker::ActiveRequests active;          ///< 本卡请求索引，不依赖本轮批次的位置。
     std::optional<sync_worker::ReleaseWatch> releasing; ///< 仅控制线程检查，模型卸载前必须完成。
-    std::string sampleTraceDir;                  ///< 仅显式诊断时由本进程独占的采样记录目录，空时不拷贝分数。
+    std::string sampleTraceDir;                  ///< 会话诊断目录，普通 TP 仅根卡记录，EP 按物理卡区分文件。空时不额外拷贝。
+    std::string vocabularyTraceDir;              ///< 显式核对词表分片时各卡按 Rank 分文件保存本地行，关闭时不回读。
     WorkerMemory memory;                         ///< 本 Worker 独占，托管采样存储。
-    uint64_t gathered{};                         ///< 多卡单行汇总区编号。准入时可独占借作前缀协商区，单卡或卸载后为零。
-    uint64_t output{};                           ///< 本卡 FP32[最大并发] 采样槽的显存登记编号，成功卸载后归零。
+    uint64_t gathered{};                         ///< 多卡单行汇总区编号。前缀协商、候选和最终采样依次独占，单卡或卸载后为零。
+    uint64_t output{};                           ///< 本卡 FP32 结果区编号。每个请求槽占一项，启用 MTP 后尾部追加一项临时候选，卸载后归零。
     SamplingWorkspace sampling{};                ///< 本模型单行排序布局，仅接收的卡只保留词表长度。
     uint64_t scratch{};                          ///< 逐行复用的排序区登记编号，仅接收的卡为零，卸载时归还。
     sync_worker::PendingExecution pending;       ///< 仅控制线程持有，回执编码结束后才释放映射和分数引用。
 
     std::vector<uint8_t> Execute(std::vector<ExecutorCommand> plans, const std::function<void()> &prefetch,
-                                 std::vector<ExecutorCommand> original, uint32_t skipped);
+                                 std::vector<ExecutorCommand> original, uint32_t skipped, uint32_t graphRows,
+                                 uint32_t expertRows = 0);
     std::vector<ExecutorReply> Finish(const std::vector<ExecutorCommand> &plans, const BatchInput &submitted,
                                       BatchReport report, const std::optional<LogitsView> &logits);
 };

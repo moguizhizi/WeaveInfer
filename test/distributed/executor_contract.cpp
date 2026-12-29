@@ -1152,6 +1152,21 @@ void CheckUtilization(const std::string &name) {
         Require(frame.size() == legacy.size() + 4 && load.requestSlots == 8 && load.gpuMemoryUtilization == 0.9);
     } else if (name == "util_cards") {
         Require(WorkerEngineLimit(24, 0.75) == 18 && WorkerEngineLimit(80, 0.75) == 60);
+    } else if (name == "util_floor") {
+        // 乘积比下一整字节小 2^-33，使用 64 位有效位的中间浮点数会向上舍入。
+        cmd.gpuMemoryUtilization = 0.8749995231701176;
+        const auto value = DecodeCommand(EncodeCommand(cmd)).gpuMemoryUtilization;
+        Require(value == cmd.gpuMemoryUtilization && WorkerEngineLimit(68720525312ULL, value) == 60130426879ULL);
+    } else if (name == "util_tiny") {
+        Require(WorkerEngineLimit(SIZE_MAX, std::numeric_limits<double>::min()) == 0);
+    } else if (name == "util_under_one") {
+        Require(WorkerEngineLimit(UINT64_MAX, std::nextafter(1.0, 0.0)) == UINT64_MAX - 2048);
+    } else if (name == "util_asymmetric") {
+        cmd.gpuMemoryUtilization = 0.875;
+        cmd.requestSlots = 2;
+        const auto load = DecodeCommand(EncodeCommand(cmd));
+        Require(load.requestSlots == 2 && WorkerEngineLimit(101, load.gpuMemoryUtilization) == 88 &&
+                WorkerEngineLimit(257, load.gpuMemoryUtilization) == 224);
     } else if (name == "util_full") {
         Require(WorkerEngineLimit(SIZE_MAX, 1.0) == SIZE_MAX);
     } else if (name == "util_wrong_operation") {

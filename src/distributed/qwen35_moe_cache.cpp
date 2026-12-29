@@ -1,0 +1,388 @@
+#include "qwen35_moe_cache.h"
+#include "distributed/kv_page_demand.h"
+#include "fastllm.h"
+#include "startup_cache.h"
+#include "weight_transfer.h"
+#include "worker_cuda.h"
+#include "worker_memory.h"
+#include <algorithm>
+#include <climits>
+#include <new>
+#include <unordered_map>
+
+namespace weaveinfer::distributed::qwen35_moe {
+namespace {
+/** 本槽的访问阶段。提交后异常且未能记录事件时必须隔离，不能按普通撤销处理。 */
+enum class Stage {
+    Idle,       ///< 无访问，允许追加和归还。
+    Reserved,   ///< 预领新页，尚未发出设备操作。
+    Writing,    ///< 已开始写入，仅允许记录结束事件。
+    Pending,    ///< 已发出结束事件，仍需确认完成。
+    Failed      ///< 访问结束但结果无效，只允许归还。
+};
+
+/** 槽由单卡缓存对象固定持有，归还后保留事件，清除本次身份和全部页引用。 */
+struct Slot {
+    RequestKey key{};                    ///< 当前 UUID 及代次，空闲时清零。
+    ContextRef context{};                ///< 当前上下文编号，零表示可分配。
+    uint32_t capacity{};                 ///< 本代次的逻辑位置上限。
+    uint32_t completed{};                ///< 全层共同完成的前缀长度。
+    uint32_t count{};                    ///< 本次预领的追加长度，提交结束或撤销后清零。
+    Stage stage = Stage::Idle;           ///< 保证同一请求仅有一个写入者。
+    cudaStream_t stream{};               ///< 本次提交借用的流，记录事件后不再引用。
+    cudaEvent_t done{};                  ///< 本槽拥有的 CUDA 完成事件。
+    std::vector<std::vector<int>> pages; ///< 依次持有各全注意力层 K、V 池的独立页号。
+
+    ~Slot() { if (done) cudaEventDestroy(done); }
+    Slot() = default;
+    Slot(const Slot &) = delete;
+    Slot &operator=(const Slot &) = delete;
+};
+} // namespace
+
+CacheStorage Cache::Storage(const Qwen35MoeText &c, uint32_t pageTokens, uint32_t pages, uint32_t slots) {
+    if (!c.positions || !slots || !pages || !pageTokens || pages > INT_MAX || pageTokens > INT_MAX ||
+        !c.fullLayers || !c.linearLayers || !c.kv || !c.headDim || !c.keyDim || !c.keyHeads || !c.valueHeads ||
+        !c.valueDim || !c.kernel || c.kv > INT_MAX || c.headDim > INT_MAX)
+        throw std::invalid_argument("invalid MoE cache dimensions");
+    const auto page = CacheBytes(CacheBytes(uint64_t(c.kv) * c.headDim, pageTokens), 2);
+    const auto kv = CacheBytes(CacheBytes(CacheBytes(page, pages), 2), c.fullLayers);
+    const auto keys = CacheBytes(2ull * c.keyHeads, c.keyDim);
+    const auto values = CacheBytes(c.valueHeads, c.valueDim);
+    if (keys > UINT64_MAX - values) throw std::overflow_error("MoE convolution width");
+    const auto linear = CacheBytes(CacheBytes(c.linearLayers, slots), 2);
+    return {kv, CacheBytes(linear, CacheBytes(keys + values, c.kernel)),
+            CacheBytes(linear, CacheBytes(values, c.keyDim))};
+}
+
+/** 所有状态都归本卡所有。单个逻辑页对应每个全注意力层中一份 K 和一份 V。 */
+struct Cache::Impl {
+    CudaMemoryDriver driver;                                 ///< 只用本设备的分配与归还操作。
+    ResidentKVLimit limit;                                   ///< 每池逻辑页预算和页长。
+    uint32_t positions;                                      ///< 模型文本位置上限。
+    size_t pageBytes;                                        ///< 单层单个 K 或 V 物理页的字节数。
+    size_t linearLayers;                                     ///< 每槽线性状态的层数。
+    size_t windowBytes;                                      ///< 单槽单层卷积窗口字节数。
+    size_t matrixBytes;                                      ///< 单槽单层递归矩阵字节数。
+    std::vector<std::unique_ptr<PagedCacheManager>> pools;   ///< 全注意力层各自的 K、V 公共页池。
+    std::vector<Slot> slots;                                 ///< 请求槽数组，加载后不再移动。
+    std::unordered_map<ContextRef, Slot *> active;            ///< 句柄对应的活动槽，归还时立即移除。
+    uint8_t *states = nullptr;                               ///< 连续状态区，每槽依次存放所有窗口和矩阵。
+    ContextRef next = 0;                                     ///< 最近分配的句柄，溢出时禁止复用。
+
+    Impl(const Qwen35MoeText &c, int device, uint32_t pageTokens, uint32_t pages, uint32_t count,
+         const CacheStorage &storage) : driver(device), limit{pages, pageTokens}, positions(c.positions),
+         pageBytes(storage.kvPool / c.fullLayers / 2 / pages), linearLayers(c.linearLayers), windowBytes(storage.convolution / count / c.linearLayers),
+         matrixBytes(storage.recurrent / count / c.linearLayers), slots(count) {
+        driver.CheckDevice();
+        Data desc(DataType::FLOAT16);
+        desc.dims = {int(c.kv), 1, int(c.headDim)};
+        desc.dataDevice = DataDevice::CUDA;
+        desc.dataDeviceIds = {device};
+        pools.reserve(2 * c.fullLayers);
+        for (size_t i = 0; i < 2 * c.fullLayers; ++i) {
+            std::unique_ptr<PagedCacheManager> pool(CreatePagedCacheManager(
+                PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE, desc, int(pageTokens), int(pages)));
+            if (!pool || !pool->cudaData || pool->dataDevice != DataDevice::CUDA ||
+                pool->dataDeviceIds != desc.dataDeviceIds || pool->GetBytes() != storage.kvPool / c.fullLayers / 2 ||
+                pool->dims != std::vector<int>{int(pages), int(pageTokens), int(c.kv), int(c.headDim)})
+                throw std::runtime_error("invalid MoE KV allocation");
+            pools.push_back(std::move(pool));
+        }
+        for (auto &slot : slots) {
+            slot.pages.resize(pools.size());
+            RequireWorkerCuda(cudaEventCreateWithFlags(&slot.done, cudaEventDisableTiming), "MoE cache event");
+        }
+        states = static_cast<uint8_t *>(driver.Allocate(storage.convolution + storage.recurrent));
+    }
+
+    ~Impl() { if (states) cudaFree(states); }
+
+    /** 每个活动句柄仅在本卡槽表中出现一次，同时匹配代次和 UUID。 */
+    Slot &Find(const RequestKey &key, ContextRef context) {
+        const auto it = active.find(context);
+        if (it != active.end()) {
+            auto &slot = *it->second;
+            if (slot.context == context && slot.key == key) return slot;
+        }
+        throw std::invalid_argument("stale MoE cache allocation");
+    }
+
+    /** 排除迟到的操作，不能用上一轮长度、起点或身份确认当前轮次。 */
+    Slot &Match(const BatchItem &item, Stage expected) {
+        auto &slot = Find(item.key, item.context);
+        if (slot.stage != expected || item.start != slot.completed || item.count != slot.count)
+            throw std::logic_error("invalid MoE cache operation");
+        return slot;
+    }
+
+    /** 释放超出保留前缀的全部引用。预留失败时允许各池未完成相同数量的领页。 */
+    void Trim(Slot &slot, size_t keep) {
+        for (size_t i = 0; i < pools.size(); ++i) {
+            auto &map = slot.pages[i];
+            while (map.size() > keep) {
+                pools[i]->ReleasePageIndex(map.back());
+                map.pop_back();
+            }
+        }
+        slot.count = 0;
+        slot.stage = Stage::Idle;
+    }
+
+    /** 通过固定槽地址定位本次分配的状态起点，未使用任何批内行号。 */
+    uint8_t *Base(const Slot &slot) const {
+        return states + (&slot - slots.data()) * linearLayers * (windowBytes + matrixBytes);
+    }
+};
+
+Cache::Cache(const Qwen35MoeText &config, int device, uint32_t pageTokens, uint32_t pages,
+             uint32_t slots, uint64_t budget) {
+    const auto storage = Storage(config, pageTokens, pages, slots);
+    const auto limit = std::min<uint64_t>(budget, SIZE_MAX);
+    if (storage.kvPool > limit || storage.convolution > limit - storage.kvPool ||
+        storage.recurrent > limit - storage.kvPool - storage.convolution)
+        throw std::length_error("MoE cache budget exhausted");
+    CudaMemoryDriver(device).CheckDevice();
+    checkpoint::CheckFreeMemory("Qwen3.5 MoE cache", storage.kvPool + storage.convolution + storage.recurrent);
+    impl = std::make_unique<Impl>(config, device, pageTokens, pages, slots, storage);
+}
+Cache::~Cache() = default;
+
+ContextRef Cache::Acquire(const RequestKey &key, uint32_t capacity) {
+    if (!key.generation || key.uuid == RequestId{} || !capacity || capacity > impl->positions ||
+        impl->next == UINT64_MAX) throw std::invalid_argument("invalid MoE cache request");
+    Slot *empty = nullptr;
+    for (auto &slot : impl->slots) {
+        if (slot.context && slot.key.uuid == key.uuid) throw std::logic_error("duplicate MoE request");
+        if (!slot.context && !empty) empty = &slot;
+    }
+    if (!empty) throw std::length_error("no MoE state slots");
+    if (!impl->active.emplace(impl->next + 1, empty).second) throw std::logic_error("duplicate MoE handle");
+    empty->key = key;
+    empty->context = ++impl->next;
+    empty->capacity = capacity;
+    return empty->context;
+}
+
+uint32_t Cache::ReadyPages() const {
+    auto result = uint32_t(impl->limit.pages);
+    for (const auto &pool : impl->pools) result = std::min(result, uint32_t(pool->FreePageCount()));
+    return result;
+}
+
+void Cache::Reserve(const std::vector<BatchItem> &items) {
+    if (items.size() > impl->slots.size()) throw std::invalid_argument("too many MoE cache writers");
+    uint64_t demand = 0;
+    std::set<ContextRef> writers;
+    for (const auto &item : items) {
+        auto &slot = impl->Find(item.key, item.context);
+        if (!writers.insert(item.context).second || slot.stage != Stage::Idle || !item.count ||
+            item.start != slot.completed || item.count > slot.capacity - slot.completed || !item.pageMap.empty())
+            throw std::logic_error("invalid MoE cache append");
+        for (const auto &map : slot.pages)
+            if (!impl->limit.Matches(slot.completed, map.size(), 0))
+                throw std::logic_error("incomplete MoE KV map");
+        demand += impl->limit.Additional(slot.completed, item.count);
+    }
+    if (demand > ReadyPages()) throw std::length_error("no MoE KV pages");
+
+    try {
+        for (const auto &item : items) {
+            auto &slot = impl->Find(item.key, item.context);
+            slot.stage = Stage::Reserved;
+            slot.count = item.count;
+            const auto end = impl->limit.Required(slot.completed + item.count);
+            for (size_t i = 0; i < slot.pages.size(); ++i) {
+                auto &map = slot.pages[i];
+                map.reserve(end);
+                while (map.size() < end) map.push_back(impl->pools[i]->GetUnusedPageIndex(true));
+            }
+        }
+    } catch (...) {
+        for (const auto &item : items) {
+            auto &slot = impl->Find(item.key, item.context);
+            if (slot.stage == Stage::Reserved) impl->Trim(slot, impl->limit.Required(slot.completed));
+        }
+        throw;
+    }
+}
+
+void Cache::Rollback(const BatchItem &item) {
+    auto &slot = impl->Match(item, Stage::Reserved);
+    impl->Trim(slot, impl->limit.Required(slot.completed));
+}
+
+void Cache::Start(const BatchItem &item, cudaStream_t stream) {
+    auto &slot = impl->Match(item, Stage::Reserved);
+    if (!stream) throw std::invalid_argument("missing MoE cache stream");
+    impl->driver.CheckDevice();
+    slot.stage = Stage::Writing;
+    slot.stream = stream;
+    if (!slot.completed) {
+        const auto bytes = impl->linearLayers * (impl->windowBytes + impl->matrixBytes);
+        RequireWorkerCuda(cudaMemsetAsync(impl->Base(slot), 0, bytes, stream), "reset MoE state slot");
+    }
+}
+
+void Cache::Record(const BatchItem &item) {
+    auto &slot = impl->Match(item, Stage::Writing);
+    RequireWorkerCuda(cudaEventRecord(slot.done, slot.stream), "record MoE cache writes");
+    slot.stream = nullptr;
+    slot.stage = Stage::Pending;
+}
+
+bool Cache::Complete(const BatchItem &item, bool success) {
+    auto &slot = impl->Match(item, Stage::Pending);
+    const auto result = cudaEventQuery(slot.done);
+    if (result == cudaErrorNotReady) return false;
+    RequireWorkerCuda(result, "confirm MoE cache writes");
+    if (success) slot.completed += slot.count;
+    slot.count = 0;
+    slot.stage = success ? Stage::Idle : Stage::Failed;
+    return true;
+}
+
+void Cache::Release(const RequestKey &key, ContextRef context) {
+    auto &slot = impl->Find(key, context);
+    if (slot.stage != Stage::Idle && slot.stage != Stage::Failed)
+        throw std::logic_error("MoE cache still in use");
+    impl->Trim(slot, 0);
+    slot.completed = slot.capacity = 0;
+    impl->active.erase(context);
+    slot.context = 0;
+    slot.key = {};
+}
+
+Occupancy Cache::Query(const RequestKey &key, ContextRef context) const {
+    const auto &slot = impl->Find(key, context);
+    return {uint32_t(&slot - impl->slots.data()), slot.completed, uint32_t(slot.pages.front().size()),
+            slot.stage != Stage::Idle && slot.stage != Stage::Failed};
+}
+
+std::vector<int> Cache::RetirementPages(const RequestKey &key, ContextRef context) const {
+    const auto &slot = impl->Find(key, context);
+    if (slot.stage != Stage::Idle && slot.stage != Stage::Failed)
+        throw std::logic_error("MoE pages not safe to retire");
+    return slot.pages.front();
+}
+
+KVView Cache::KV(const BatchItem &item, size_t state) const {
+    const auto &slot = impl->Match(item, Stage::Writing);
+    if (state >= impl->pools.size() / 2) throw std::out_of_range("invalid MoE KV layer");
+    return {impl->pools[2 * state]->cudaData, impl->pools[2 * state + 1]->cudaData,
+            slot.pages[2 * state], slot.pages[2 * state + 1]};
+}
+
+LinearView Cache::LinearState(const BatchItem &item, size_t state) const {
+    const auto &slot = impl->Match(item, Stage::Writing);
+    if (state >= impl->linearLayers) throw std::out_of_range("invalid MoE linear layer");
+    auto *base = impl->Base(slot);
+    return {base + state * impl->windowBytes,
+            base + impl->linearLayers * impl->windowBytes + state * impl->matrixBytes};
+}
+
+BatchIndex::BatchIndex(const Cache &cache, uint32_t maxRows)
+    : cache(cache), capacity(maxRows), pageSize(cache.impl->limit.pageTokens) {
+    static_assert(sizeof(Position) % alignof(Page) == 0 && sizeof(Page) % alignof(Span) == 0);
+    const auto &c = *cache.impl;
+    c.driver.CheckDevice();
+    if (!capacity || capacity > INT_MAX) throw std::invalid_argument("invalid MoE row limit");
+    const auto positions = CacheBytes(capacity, sizeof(Position));
+    const auto maps = CacheBytes(CacheBytes(c.pools.size() / 2, c.limit.pages), sizeof(Page));
+    const auto spans = CacheBytes(CacheBytes(c.linearLayers, c.slots.size()), sizeof(Span));
+    if (positions > SIZE_MAX || maps > SIZE_MAX - positions || spans > SIZE_MAX - positions - maps)
+        throw std::overflow_error("MoE batch index overflow");
+    bytes = positions + maps + spans;
+
+    RequireWorkerCuda(cudaMallocHost(reinterpret_cast<void **>(&host), bytes), "MoE host index");
+    try {
+        device = static_cast<uint8_t *>(c.driver.Allocate(bytes));
+    } catch (...) {
+        cudaFreeHost(host);
+        throw;
+    }
+}
+
+BatchIndex::~BatchIndex() {
+    cudaFree(device);
+    cudaFreeHost(host);
+}
+
+void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t target,
+                         const std::vector<uint32_t> *tokens) {
+    auto &c = *cache.impl;
+    stream = nullptr;
+    c.driver.CheckDevice();
+    if (!target || items.size() > c.slots.size()) throw std::invalid_argument("invalid MoE batch index");
+    hasInput = false;
+    rows = pages = samples = 0;
+    requests = uint32_t(items.size());
+    std::set<ContextRef> contexts;
+    for (const auto &item : items) {
+        const auto &slot = c.Match(item, Stage::Writing);
+        const auto held = slot.pages.front().size();
+        if (!contexts.insert(item.context).second || slot.stream != target || item.offset != rows ||
+            item.count > capacity - rows || held > c.limit.pages - pages ||
+            held != c.limit.Required(item.start + item.count))
+            throw std::invalid_argument("invalid MoE row or page mapping");
+        if (tokens && (tokens->size() < rows + item.count || item.draftCount || item.prepareDraft ||
+                       (item.phase == Phase::Decode && item.count != 1) ||
+                       (item.decodeToken && item.phase != Phase::Decode) || (item.sampleStep && !*item.sampleStep)))
+            throw std::invalid_argument("invalid MoE token input");
+        for (uint32_t j = 0; j < item.count; ++j) {
+            const uint32_t sample = item.sampleStep && j + 1 == item.count ? samples++ : UINT32_MAX;
+            const uint32_t id = tokens ? (*tokens)[rows + j] : 0;
+            new (host + size_t(rows + j) * sizeof(Position))
+                Position{pages, item.start + j, id, sample, item.decodeToken};
+        }
+        rows += item.count;
+        pages += uint32_t(held);
+    }
+
+    if (tokens && tokens->size() != rows) throw std::invalid_argument("extra MoE token input");
+    size_t used = size_t(rows) * sizeof(Position);
+    for (size_t layer = 0; layer < c.pools.size() / 2; ++layer) {
+        for (const auto &item : items) {
+            const auto view = cache.KV(item, layer);
+            if (view.keys.size() != c.limit.Required(item.start + item.count) || view.values.size() != view.keys.size())
+                throw std::logic_error("incomplete MoE layer map");
+            for (size_t j = 0; j < view.keys.size(); ++j) {
+                new (host + used) Page{static_cast<uint8_t *>(view.key) + view.keys[j] * c.pageBytes,
+                                       static_cast<uint8_t *>(view.value) + view.values[j] * c.pageBytes};
+                used += sizeof(Page);
+            }
+        }
+    }
+    for (size_t layer = 0; layer < c.linearLayers; ++layer) {
+        for (const auto &item : items) {
+            new (host + used) Span{cache.LinearState(item, layer), item.offset, item.count};
+            used += sizeof(Span);
+        }
+    }
+
+    if (used) RequireWorkerCuda(cudaMemcpyAsync(device, host, used, cudaMemcpyHostToDevice, target), "MoE index upload");
+    hasInput = tokens != nullptr;
+    stream = target;
+}
+
+bool BatchIndex::Compatible(const Qwen35MoeText &cfg) const {
+    const auto &c = *cache.impl;
+    const auto storage = Cache::Storage(cfg, pageSize, 1, 1);
+    return cfg.fullLayers == c.pools.size() / 2 && cfg.linearLayers == c.linearLayers &&
+           cfg.positions == c.positions && storage.kvPool / cfg.fullLayers / 2 == c.pageBytes &&
+           storage.convolution / cfg.linearLayers == c.windowBytes && storage.recurrent / cfg.linearLayers == c.matrixBytes;
+}
+
+const Page *BatchIndex::Pages(size_t layer) const {
+    if (!stream || layer >= cache.impl->pools.size() / 2) throw std::out_of_range("invalid MoE batch KV layer");
+    return reinterpret_cast<const Page *>(device + rows * sizeof(Position)) + layer * pages;
+}
+
+const Span *BatchIndex::Spans(size_t layer) const {
+    const size_t full = cache.impl->pools.size() / 2;
+    if (!stream || layer >= cache.impl->linearLayers) throw std::out_of_range("invalid MoE batch linear layer");
+    const size_t offset = rows * sizeof(Position) + full * pages * sizeof(Page);
+    return reinterpret_cast<const Span *>(device + offset) + layer * requests;
+}
+
+} // namespace weaveinfer::distributed::qwen35_moe

@@ -45,6 +45,10 @@ elif [[ ${1:-} == --replica-control-only ]]; then
     shift
     name=replica_control
     runner=run_replica_control.py
+elif [[ ${1:-} == --release-stream-only ]]; then
+    shift
+    name=release_stream
+    runner=run_release_stream.py
 elif [[ ${1:-} == --release-batch-only ]]; then
     shift
     name=release_batch
@@ -73,6 +77,10 @@ elif [[ ${1:-} == --executor-pending-only ]]; then
     shift
     name=executor_pending
     runner=run_executor_pending.py
+elif [[ ${1:-} == --cache-release-only ]]; then
+    shift
+    name=cache_release
+    runner=run_cache_release.py
 elif [[ ${1:-} == --model-lifetime-only ]]; then
     shift
     name=model_lifetime
@@ -117,6 +125,14 @@ elif [[ ${1:-} == --batch-isolation-only ]]; then
     shift
     name=batch_isolation
     runner=run_batch_isolation.py
+elif [[ ${1:-} == --query-release-only ]]; then
+    shift
+    name=query_release
+    runner=run_query_release.py
+elif [[ ${1:-} == --batch-heartbeat-only ]]; then
+    shift
+    name=batch_heartbeat
+    runner=run_batch_heartbeat.py
 elif [[ ${1:-} == --batch-peer-only ]]; then
     shift
     name=batch_peer
@@ -125,6 +141,122 @@ elif [[ ${1:-} == --worker-graph-only ]]; then
     shift
     name=worker_graph
     runner=run_worker_graph.py
+elif [[ ${1:-} == --mtp-graph-plan-only ]]; then
+    shift
+    name=mtp_graph_plan
+    runner=run_mtp_graph_plan.py
+elif [[ ${1:-} == --decode-graph-plan-only ]]; then
+    shift
+    name=decode_graph_plan
+    runner=run_decode_graph_plan.py
+elif [[ ${1:-} == --qwen35-graph-only ]]; then
+    shift
+    name=qwen35_graph
+    runner=run_qwen35_graph.py
+elif [[ ${1:-} == --qwen35-tp-graph-only ]]; then
+    shift
+    name=qwen35_tp_graph
+    runner=run_qwen35_tp_graph.py
+elif [[ ${1:-} == --qwen35-tp-graph-fallback-only ]]; then
+    shift
+    name=qwen35_tp_graph_fallback
+    runner=run_qwen35_tp_graph_fallback.py
+elif [[ ${1:-} == --qwen35-tp-graph-peer-only ]]; then
+    shift
+    name=qwen35_tp_graph_peer
+    runner=run_qwen35_tp_graph_peer.py
+elif [[ ${1:-} == --qwen35-tp-graph-sum-only ]]; then
+    shift
+    name=qwen35_tp_graph_sum
+    runner=run_qwen35_tp_graph_sum.py
+elif [[ ${1:-} == --qwen35-batch-graph-only ]]; then
+    shift
+    name=qwen35_batch_graph
+    runner=run_qwen35_batch_graph.py
+elif [[ ${1:-} == --qwen35-graph-padding-only ]]; then
+    shift
+    name=qwen35_graph_padding
+    runner=run_qwen35_graph_padding.py
+elif [[ ${1:-} == --qwen35-tp-graph-padding-only ]]; then
+    shift
+    name=qwen35_tp_graph_padding
+    runner=run_qwen35_tp_graph_padding.py
+elif [[ ${1:-} == --qwen35-graph-entry-only ]]; then
+    shift
+    name=qwen35_graph_entry
+    runner=run_qwen35_graph_entry.py
+elif [[ ${1:-} == --qwen35-tp-graph-entry-only ]]; then
+    shift
+    name=qwen35_tp_graph_entry
+    runner=run_qwen35_tp_graph_entry.py
+elif [[ ${1:-} == --mtp-capability-only ]]; then
+    shift
+    name=mtp_capability
+    runner=run_mtp_capability.py
+elif [[ ${1:-} == --mtp-plan-only ]]; then
+    shift
+    name=mtp_plan
+    runner=run_mtp_plan.py
+elif [[ ${1:-} == --mtp-stop-only ]]; then
+    shift
+    name=mtp_stop
+    runner=run_mtp_stop.py
+elif [[ ${1:-} == --mtp-batch-graph-only ]]; then
+    shift
+    name=mtp_batch_graph
+    runner=run_mtp_batch_graph.py
+elif [[ ${1:-} == --mtp-memory-only ]]; then
+    shift
+    name=mtp_memory
+    runner=run_mtp_memory.py
+elif [[ ${1:-} == --mtp-graph-only ]]; then
+    shift
+    name=mtp_graph
+    runner=run_mtp_graph.py
+elif [[ ${1:-} == --mtp-tp-only ]]; then
+    shift
+    name=mtp_tp
+    runner=run_mtp_tp.py
+elif [[ ${1:-} == --mtp-cache-only ]]; then
+    shift
+    name=mtp_cache
+    runner=run_mtp_cache.py
+elif [[ ${1:-} == --mtp-process-only ]]; then
+    shift
+    name=mtp_process
+    runner=run_mtp_process.py
+elif [[ ${1:-} == --mtp-output-only ]]; then
+    shift
+    name=mtp_output
+    runner=run_mtp_output.py
+elif [[ ${1:-} == --mtp-scores-only ]]; then
+    shift
+    name=mtp_scores
+    runner=run_mtp_scores.py
+elif [[ ${1:-} == --mtp-rounds-only ]]; then
+    shift
+    name=mtp_rounds
+    runner=run_mtp_rounds.py
+elif [[ ${1:-} == --mtp-budget-only ]]; then
+    shift
+    name=mtp_budget
+    runner=run_mtp_budget.py
+elif [[ ${1:-} == --mtp-weights-only ]]; then
+    shift
+    name=mtp_weights
+    runner=run_mtp_weights.py
+elif [[ ${1:-} == --tp-window-only ]]; then
+    shift
+    name=tp_window
+    runner=run_tp_window.py
+elif [[ ${1:-} == --replica-schedule-only ]]; then
+    shift
+    name=replica_schedule
+    runner=run_replica_schedule.py
+elif [[ ${1:-} == --disk-prefix-only ]]; then
+    shift
+    name=disk_prefix
+    runner=run_disk_prefix.py
 elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection
@@ -153,6 +285,10 @@ elif [[ ${1:-} == --logits-only ]]; then
     shift
     name=vocabulary_logits
     runner=run_vocabulary_logits.py
+elif [[ ${1:-} == --lm-head-only ]]; then
+    shift
+    name=lm_head
+    runner=run_lm_head.py
 elif [[ ${1:-} == --projection-only ]]; then
     shift
     name=qwen35_projection
@@ -245,6 +381,10 @@ elif [[ ${1:-} == --kv-admission-only ]]; then
     shift
     name=kv_admission
     runner=run_kv_admission.py
+elif [[ ${1:-} == --kv-residency-only ]]; then
+    shift
+    name=kv_residency
+    runner=run_kv_residency.py
 elif [[ ${1:-} == --http-admission-only ]]; then
     shift
     name=http_admission
@@ -377,6 +517,14 @@ elif [[ ${1:-} == --capacity-only ]]; then
     shift
     name=qwen35_capacity
     runner=run_qwen35_capacity.py
+elif [[ ${1:-} == --tp-utilization-only ]]; then
+    shift
+    name=qwen35_tp_utilization
+    runner=run_qwen35_tp_utilization.py
+elif [[ ${1:-} == --tp-budget-only ]]; then
+    shift
+    name=qwen35_tp_budget
+    runner=run_qwen35_tp_budget.py
 elif [[ ${1:-} == --memory-only ]]; then
     shift
     name=qwen35_memory
@@ -449,6 +597,78 @@ elif [[ ${1:-} == --startup-weights-only ]]; then
     shift
     name=startup_weights
     runner=run_startup_weights.py
+elif [[ ${1:-} == --qwen35-moe-rejection-only ]]; then
+    shift
+    name=qwen35_moe_rejection
+    runner=run_qwen35_moe_rejection.py
+elif [[ ${1:-} == --expert-native-only ]]; then
+    shift
+    name=expert_native
+    runner=run_expert_native.py
+elif [[ ${1:-} == --expert-concurrency-only ]]; then
+    shift
+    name=expert_concurrency
+    runner=run_expert_concurrency.py
+elif [[ ${1:-} == --expert-entry-only ]]; then
+    shift
+    name=expert_entry
+    runner=run_expert_entry.py
+elif [[ ${1:-} == --expert-generation-only ]]; then
+    shift
+    name=expert_generation
+    runner=run_expert_generation.py
+elif [[ ${1:-} == --expert-group-only ]]; then
+    shift
+    name=expert_group
+    runner=run_expert_group.py
+elif [[ ${1:-} == --qwen35-moe-ep-executor-only ]]; then
+    shift
+    name=qwen35_moe_ep_executor
+    runner=run_qwen35_moe_ep_executor.py
+elif [[ ${1:-} == --qwen35-moe-ep-report-only ]]; then
+    shift
+    name=qwen35_moe_ep_report
+    runner=run_qwen35_moe_ep_report.py
+elif [[ ${1:-} == --qwen35-moe-dp-only ]]; then
+    shift
+    name=qwen35_moe_dp
+    runner=run_qwen35_moe_dp.py
+elif [[ ${1:-} == --qwen35-moe-entry-only ]]; then
+    shift
+    name=qwen35_moe_entry
+    runner=run_qwen35_moe_entry.py
+elif [[ ${1:-} == --qwen35-moe-generate-only ]]; then
+    shift
+    name=qwen35_moe_generate
+    runner=run_qwen35_moe_generate.py
+elif [[ ${1:-} == --qwen35-moe-executor-only ]]; then
+    shift
+    name=qwen35_moe_executor
+    runner=run_qwen35_moe_executor.py
+elif [[ ${1:-} == --qwen35-moe-forward-only ]]; then
+    shift
+    name=qwen35_moe_forward
+    runner=run_qwen35_moe_forward.py
+elif [[ ${1:-} == --qwen35-moe-linear-only ]]; then
+    shift
+    name=qwen35_moe_linear
+    runner=run_qwen35_moe_linear.py
+elif [[ ${1:-} == --qwen35-moe-attention-only ]]; then
+    shift
+    name=qwen35_moe_attention
+    runner=run_qwen35_moe_attention.py
+elif [[ ${1:-} == --qwen35-moe-routes-only ]]; then
+    shift
+    name=qwen35_moe_routes
+    runner=run_qwen35_moe_routes.py
+elif [[ ${1:-} == --qwen35-moe-device-only ]]; then
+    shift
+    name=qwen35_moe_device
+    runner=run_qwen35_moe_device.py
+elif [[ ${1:-} == --qwen35-moe-shards-only ]]; then
+    shift
+    name=qwen35_moe_shards
+    runner=run_qwen35_moe_shards.py
 elif [[ ${1:-} == --weights-only ]]; then
     shift
     name=qwen35_weights

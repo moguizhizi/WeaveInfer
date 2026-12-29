@@ -346,13 +346,24 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
         return;
     }
 
-    Check(mode == "duplicate" || mode == "invalid" || busy, "unknown device case");
+    const bool guarded = mode == "guarded";
+    Check(mode == "duplicate" || mode == "invalid" || busy || guarded, "unknown device case");
     const auto loaded = group.ExecuteModel(load);
     Check(loaded.vocab > 1001, "unexpected vocabulary");
     const RequestKey key{{1}, 1};
     ExecutorCommand begin{ExecutorOp::BeginRequest, key};
     begin.capacity = 3;
     begin.prompt = {1000, 1001};
+    if (guarded) {
+        Check(ranks > 1, "expected multiple workers");
+        begin.guard.emplace();
+        try {
+            group.ExecuteModel({ExecutorOp::QueryState});
+            Check(false, "unqualified group query accepted");
+        } catch (const std::invalid_argument &error) {
+            Check(std::string(error.what()) == "multi-worker query requires a target rank", "wrong query error");
+        }
+    }
     Check(group.ExecuteModel(begin).HasUsageFrom(ranks), "missing initial allocation");
     ExecutorCommand step{ExecutorOp::ExecuteBatch, key};
     step.count = 2;
@@ -366,7 +377,8 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     const bool duplicate = mode == "duplicate";
     if (!duplicate) {
         invalid.key.uuid[0] = 2;
-        if (!busy) invalid.prompt[0] = loaded.vocab;
+        if (guarded) invalid.guard->eos = {loaded.vocab};
+        else if (!busy) invalid.prompt[0] = loaded.vocab;
     }
     try {
         group.ExecuteModelAsync(invalid).get();

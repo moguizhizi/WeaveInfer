@@ -266,8 +266,29 @@ int Run(int argc, char **argv) {
     }
 #endif
     qwen35::DenseLayout layout;
-    const auto info = qwen35::ReadPlan(p, layout);
-    if (argc == 8) {
+    const std::string mode = argc == 8 ? argv[7] : "";
+    const bool draft = mode == "mtp" || mode == "mtp_start" || mode == "mtp_receipt";
+    auto read = mode == "mtp_start" ? qwen35::PrepareDense(p) : qwen35::DenseReader{};
+    if (draft) p.options.mtp = 4;
+    const auto info = read ? read(p, layout) : qwen35::ReadPlan(p, layout);
+    if (layout.config.mtp != draft || (read && (layout.prepared.empty() || !layout.verifySources)))
+        throw std::runtime_error("unexpected dense prediction plan");
+    if (draft) {
+        ExecutorCommand load{ExecutorOp::LoadModel};
+        load.modelType = p.modelType;
+        load.modelDir = p.modelDir;
+        load.mtp = p.options.mtp;
+        std::vector<std::optional<ExecutorReply>> reports(layout.world);
+        auto &reply = reports.at(layout.rank).emplace();
+        reply.vocab = info.vocabSize;
+        for (const auto &target : layout.targets)
+            for (const auto &part : target.parts) {
+                if (mode == "mtp_receipt" && part.name == "mtp.fc.weight") continue;
+                reply.weights.insert(reply.weights.end(), part.slices.begin(), part.slices.end());
+            }
+        qwen35::ValidateWeightReports(load, std::vector<int>(layout.world), reports);
+    }
+    if (argc == 8 && !draft) {
 #ifdef WEAVEINFER_CHECK_DEVICE_WEIGHTS
         throw std::invalid_argument("fault injection requires the host checker");
 #else

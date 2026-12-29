@@ -28,6 +28,8 @@ struct Config {
     int snapshotTokens = 0;                     // 零沿用已有按页间隔和首次快照规则。
     uint64_t instanceBytes = 0;                 // 同一实例本机合计上限，单位为字节。
     uint64_t processBytes = 0;                  // 当前进程各设备和池共用的上限，单位为字节。
+    std::string diskDirectory;                 // 本卡临时文件目录，空值表示不启用磁盘层。
+    uint64_t diskBytes = 0;                    // 磁盘数据在单 Worker 内的上限，按实例本机进程数均分。
 };
 
 /**

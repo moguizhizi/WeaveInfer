@@ -901,12 +901,17 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
             if (backend.expertWorld) owner = confirmed.expertOwner;
         }
 
+        // 普通 TP 的逻辑上限已在加载时取各卡交集。EP 只受本代归属卡限制。
+        auto limit = ResidentLimit();
+        if (owner) limit.pages = ResidentCapacity(*owner);
         while (request.Status() == RequestLifecycle::State::Running) {
             // 当前事务已确认。只允许控制线程在下一轮提交前修改等待队列。
             if (collect) collect();
-            auto compute = Plan(prompt, capacity, trace);
-            if (owner && ResidentLimit().Required(uint64_t(compute.start) + compute.count) > ResidentCapacity(*owner))
+            // 先核对完整输入或下一次实际追加的位置，再试算动态余量。兼容路径可能没有容量快照。
+            const auto next = std::max<uint64_t>(request.PrefillEnd(), uint64_t(request.Counts().computed) + 1);
+            if (limit.pages && limit.Required(next) > limit.pages)
                 throw std::runtime_error("next generation step exceeds resident KV capacity");
+            auto compute = Plan(prompt, capacity, trace);
             if (mtpLimit && compute.phase == Phase::Decode && !trace && confirmed.nextDraftLimit) {
                 auto room = NewBudget();
                 room.Hold(compute.start);

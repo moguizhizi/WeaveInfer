@@ -313,6 +313,9 @@ class ChatService:
                 identity = dict(_uuid=job.internal_uuid) if self._dp_identity else {}
                 try:
                     job.reservation = self.session._reserve(job.cancel, job.deadline, **identity)
+                except TimeoutError as error:
+                    # 尚未登记请求。将选卡超时交付给客户端，避免连接层将它当作读写超时直接断开。
+                    raise HTTPError(504, "request deadline exceeded before DP admission") from error
                 except ReplicaUnavailable as error:
                     raise HTTPError(503, "no available DP replica") from error
                 job.dp_rank, job.dp_request_id = job.reservation['rank'], job.reservation['id']
@@ -487,7 +490,8 @@ class ChatService:
             timer.start()
         try:
             if self._dp_identity and job.reservation is None:
-                job.reservation = self.session._reserve_accepted(job.cancel, job.deadline, request, job.internal_uuid)
+                job.reservation = self.session._reserve(job.cancel, job.deadline, request,
+                                                        _uuid=job.internal_uuid, _accepted=True)
             identified = (self._direct or self._dp_identity or getattr(self.session, "accepts_round_uuid", False) is True
                           or getattr(self.session, "_dense_qwen35", False)
                           or getattr(self.session, "backend", None) in QWEN35_EXECUTORS)

@@ -572,13 +572,14 @@ class ProcessDPModel:
                           idle_ranks=idle, estimated_reused_tokens=scores.get(rank), wait_ms=0.0,
                           isolated_ranks=sorted(self._isolated.keys() | self._worker_down))
 
-    def _reserve(self, cancel_event=None, deadline=None, request=None, *, _uuid=None):
+    def _reserve(self, cancel_event=None, deadline=None, request=None, *, _uuid=None, _accepted=False):
         """/**
          * 先固定提交身份，再选择副本。入口与副本池之间只传递服务端生成的标识。
          * @param cancel_event 该提交的取消信号，未提供时只检查时限。
          * @param deadline 单调时钟截止秒数，省略时使用副本池超时。
          * @param request 已校验的输入，前缀路由必须提供。
          * @param _uuid HTTP 入口生成的小写 UUID v4，无 HTTP 入口时在此生成。
+         * @param _accepted 仅 HTTP 已接收并完成分词的请求可以等待副本重建，沿用原截止时间。
          * @return 本次预约，撤销或执行结束后失效。非法或重复标识不推进选卡游标。
          */"""
         key = uuid.uuid4().hex if _uuid is None else _uuid
@@ -586,14 +587,21 @@ class ProcessDPModel:
         if parsed is None or parsed.version != 4 or parsed.hex != key:
             raise ValueError("expected lowercase UUID v4")
         with self._condition:
-            if self.state != 'ready':
-                raise ReplicaUnavailable(f'DP pool is {self.state}; routing unavailable')
             started = time.monotonic()
             deadline = started + self.timeout if deadline is None else deadline
-            if cancel_event is not None and cancel_event.is_set():
-                raise GenerationCancelled(dict(id=0, status='FAIL', cancelled=True, error='cancelled before DP admission'))
-            if deadline <= started:
-                raise TimeoutError('DP admission deadline exceeded')
+            # 会话读者可在调度锁外发现断连。每次只取一次状态，避免先判断可用再用新状态拒绝已接收的请求。
+            while True:
+                state = self.state
+                if state != 'ready' and not (_accepted and state == 'recovering'):
+                    raise ReplicaUnavailable(f'DP pool is {state}; routing unavailable')
+                if cancel_event is not None and cancel_event.is_set():
+                    raise GenerationCancelled(dict(id=0, status='FAIL', cancelled=True, error='cancelled before DP admission'))
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError('DP admission deadline exceeded')
+                if state == 'ready':
+                    break
+                self._condition.wait(min(0.05, remaining))
             if key in self._reserved_uuids:
                 raise ValueError("duplicate active DP UUID")
             rank, decision = self._select_replica(request)
@@ -606,19 +614,6 @@ class ProcessDPModel:
             self._reserved_uuids.add(key)
             self._condition.notify_all()
             return ticket
-
-    def _reserve_accepted(self, cancel_event, deadline, request, key):
-        """/** 轮转和前缀策略在 HTTP 接收后才分词。仅已接收的任务可在原期限内等候重建。 */"""
-        with self._condition:
-            while self.state == 'recovering':
-                if cancel_event.is_set():
-                    raise GenerationCancelled(dict(id=0, status='FAIL', cancelled=True,
-                                                   error='cancelled during DP recovery'))
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError('DP recovery exceeded request deadline')
-                self._condition.wait(min(0.05, remaining))
-            return self._reserve(cancel_event, deadline, request, _uuid=key)
 
     def _write_dispatch(self, ticket, record):
         """/** 每个预约只保存一份终态记录，覆盖尚未进入执行线程的撤销。 */"""

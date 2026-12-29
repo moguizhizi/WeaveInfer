@@ -1379,7 +1379,7 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 
 | 模块与语言 | 职责 |
 | --- | --- |
-| [采样组](../../src/distributed/sampling_group.h)，C++、NCCL | 构造时检查设备和组身份，固定本卡是否计算、是否广播。单卡无需通信。独立采样路径只在检查器中显式验证，正式多卡路径没有通过验证前统一选择广播 |
+| [采样组](../../src/distributed/sampling_group.h)，C++、NCCL | 构造时检查设备和组身份，固定本卡是否计算、是否广播。单卡无需通信。独立采样路径仅在检查器和[逐步诊断会话](#sampling-agreement)中显式验证，正式多卡路径没有通过验证前统一选择广播 |
 | [公共 Worker](../../src/distributed/executor_worker.cpp)，C++ | 仅实际采样的卡预留、申请、归还排序区，正温度时用请求原种子和已接受步数初始化随机流。接收卡不创建随机流。中间 Prefill 和本轮未执行的请求都不抽样。各卡保留本地结果槽和已接受步号 |
 | [采样器](../../src/distributed/executor_sampling.cu)，CUDA C++、CUDA Runtime | 只在选定卡提交贪心或随机采样。广播模式在同一线程默认流上将一个 FP32 结果从组内 Rank 0 传至各卡，随后逐卡回读校验。非法分数产生的无效 ID 也按同一顺序传递并拒绝。通信错误交给组故障处理 |
 | [设备检查器](../../test/distributed/vocabulary_logits_check.cpp)，C++ 与 [Python 对照](../../test/distributed/run_sampling_group.py) | 使用不同槽号、连续三步、均分及不均分词表。检查执行卡、排序空间、每步 53 位抽样整数、原始分数与 ID。恢复用例从第 8 步继续。各卡结果必须严格一致 |
@@ -3240,3 +3240,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 词表汇总](../../src/distributed/vocabulary_logits.h)提供 NCCL AllGather 实际输入宽度，含短分片填充。组内逻辑接收量按每张卡接收其他卡的 FP32 元素数求和。[采样组](../../src/distributed/sampling_group.h)执行 ID 广播时每个非根卡接收一个 FP32 元素。逻辑接收量不含 NCCL 内部算法和链路开销。[CUDA C++ 采样](../../src/distributed/executor_sampling.cu)仍使用原有设备槽，普通 TP 沿用未经验证时的 Rank 0 广播。
 - [Python 取证](../../test/distributed/run_sampling_traffic.py)使用[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)在 TP1、TP2、TP4 分别执行贪心、固定种子的随机采样和贪心 Top5。输入 16 个 Token，固定生成 8 步。核对每卡 ID 与实际流式交付严格一致。仅根卡报告 ID。显式请求 Top5 时，协调器从完整词表计算候选，须单列整行分数回传量。控制开销为逐帧头长加消息体长度扣除 ID 和分数数据。[报告](../../test/distributed/run_process_tp.py)保留原始记录。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选 `--sampling-traffic-only`。离线加 `--fixtures-only`。设备取证要求已有 `--build`、`--model`、`--architecture`，可用 `--world` 选择并行规模。开启取证不测性能。CPU 参考回传、各卡独立采样和禁用日志的时延对照仍需分别验证。
+
+<a id="sampling-agreement"></a>
+
+### 7.188 普通 TP 独立采样的逐步一致性诊断
+
+- [C++ 协调入口](../../tools/src/tp_generate.cpp)仅在诊断会话同时打开 `WEAVEINFER_TEST_VERIFY_TP_SAMPLING=1` 和 `WEAVEINFER_SAMPLING_TRAFFIC=1` 时启用核对。限定 Qwen3.5 稠密多卡 Eager，不使用前缀缓存和 MTP。[进程组](../../src/distributed/process_group.cpp)在启动或重建时为所有卡下发同一选项，[Worker](../../tools/src/tp_worker.cpp)在加载前校验。常规部署继续由 Rank 0 采样并广播。
+- [C++ 采样组](../../src/distributed/sampling_group.h)为每张诊断卡启用本地计算和独立的请求随机流。[CUDA C++ 采样](../../src/distributed/executor_sampling.cu)按同一全局词表分别计算真实设备 ID，不广播 ID。[C++ Worker](../../src/distributed/executor_worker.cpp)在采样完成后、提交新进度前，临时借用已消费的分数汇总区，用 NCCL AllGather 核对[六个 64 位字](../../src/distributed/sampling_agreement.h)。每条记录包括完整 UUID、资源代次、生成步、抽样整数或贪心哨兵、实际 ID。等本次拷贝和通信结束才能复用缓冲区。存在分歧即按组上报故障，不使用分歧值续算。
+- [Python 检查](../../test/distributed/run_sampling_agreement.py)复用[逐卡通信取证](../../test/distributed/run_sampling_traffic.py)，要求每卡独立抽样、核对记录在回执之前、未广播 Token、仍仅根卡回传 ID。逐卡验证随机数和 Token 严格相等。单列核对的逻辑接收字节数，不并入部署通信量。此诊断包含显式同步，不能作为部署性能数据。
+- [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--sampling-agreement-only`。离线加 `--fixtures-only`，主机用 `--host-only --build` 指定已有 [C++ 检查器](../../tools/src/tp_sampling_check.cpp)目录。设备模式提供 `--build`、`--model` 和 `--architecture`，可按 `--world` 分别检查 TP2、TP4。各卡一致与模型输出准确性分别验收。

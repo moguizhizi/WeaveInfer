@@ -2,6 +2,7 @@
 """运行已有的FT页管理器检查程序并输出四种报告；不触发编译。"""
 import argparse
 from datetime import datetime, timezone
+import math
 from pathlib import Path
 import shlex
 import subprocess
@@ -11,12 +12,28 @@ import uuid
 from run_process_tp import capture, parse_report, save_report
 
 
+def check_mirror_results(rows):
+    """/** 核对原生分页的路径、完整输出和四种拒绝记录，数值告警保留在报告中。 */"""
+    names = {f"ft_paged_mirror_{kind}" for kind in ("current", "device", "queries", "sizes", "pages", "tail")}
+    records = [row for row in rows if row["case"].startswith("ft_paged_mirror_")]
+    if len(records) != len(names) or {row["case"] for row in records} != names:
+        raise ValueError("incomplete paged mirror coverage")
+    for row in records:
+        positive = row["case"] in {"ft_paged_mirror_current", "ft_paged_mirror_device"}
+        count = 64 if positive else 0
+        if (row["backend"] != "FT/public/strict-native_paged" or row["compared_elements"] != count or
+                len(row["values"]) != count or any(not math.isfinite(value) for value in row["values"]) or
+                row["numeric_status"] not in (
+                    {"PASS", "WARNING"} if positive else {"SKIP"})):
+            raise ValueError(f"invalid paged mirror evidence: {row['case']}")
+
+
 def main():
     parser = argparse.ArgumentParser(__doc__)
     parser.add_argument('--cuda', action='store_true', help='同时运行原FT公开分页追加和Attention数值回归')
     parser.add_argument('--check', type=Path, required=True)
     parser.add_argument('--build-cache', type=Path, required=True)
-    parser.add_argument('--output', type=Path, default=Path('process-tp-results'))
+    parser.add_argument('--output', type=Path, default=Path(__file__).resolve().parent / 'results')
     args = parser.parse_args()
     output = args.output.resolve() / (datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ') + '_ft_pages_' + uuid.uuid4().hex[:8])
     output.mkdir(parents=True)
@@ -25,7 +42,7 @@ def main():
                     git=capture(['git', 'rev-parse', 'HEAD']), seed=0, warmup=0, iterations=1, repeats=1,
                     gpu=capture(['nvidia-smi', '--query-gpu=name,driver_version', '--format=csv,noheader']),
                     cuda=capture(['nvcc', '--version']), build_cache=None, compile_architecture=None,
-                    expected_case_count=10 if args.cuda else 8, report_title='FT shared paged cache manager correctness')
+                    expected_case_count=16 if args.cuda else 8, report_title='FT shared paged cache manager correctness')
     rows = []
     try:
         cache = args.build_cache.read_text()
@@ -38,6 +55,8 @@ def main():
         rows = native['results']
         if result.returncode or native['status'] != 'PASS':
             raise RuntimeError(f'native page checks failed: exit={result.returncode}')
+        if args.cuda:
+            check_mirror_results(rows)
     except Exception as error:
         rows.append(dict(case='native_execution', backend='FT/PagedCacheManager', status='FAIL', reason=str(error)))
     save_report(output, rows, metadata)

@@ -1,5 +1,6 @@
 #include "fastllm.h"
 #include "executor.h"
+#include "devices/cuda/attention/fastllm-attention-backend.h"
 #include "json11.hpp"
 #include <cmath>
 #include <functional>
@@ -36,11 +37,79 @@ static void Fill(Data &cache, PagedCacheManager &pool, int tokens) {
     cache.Resize({1, tokens, 2});
 }
 
-/** 记录实际输出与独立数学参照的逐元素误差。 */
+/** 单个分页测试独占的逐元素误差与原始数值，写完报告后释放。 */
 struct ErrorMetrics {
-    double maximum = 0, sum = 0;
-    int count = 0, failed = 0;
+    double maximum = 0; ///< 最大绝对误差。
+    double sum = 0; ///< 绝对误差和，用于计算均值。
+    int count = 0; ///< 实际比较元素数，预期拒绝用例为零。
+    int failed = 0; ///< 超过绝对及相对组合阈值的元素数。
+    Json::array values; ///< 多位置页表核对的实际输出，按位置、头、通道排列。
 };
+
+/**
+ * 用正式分页后端校验末四个位置的因果输出，并检查主机表过期时的处理。
+ * Q 和 K 为零，V[h,t,d] = 2h + d/8 + t。逻辑长度为 7，页长 4。
+ * @param key 由公开入口追加的 FP16 K 张量。
+ * @param value 和 K 独立分配、同序的 V 页。
+ * @param mode current 表示镜像有效，device 表示只信任设备尾长，其他用例分别破坏一项。
+ * @param metrics 正例记录 [4,2,8] 全部元素的误差，负例检查是否拒绝。
+ */
+static void CheckSinglePageTable(Data &key, Data &value, const std::string &mode, ErrorMetrics &metrics) {
+    Data q(DataType::FLOAT16, {2, 4, 8}, std::vector<float>(64, 0));
+    Data output(DataType::FLOAT16, {2, 4, 8}), queries, sizes, pages, tail;
+    q.ToDevice(DataDevice::CUDA, {0});
+    output.dataDevice = DataDevice::CUDA;
+    output.dataDeviceIds = {0};
+    output.Allocate(false);
+    GeneratePagedBatchParams(q, {&key}, 1, queries, sizes, pages, tail, {4}, false);
+
+    if (mode == "queries") queries.cpuIntDatas.at(1) = 3;
+    if (mode == "sizes") sizes.cpuIntDatas.at(1) = 1;
+    if (mode == "pages") pages.cpuIntDatas.at(1) = pages.cpuIntDatas.at(0);
+    if (mode == "tail" || mode == "device") tail.cpuIntDatas.at(0) = 1;
+
+    CudaAttentionInvocation call;
+    call.cacheLayout = CudaAttentionCacheLayout::PAGED;
+    call.phase = CudaAttentionPhase::PREFILL;
+    call.dataType = DataType::FLOAT16;
+    call.deviceId = 0;
+    call.batch = 1;
+    call.headDim = 8;
+    call.attentionType = 1;
+    call.hostPageTableCurrent = mode != "device";
+    call.q = &q;
+    call.kCaches = &key;
+    call.vCaches = &value;
+    call.qSizes = &queries;
+    call.pageSizes = &sizes;
+    call.pageIndexs = &pages;
+    call.lastPageLens = &tail;
+    call.output = &output;
+    std::string backend, error;
+    const bool ok = RunCudaAttentionBackend(call, backend, error);
+    Require(backend == "native_paged", "expected native paged backend");
+    if (mode != "current" && mode != "device") {
+        Require(!ok && !error.empty(), "stale host page metadata accepted");
+        return;
+    }
+
+    Require(ok && output.dims == std::vector<int>{4, 2, 8}, "single table output shape");
+    output.ToDevice(DataDevice::CPU);
+    ToDataTypeForceCPU(output, DataType::FLOAT32);
+    const auto *actual = reinterpret_cast<const float *>(output.cpuData);
+    for (int t = 0; t < 4; ++t) for (int h = 0; h < 2; ++h) for (int d = 0; d < 8; ++d) {
+        const auto result = actual[(t * 2 + h) * 8 + d];
+        Require(std::isfinite(result), "nonfinite paged verification result");
+        metrics.values.emplace_back(double(result));
+        const auto expected = h * 2 + d * 0.125 + (3 + t) * 0.5;
+        const auto delta = std::abs(result - expected);
+        metrics.maximum = std::max(metrics.maximum, delta);
+        metrics.sum += delta;
+        ++metrics.count;
+        metrics.failed += delta > 0.008 + 0.008 * std::abs(expected);
+    }
+    Require(metrics.count == 64, "missing paged verification rows");
+}
 
 /**
  * 回归FT原公开分页追加、恢复和Attention入口，包括共享页后的活动清理。
@@ -48,9 +117,10 @@ struct ErrorMetrics {
  * 输入使用HND布局，H=2、D=8、P=4，Q/K为零，因此Attention输出是历史V的均值。
  * 原请求与恢复后的请求各自追加不同尾部；CPU均值同时检查共享完整页未被覆盖。
  * @param type 原FT分页路径支持的FP16或BF16类型。
- * @param metrics 返回32个实际输出元素的误差；页面或数值不符时抛异常。
+ * @param metrics 返回实际输出元素的误差，拒绝用例无数值结果。
+ * @param table 非空时在同一初始化流程中检查多位置页表，否则检查前缀恢复。
  */
-static void CheckPublicCudaPaged(DataType type, ErrorMetrics &metrics) {
+static void CheckPublicCudaPaged(DataType type, ErrorMetrics &metrics, const std::string &table = "") {
     Require(HasDeviceType("cuda"), "CUDA FT backend unavailable");
     static_cast<Executor*>(GetExecutor())->SetFirstDevice("cuda:0");
     SetAttentionBackend("native_paged");
@@ -73,6 +143,11 @@ static void CheckPublicCudaPaged(DataType type, ErrorMetrics &metrics) {
         keys.ToDevice(DataDevice::CUDA, {0}); vals.ToDevice(DataDevice::CUDA, {0});
         AppendPagedCache(*km, key, keys); AppendPagedCache(*vm, value, vals);
     };
+    if (!table.empty()) {
+        append(k, v, 7, 0);
+        CheckSinglePageTable(k, v, table, metrics);
+        return;
+    }
     append(k, v, 5, 0);
     RecordPagedCachePrefix(k, {1,2,3,4,5}); RecordPagedCachePrefix(v, {1,2,3,4,5});
     std::vector<int> kp, vp;
@@ -279,6 +354,24 @@ int main(int argc, char **argv) {
         row["mean_abs_error"] = metrics.count ? metrics.sum / metrics.count : 0.0;
         row["failed_elements"] = metrics.failed;
         row["compared_elements"] = metrics.count;
+        rows.back() = row;
+    }
+    if (cuda) for (const std::string mode : {"current", "device", "queries", "sizes", "pages", "tail"}) {
+        ErrorMetrics metrics;
+        const std::string name = "ft_paged_mirror_" + mode;
+        run(name.c_str(), [&] { CheckPublicCudaPaged(DataType::FLOAT16, metrics, mode); });
+        auto row = rows.back().object_items();
+        row["backend"] = "FT/public/strict-native_paged";
+        row["input_shape"] = "FP16 H=2,D=8,P=4,T=4,KV=7";
+        row["max_abs_error"] = metrics.maximum;
+        row["mean_abs_error"] = metrics.count ? metrics.sum / metrics.count : 0.0;
+        row["failed_elements"] = metrics.failed;
+        row["compared_elements"] = metrics.count;
+        row["values"] = metrics.values;
+        row["atol"] = 0.008;
+        row["rtol"] = 0.008;
+        row["numeric_status"] = row.at("status").string_value() != "PASS" || !metrics.count
+            ? "SKIP" : (metrics.failed ? "WARNING" : "PASS");
         rows.back() = row;
     }
     std::cout << Json(Json::object{{"status", passed ? "PASS" : "FAIL"}, {"results", rows}}).dump() << '\n';

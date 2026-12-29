@@ -3014,6 +3014,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [CUDA C++ 前向](../../src/distributed/qwen35_moe_forward.cu) 只对真实位置执行注意力和词表投影。无本地请求的卡仍按相同层序参与路由、专家计算和结果回传，不分配虚拟请求。
 - [Python 判读](../../test/distributed/run_qwen35_moe_ep_executor.py) 通过 --qwen35-moe-ep-executor-only 运行，区分模拟记录和 4 组真实设备用例。按卡比较 FP32 张量，记录最大、平均绝对误差与超出 0.005 的元素数，数值超差记 WARNING，缺失、行数错误、非有限值及资源故障判 FAIL。这一步只覆盖执行器，协调器的逐卡批次与服务入口另行接入。
 
+<a id="ep-startup-gate"></a>
+
+#### Qwen3.5 MoE 专家组预热前的容量确认
+
+- [C++ 执行器](../../src/distributed/qwen35_moe_executor.cpp) 各自准备本卡缓存、索引和工作区。在第一次专家前向前，复用 [NCCL 启动归约](../../src/distributed/worker_collective.h) 对一个整数取最小值。固定槽位不足优先于可缩小的工作区不足，同类报告最小失败 Rank。全组就绪才执行 CUDA C++ 预热，单卡与正常推理不增加通信。
+- 只有明确的预算不足可以进入[自动降档](../../include/distributed/startup_schedule.h)。权重、设备和通信故障沿用整组隔离路径。未通过时不发布模型，正式加载须待旧进程退出后再试。
+- [C++ 设备检查](../../test/distributed/qwen35_moe_executor_check.cpp) 验证单卡受限、两卡限制不同及预算恢复后重新加载。[Python 判读](../../test/distributed/run_qwen35_moe_ep_executor.py) 核对每卡回执、五轮输出和最终资源。分开记录[离线判读](../../project/TODO.md#tp-04c4e21)与[多卡执行](../../project/TODO.md#tp-04c4e22)。
+
 <a id="tp-moe-ep-group"></a>
 
 ### 7.131 Attention DP/EP 逐卡控制、通信与采样

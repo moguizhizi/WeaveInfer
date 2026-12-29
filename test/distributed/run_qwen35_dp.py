@@ -1,20 +1,23 @@
 #!/usr/bin/env python3
 """通过普通 DP 工厂启动多个独立的模拟进程组，核验设备、路由和实际返回结果。"""
 
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import json
 import os
 from pathlib import Path
 import sys
+from threading import Event
 from unittest.mock import patch
 
 from run_dp_isolation import terminate, wait_for
 from run_dp_recovery import wait_replacement
-from run_http_admission import require
+from run_http_admission import payload, require
 from run_qwen35_batch import run_suite
 from run_resident_load import factory, tokenizer_module
 from test_parallel_config import inventory
 from weaveinfer import parallel_config
+from weaveinfer.qwen3_process_server import ChatService
 from weaveinfer.util import make_normal_llm_model
 
 ERRORS = {
@@ -26,7 +29,8 @@ ERRORS = {
 }
 CASES = tuple("resident_load_dp_" + kind for kind in (
     "tp1", "tp2", "four", "tp1_rr", "tp2_rr", "isolated_rr", "isolated_load",
-    "text", "stream", "vocab", "cache", "restart", "single_restart", "moe_single_restart", *ERRORS))
+    "text", "stream", "vocab", "cache", "restart", "single_restart", "moe_single_restart",
+    "shared_text", "shared_stream", "shared_http", "shared_restart", "separate_text", *ERRORS))
 
 
 
@@ -69,6 +73,71 @@ def check_pool(model, dp, tp, policy, row, *, moe=False):
     require(len(groups) == dp and len({w["pid"] for w in report["workers"]}) == dp * tp, "shared process")
 
 
+def shared_text(directory, model, kind, row):
+    """/**
+     * 暂停第一个请求的增量解码，核对共享同一分词器的另一个入口不会同时进入模板或解码。
+     * @param directory 本次模拟的模型和服务记录目录。
+     * @param model 已就绪的普通 DP 模型，独立分词器对照组须能并行运行。
+     * @param kind 第一个流尚未完成时提交同步、流式或 HTTP 请求。重建场景先替换首个副本。
+     * @param row 保存实际输出与有无重叠访问。
+     */"""
+    entered, release, started, overlap = Event(), Event(), Event(), Event()
+    separate = kind == "separate_text"
+    if separate or kind == "shared_stream":
+        # 让流在第二个副本上解码，输入分词仍使用第一个副本。
+        require(model.generate(request())["dp_rank"] == 0, "unexpected first replica")
+    tokenizer = model.replicas[1].hf_tokenizer if separate else model.hf_tokenizer
+    template, decode = tokenizer.apply_chat_template, tokenizer.decode
+
+    def encode(*args, **kwargs):
+        if entered.is_set() and not release.is_set():
+            overlap.set()
+        return template(*args, **kwargs)
+
+    def delayed(ids, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            require(release.wait(5), "decoder was not released")
+        elif not release.is_set():
+            overlap.set()
+        return decode(ids, **kwargs)
+
+    def second():
+        if service is not None:
+            job = service.submit(payload("B"))
+            started.set()
+            require(job.done.wait(5) and job.status == 200, "HTTP generation failed")
+            return job.response["choices"][0]["message"]["content"]
+        started.set()
+        if kind == "shared_stream":
+            return "".join(model.stream_response("B", max_length=1))
+        return model.response("B", max_length=1)
+
+    tokenizer.apply_chat_template, tokenizer.decode = encode, delayed
+    # 重建后 HTTP 仍使用启动时的分词器，首个流则由替换后的副本解码。
+    service = None
+    if kind in ("shared_http", "shared_restart"):
+        service = ChatService(model, tokenizer, directory, "fixture", directory)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(lambda: "".join(model.stream_response("A", max_length=1)))
+            try:
+                require(entered.wait(5), "first stream did not reach decode")
+                other = pool.submit(second)
+                require(started.wait(5), "second request not submitted")
+                if separate:
+                    require(other.result(timeout=3) == "答", "independent tokenizer blocked by first stream")
+                    row["independent_progress"] = True
+                row["overlap"] = overlap.is_set() if separate else overlap.wait(0.25)
+            finally:
+                release.set()
+            row["texts"] = [first.result(timeout=5), other.result(timeout=5)]
+            require(not row["overlap"] and row["texts"] == ["答", "答"], "unsafe shared tokenizer access")
+    finally:
+        if service is not None:
+            service.close()
+
+
 def exercise(directory, model, kind, dp, tp, policy, row, *, moe=False):
     """/** 核对嵌套词表、生成回调、跨副本身份以及本地缓存清理，错误输入不得提交。 */"""
     if kind == "vocab":
@@ -85,7 +154,7 @@ def exercise(directory, model, kind, dp, tp, policy, row, *, moe=False):
         require(row["response"] == "答", "wrong decoded response")
         return
 
-    if kind == "restart":
+    if kind in ("restart", "shared_restart"):
         old, peers = model.replicas[0], model.replicas[1:]
         terminate(model)
         wait_replacement(model, old)
@@ -93,6 +162,9 @@ def exercise(directory, model, kind, dp, tp, policy, row, *, moe=False):
         require(model.replicas[1:] == peers and model.replicas[0].session.devices == old.session.devices,
                 "recovery moved a TP group")
         check_pool(model, dp, tp, policy, row, moe=moe)
+
+    if kind.startswith("shared_") or kind == "separate_text":
+        return shared_text(directory, model, kind, row)
 
     available = list(range(dp))
     if kind.startswith("isolated_"):
@@ -142,10 +214,14 @@ def fixture(directory, name, row):
     flags = [] if policy == "load" else ["--dp-routing", policy]
     if kind in ("cache", "prefix"):
         flags += ["--prefix-cache", "true"]
-    if kind == "restart":
+    restart = kind in ("restart", "shared_restart")
+    if restart:
         flags += ["--dp-restart-limit", "1", "--dp-restart-interval-ms", "0"]
     args = factory(directory, tp, "--dp", str(dp), *flags, moe=moe)
     with environment():
+        if kind == "separate_text":
+            sys.modules["transformers"].AutoTokenizer.from_pretrained = (
+                lambda *a, **kw: tokenizer_module().AutoTokenizer.from_pretrained(*a, **kw))
         try:
             with make_normal_llm_model(args) as model:
                 require(kind not in errors, "invalid group accepted")
@@ -156,14 +232,14 @@ def fixture(directory, name, row):
             if kind not in errors or errors[kind] not in str(error):
                 raise
 
-    if kind == "restart":
+    if restart:
         evidence = row["recovery"] = json.loads(Path(row["recovery_file"]).read_text())
         require(evidence["installed"] and evidence["old_group_reaped"] and
                 evidence["old_pid"] == row["initial_ready"]["replicas"][0]["ready"]["coordinator_pid"] and
                 evidence["pid"] == row["ready"]["replicas"][0]["ready"]["coordinator_pid"] and
                 evidence["pid"] != evidence["old_pid"], "wrong replacement evidence")
     started = row["processes"] = [json.loads(p.read_text()) for p in sorted(directory.glob("startup-*.json"))]
-    expected = 0 if kind in ("prefix", "short") or (moe and kind == "tp2") else dp + int(kind == "restart")
+    expected = 0 if kind in ("prefix", "short") or (moe and kind == "tp2") else dp + int(restart)
     require(len(started) == expected and all(len(pids) == tp + 1 for pids in started), "wrong startup count")
     require(all(not Path(f"/proc/{pid}").exists() for group in started for pid in group), "unreaped group")
 

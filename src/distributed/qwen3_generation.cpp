@@ -50,14 +50,19 @@ const std::vector<Qwen3RequestInfo> &Qwen3GenerationAdapter::States() {
 std::optional<ExecutorReply> Qwen3GenerationAdapter::Submit(const ExecutorCommand &cmd, const GenerationInput &input) {
     ExecutorReply reply;
     switch (cmd.op) {
-        case ExecutorOp::LoadModel:
+        case ExecutorOp::LoadModel: {
             if (cmd.gpuMemoryUtilization != kDefaultGpuMemoryUtilization)
                 throw std::invalid_argument("legacy protocol cannot set GPU memory utilization");
-            if (maxTensorBytes) group.LoadQwen3(cmd.modelDir, maxTensorBytes);
-            else group.LoadQwen3(cmd.modelDir);
+            auto loaded = maxTensorBytes ? group.LoadQwen3(cmd.modelDir, maxTensorBytes) : group.LoadQwen3(cmd.modelDir);
+            // 兼容协议的本卡能力已逐项核对，所有卡的集合一致，交集保留根卡顺序。
+            if (!loaded.empty() && !loaded.front().enabled.empty()) {
+                reply.enabled = loaded.front().enabled;
+                for (auto &local : loaded) reply.rankFeatures.push_back(std::move(local.enabled));
+            }
             states.clear();
             checkActive = false;
             break;
+        }
         case ExecutorOp::ExecuteBatch:
             if (cmd.release) throw std::logic_error("legacy protocol cannot release a preempted allocation");
             if (cmd.phase == Phase::Prefill) {

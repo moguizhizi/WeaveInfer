@@ -106,6 +106,11 @@ def text_config(config):
 
 def model_backend(model):
     """仅显式进程入口使用。旧会话可由原生加载器自行报告缺失目录。"""
+    return model_identity(model)[0]
+
+
+def model_identity(model):
+    """/** 在启动前固定执行后端和本地模型类型，禁止用远端能力反推本地配置。 */"""
     path = Path(model) / "config.json"
     if path.is_file():
         config = json.loads(path.read_text())
@@ -113,11 +118,46 @@ def model_backend(model):
             raise ValueError("invalid model configuration")
         if config.get("model_type") in MOE_TYPES:
             text_config(config)
-            return QWEN35_MOE_BACKEND
+            return QWEN35_MOE_BACKEND, config["model_type"]
         if config.get("model_type") == "qwen3_5":
             text_config(config)
-            return QWEN35_BACKEND
-    return BACKEND
+            return QWEN35_BACKEND, config["model_type"]
+        return BACKEND, config.get("model_type")
+    return BACKEND, None
+
+
+def check_compat_features(report, model_type, world, *, graph, prefix):
+    """/**
+     * 单次和常驻普通 TP 共用的兼容加载校验。旧版本允许整段缺省，显式空值一律拒绝。
+     * @param report 协调器返回的本次加载或卸载快照。
+     * @param model_type 启动前读取的模型配置，不能由回执决定。
+     * @param world 参与本次加载的工作进程数。
+     * @param graph 本次是否启用单请求 Decode 图。
+     * @param prefix 本次是否允许复用前缀。
+     * @return 已核对的逐卡报告，旧协议省略时返回 None。
+     */"""
+    if "model_features" not in report:
+        return None
+    info = report["model_features"]
+    if (model_type not in ("qwen3", "qwen2_moe") or not isinstance(info, dict)
+            or info.keys() != {"common", "ranks"} or not isinstance(info["ranks"], list)
+            or not world or len(info["ranks"]) != world):
+        raise RuntimeError("invalid compatibility feature report")
+
+    expected = {"text", "single_request", "host_logits"}
+    if model_type == "qwen2_moe":
+        expected.add("moe")
+    if graph:
+        expected.add("legacy_decode_graph")
+    if prefix:
+        expected.add("prefix_cache")
+    for rank, names in enumerate(info["ranks"]):
+        if (not isinstance(names, list) or len(names) != len(expected)
+                or not all(isinstance(name, str) for name in names) or set(names) != expected):
+            raise RuntimeError(f"invalid compatibility features at rank {rank}")
+    if info["common"] != info["ranks"][0]:
+        raise RuntimeError("inconsistent common compatibility features")
+    return info
 
 
 def gpu_memory_utilization(backend, value):
@@ -509,7 +549,7 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
     (output / "request.json").write_text(json.dumps(request, ensure_ascii=False, allow_nan=False))
     command = [str(binary), "--worker", str(worker), "--model", str(model),
                "--request", str(output / "request.json"), "--devices", devices]
-    family = model_backend(model)
+    family, model_type = model_identity(model)
     expected = family
     utilization = gpu_memory_utilization(family, utilization)
     command += schedule_arguments(family, max_batch, max_batched_tokens)
@@ -539,7 +579,9 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
                 if states != [empty] * len(selected) or any(
                         type(row[k]) is not type(v) for row in states for k, v in empty.items()):
                     raise RuntimeError("invalid Qwen3.5 per-worker release evidence")
-    elif cuda_graph:
+    else:
+        check_compat_features(report, model_type, len(devices.split(",")), graph=cuda_graph, prefix=False)
+    if family not in QWEN35_EXECUTORS and cuda_graph:
         from .tp_graph import validate_graph
         if report.get("execution") != "decode_cuda_graph":
             raise RuntimeError("CUDA Graph execution mode mismatch")

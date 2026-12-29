@@ -931,6 +931,7 @@ int main(int argc, char **argv) {
             options.auditSampling = true;
             report["sampling_audit"] = "independent_checked";
         }
+        options.reportCompatFeatures = !args.count("--model-type");
         group.Start(options);
         auto describeWorkers = [&] {
             auto hardware = group.Workers();
@@ -1007,15 +1008,6 @@ int main(int argc, char **argv) {
             };
             accepted = SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart, session ? kMaxLocalRequests : 1);
 
-            auto featureList = [](const FeatureSet &features) {
-                Json::array values;
-                for (const auto &name : features) values.emplace_back(name);
-                return values;
-            };
-            Json::array ranks;
-            for (const auto &local : resident->RankFeatures()) ranks.emplace_back(featureList(local));
-            report["model_features"] = Json::object{{"common", featureList(resident->Features())},
-                                                    {"ranks", std::move(ranks)}};
             if (mtp) {
                 report["mtp"] = static_cast<long long>(mtp);
                 report["mtp_limit"] = static_cast<long long>(resident->MtpLimit());
@@ -1036,6 +1028,17 @@ int main(int argc, char **argv) {
             resident = std::make_unique<ProcessGeneration>(compatibility->Bind(), model, "qwen3");
         }
 
+        {
+            auto featureList = [](const FeatureSet &features) {
+                Json::array values;
+                for (const auto &name : features) values.emplace_back(name);
+                return values;
+            };
+            Json::array ranks;
+            for (const auto &local : resident->RankFeatures()) ranks.emplace_back(featureList(local));
+            report["model_features"] = Json::object{{"common", featureList(resident->Features())},
+                                                    {"ranks", std::move(ranks)}};
+        }
         auto *legacy = compatibility.get();
         if (session) {
             ServiceIO socket(session->Descriptor(), cancellation ? cancellation->Descriptor() : -1);

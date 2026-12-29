@@ -95,6 +95,19 @@ def fixture():
 
     def send(value):
         nonlocal saved_prompt
+        if mode.startswith("compat_caps_") and value["event"] in ("ready", "shutdown"):
+            names = ["text", "single_request", "host_logits"]
+            if mode == "compat_caps_moe":
+                names.append("moe")
+            if graph_enabled:
+                names.append("legacy_decode_graph")
+            if prefix_enabled:
+                names.append("prefix_cache")
+            ranks = [names[:], names[::-1]]
+            if mode == "compat_caps_wrong_rank":
+                ranks[1][-1] = "gpu_sampling"
+            if mode != "compat_caps_lost" or value["event"] == "ready":
+                value["model_features"] = dict(common=names, ranks=ranks)
         if mode == 'dp_routing_uuid':
             if value['event'] == 'ready':
                 value['session_multiplex'] = 1
@@ -370,6 +383,39 @@ class SessionTests(unittest.TestCase):
     def session(self, mode="normal", timeout=5):
         return Qwen3ProcessSession(self.binary, self.binary, self.root / mode, "0,1",
                                    self.root / (mode + "-logs"), timeout=timeout)
+
+    def compat_session(self, mode, model_type="qwen3", **options):
+        """/** 从本地配置指定模型族，通过常驻入口交叉核对两卡加载与卸载时的能力。 */"""
+        model = self.root / ("compat_caps_" + mode)
+        model.mkdir()
+        (model / "config.json").write_text(json.dumps(dict(model_type=model_type)))
+        return Qwen3ProcessSession(self.binary, self.binary, model, "1,0", self.root / "logs", timeout=5, **options)
+
+    def test_compat_graph_prefix(self):
+        with self.compat_session("dense", cuda_graph=True, prefix_cache=True) as session:
+            info = session.ready["model_features"]
+            self.assertIn("legacy_decode_graph", info["common"])
+            self.assertIn("prefix_cache", info["common"])
+            self.assertEqual(session.generate(self.request)["token_ids"], [1])
+        self.assertEqual(session.shutdown["model_features"], info)
+
+    def test_compat_moe(self):
+        with self.compat_session("moe", "qwen2_moe") as session:
+            self.assertIn("moe", session.ready["model_features"]["common"])
+
+    def test_compat_wrong_family(self):
+        with self.assertRaisesRegex(RuntimeError, "compatibility features at rank 0"):
+            self.compat_session("moe").start().wait_ready()
+
+    def test_compat_wrong_rank(self):
+        with self.assertRaisesRegex(RuntimeError, "compatibility features at rank 1"):
+            self.compat_session("wrong_rank").start().wait_ready()
+
+    def test_compat_lost_on_unload(self):
+        session = self.compat_session("lost").start().wait_ready()
+        with self.assertRaisesRegex(RuntimeError, "compatibility features changed"):
+            session.close()
+        self.assertTrue(session.process_group_reaped)
 
     def test_v100_wrong_runtime_reaps_all_workers(self):
         session = self.session("nccl_mixed")

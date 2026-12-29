@@ -2,13 +2,21 @@
 
 [架构设计](QWEN35_PROCESS_MIGRATION.md#contents) · [验收主表](../../project/TODO.md#tp-checklist) · [依赖清单](../../project/TODO.md#tp-04a)
 
-**交付范围为[架构设计](QWEN35_PROCESS_MIGRATION.md#design-overview)中全部已确认功能。** 十个阶段只安排实现顺序。每项已确认功能都要接入正式进程路径，在[验收主表](../../project/TODO.md#tp-checklist)中有明确验收对象和对应证据。发现漏项时补回主表。仍待决策的参数和候选优化见[待细化问题](QWEN35_PROCESS_MIGRATION.md#open-decisions)。
+**按[两阶段交付范围](QWEN35_PROCESS_MIGRATION.md#delivery-scope)执行。** 保留十个实施步骤的原编号。当前只为公共框架、Qwen3.5 和现有兼容模型（Qwen3、Qwen2 MoE）执行第 1～8 步及第 9 步的故障恢复。第 9 步的全项目扩展与第 10 步暂不开发。
+
+每项功能都要接入正式进程路径，在[验收主表](../../project/TODO.md#tp-checklist)中分别记录证据。当前范围完成或仅剩外部验证时，汇总待验证项和阻塞条件。后续阶段待用户明确恢复后再启动。仍待决策的参数和候选优化见[待细化问题](QWEN35_PROCESS_MIGRATION.md#open-decisions)。
 
 Qwen3.5-4B 单卡是首个模型验证目标。按[第 20.2 节](QWEN35_PROCESS_MIGRATION.md#model-integration)，先让现有 Qwen3 通过统一接口执行，验证公共框架能够服务不同模型。其后依次完善请求与资源生命周期、协调进程三个核心线程、通信连接独占与大锁移除、连续批处理和多请求状态隔离，再扩展多卡与高级功能。按依赖连续开发，可以合并送测，逐项验收。旧线程路径在切换前保留作独立对照。
 
+<a id="rollout-inventory"></a>
+
 ## 一、十阶段依赖与交付
 
-箭头表示开发依赖。故障检查、资源清理和旧入口回归从首次接入开始。
+[设计与正式入口逐章对照](IMPLEMENTATION_CHECKLIST.md#migration-audit) · [模型、格式、设备与调用入口清点](IMPLEMENTATION_CHECKLIST.md#process-entry-inventory)
+
+先按正式调用路径识别缺失功能，再查主表确认验收对象。已在正式入口接通的范围直接安排构建和运行验证。相同功能的离线判读、主机协议检查、设备结果和性能各自留证，不按待办行数计算开发完成率。
+
+实线表示当前开发依赖。故障检查、资源清理和旧入口回归从首次接入开始。虚线后的任务暂不执行。
 
 ```mermaid
 flowchart TD
@@ -23,8 +31,9 @@ flowchart TD
     E --> H
     F --> H
     G --> H
-    H --> I["9 故障恢复与全项目覆盖"]
-    I --> J["10 默认切换与旧后端退出"]
+    H --> I["9 当前模型和服务的故障恢复"]
+    I -.-> Later["9 全项目扩展（暂不开发）"]
+    Later -.-> J["10 默认切换与旧后端退出（暂不开发）"]
 ```
 
 | 阶段 | 实现顺序和范围 | 验收对象与证据 |
@@ -37,8 +46,11 @@ flowchart TD
 | 6 | GPU 前缀复用先行，再接 CPU 和磁盘。完整 KV 页共享只读引用，卷积历史和递归状态复制快照 | TP-04H/I/S26。核对共同有效恢复点、部分命中、回载失败重算、淘汰与并发引用。不同位置的快照不能拼接 |
 | 7 | 公共 GPU 采样，先由 Rank 0 采样广播。全组分数与随机状态一致性验证后接入各卡一致采样，仅 Rank 0 回报。以设备映射提前提交一轮 | TP-04O/L28。检查请求独立随机状态、重排、EOS、取消与失效输出，保留清理记录，核对 CPU 与 GPU 的实际重叠 |
 | 8 | Decode 预热捕获，精确匹配优先，填充行隔离，TP 组执行前统一回退。MTP 默认关闭，验证 K 个候选和额外位置 | TP-04AJ1 至 TP-04AQ。核对跨规格、失效图、拒绝后混合状态回退、预算不足转普通 Decode，分别对比 Eager 和普通生成 |
-| 9 | 区分 Worker 组与协调器故障。逐项补齐其他架构及 MoE、多模态、量化、权重卸载、CPU 混合和非 CUDA 平台，覆盖 DP、Attention DP/EP 和 PD | TP-04A/AR1/AS1/AT1。验证等待请求保留、未输出的 Prefill 重启、Decode 故障终止及资源隔离。按模型、格式、平台、入口逐格留证 |
-| 10 | 仅为通过验证的组合切换默认入口。全部保留能力验收并完成切换后，保存可回滚版本和构建信息，再移除旧推理后端 | TP-04J/AU1 至 AU14、TP-04。干净构建、安装发行包、入口逐项回归，覆盖 Qwen3、Qwen2 MoE、DP/EP、PD。保留无关线程与通用算子 |
+| 9 · 当前 | 区分 Worker 组与协调器故障，覆盖当前模型和服务入口，包括单副本 HTTP 协调进程重建 | TP-04AR1/AS1/AT1、[TP-04AT3b](../../project/TODO.md#tp-04at3b)。验证等待请求保留、未输出的 Prefill 重启、Decode 故障终止及资源隔离 |
+| 9 · 暂不开发 | 将进程后端扩展至其余模型、平台和存量能力。保留其他架构及 MoE、多模态、量化、权重卸载、CPU 混合、非 CUDA 平台和 DP、Attention DP/EP、PD 的全项目覆盖要求 | TP-04A。恢复后按模型、格式、平台、入口逐项留证。当前模型已确认的功能与现有兼容回归仍按原范围执行 |
+| 10 · 暂不开发 | 仅为通过验证的组合切换默认入口。全部保留能力验收并完成切换后，保存可回滚版本和构建信息，再移除旧推理后端 | TP-04J/AU1 至 AU14、TP-04。干净构建、安装发行包、入口逐项回归，覆盖 Qwen3、Qwen2 MoE、DP/EP、PD。保留无关线程与通用算子 |
+
+<a id="first-round-tasks"></a>
 
 ## 二、首轮分工
 
@@ -115,7 +127,7 @@ flowchart TD
 | Qwen3.5 单卡采样和存储 | CUDA C++ 对 FP32 词表做贪心归约，C++ Worker 留存采样 ID 并准备下一步。显式诊断才传完整分数 | 默认只返回 ID。[单卡 Decode](#device-decode-token)读取设备结果，[单卡常驻续算](#ahead-decode)可提前排队，设备采样仍同步确认。多卡采样另行验收。显存管理器先托管采样缓冲，权重和页池独立管理 |
 | 批次结果归属 | C++ Worker 按[提交时的请求映射](#qwen35-batch-ownership)核对进度、采样行和上下文，整批成功后更新主机记录 | 同步路径覆盖混排、换序和成员增减，实际异步完成由 [TP-04B11](../../project/TODO.md#tp-04b11) 跟踪 |
 | 资源归还 | C++ 在本卡确认访问结束后核对归属，销毁指定上下文，再核对物理页池后发回执 | Qwen3.5 关闭前缀复用时检查独占的线性状态和 K、V 页，保留其他活动请求的引用。见[单卡请求回收](#qwen35-request-release) |
-| 其他入口与平台 | 旧 Qwen3、Qwen2 MoE 进程指令保留。量化、多模态、CPU 混合、非 CUDA、DP/EP 和 PD 仍依赖各自原有路径 | 覆盖模型工厂、服务、直接调用、打包与动态库依赖后，再按阶段 9、10 切换和删除 |
+| 其他入口与平台 | 保留 Qwen3、Qwen2 MoE 的兼容回归，核对当前交付涉及的模型工厂、服务、打包与动态库依赖 | 其余模型、格式、设备及入口的全项目覆盖和旧后端退出暂不开发，保留[依赖清单](IMPLEMENTATION_CHECKLIST.md#process-entry-inventory) |
 | 构建与验收 | CMake 声明原生目标。Bash 后台启动，Python 调用已有产物、比对并归档 | [主机侧构建](../../project/TODO.md#tp-04a1)与 [CUDA 构建](../../project/TODO.md#tp-04a2)分别留证。任一失败均保留原始日志 |
 
 ### 4.2 验收入口
@@ -1785,6 +1797,8 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [二进制编解码](../../src/distributed/executor_protocol.h)，C++ | 加载回执的分片、容量和分块约束之后追加 CAP1。用小端 uint32 编码数量和每个名字的字节长度。每卡 1 至 64 个不同名称，每个 1 至 64 字节，小写字母开头，后续允许小写字母、数字和下划线。帧总长仍受 1 MiB 限制。低层可解析省略该段的旧帧 |
 | [整组核对](../../src/distributed/weight_validation.cpp)与[公共生成会话](../../src/distributed/process_generation.cpp)，C++ | 稠密公共加载要求所有卡报告基础能力，有分块限制时检查分块能力，多槽检查抢占归还。前缀开关与指令一致，主机前缀要求全组一致。缺报或矛盾时定位 Rank 和设备，沿用加载失败卸载或隔离流程。仅正温度请求需要随机采样，缺少时在入队或执行前单独拒绝。卸载后清除能力 |
 | [协调器](../../tools/src/tp_generate.cpp)，C++ 与[会话适配](../../tools/weaveinfer/qwen3_process_session.py)，Python | 单次和常驻报告携带 model_features，含 ranks 和 common。Python 核对每卡配置、交集和卸载前后快照。未请求主机缓存且旧版会话始终省略该段时仍可连接。兼容模型的专有协议保持独立 |
+| [兼容执行器](../../src/distributed/qwen3_executor.cpp)、[Worker](../../tools/src/tp_worker.cpp) 与[进程组](../../src/distributed/process_group.cpp)，C++ | Qwen3 和 Qwen2 MoE 普通生成在启动时约定加载回执追加 CAP1。每卡报告文本、单请求及主机端分数，按实际模型和开关追加 MoE、单请求 Decode 图和前缀缓存。各卡集合须一致，名称可乱序。兼容入口继续由协调器在 CPU 采样，专用专家组和独立权重检查沿用各自原有回执 |
+| [兼容入口](../../tools/weaveinfer/qwen3_process_chat.py)和[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)，Python | 按本地配置核对模型类型与卡数，检查根卡顺序和卸载前后逐卡快照。允许旧协调器从始至终省略报告，拒绝显式空值和中途丢失。用[模拟会话](../../test/distributed/test_qwen3_session.py)检查两种模型、错误模型、错卡和卸载丢失 |
 | [文本请求准备](../../tools/weaveinfer/qwen3_process_chat.py)，Python | 在调用模板或分词器前检查输入，避免模板忽略图片后仍产生正常文本。HTTP 已在消息校验时拒绝非文本输入。新增模型能力须在对应请求入口明确检查，未知可选名称不会自动开放新输入形式 |
 
 [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 Bash。用 `--model-features-only --fixtures-only` 运行 [Python 检查](../../test/distributed/run_model_features.py)，分别检查 20 个会话场景和 7 个文本入口场景。使用 `--model-features-only --build <已有产物目录>` 运行 [C++ 主机检查](../../test/distributed/qwen35_validation.cpp)，其中 20 例检查分片、能力帧、磁盘依赖、交集和回滚，2 例检查拒绝及继续准入。设备验收沿用 [C++ 多卡执行](../../test/distributed/qwen35_group_check.cpp)和 [Python 主机缓存回载](../../test/distributed/run_host_prefix.py)，分别核对前缀关闭和主机缓存启用时的真实应答。

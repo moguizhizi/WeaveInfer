@@ -63,7 +63,7 @@ inline ContinuationMode ParseContinuationMode(const char *value) {
 
 /** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
 struct GenerationEvents {
-    /** 整批占页进度更新后按提交序号通知，仅用于可选负载反馈，不能据此交付生成结果。 */
+    /** 整批占页更新后仅通知实际执行的请求。预检拒绝行只在归还后报告完成，不触发运行负载。 */
     std::function<void(uint32_t)> resident;
     std::function<bool(uint32_t)> cancelled; ///< 从通信线程读取本次提交的取消标记。
     std::function<bool(uint32_t)> trace;     ///< 是否需要额外回传完整词表供本请求诊断。

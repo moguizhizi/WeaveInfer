@@ -1109,7 +1109,10 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
     // 一批的所有回执已经核对。先统一更新实际占页量，避免首行的负载回调漏掉同批后续行。
     for (size_t i = 0; i < orders.size(); ++i) running.at(orders[i]).residentTokens = replies.at(i).computed;
     if (events.resident) {
-        for (auto order : orders) events.resident(running.at(order).sequence);
+        // 预检拒绝行未执行。整批首块被拒绝时占用可为零，不能发送虚假的运行负载。
+        for (size_t i = 0; i < orders.size(); ++i) {
+            if (replies[i].rejectedInput.empty()) events.resident(running.at(orders[i]).sequence);
+        }
     }
 
     if (!replies.empty() && replies.front().failedSample) {

@@ -137,19 +137,30 @@ def model_backend(model):
 
 def model_identity(model):
     """/** 在启动前固定执行后端和本地模型类型，禁止用远端能力反推本地配置。 */"""
+    return model_output_spec(model)[:2]
+
+
+def model_output_spec(model):
+    """/**
+     * 从同一份本地配置确定执行器身份和生成 Token 的上界，不采用应答自报的词表大小。
+     * @param model 本次加载的模型目录。兼容入口缺少配置时仍由原生加载器报告加载错误。
+     * @return 后端、模型类型和不含端点的全词表上界。无词表的旧配置仅能核对协议的 uint32 范围。
+     */"""
     path = Path(model) / "config.json"
-    if path.is_file():
-        config = json.loads(path.read_text())
-        if not isinstance(config, dict):
-            raise ValueError("invalid model configuration")
-        if config.get("model_type") in MOE_TYPES:
-            text_config(config)
-            return QWEN35_MOE_BACKEND, config["model_type"]
-        if config.get("model_type") == "qwen3_5":
-            text_config(config)
-            return QWEN35_BACKEND, config["model_type"]
-        return BACKEND, config.get("model_type")
-    return BACKEND, None
+    config = json.loads(path.read_text()) if path.is_file() else {}
+    if not isinstance(config, dict):
+        raise ValueError("invalid model configuration")
+    model_type = config.get("model_type")
+    vocab_size = text_config(config).get("vocab_size", 1 << 32)
+    if type(vocab_size) is not int or not 0 < vocab_size <= 1 << 32:
+        raise ValueError("invalid model vocabulary size")
+
+    family = BACKEND
+    if model_type in MOE_TYPES:
+        family = QWEN35_MOE_BACKEND
+    elif model_type == "qwen3_5":
+        family = QWEN35_BACKEND
+    return family, model_type, vocab_size
 
 
 def check_compat_features(report, model_type, world, *, graph, prefix):
@@ -590,17 +601,18 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
     return request
 
 
-def check_generation_stop(request, report, *, require_steps=False):
+def check_generation_stop(request, report, *, vocab_size, require_steps=False):
     """/**
      * 按原请求核对已接受序列和最终原因。不能将首个停止位置之后的 Token 当成有效输出。
      * @param request 已提交的固定请求参数。
      * @param report 单次或常驻会话的成功回执，原始序列保留触发停止的采样 ID。
+     * @param vocab_size 启动时确定的文本词表大小，所有 TP 分片共用全局 Token 编号。
      * @param require_steps 单次 Qwen3.5 入口要求回传逐步记录。旧会话可同时省略准入标记和逐步记录。
      */"""
     ids = report.get("token_ids")
     limit = request.get("max_new_tokens", 32)
     if (not isinstance(ids, list) or not 1 <= len(ids) <= limit or
-            any(type(token) is not int or not 0 <= token <= 4294967295 for token in ids)):
+            any(type(token) is not int or not 0 <= token < vocab_size for token in ids)):
         raise RuntimeError("invalid session generated output")
     reason = token_finish(request, ids[-1]) or "length"
     if (report.get("finish_reason") != reason or (reason == "length" and len(ids) != limit)
@@ -641,7 +653,7 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
     (output / "request.json").write_text(json.dumps(request, ensure_ascii=False, allow_nan=False))
     command = [str(binary), "--worker", str(worker), "--model", str(model),
                "--request", str(output / "request.json"), "--devices", devices]
-    family, model_type = model_identity(model)
+    family, model_type, vocab_size = model_output_spec(model)
     expected = family
     utilization = gpu_memory_utilization(family, utilization)
     command += schedule_arguments(family, max_batch, max_batched_tokens)
@@ -682,7 +694,7 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
         validate_graph(report.get("graph_after_unload"), world, True)
     if report.get("request") != request or report.get("shutdown_complete") is not True:
         raise RuntimeError("generation request mismatch or incomplete shutdown")
-    check_generation_stop(request, report, require_steps=family in QWEN35_EXECUTORS)
+    check_generation_stop(request, report, vocab_size=vocab_size, require_steps=family in QWEN35_EXECUTORS)
     return report
 
 

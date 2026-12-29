@@ -23,7 +23,7 @@ from .tp_session_io import SessionResponses, decode_session_object, encode_sessi
 from . import worker_recovery
 from .qwen3_process_chat import (BACKEND, SESSION_EXECUTORS, BATCH_EXECUTORS, QWEN3_BATCH_BACKEND,
                                  QWEN2_MOE_BATCH_BACKEND, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
-                                 check_qwen35_process, gpu_memory_utilization, model_identity, qwen35_backend,
+                                 check_qwen35_process, gpu_memory_utilization, model_output_spec, qwen35_backend,
                                  check_compat_features, check_generation_stop, token_finish,
                                  check_model_features, graph_arguments, mtp_arguments, schedule_arguments)
 
@@ -120,11 +120,12 @@ def _check_cleanup(result, expected_uuid):
     raise GenerationCleanupError(result)
 
 
-def _valid_stopped_progress(result, request):
+def _valid_stopped_progress(result, request, vocab_size):
     """/**
      * 校验原生执行端已交付的有效前缀，禁止在终止回执中附带新的生成结果。
      * @param result 已核对序号与 UUID 的终止应答。
      * @param request 原始生成参数，供核对步数上限和停止 Token。
+     * @param vocab_size 启动时读取的文本词表大小，已交付的每步均须使用有效全局 ID。
      * @return 仅允许已准入请求保留合法的逐步记录。
      */"""
     steps = result.get("steps")
@@ -133,32 +134,34 @@ def _valid_stopped_progress(result, request):
             and isinstance(steps, list) and (result["admitted"] or not steps)
             and (not steps or len(steps) <= request.get("max_new_tokens", 32))
             and all(isinstance(step, dict) and type(step.get("token_id")) is int
-                    and 0 <= step["token_id"] <= 4294967295 for step in steps)
+                    and 0 <= step["token_id"] < vocab_size for step in steps)
             and not any(token_finish(request, step["token_id"]) for step in steps[:-1]))
 
 
-def _check_generation_rejection(result, request):
+def _check_generation_rejection(result, request, vocab_size):
     """/**
      * 区分入队前拒绝与执行中失败，只有符合原提交的请求级错误才允许复用会话。
      * @param result 连续批处理的可复用失败回执，容量拒绝、取消和超时已由专门规则核验。
      * @param request 本次提交的原始参数。入队前可能因参数非法被拒绝，此时没有计算步骤。
+     * @param vocab_size 本会话固定的文本词表大小。
      */"""
     if ("kv_rejection" in result or result.get("cancelled") is True or result.get("finish_reason") == "timeout"):
         return
     before_queue = result.get("admitted") is False and "request" not in result and "finish_reason" not in result
     error = result.get("error")
     if (not isinstance(error, str) or not error.strip() or result.get("cancelled") is not False
-            or not _valid_stopped_progress(result, request)
+            or not _valid_stopped_progress(result, request, vocab_size)
             or (not before_queue and (result.get("finish_reason") != "error" or result.get("request") != request))):
         raise RuntimeError("invalid generation rejection")
 
 
-def _check_kv_growth(result, request, capacity):
+def _check_kv_growth(result, request, capacity, vocab_size):
     """/**
      * 核对常驻页耗尽时已交付的采样步，禁止将临时缺页或首次拒绝当作已准入请求的增长错误。
      * @param result 已匹配身份和执行后端的回执，资源归还状态仍由公共会话核对。
      * @param request 原始请求，至少已交付一步且尚未命中停止条件。
      * @param capacity 就绪回执的单池上限，不使用当前空闲量或用户指定的最大生成量推算页数。
+     * @param vocab_size 本会话固定的文本词表大小。
      */"""
     if result.get("error") != "next generation step exceeds resident KV capacity":
         if "kv_growth_rank" in result:
@@ -166,7 +169,7 @@ def _check_kv_growth(result, request, capacity):
         return
     if (not capacity or result.get("finish_reason") != "error" or result.get("admitted") is not True
             or result.get("cancelled") is not False or result.get("request") != request
-            or not _valid_stopped_progress(result, request)):
+            or not _valid_stopped_progress(result, request, vocab_size)):
         raise RuntimeError("invalid KV growth result")
     steps = result["steps"]
     maximum = capacity["max_available_pages"]
@@ -184,18 +187,19 @@ def _check_kv_growth(result, request, capacity):
         raise RuntimeError("inconsistent KV growth evidence")
 
 
-def _check_cancelled(result, request, sent):
+def _check_cancelled(result, request, sent, vocab_size):
     """/**
      * 连续批处理仅接受本次提交实际发出的取消。旧版入队前回执可以省略原始请求和结束原因。
      * @param result 归还故障另行隔离，普通回执随后仍须检查资源已清空和流式记录一致。
      * @param request 当前调用的生成参数。
      * @param sent 当前序号和 UUID 的取消帧已成功写入，包含回调异常触发的取消。
+     * @param vocab_size 本会话固定的文本词表大小。
      */"""
     flag = result.get("cancelled", False)
     if (flag is False and result.get("finish_reason") != "cancelled"
             and result.get("error") not in ("generation cancelled", "request cancelled")):
         return
-    if (flag is not True or not sent or not _valid_stopped_progress(result, request)
+    if (flag is not True or not sent or not _valid_stopped_progress(result, request, vocab_size)
             or result.get("finish_reason", "cancelled") != "cancelled"
             or result.get("error") not in ("generation cancelled", "request cancelled")
             or ((result["admitted"] or "request" in result or "finish_reason" in result)
@@ -203,12 +207,13 @@ def _check_cancelled(result, request, sent):
         raise RuntimeError("invalid request cancellation receipt")
 
 
-def _check_timeout(result, request, deadline_ns):
+def _check_timeout(result, request, deadline_ns, vocab_size):
     """/**
      * 核对已关联请求的到期回执。缺失、提前或矛盾的证据会触发会话隔离。
      * @param result 已匹配通信序号和请求 UUID 的最终应答。资源归还证据另行校验。
      * @param request 本次生成输入，尚未准入的请求不能带计算结果。
      * @param deadline_ns 服务入口的绝对单调纳秒时限，None 表示没有发送。
+     * @param vocab_size 本会话固定的文本词表大小。
      */"""
     timed_out = result.get("finish_reason") == "timeout"
     error = result.get("error") == "request deadline exceeded"
@@ -216,7 +221,7 @@ def _check_timeout(result, request, deadline_ns):
         return
     if (not timed_out or not error or deadline_ns is None or result.get("deadline_ns") != str(deadline_ns)
             or time.monotonic_ns() < deadline_ns or result.get("cancelled") is not False
-            or result.get("request") != request or not _valid_stopped_progress(result, request)):
+            or result.get("request") != request or not _valid_stopped_progress(result, request, vocab_size)):
         raise RuntimeError("invalid request deadline receipt")
 
 
@@ -246,7 +251,8 @@ class Qwen3ProcessSession:
             raise ValueError("devices must be distinct nonnegative indices")
         self.binary, self.worker, self.model = (Path(value).resolve() for value in (binary, worker, model))
         self.devices = device_ids
-        family, self._model_type = model_identity(self.model)  # 启动前固定兼容模型身份，供加载与卸载核对。
+        # 启动前固定模型身份与全局词表上界，重建工作进程不得改变正在交付的 Token 编号范围。
+        family, self._model_type, self._vocab_size = model_output_spec(self.model)
         if type(qwen3_batch) is not bool or (qwen3_batch and self._model_type != "qwen3"):
             raise ValueError("qwen3_batch requires a dense Qwen3 model and a boolean switch")
         if type(qwen2_moe_batch) is not bool or (qwen2_moe_batch and self._model_type != "qwen2_moe"):
@@ -929,7 +935,7 @@ class Qwen3ProcessSession:
                     raise RuntimeError('token event outside running KV load phase')
                 token = event.get("token_id")
                 if (type(event.get("index")) is not int or event["index"] != len(tokens) or
-                        type(token) is not int or not 0 <= token <= 4294967295 or
+                        type(token) is not int or not 0 <= token < self._vocab_size or
                         len(tokens) >= request.get("max_new_tokens", 32) or len(tokens) >= 2048 or
                         (tokens and token_finish(request, tokens[-1]))):
                     raise RuntimeError("invalid or out-of-order token event")
@@ -985,24 +991,24 @@ class Qwen3ProcessSession:
                 if "request_cleanup" in result:
                     _check_cleanup(result, message.get("uuid"))
                 if ("worker_recovery" in result and result.get("status") == "FAIL" and "kv_rejection" not in result and
-                        (result.get("request") != request or not _valid_stopped_progress(result, request))):
+                        (result.get("request") != request or not _valid_stopped_progress(result, request, self._vocab_size))):
                     raise RuntimeError("invalid interrupted generation progress")
-                _check_kv_growth(result, request, capacity)
-                _check_timeout(result, request, _deadline_ns)
+                _check_kv_growth(result, request, capacity, self._vocab_size)
+                _check_timeout(result, request, _deadline_ns, self._vocab_size)
                 if self.ready.get("continuous_batching"):
-                    _check_cancelled(result, request, ticket.cancel_sent)
+                    _check_cancelled(result, request, ticket.cancel_sent, self._vocab_size)
                 if result.get("reusable") is not True:
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 if result.get("status") == "FAIL":
                     if self.ready.get("continuous_batching"):
-                        _check_generation_rejection(result, request)
+                        _check_generation_rejection(result, request, self._vocab_size)
                     self._empty(result.get("cache_after_error"))
                 elif result.get("status") == "PASS":
                     self._empty(result.get("cache_after_generate"))
                     ids = result.get("token_ids")
                     if result.get("request") != request:
                         raise RuntimeError("invalid session generated output")
-                    check_generation_stop(request, result)
+                    check_generation_stop(request, result, vocab_size=self._vocab_size)
                     if self._prefix_options is not None:
                         restored = result.get("restored_tokens")
                         # 抢占重入后，已提交的输出也可能成为输入，末尾仍须实际计算。

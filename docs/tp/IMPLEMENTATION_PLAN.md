@@ -2909,7 +2909,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.127 Qwen3.5 MoE 单卡 Python 入口
 
-- [Python 模型工厂](../../tools/weaveinfer/process_tp.py)在显式进程模式识别未量化的 Qwen3.5 MoE 文本配置。用 `--tp-backend process --tp 1` 选择单卡 Eager，支持 `run`、`chat`、`serve`、`server`。默认后端保持原样。多卡 TP 和分层缓存在启动前拒绝。单卡 MTP 还需校验执行器的预测上限。
+- [Python 模型工厂](../../tools/weaveinfer/process_tp.py)在显式进程模式识别未量化的 Qwen3.5 MoE 文本配置。用 `--tp-backend process --tp 1` 选择单卡 Eager，支持 `run`、`chat`、`serve`、`server`。默认后端保持原样。多卡 TP 仍在启动前拒绝。单卡可选[分层前缀缓存](#moe-prefix-tiers)。单卡 MTP 还需校验执行器的预测上限。
 - [单次请求](../../tools/weaveinfer/qwen3_process_chat.py)和[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)从本地配置固定模型类型和预期后端，校验启动与重建回执、批处理能力和会话退出。[服务层](../../tools/weaveinfer/qwen3_process_server.py)按请求 UUID 关联生命周期。Python 只做分词、配置和协议适配，C++ 负责调度和资源管理，CUDA C++ 负责 MoE 前向和公共 GPU 采样。
 - [C++ 权重读取公共参数](../../src/distributed/weight_transfer.h)从各 Worker 环境解析读取线程数，默认 2，范围 1 到 32。稠密与 MoE 专有加载器分别使用该值，各自解释权重布局。
 - [Python 验证](../../test/distributed/run_qwen35_moe_entry.py)通过 `--qwen35-moe-entry-only --fixtures-only` 检查入口参数和进程协议。使用已有构建目录及架构参数时运行单卡生成和服务就绪检查，不打开网络端口。
@@ -2936,10 +2936,20 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 #### Qwen3.5 MoE 单卡 GPU 前缀复用
 
 - Python [模型工厂](../../tools/weaveinfer/process_tp.py)透传配置，[会话](../../tools/weaveinfer/qwen3_process_session.py)核对启动回执。使用 `--tp-backend process --tp 1 --prefix-cache true --prefix-cache-snapshot-interval-tokens 128`。间隔也可按页指定，两种单位互斥。普通 DP 的每个单卡副本单独缓存。按前缀选副本还需要原生前缀目录，单独开启本卡缓存不提供该目录。
-- C++ [MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)在 FP16 预热前计入 8 份混合状态快照的显存，每个上下文最多保留 4 份。仅支持本卡 GPU 前缀。支持与[贪心预测组合](#moe-prefix-mtp)，分层缓存及多卡专家组仍不支持。
+- C++ [MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)在 FP16 预热前计入 8 份混合状态快照的显存，每个上下文最多保留 4 份。支持[本卡分层备份](#moe-prefix-tiers)和[贪心预测组合](#moe-prefix-mtp)。多卡专家组仍不支持前缀复用。
 - C++ [MoE 缓存](../../src/distributed/qwen35_moe_cache.cpp)只在已确认的 Prefill 段末或 Decode 步末发布整页。按 Token 配置时要求命中指定间隔。一次 Prefill 跨多个边界时先预检整批容量，中间段按原位置保存，末段按原批序采样。共享页按物理页扣容量，按每个引用者分别预留页表空间。按页配置时允许首个完整边界，后续按绝对位置检查间隔，缺省为 16 页。通过 CUDA Runtime 在本卡执行流复制卷积历史与递归状态，复制成功后才登记快照或确认恢复进度。
 - C++ [公共前缀索引](../../src/distributed/worker_prefix.h)按预算和 Token 内容选择最长可复用位置，保留至少一个输入位置继续前向。逐层核对 K、V 页并增加引用，请求仅写入自己的后续页和私有状态。清除索引不会收回仍在使用的页，最后一个请求解除引用后才恢复可用额度。
 - [入口用例](../../test/distributed/run_qwen35_moe_entry.py)分别检查页间隔、Token 间隔、前缀变更未命中、Decode 补齐整页、单块跨两次保存和第二页变更后回退至第一页。设备执行需比较清缓存前后的真实输出。[主机用例](../../test/distributed/worker_kv_room_check.cpp)覆盖两个请求同时引用、发布者退出、清除索引和逐次归还。Python 模拟仅检查协议、路由和报告判定。
+
+<a id="moe-prefix-tiers"></a>
+
+#### 单卡 MoE 从主机或磁盘恢复混合前缀
+
+- Python [进程入口](../../tools/weaveinfer/process_tp.py)在显式单卡 MoE 下接受 `--prefix-cache true --enable-hierarchical-cache`。可同时设置已有的 `--hicache-disk-dir` 和 `--hicache-disk-bytes`。使用普通写穿或选择性写穿。按主机预算分配，各实例的磁盘目录索引独立。保留对写回、指标和多卡专家组的限制。[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)逐卡核对启动及重建后的能力。
+- C++ [Worker 注册表](../../src/distributed/executor_worker.cpp)在单卡 Eager 和 Graph 模式下都注册 MoE。[执行器](../../src/distributed/qwen35_moe_executor.cpp)在预热扩池完成后绑定最终页池。每次加载单独建立快照布局标识，每次请求按资源代次持有主机层访问记录，仅保存提示时排除抢占重算的已生成部分。
+- C++ [MoE 缓存](../../src/distributed/qwen35_moe_cache.cpp)只备份已确认的完整 KV 页和同位置的卷积窗口、递归矩阵。选择性写穿需要另一请求复用，GPU 命中也登记。由[公共分层目录](../../src/distributed/worker_host_prefix.h)管理引用、磁盘中转和 CUDA Runtime 传输。复制结束后才允许覆盖源状态或公布恢复位置。清空时同步清除三层索引，活动请求继续持有自身引用。
+- 按完整页从长到短选择。相同位置优先显存，主机层缺失时才读磁盘。逐层保护已有 K、V 页，只给缺页分配目标。回载和下一步至少一页必须同时可行。预检不足撤销引用后尝试更短位置，传输结果不明时隔离实例。快照不包含预测层历史，命中后遵循普通 Decode 规则。
+- [Python 分层用例](../../test/distributed/run_qwen35_moe_tier.py)通过 `--qwen35-moe-tier-only` 运行。模拟仅验证入口和回执。[主机页池用例](../../test/distributed/worker_kv_room_check.cpp)通过 `--kv-reload-room-only` 单独验证直接页表的领取与撤销。设备模式用 36 个不同前缀挤出原页，检查回载的 KV 和快照来源，再对照清空后重算的输出。执行 Graph 组合用例不代替单独的图回放验收。
 
 <a id="moe-prefix-mtp"></a>
 

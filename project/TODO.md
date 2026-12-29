@@ -373,6 +373,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B15s](#tp-04b15s) | [MoE 单卡前缀与 MTP 组合入口](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-mtp) | Python 配置及会话已接 | 入口模拟 35/35 | 验收成功 | 含既有入口，仅模拟 |
 | [TP-04B15t](#tp-04b15t) | [MoE 前缀与预测加载回执](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-mtp) | C++ 协调器已接组合能力 | 0/1 待编译及主机运行 | 未验收 | 权重和页池核对 |
 | [TP-04B15u](#tp-04b15u) | [MoE 验证后发布前缀和实际恢复](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-mtp) | 已接保留位置、预测资格及可用页回报 | 0/3 待编译及 GPU 运行 | 未验收 | 分段、全接受、跨页回退 |
+| [TP-04B15v](#tp-04b15v) | [单卡 MoE 分层前缀入口](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-tiers) | 已接 Python 启动配置及逐卡核对 | 模拟 10/10 | 验收成功 | 仅参数、会话回执与异常拒绝 |
+| [TP-04B15w](#tp-04b15w) | [单卡 MoE 直接页表回载预检](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-tiers) | C++ 已接驻留保护、补页及撤销 | 0/13 待编译及主机运行 | 未验收 | 两池引用、淘汰数和后续追加 |
+| [TP-04B15x](#tp-04b15x) | [单卡 MoE 分层回载生成](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-tiers) | 已接主机、磁盘及 Graph 注册 | 0/4 待编译及 GPU 运行 | 未验收 | 核对来源、恢复位置和冷重算输出 |
 | [TP-04B16](#tp-04b16) | Qwen3 请求初始化与首次 Prefill 分离 | 已拆分 Worker 内调用，保留原协议 | 未编译 | 未验收 | 核对前缀恢复、首个输出、重复执行拒绝和取消清理 |
 | [TP-04B17](#tp-04b17) | Qwen3 接入统一执行接口 | 普通 TP Worker 已接入七项操作，保留旧协议与主机采样兼容 | 未编译 | 未验收 | 用正式 Worker 核对各卡分片、前缀恢复、取消收尾、清理及重载 |
 | [TP-04B18](#tp-04b18) | Qwen3 使用公共协调流程 | 普通 TP 已传递 UUID、代次、进度与结束原因，按全组能力选择采样路径 | 未编译 | 未验收 | 回归正式入口生成、采样、取消、收尾及故障反馈 |
@@ -2525,6 +2528,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04b15u"></a>
 
 **TP-04B15u｜MoE 验证后发布前缀和实际恢复**　[设备用例](../test/distributed/run_qwen35_moe_entry.py)在同一会话依次生成、复用、清空并重算。按 UUID 和上下文识别候选及采样行，命中时禁止续用旧预测历史，冷请求必须实际验证候选。
+
+<a id="tp-04b15v"></a>
+
+**TP-04B15v｜单卡 MoE 分层前缀入口**　2026-12-29 [Python 入口模拟](../test/distributed/run_qwen35_moe_tier.py)覆盖主机、选择性写穿、磁盘、Graph、Graph 加 MTP，拒绝缺失能力和非法组合。修正模拟清空回执后，目录 `20261229T150122Z_qwen35_moe_tier_d4a5c940` 退出码 0。未执行原生传输。
+
+<a id="tp-04b15w"></a>
+
+**TP-04B15w｜单卡 MoE 直接页表回载预检**　[主机套件](../test/distributed/run_kv_reload_room.py)中 `moe_reload_` 前缀的 13 项通过[两池检查器](../test/distributed/worker_kv_room_check.cpp)独立检查全部回载、部分驻留、只恢复状态、追加跨页、传输保护和容量不足时引用归零。原有张量描述符用例仍按 [TP-04L20f](#tp-04l20f) 验收。
+
+<a id="tp-04b15x"></a>
+
+**TP-04B15x｜单卡 MoE 分层回载生成**　[设备模式](../test/distributed/run_qwen35_moe_tier.py)分别验证普通写穿、选择性写穿、磁盘回载和 Graph 启动下的恢复。需实际挤出 GPU 页，核对恢复 128 个位置、KV 页和状态来源、清空后零命中及完整生成对照。
 
 <a id="tp-04b16"></a>
 

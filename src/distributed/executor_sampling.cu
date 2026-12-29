@@ -49,6 +49,23 @@ __global__ void GreedyRow(const float *scores, uint32_t vocab, float *output) {
 }
 
 /**
+ * 在有限 FP32 位模式与降序分数键间双向转换，调用者先把负零规范成正零。
+ * 保留符号位，让所有非负分数排在负分数之前。非负分数只翻转低 31 位，
+ * 负分数的原始位模式已按数值降序排列。再次应用同一变换即可还原。
+ * @param bits 规范化后的分数位模式或排序键的高 32 位。
+ * @return 对应的排序键高位或原始分数位模式。
+ */
+__host__ __device__ constexpr uint32_t OrderedScoreBits(uint32_t bits) {
+    return bits & 0x80000000u ? bits : bits ^ 0x7fffffffu;
+}
+
+static_assert(OrderedScoreBits(0x40000000u) < OrderedScoreBits(0x3f800000u) &&
+              OrderedScoreBits(0x3f800000u) < OrderedScoreBits(0u) &&
+              OrderedScoreBits(0u) < OrderedScoreBits(0xbf800000u) &&
+              OrderedScoreBits(0xbf800000u) < OrderedScoreBits(0xc0000000u));
+static_assert(OrderedScoreBits(OrderedScoreBits(0x3f800000u)) == 0x3f800000u);
+
+/**
  * 构造升序基数排序键，高位对应降序 FP32 分数，低位对应升序 Token ID。
  * 正负零并列。非有限值排在所有有效值之前，即使只取 Top-1 也拒绝整行。
  * @param scores 完整有效分数 FP32[vocab]。
@@ -60,7 +77,7 @@ __global__ void RankKeys(const float *scores, uint32_t vocab, uint64_t *keys) {
     if (id >= vocab) return;
     const uint32_t bits = __float_as_uint(scores[id]);
     const uint32_t magnitude = bits & 0x7fffffffu;
-    const uint32_t rank = !magnitude ? 0x7fffffffu : (bits & 0x80000000u ? bits : ~bits);
+    const uint32_t rank = OrderedScoreBits(magnitude ? bits : 0u);
     keys[id] = magnitude >= 0x7f800000u ? 0 : (uint64_t(rank) << 32) | id;
 }
 
@@ -88,8 +105,7 @@ __global__ void PenalizeRow(float *scores, RepeatHistory history, float penalty)
 /** 逆转 RankKeys 的高位编码，正负零均恢复成正零。非法键已在调用前排除。 */
 __device__ float ScoreFromKey(uint64_t key) {
     const auto rank = uint32_t(key >> 32);
-    if (rank == 0x7fffffffu) return 0.0f;
-    return __uint_as_float(rank & 0x80000000u ? rank : ~rank);
+    return __uint_as_float(OrderedScoreBits(rank));
 }
 
 /**

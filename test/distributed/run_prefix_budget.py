@@ -4,7 +4,8 @@
 from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 
-HOST = ("mixed", "cold", "partial", "longest", "cancel", "tp1", "tp2", "tp4")
+OFF_INTERVAL = ("interval_direct", "interval_batch")
+HOST = ("mixed", "cold", "partial", "longest", "cancel", "tp1", "tp2", "tp4", "first_page", *OFF_INTERVAL)
 DEVICE = ("device1", "device2", "device4")
 FIXTURES = ("hit", "miss", "partial_hit", "cancelled", "mixed_ok", "wrong_mixed", "device_ok",
             "double_prefix", "per_rank", "guessed_hit", "free_pages", "missing_plan", "duplicate_plan",
@@ -15,6 +16,8 @@ FIXTURES = ("hit", "miss", "partial_hit", "cancelled", "mixed_ok", "wrong_mixed"
 def config(name):
     """/** 组大小、正式恢复位置和撤回标志。恢复上限统一为 1024。 */"""
     world = int(name[-1]) if name[-1].isdigit() else 4
+    if name in OFF_INTERVAL:
+        return world, 896, False
     return world, {"cold": 0, "partial": 512, "longest": 1024}.get(name, 128), name == "cancel"
 
 
@@ -27,6 +30,11 @@ def audit(name, text, row):
         row.update(decode=32, prefill=[2048, 2016], restored=1024, charged=4096)
         return
     world, restored, cancel = config(name)
+    if name in OFF_INTERVAL:
+        if lines != ["ISOLATED restored prefix outside snapshot interval", f"CHECKED {name} {world}"]:
+            raise ValueError("错误快照未隔离或继续下发了计算")
+        row.update(world=world, reported=restored, interval=1024, isolated=True)
+        return
     count = 1152 - restored
     device = name in DEVICE
 

@@ -84,6 +84,39 @@ GenerationBackend Host(size_t world, uint32_t restored) {
 }
 
 /**
+ * 两个入口都必须在首次前向前隔离只满足整页、却不满足显式保存间隔的恢复回执。
+ * @param session 已配置显式间隔的主机会话，回执中的错误位置由检查器注入。
+ * @param direct 为真走同步生成，否则走常驻调度。
+ */
+void RejectOffInterval(ProcessGeneration &session, bool direct) {
+    const std::vector<uint32_t> prompt(1152, 5);
+    const std::string uuid = "20112233445546778899aabbccddeeff";
+    GenerationOptions options;
+    options.maxNewTokens = 1;
+    try {
+        if (direct) {
+            session.Generate(prompt, options, uuid, false, {}, {});
+        } else {
+            GenerationEvents events;
+            events.done = [](uint32_t, const GenerationResult &, const std::string &) {
+                throw std::runtime_error("unexpected delivery after invalid restore");
+            };
+            session.Enqueue(2, uuid, prompt, options);
+            session.Advance(events);
+        }
+    } catch (const std::runtime_error &error) {
+        if (std::string(error.what()) != "restored prefix outside snapshot interval") throw;
+        try {
+            session.RequireIdle();
+        } catch (const std::runtime_error &) {
+            std::cout << "ISOLATED " << error.what() << '\n';
+            return;
+        }
+    }
+    throw std::runtime_error("invalid snapshot interval accepted");
+}
+
+/**
  * 用一轮完成一个生成请求，同时记录首块的预算变化和真正交付的结果。
  * @param session 正式生成会话。设备路径与预热共用同一批 Worker。
  * @param warm 只填充首个共享页，后续输入从第二页起不同。
@@ -326,16 +359,24 @@ int main(int argc, char **argv) {
             bool released = false;
             const std::string mode = argv[1];
             const bool reject = mode == "reenter_host_refused" || mode == "reenter_host_rollback";
+            // 主机要分别构造恢复 128、896 和 1024 的有效快照，按每页保存。设备用例仍按 1024 保存。
             ProcessGeneration session(ReentryHost(restored, released, reject ? mode : ""), "host", "text", 128, 0.9,
-                                      {2, 256}, {}, PrefixOptions{1024, 0});
+                                      {2, 256}, {}, PrefixOptions{128, 0});
             Reentry(session, false, restored, reject);
             if (!released) throw std::runtime_error("missing preemption");
             session.Unload();
         } else {
-            ProcessGeneration session(Host(world, restored), "host", "text", 2048, 0.9, {2, 2048}, {},
-                                      PrefixOptions{128, 0});
-            Request(session, false, false, cancel);
-            session.Unload();
+            const std::string mode = argv[1];
+            const bool invalid = mode == "interval_direct" || mode == "interval_batch";
+            const auto policy = mode == "first_page" ? PrefixOptions{0, 8} :
+                                PrefixOptions{invalid || mode == "longest" ? 1024u : 128u, 0};
+            ProcessGeneration session(Host(world, restored), "host", "text", 2048, 0.9, {2, 2048}, {}, policy);
+            if (invalid) {
+                RejectOffInterval(session, mode == "interval_direct");
+            } else {
+                Request(session, false, false, cancel);
+                session.Unload();
+            }
         }
         std::cout << "CHECKED " << argv[1] << ' ' << world << '\n';
     } catch (const std::exception &e) {

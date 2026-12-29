@@ -13,11 +13,92 @@ inline void Require(bool valid, const std::string &reason) {
 }
 
 /**
+ * 用 TP4 小容量回执驱动同步生成。尾页最后一个位置可用，超限前必须收尾并允许会话复用。
+ * @param mode 关闭前缀缓存、只上报立即可用页，或同时上报安全余量。
+ * @param report 保存实际交付、增长失败原因及两次请求的执行和归还次数。
+ */
+inline void CheckDirectGrowth(const std::string &mode, json11::Json::object &report) {
+    const bool safe = mode == "direct_safe";
+    Require(safe || mode == "direct_plain" || mode == "direct_ready", "unknown direct growth check");
+    std::optional<PrefixOptions> cache;
+    if (mode != "direct_plain") cache = PrefixOptions{128};
+    constexpr size_t world = 4;
+    const std::vector<uint32_t> prompt(127, 5);
+    int batches = 0, releases = 0;
+    GenerationBackend backend;
+    backend.ranks = world;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply row{32};
+        if (cmd.op == ExecutorOp::LoadModel) {
+            row.kvPages = 1;
+            row.rankKVPages = {8, 7, 1, 6};
+            return row;
+        }
+        const bool compute = cmd.op == ExecutorOp::ExecuteBatch;
+        if (compute) {
+            const bool first = batches % 2 == 0;
+            Require(batches < 2 * (releases + 1) && cmd.step == (first ? 1u : 2u) &&
+                    cmd.start == (first ? 0 : prompt.size()) && cmd.count == (first ? prompt.size() : 1),
+                    "unexpected KV growth submitted");
+            ++batches;
+            row.computed = cmd.start + cmd.count;
+            row.token = 8 + uint32_t(cmd.step);
+            row.usage = {1, 1, 0};
+        } else if (cmd.op == ExecutorOp::BeginRequest) {
+            row.usage.slots = 1;
+        } else if (cmd.op == ExecutorOp::EndRequest) {
+            Require(cmd.reason == (releases ? FinishReason::LENGTH : FinishReason::ERROR) &&
+                    batches == 2 * (releases + 1), "unexpected direct request cleanup");
+            ++releases;
+        } else Require(cmd.op == ExecutorOp::UnloadModel, "unexpected growth operation");
+
+        if (cache && (compute || cmd.op == ExecutorOp::EndRequest)) {
+            row.readyPages = compute ? 0 : 1;
+            if (safe) row.safePages = row.readyPages;
+        }
+        std::vector<protocol::Message> messages(world);
+        for (size_t rank = 0; rank < world; ++rank)
+            messages[rank].payload = protocol::EncodeReply(cmd, row, rank);
+        if (compute) return protocol::DecodeGroupPlanReplies({cmd}, messages, world).front();
+        return protocol::DecodeGroupControlReply(cmd, messages, world);
+    };
+
+    ProcessGeneration session(std::move(backend), "host", "growth", 2048, 0.9, {1, 2048}, {}, cache);
+    GenerationOptions options;
+    options.maxNewTokens = 3;
+    std::vector<int> delivered;
+    std::string failure;
+    try {
+        session.Generate(prompt, options, "10112233445546778899aabbccddeeff", false,
+                         [&](uint32_t token, const std::vector<float> &) { delivered.push_back(int(token)); }, {});
+    } catch (const std::runtime_error &error) {
+        failure = error.what();
+    }
+    session.RequireIdle();
+    Require(failure == "next generation step exceeds resident KV capacity" && releases == 1 &&
+            delivered == std::vector<int>{9, 10}, "incorrect direct growth boundary");
+
+    options.maxNewTokens = 2;
+    const auto next = session.Generate(prompt, options, "20112233445546778899aabbccddeeff", false, {}, {});
+    Require(next.finishReason == "length" && next.tokenIds == std::vector<uint32_t>{9, 10} &&
+            releases == 2, "failed to reuse direct session");
+    session.Unload();
+    report["failure"] = failure;
+    report["delivered"] = delivered;
+    report["next"] = std::vector<int>(next.tokenIds.begin(), next.tokenIds.end());
+    report["batches"] = batches;
+    report["releases"] = releases;
+}
+
+/**
  * 检查当前物理占用和单请求下一位置的差别，卡内池规格一致。场景输入由主机固定提供。
  * @param mode 尾页、跨页、单池上限或账目异常。
  * @param report 保存实际判定和本次采用的位置、占用，不记录虚构的设备结果。
  */
 inline void CheckProgress(const std::string &mode, json11::Json::object &report) {
+    if (mode.rfind("direct_", 0) == 0) return CheckDirectGrowth(mode, report);
     ResidentKVPools pools(4, {4, 128}, {8, 4, 7, 5});
     uint32_t computed = 384;
     uint64_t occupied = 4;

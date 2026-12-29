@@ -789,6 +789,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L24c](#tp-04l24c) | [8.7.3 排队期间容量变化复查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-rejection-timing) | 已接重建后停止检查、等待复查和原序保留 | 待编译及主机验证 | 未验收 | 上限变化时复查，仍满足则保留原排队位置，确认超限则移出队列收尾 |
 | [TP-04L24c1](#tp-04l24c1) | 进程组重建后容量和拒绝证据 | 已接 Python 会话与模拟协调器 | 模拟 15/15 | 验收成功 | 只验协议、负载、历史应答和错误内容 |
 | [TP-04L24c2](#tp-04l24c2) | 新组加载后的实际容量交接 | 已接逐卡数据和负载复核 | 待设备验证 | 未验收 | 同一连接核实新容量及正常恢复生成 |
+| [TP-04L24c3](#tp-04l24c3) | [换组后补交增长失败的容量归属](../docs/tp/IMPLEMENTATION_PLAN.md#capacity-recheck) | Python 正式会话保留上一个就绪组的容量 | 4/4 模拟通过 | 验收成功 | 仅验证旧组收尾和新组执行的回执、负载与错误隔离 |
 | [TP-04L24d](#tp-04l24d) | [8.7.3 逐轮资源检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-timing) | 稠密单卡按确认进度逐轮核算，无额外全组查询 | 待验证 | 未验收 | 每轮核对实际可用资源和预算，无需重复向全部 Worker 查询上限 |
 | [TP-04L25](#tp-04l25) | [8.7.4 请求拒绝后的错误反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-rejection-next) | 已接入队前和重建复查的统一超限应答 | 待验证 | 未验收 | 确认 KV 容量超限时返回 HTTP 400 和 `kv_cache_capacity_exceeded`，说明需求、上限、缩短输入的建议和重试条件 |
 | [TP-04L25a](#tp-04l25a) | [单卡 KV 拒绝反馈的 HTTP 模拟](../docs/tp/IMPLEMENTATION_PLAN.md#kv-admission) | 正式 Python 会话和 HTTP 入口对接模拟协调器 | 13/13 通过 | 验收成功 | 覆盖 JSON、首个 SSE 事件前拒绝、等值放行、旧协议、上下文限制和错误证据隔离 |
@@ -4320,6 +4321,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l24c2"></a>
 
 **TP-04L24c2｜实际新组容量交接**　结合[重建进程验收](#tp-04ar4b)逐卡对照新组页数、共同上限和首个负载样本，检查恢复生成。稠密入口上下文限制和超限覆盖边界见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#capacity-recheck)。
+
+<a id="tp-04l24c3"></a>
+
+**TP-04L24c3｜换组时保留原增长裁决**　2026-12-29 [Python 会话模拟](../test/distributed/run_capacity_recheck.py)采用旧组 16 页、新组 18 页。修复前 `20261229T203312Z_capacity_recheck_dea16062` 退出码 1，旧组 16 页的真实裁决被拒，错误套用 18 页的终态却被接受。修复后 `20261229T203400Z_capacity_recheck_b089614b` 退出码 0，19 项通过，其中 4 项核对旧组补交和新组执行各自的正确及错用容量回执。核对已交付的首个 Token、合法终态后的会话复用、非法终态后的进程回收。容量边界仅由模拟进程构造，实际设备条件见 [TP-04L24c2](#tp-04l24c2)。
 
 <a id="tp-04l24d"></a>
 

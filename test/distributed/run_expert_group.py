@@ -19,11 +19,11 @@ BAD = ("missing", "duplicate", "misroute", "position", "round", "shape", "token"
        "leak", "missing_done", "double_done")
 
 
-def reference(directory, name):
+def reference(directory, name, *, ranks=None):
     """/** 按卡独立计算贪心结果，所有请求分别执行三级比对。 */"""
     model = weights(directory, name)
     expected = []
-    for rank in range(DEVICES.get(name, 2)):
+    for rank in range(DEVICES.get(name, 2) if ranks is None else ranks):
         request = dict(REQUEST, token_ids=[2 + rank, 5, 7][:3 - rank % 2], max_new_tokens=2)
         history = ([], [])
         for token in request["token_ids"]:
@@ -40,12 +40,13 @@ def reference(directory, name):
     return expected
 
 
-def audit(directory, name, row):
+def audit(directory, name, row, *, ranks=None):
     """/** 确认每个位置只有一个请求归属和结果，空闲卡不产出，缺失收尾记录也判故障。 */"""
     expected = json.loads((directory / "expected.json").read_text())
-    world = DEVICES.get(name, 2)
+    world = DEVICES.get(name, 2) if ranks is None else ranks
+    rounds = 2 if world == 1 else 3
     lines = (directory / f"{name}.stdout.log").read_text().splitlines()
-    if [s for s in lines if s.startswith("EP_DONE")] != [f"EP_DONE {world} 3 0 0"] or len(expected) != world:
+    if [s for s in lines if s.startswith("EP_DONE")] != [f"EP_DONE {world} {rounds} 0 0"] or len(expected) != world:
         raise ValueError("missing group completion or release")
     samples = [[] for _ in expected]
     for line in lines:

@@ -229,41 +229,8 @@ void Host(const std::string &mode) {
     std::cout << "HOST " << mode << " OK\n";
 }
 
-/**
- * 通过协调进程的公共入口启动 EP，各卡独立生成两个 Token，第二步按奇偶交错。
- * @param worker 已构建的进程后端可执行文件。
- * @param model 当前用例创建的极小权重目录。
- * @param world 使用前两个或四个可见设备。
- */
-void Device(const std::string &worker, const std::string &model, uint32_t world) {
-    Check(world == 2 || world == 4, "invalid EP group size");
-    ProcessGroupOptions options;
-    options.workerPath = worker;
-    options.expertParallel = true;
-    options.expertRoundRobin = world == 4;
-    options.startupModelType = "qwen3_5_moe";
-    options.startupModelDir = model;
-    options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
-    options.releaseRetry = {10000, 2};
-    for (uint32_t i = 0; i < world; ++i) options.devices.push_back(int(i));
-    ProcessGroup group;
-    group.Start(options);
-    ExecutorCommand load{ExecutorOp::LoadModel};
-    load.modelDir = model;
-    load.modelType = options.startupModelType;
-    load.prefillLimit = 4;
-    load.requestSlots = 2;
-    const auto info = group.ExecuteModel(load);
-    Check(info.vocab == 16 && info.rankKVPages.size() == world && info.rankFeatures.size() == world &&
-          std::find(info.enabled.begin(), info.enabled.end(), "expert_parallel") != info.enabled.end(), "bad EP load");
-
-    Check(info.rankKVPools.size() == world, "missing EP KV pools");
-    for (size_t rank = 0; rank < info.rankKVPools.size(); ++rank) {
-        const auto &pools = info.rankKVPools[rank];
-        Check(pools.size() == 1 && pools.front().layer == 1 && pools.front().keys == info.rankKVPages[rank] &&
-              pools.front().values == info.rankKVPages[rank], "wrong EP KV owner");
-    }
-
+/** 在常规专家组回归中验证自动选卡及候选范围，故障用例另行构造本卡占用。 */
+void Routing(ProcessGroup &group, uint32_t world, bool roundRobin) {
     // 显式把请求固定在卡 0，不影响轮转起点。自动准入按负载避开卡 0，纯轮转仍选卡 0。
     Check(group.ExpertParallel(), "missing expert topology");
     for (uint8_t id : {20, 21}) {
@@ -272,7 +239,7 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
         begin.prompt = {2, 5, 7};
         const auto target = id == 20 ? std::optional<size_t>{0} : std::nullopt;
         const auto reply = group.ExecuteExpertControlAsync(target, begin).get();
-        Check(reply.expertOwner == (id == 20 || options.expertRoundRobin ? 0u : 1u), "wrong automatic owner");
+        Check(reply.expertOwner == (id == 20 || roundRobin ? 0u : 1u), "wrong automatic owner");
     }
     for (uint8_t id : {20, 21}) {
         ExecutorCommand end{ExecutorOp::EndRequest, {{id}, 1}};
@@ -292,6 +259,105 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
     ExecutorCommand release{ExecutorOp::EndRequest, masked.key};
     release.reason = FinishReason::CANCELLED;
     Check(!group.ExecuteExpertControlAsync(std::nullopt, release).get().usage.slots, "masked owner leaked");
+}
+
+/**
+ * 在已有一条完成 Prefill 的请求时，让同卡第二个请求登记失败并立刻复用槽位。
+ * @param group 已有完整模型及其原始进程组。
+ * @param rank 注入登记失败的唯一归属卡，单卡时固定为零。
+ * @param keys 各卡保持活动的原请求，须保留进度和已分配页。
+ */
+void Registration(ProcessGroup &group, uint32_t rank, const std::vector<RequestKey> &keys) {
+    const auto before = group.Workers();
+    const bool ep = keys.size() > 1;
+    const auto control = [&](const ExecutorCommand &cmd) {
+        return ep ? group.ExecuteExpertControlAsync(rank, cmd).get() : group.ExecuteModel(cmd);
+    };
+    ExecutorCommand begin{ExecutorOp::BeginRequest, {{90}, 1}};
+    begin.capacity = 8;
+    begin.prompt = {2, 5};
+    try {
+        control(begin);
+        Check(false, "missing MoE allocation failure");
+    } catch (const BeginRejected &e) {
+        Check(e.Confirmed(begin.key, 1) && e.code == ExecutorCode::RESOURCE_EXHAUSTED &&
+              e.released.empty() && std::string(e.what()) == "MoE request registration failed",
+              "missing clean MoE rejection");
+    }
+
+    try {
+        group.QueryWorker(rank, {ExecutorOp::QueryState, begin.key});
+        Check(false, "retained failed registration");
+    } catch (const RequestQueryError &e) {
+        Check(e.key == begin.key && e.code == ExecutorCode::REQUEST_NOT_FOUND, "wrong missing request");
+    }
+    for (size_t i = 0; i < keys.size(); ++i) {
+        const auto local = group.QueryWorker(i, {ExecutorOp::QueryState});
+        const auto old = group.QueryWorker(i, {ExecutorOp::QueryState, keys[i]});
+        Check(local.usage.slots == 1 && local.usage.pages == 1 && old.computed == 3 - i % 2 &&
+              old.usage.slots == 1 && old.usage.pages == 1 && group.Workers().at(i).pid == before.at(i).pid,
+              "wrong previous owner");
+        std::cout << "RETAINED " << i << " " << old.computed << " " << local.usage.slots
+                  << " " << local.usage.pages << " " << before.at(i).pid << "\n";
+    }
+
+    begin.key.uuid.front() = 91;
+    const auto next = control(begin);
+    const auto both = group.QueryWorker(rank, {ExecutorOp::QueryState});
+    Check((!ep || next.expertOwner == rank) && !next.computed && next.usage.slots == 1 &&
+          !next.usage.pages && both.usage.slots == 2 && both.usage.pages == 1, "registration slot lost");
+    ExecutorCommand end{ExecutorOp::EndRequest, begin.key};
+    end.reason = FinishReason::CANCELLED;
+    const auto done = control(end);
+    const auto old = group.QueryWorker(rank, {ExecutorOp::QueryState});
+    Check(!done.usage.pages && !done.usage.slots && old.usage.pages == 1 && old.usage.slots == 1,
+          "registration changed retained resources");
+    std::cout << "REUSED " << rank << " " << both.usage.slots << " " << old.usage.slots << "\n";
+}
+
+/**
+ * 通过协调进程的公共入口启动 EP，各卡独立生成两个 Token，第二步按奇偶交错。
+ * @param worker 已构建的进程后端可执行文件。
+ * @param model 当前用例创建的极小权重目录。
+ * @param world 使用前两个或四个可见设备，登记故障还覆盖单卡。
+ * @param fault 指定故障测试的归属卡。空值执行常规专家组回归。
+ */
+void Device(const std::string &worker, const std::string &model, uint32_t world,
+            std::optional<uint32_t> fault = std::nullopt) {
+    Check(((fault && world == 1) || world == 2 || world == 4) && (!fault || *fault < world),
+          "invalid EP group size");
+    ProcessGroupOptions options;
+    options.workerPath = worker;
+    options.expertParallel = world > 1;
+    options.expertRoundRobin = world == 4;
+    options.startupModelType = "qwen3_5_moe";
+    options.startupModelDir = model;
+    options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
+    options.releaseRetry = {10000, 2};
+    for (uint32_t i = 0; i < world; ++i) options.devices.push_back(int(i));
+    ProcessGroup group;
+    group.Start(options);
+    ExecutorCommand load{ExecutorOp::LoadModel};
+    load.modelDir = model;
+    load.modelType = options.startupModelType;
+    load.prefillLimit = 4;
+    load.requestSlots = 2;
+    const auto info = group.ExecuteModel(load);
+    if (world == 1) {
+        Check(info.vocab == 16 && info.kvPages >= 16, "bad MoE load");
+    } else {
+        Check(info.vocab == 16 && info.rankKVPages.size() == world && info.rankFeatures.size() == world &&
+              std::find(info.enabled.begin(), info.enabled.end(), "expert_parallel") != info.enabled.end(), "bad EP load");
+
+        Check(info.rankKVPools.size() == world, "missing EP KV pools");
+        for (size_t rank = 0; rank < info.rankKVPools.size(); ++rank) {
+            const auto &pools = info.rankKVPools[rank];
+            Check(pools.size() == 1 && pools.front().layer == 1 && pools.front().keys == info.rankKVPages[rank] &&
+                  pools.front().values == info.rankKVPages[rank], "wrong EP KV owner");
+        }
+    }
+
+    if (!fault) Routing(group, world, options.expertRoundRobin);
 
     std::vector<RequestKey> keys(world);
     for (uint32_t i = 0; i < world; ++i) {
@@ -300,13 +366,14 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
         begin.capacity = 8;
         begin.prompt = {2 + i, 5, 7};
         if (i % 2) begin.prompt.pop_back();
-        const auto result = group.ExecuteExpertControlAsync(i, begin).get();
+        const auto result = world == 1 ? group.ExecuteModel(begin) : group.ExecuteExpertControlAsync(i, begin).get();
         Check(result.usage.slots == 1 && !result.usage.pages && !result.computed, "bad EP begin");
-        Refused([&] { group.ExecuteExpertControlAsync((i + 1) % world, begin).get(); });
+        if (world > 1) Refused([&] { group.ExecuteExpertControlAsync((i + 1) % world, begin).get(); });
     }
 
     std::cout << std::setprecision(9);
-    for (uint32_t round = 0; round < 3; ++round) {
+    const uint32_t rounds = world == 1 ? 2 : 3;
+    for (uint32_t round = 0; round < rounds; ++round) {
         std::vector<std::vector<ExecutorCommand>> plans(world);
         for (uint32_t i = 0; i < world; ++i) {
             if (round && round != 1 + i % 2) continue;
@@ -318,13 +385,15 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
             cmd.trace = true;
             plans[i].push_back(cmd);
         }
-        if (!round) {
+        if (!round && world > 1) {
             auto wrong = plans;
             std::swap(wrong[0], wrong[1]);
             Refused([&] { group.ExecuteExpertBatchAsync(wrong).get(); });
         }
         std::vector<std::vector<ExecutorReply>> replies(world);
-        if (round == 1) {
+        if (world == 1) {
+            replies.push_back(group.ExecuteModelBatch(plans.front()));
+        } else if (round == 1) {
             replies = group.ExecuteExpertBatchAsync(plans).get();
         } else {
             // 倒序提交，空闲卡没有实际行。用不同提示长度与独立输出确认逆映射。
@@ -355,12 +424,13 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
             for (float score : item.logits) std::cout << " " << score;
             std::cout << "\n";
         }
+        if (fault && !round) Registration(group, *fault, keys);
     }
 
     for (uint32_t i = 0; i < world; ++i) {
         ExecutorCommand end{ExecutorOp::EndRequest, keys[i]};
         end.reason = FinishReason::LENGTH;
-        const auto released = group.ExecuteExpertControlAsync(i, end).get();
+        const auto released = world == 1 ? group.ExecuteModel(end) : group.ExecuteExpertControlAsync(i, end).get();
         const auto free = group.QueryWorker(i, {ExecutorOp::QueryState});
         Check(!released.usage.pages && !released.usage.slots && !free.usage.pages && !free.usage.slots, "EP leak");
     }
@@ -368,7 +438,7 @@ void Device(const std::string &worker, const std::string &model, uint32_t world)
     group.Stop();
     Check(group.State() == ProcessGroupState::Stopped && group.LastError().empty() && group.Workers().empty(),
           "EP shutdown failed");
-    std::cout << "EP_DONE " << world << " 3 0 0\n";
+    std::cout << "EP_DONE " << world << " " << rounds << " 0 0\n";
 }
 } // namespace
 
@@ -376,6 +446,7 @@ int main(int argc, char **argv) {
     try {
         if (argc == 2) Host(argv[1]);
         else if (argc == 4) Device(argv[1], argv[2], std::stoul(argv[3]));
+        else if (argc == 5) Device(argv[1], argv[2], std::stoul(argv[3]), std::stoul(argv[4]));
         else throw std::invalid_argument("expected mode or worker model world");
         return 0;
     } catch (const std::exception &error) {

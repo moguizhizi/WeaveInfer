@@ -637,6 +637,10 @@ elif [[ ${1:-} == --qwen35-moe-ep-executor-only ]]; then
     shift
     name=qwen35_moe_ep_executor
     runner=run_qwen35_moe_ep_executor.py
+elif [[ ${1:-} == --qwen35-moe-registration-only ]]; then
+    shift
+    name=qwen35_moe_registration
+    runner=run_qwen35_moe_registration.py
 elif [[ ${1:-} == --qwen35-moe-ep-report-only ]]; then
     shift
     name=qwen35_moe_ep_report

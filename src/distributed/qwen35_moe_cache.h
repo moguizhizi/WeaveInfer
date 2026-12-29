@@ -4,6 +4,8 @@
 #include "distributed/qwen35_moe_shard_loader.h"
 #include <cuda_runtime_api.h>
 
+namespace weaveinfer::hicache { struct Runtime; }
+
 namespace weaveinfer::distributed::qwen35_moe {
 
 /** 本卡某请求的一层 KV 页映射。指针借用公共页池，页号序列仅在该请求持有期间有效。 */
@@ -49,8 +51,16 @@ public:
 
     /** 逐层核算设备容量。非法参数或字节溢出时抛异常。 */
     static CacheStorage Storage(const Qwen35MoeText &config, uint32_t pageTokens, uint32_t pages, uint32_t slots);
-    /** 领取一个新槽，返回实例内不会重复分配的非零句柄。首次写入前清理旧线性状态。 */
-    ContextRef Acquire(const RequestKey &key, uint32_t capacity);
+    /**
+     * 领取独立请求槽，绑定本代前缀访问记录。首次前向负责清理未恢复的状态。
+     * @param key 请求标识和资源代次。
+     * @param capacity 本代最大位置数。
+     * @param prompt 原始提示长度，排除重算时追加的已接受输出。未启用主机层时可省略。
+     * @return 实例内唯一的非零句柄，分配失败抛出异常。
+     */
+    ContextRef Acquire(const RequestKey &key, uint32_t capacity, uint32_t prompt = 0);
+    /** 预热和扩池结束后，在最终物理池上建立本加载实例独占的分层目录。 */
+    void EnableHost(const hicache::Runtime &runtime);
     static constexpr uint32_t snapshotLimit = 8; ///< 单卡每个模型实例预留的混合状态快照数。
     /** 加载时启用本卡 GPU 前缀索引，预分配不可变快照。间隔使用实际位置数，零表示默认策略。 */
     void EnablePrefixes(uint32_t tokens, uint32_t pages);

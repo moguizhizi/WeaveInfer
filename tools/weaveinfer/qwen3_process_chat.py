@@ -491,7 +491,7 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
                     "random_sampling" not in names or "single_request" in names or "host_logits" in names or
                     ("moe" in names) != (family == QWEN2_MOE_BATCH_BACKEND)):
                 raise RuntimeError(f"invalid scheduled {BATCH_EXECUTORS[family]} capability report at rank {rank}")
-            if moe and (prefix != ("prefix_cache" in report) or host or disk or missing_release):
+            if moe and (prefix != ("prefix_cache" in report) or missing_release):
                 raise RuntimeError(f"invalid Qwen3.5 MoE capability report at rank {rank}")
             if (missing_release or (host and not prefix) or (disk and not host) or
                     (tiers is not None and (prefix, host, disk) != tiers)):

@@ -212,6 +212,48 @@ public:
     }
 
     /**
+     * 供直接管理页号的执行器领取驻留段，并给缺失段分配同序目标页。各池仍独立持有引用。
+     * @param plan 本次查找保留的主机副本和驻留页。
+     * @param count 已核实快照布局的完整页数。
+     * @param targets 请求各层 K、V 的空页表。异常时已领取的引用仍归调用方清理。
+     * @param prepare 保护驻留页后复核回载和首块容量，拒绝时不触发淘汰。
+     * @return 容量不足时撤销所有驻留引用并返回假，页表不一致时抛出异常。
+     */
+    template<class Prepare>
+    bool ClaimPages(const Plan &plan, size_t count, std::vector<std::vector<int>> &targets, Prepare prepare) const {
+        if (!plan.Has(count) || targets.size() != pools.size() ||
+            std::any_of(targets.begin(), targets.end(), [](const auto &ids) { return !ids.empty(); }))
+            throw std::logic_error("invalid worker host page tables");
+
+        const auto reload = plan.ReloadPages(count);
+        std::vector<int> kept(plan.resident.begin(), plan.resident.begin() + (count - reload));
+        for (auto &ids : targets) ids.reserve(count);
+        if (!kept.empty()) {
+            for (size_t i = 0; i < pools.size(); ++i) {
+                pools[i]->Pick(kept);
+                targets[i].assign(kept.begin(), kept.end());
+            }
+        }
+        if (!prepare(reload)) {
+            for (size_t i = 0; i < pools.size(); ++i) {
+                auto &ids = targets[i];
+                while (!ids.empty()) {
+                    pools[i]->ReleasePageIndex(ids.back());
+                    ids.pop_back();
+                }
+            }
+            return false;
+        }
+
+        for (size_t i = 0; i < pools.size(); ++i) {
+            auto &ids = targets[i];
+            while (ids.size() < count) ids.push_back(pools[i]->GetUnusedPageIndex(true));
+            if (ids != targets.front()) throw std::runtime_error("inconsistent worker host page order");
+        }
+        return true;
+    }
+
+    /**
      * 按物理分量回载缺少的 KV 页和同一位置的模型状态，完成前不发布页表和进度。
      * @param access 本请求主机层访问记录。
      * @param plan 持有源槽位直至所有传输排空。

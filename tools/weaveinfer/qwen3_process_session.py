@@ -284,7 +284,7 @@ class Qwen3ProcessSession:
         if self._uses_executor and (custom_allreduce or
                 page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
             raise ValueError("Qwen3.5 process requires FP16, page=128, tokens=2048 and no custom allreduce")
-        self._prefix_options = None  # 仅稠密进程协议使用，两个零表示默认保存策略。
+        self._prefix_options = None  # 进程执行器的前缀参数，两个零表示默认保存策略。
         if (type(snapshot_pages) is not int or
                 (snapshot_pages != -1 and not 1 <= snapshot_pages <= 2147483647 // 128) or
                 (snapshot_tokens is not None and (type(snapshot_tokens) is not int or
@@ -699,8 +699,12 @@ class Qwen3ProcessSession:
                     if self._family in BATCH_EXECUTORS and (native_config or
                             "WEAVEINFER_WORKER_WEIGHT_OFFLOAD" in environment):
                         raise ValueError("scheduled TP requires resident weights without HiCache")
-                    if self._family == QWEN35_MOE_BACKEND and native_config:
-                        raise ValueError("Qwen3.5 MoE does not support HiCache")
+                    if self._family == QWEN35_MOE_BACKEND and native_config and (
+                            self._expert_routing is not None or not self.prefix_cache or
+                            native_config.get("enable_hierarchical_cache") is not True or
+                            native_config.get("enable_metrics") or native_config.get("reload_experiment") or
+                            native_config.get("hicache_write_policy") not in ("write_through", "write_through_selective")):
+                        raise ValueError("MoE HiCache requires single-GPU prefix caching and a write-through policy")
                     self._disk_prefix = "hicache_disk_dir" in native_config
                     self._host_prefix = native_config.get("enable_hierarchical_cache") is True
                 self._process = self._stack.enter_context(isolated_process(

@@ -3,6 +3,8 @@
 #include "distributed/qwen35_moe_shard_loader.h"
 #include <nccl.h>
 
+namespace weaveinfer::hicache { struct Runtime; }
+
 namespace weaveinfer::distributed::qwen35_moe {
 
 /** Worker 预读期间持有本实例的路径和本卡权重索引。只有相同目录及并行身份的加载才能复用。 */
@@ -19,7 +21,9 @@ std::shared_ptr<Prepared> Prepare(const LoadParams &hint);
  * @param registry 当前 Worker 的模型工厂表。
  * @param prepared 可选的本卡索引，只在目录、Rank 和通信组大小都匹配时消费。
  * @param experts 由 Worker 持有至模型卸载的 NCCL 组，普通单卡传空。
+ * @param host 本卡分层缓存预算，借用至卸载。仅单卡且启用前缀时允许提供。
  */
-void Register(ExecutorRegistry &registry, std::shared_ptr<Prepared> prepared = nullptr, ncclComm_t experts = nullptr);
+void Register(ExecutorRegistry &registry, std::shared_ptr<Prepared> prepared = nullptr, ncclComm_t experts = nullptr,
+              const hicache::Runtime *host = nullptr);
 
 } // namespace weaveinfer::distributed::qwen35_moe

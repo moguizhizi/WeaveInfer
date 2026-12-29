@@ -1420,7 +1420,7 @@ int main(int argc, char **argv) {
                 case Kind::LoadQwen3:
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
                     if (runtime.hierarchicalCache && runtime.hierarchicalCache->config.diskBytes)
-                        throw std::runtime_error("disk prefixes require the Qwen3.5 dense executor");
+                        throw std::runtime_error("disk prefixes require Qwen3.5 dense TP or single-GPU MoE");
 #endif
                     if (!initialized) {
                         throw std::runtime_error("LoadQwen3 before Initialize");

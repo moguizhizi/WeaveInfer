@@ -54,8 +54,8 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
         RegisterFullAttentionBatch(registry, comm, *reduce, std::move(*startup->full));
     } else {
         RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
-        if (!host && !graph && parallel.world == 1)
-            qwen35_moe::Register(registry, startup ? std::move(startup->moe) : nullptr);
+        if (parallel.world == 1)
+            qwen35_moe::Register(registry, startup ? std::move(startup->moe) : nullptr, nullptr, host);
     }
     if (const auto *slots = std::getenv("WEAVEINFER_TRACE_DECODE_SLOTS"))
         traceDecodeSlots = slots[0] == '1' && !slots[1];

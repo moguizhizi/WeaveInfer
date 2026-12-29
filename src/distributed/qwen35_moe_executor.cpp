@@ -3,6 +3,7 @@
 #include "distributed/startup_schedule.h"
 #include "distributed/kv_page_demand.h"
 #include "startup_cache.h"
+#include "hicache.h"
 #include "worker_cuda.h"
 #include "worker_cuda_graph.h"
 #include "worker_nccl.h"
@@ -102,7 +103,7 @@ struct Runtime {
     uint8_t *draft = nullptr;               ///< 本卡独立的预测 KV、尾部隐藏行和本批主模型隐藏行。
     size_t kvBytes = 0;                     ///< 每槽单个预测 K 或 V 连续区的字节数。
     size_t slotBytes = 0;                   ///< 每槽预测 KV 与各验证位置隐藏行的合计字节数。
-    bool prefix = false;                   ///< 启动时固定，仅启用本卡 GPU 完整页和混合状态快照。
+    bool prefix = false;                   ///< 启动时固定，启用本卡完整页和混合状态快照，分层备份按配置选择。
     bool pending = false;                   ///< 从进入设备写入期到完成回执消费期间禁止复用。
     bool isolated = false;                  ///< 未能确认设备访问或运算失败时隔离本实例。
     RegistrationProbe registration = RegistrationProbe::None; ///< 本次加载独有，仅在指定的首次登记失败时消费。
@@ -589,6 +590,7 @@ struct Runtime {
 /** 本卡文本模型执行器。异步前向只有一个写入批次，各请求独立维护位置和代次。 */
 class Executor final : public IModelExecutor {
     ncclComm_t experts;                  ///< 本地注册时借用的专用 EP 组。空值禁止多卡加载。
+    const hicache::Runtime *host;       ///< 仅单卡使用的 Worker 预算，借用至卸载，不持有主机页。
     std::shared_ptr<Prepared> prepared;  ///< 同一 Worker 预读的可选索引，首次匹配后消费。
     std::shared_ptr<Runtime> runtime;    ///< 已发布的运行环境，卸载前确认无使用者。
     ReleaseHistory released;            ///< 本实例的历史回执，仅保存主机元数据。
@@ -771,11 +773,19 @@ class Executor final : public IModelExecutor {
     }
 
 public:
-    Executor(std::shared_ptr<Prepared> startup, ncclComm_t group) : experts(group), prepared(std::move(startup)) {}
+    Executor(std::shared_ptr<Prepared> startup, ncclComm_t group, const hicache::Runtime *tiers)
+        : experts(group), host(tiers), prepared(std::move(startup)) {}
 
     Result<ModelInfo> LoadModel(const LoadParams &p) override {
         if (runtime) return ExecutorError{Code::BUSY, Scope::Worker, "MoE model already loaded"};
         const auto &group = p.parallel;
+        if (host) {
+            const auto &config = host->config;
+            if (experts || !p.options.prefixCache || !config.enabled || config.metrics ||
+                !config.reloadExperiment.empty() || config.writePolicy == "write_back" ||
+                (config.snapshotTokens && uint32_t(config.snapshotTokens) != p.options.snapshotTokens))
+                return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "invalid MoE host cache options"};
+        }
         if (p.modelType != "qwen3_5_moe" || group.rank >= group.world || group.world > uint32_t(INT_MAX) ||
             bool(experts) != (group.world > 1) || group.device < 0 ||
             p.modelDir.empty() || p.limits.pages != minimumPages || !p.limits.slots || p.limits.slots > minimumPages ||
@@ -803,6 +813,11 @@ public:
             if (!loader) loader = std::make_unique<Qwen35MoeShardLoader>(p.modelDir, group.rank, group.world, p.options.mtp);
             auto next = std::make_shared<Runtime>(p, *loader, experts);
             next->Warmup(p, *loader);
+            if (host) {
+                next->cache->EnableHost(*host);
+                next->info.enabled.push_back("host_prefix");
+                if (host->config.diskBytes) next->info.enabled.push_back("disk_prefix");
+            }
             next->registration = diagnostic;
             // 扩池可能更换整个缓存实例，只公布预热结束时仍在所有者手中的物理页池。
             next->info.kvPools = next->cache->PoolReport(loader->Plan());
@@ -841,7 +856,7 @@ public:
         ContextRef acquired = 0;
         try {
             BeginInfo info{p.key, 0, 0, {0, 1, 0}, false, contextPool};
-            acquired = r.cache->Acquire(p.key, p.capacityTokens);
+            acquired = r.cache->Acquire(p.key, p.capacityTokens, uint32_t(p.input->size() - p.accepted));
             info.context = acquired;
             bool inserted = false;
             auto probe = RegistrationProbe::None;
@@ -1004,9 +1019,10 @@ std::shared_ptr<Prepared> Prepare(const LoadParams &hint) {
     return prepared;
 }
 
-void Register(ExecutorRegistry &registry, std::shared_ptr<Prepared> prepared, ncclComm_t experts) {
-    registry.Register("qwen3_5_moe", [prepared = std::move(prepared), experts] {
-        return std::make_unique<Executor>(prepared, experts);
+void Register(ExecutorRegistry &registry, std::shared_ptr<Prepared> prepared, ncclComm_t experts,
+              const hicache::Runtime *host) {
+    registry.Register("qwen3_5_moe", [prepared = std::move(prepared), experts, host] {
+        return std::make_unique<Executor>(prepared, experts, host);
     });
 }
 

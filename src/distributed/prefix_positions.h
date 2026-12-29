@@ -36,6 +36,11 @@ public:
         return pages && pages <= Pages && entries[pages - 1];
     }
 
+    /** 单卡按完整页位置借用本地候选。多卡仍须通过 SelectIncluding 协商共同位置。 */
+    const Entry *At(size_t pages) const {
+        return Has(pages) ? entries[pages - 1] : nullptr;
+    }
+
     /**
      * 选择最长共同前缀。即使本卡全未命中也必须参加同一次协商。
      * @param intersect 对每个位置的 0/1 标志原地取组内最小值，单卡时保持原值。

@@ -78,8 +78,6 @@ void ValidateMoe(const ExecutorCommand &cmd, const std::vector<int> &devices,
         if (!replies[rank]) continue;
         const auto &reply = *replies[rank];
         const auto where = "rank=" + std::to_string(rank) + " gpu=" + std::to_string(devices[rank]) + " ";
-        if (std::find(reply.enabled.begin(), reply.enabled.end(), "host_prefix") != reply.enabled.end())
-            throw std::runtime_error(where + "unsupported MoE host prefix");
         if (LocalMtpLimit(reply.enabled, cmd.mtp) != expected.Plan().draftLimit)
             throw std::runtime_error(where + "unexpected MoE prediction limit");
         if (reply.vocab != expected.Plan().vocab)

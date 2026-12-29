@@ -67,7 +67,7 @@ void ValidateFullAttentionTP(const ExecutorCommand &cmd, const std::vector<int> 
  */
 void ValidateMoe(const ExecutorCommand &cmd, const std::vector<int> &devices,
                  const std::vector<std::optional<ExecutorReply>> &replies) {
-    if (devices.size() > size_t(std::numeric_limits<int>::max()) || (cmd.prefix && cmd.mtp) ||
+    if (devices.size() > size_t(std::numeric_limits<int>::max()) ||
         ((cmd.prefix || cmd.mtp) && devices.size() != 1))
         throw std::runtime_error("unsupported Qwen3.5 MoE load configuration");
     if (std::none_of(replies.begin(), replies.end(), [](const auto &r) { return r.has_value(); })) return;

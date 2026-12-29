@@ -258,7 +258,7 @@ uint32_t Cache::ReadyPages() const {
 
 void Cache::EnablePrefixes(uint32_t tokens, uint32_t pages) {
     const uint32_t page = impl->limit.pageTokens;
-    if (!impl->active.empty() || impl->prefixes || impl->banks != 1 || page != 128 ||
+    if (!impl->active.empty() || impl->prefixes || page != 128 ||
         !PrefixOptions{tokens, pages}.Valid(page))
         throw std::invalid_argument("invalid MoE prefix configuration");
     impl->interval = tokens ? tokens : (pages ? pages : 16u) * page;
@@ -308,17 +308,23 @@ void Cache::Restore(BeginInfo &info, const RestorePlan &plan, const std::vector<
     info.safePages = room.second;
 }
 
-void Cache::Publish(const BatchItem &item, const std::vector<uint32_t> &input, cudaStream_t stream) {
+void Cache::Publish(const BatchItem &item, const std::vector<uint32_t> &input, cudaStream_t stream,
+                    const std::vector<uint32_t> &candidates) {
     auto &slot = impl->Find(item.key, item.context);
     if (!impl->prefixes || slot.stage != Stage::Idle || !stream || slot.inputs.size() != item.start ||
-        slot.completed != item.start + item.count || item.draftCount)
+        slot.completed <= item.start || slot.completed - item.start > item.count || candidates.size() != item.draftCount)
         throw std::logic_error("unconfirmed MoE prefix input");
+
     if (item.phase == Phase::Prefill) {
-        if (slot.completed > input.size()) throw std::logic_error("invalid MoE prefix input");
+        if (slot.completed > input.size() || slot.completed - item.start != item.count || item.draftCount)
+            throw std::logic_error("invalid MoE prefix input");
         slot.inputs.insert(slot.inputs.end(), input.begin() + item.start, input.begin() + slot.completed);
     } else {
-        if (item.count != 1 || !item.decodeId) throw std::logic_error("missing MoE decode ID");
+        if (item.count != 1ull + item.draftCount || !item.decodeId) throw std::logic_error("missing MoE decode ID");
+        // 第一个位置是上轮真实输出。验证末尾的补采样尚未作为输入，不能进入 KV 前缀。
+        const auto kept = slot.completed - item.start - 1;
         slot.inputs.push_back(int(*item.decodeId));
+        slot.inputs.insert(slot.inputs.end(), candidates.begin(), candidates.begin() + kept);
     }
 
     if (slot.completed % impl->limit.pageTokens ||

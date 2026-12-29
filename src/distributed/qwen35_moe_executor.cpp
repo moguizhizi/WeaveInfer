@@ -37,6 +37,7 @@ struct Request {
     TokenBufferRef prompt;   ///< 含抢占前已接受的历史，重算期仍按 Prefill 输入。
     uint32_t capacity;       ///< 当前代次允许写入的位置数上限。
     uint64_t step;           ///< 下一次应交给采样器的生成步，从一开始。
+    bool restored = false;    ///< 本代实际恢复了主模型前缀，快照不含预测 KV，保持普通解码至本代结束。
     std::optional<uint32_t> draftLength{}; ///< 本代预测 KV 有效长度，空表示未维护，零表示仅保留首个隐藏行。
     uint32_t tail{};         ///< 槽内最后一个已保留的主模型隐藏行，下一轮与真实输入配对。
 };
@@ -219,6 +220,7 @@ struct Runtime {
                 *req.draftLength + 1 != item.start || ids.size() != item.draftCount)
                 throw std::logic_error("stale MoE verification");
             const auto pages = cache->Retain(item, end);
+            if (prefix) cache->Publish(item, *req.prompt, stream, ids);
             req.tail = end - item.start - 1;
             req.draftLength = end - 1;
             if (std::getenv("WEAVEINFER_QWEN35_MTP_TRACE") && item.decodeId) {
@@ -309,10 +311,22 @@ struct Runtime {
     }
 
     /**
+     * 在本段设备访问完成后推进非验证输入，保证同轮分段和跨轮分块的预测历史一致。
+     * @param item 已完成的 Prefill 段或普通解码项。候选验证必须经采样器确认后单独提交。
+     */
+    void CommitInput(const BatchItem &item) {
+        auto &req = active.at(item.key.uuid);
+        if (prefix) cache->Publish(item, *req.prompt, stream);
+        if (item.prepareDraft) req.draftLength = item.start + item.count - 1;
+        req.tail = 0;
+        if (item.sampleStep) ++req.step;
+    }
+
+    /**
      * 在真实快照边界分段前向。先确保整批页数足够，合并同轮各请求的中间段，
      * 只在最后一批保留原采样顺序和 Decode 行。对外仍返回原计划的进度与新增页数。
      * @param items 预检过的有效项，返回时仅保留各自的末段，供异步完成路径确认。
-     * @param tokens 紧凑输入。前缀路径不启用预测，Decode 行始终保留设备输入引用。
+     * @param tokens 紧凑输入。分段只拆 Prefill，Decode 保留设备输入引用和完整验证区间。
      * @param expertRows 专家通信行数，专家组不启用本卡前缀分段。
      * @return 首次提交前容量不足返回假。已写入后失败抛出异常，由调用方隔离本卡。
      */
@@ -344,8 +358,7 @@ struct Runtime {
             if (!Start(parts, inputs, 0)) throw std::logic_error("lost MoE prefix capacity");
             RequireWorkerCuda(cudaEventSynchronize(done), "confirm MoE snapshot boundary");
             if (!Poll(parts)) throw std::logic_error("unconfirmed MoE snapshot boundary");
-            for (const auto &part : parts)
-                cache->Publish(part, *active.at(part.key.uuid).prompt, stream);
+            for (const auto &part : parts) CommitInput(part);
         }
 
         for (auto &item : items) {
@@ -465,8 +478,10 @@ struct Runtime {
         prefix = p.options.prefixCache;
         if (prefix) {
             info.enabled.push_back("prefix_cache");
-            info.convolution.snapshots = CacheBytes(per.convolution, Cache::snapshotLimit);
-            info.recurrent.snapshots = CacheBytes(per.recurrent, Cache::snapshotLimit);
+            // 活动槽需要多个候选状态，前缀快照只复制已保留的一份主模型状态。
+            const auto banks = 1ull + c.draftLimit;
+            info.convolution.snapshots = CacheBytes(per.convolution / banks, Cache::snapshotLimit);
+            info.recurrent.snapshots = CacheBytes(per.recurrent / banks, Cache::snapshotLimit);
             charge(info.convolution.snapshots, true);
             charge(info.recurrent.snapshots, true);
         }
@@ -644,6 +659,9 @@ class Executor final : public IModelExecutor {
             const uint64_t end = uint64_t(item.start) + item.count;
             const auto length = req.prompt->size();
             const bool prefill = item.start < length;
+            // 公共 Worker 仅声明采样条件允许预测。本卡命中快照时不具备预测层历史，
+            // 本代不回报下一轮预测额度，已下发的非法候选仍由下方检查拒绝。
+            if (req.restored) item.prepareDraft = false;
             if (!(req.key == item.key) || req.context != item.context || !owners.insert(item.context).second ||
                 item.offset != offset || !item.count || item.count > UINT32_MAX - offset || !item.pageMap.empty() ||
                 (item.prepareDraft && !r.draft) || (item.start && item.prepareDraft != bool(req.draftLength)) ||
@@ -720,15 +738,19 @@ class Executor final : public IModelExecutor {
             mutable -> std::optional<Result<BatchReport>> {
             try {
                 if (!held->Poll(items)) return std::nullopt;
+                bool verifying = false;
                 for (const auto &item : items) {
-                    auto &req = held->active.at(item.key.uuid);
-                    if (item.draftCount) continue;
-                    if (held->prefix) held->cache->Publish(item, *req.prompt, held->stream);
-                    if (item.prepareDraft) req.draftLength = item.start + item.count - 1;
-                    req.tail = 0;
-                    if (item.sampleStep) ++req.step;
+                    if (item.draftCount) verifying = true;
+                    else held->CommitInput(item);
                 }
                 held->ReportRoom(report);
+                if (verifying && held->prefix) {
+                    // 所有请求的采样都完成后再读一遍。回退候选可能释放页，发布快照也可能改变引用。
+                    report.retainedRoom = [held] {
+                        if (held->isolated || held->pending) throw std::logic_error("unconfirmed MoE verification");
+                        return held->cache->PageRoom();
+                    };
+                }
                 return std::move(report);
             } catch (const ExecutorFailure &e) {
                 held->isolated = true;
@@ -751,7 +773,7 @@ public:
             bool(experts) != (group.world > 1) || group.device < 0 ||
             p.modelDir.empty() || p.limits.pages != minimumPages || !p.limits.slots || p.limits.slots > minimumPages ||
             p.limits.bytes || (p.options.graph && experts) || p.options.precision != "float16" ||
-            (p.options.prefixCache && (experts || p.options.mtp)) ||
+            (p.options.prefixCache && experts) ||
             (!p.options.prefixCache && (p.options.snapshotPages || p.options.snapshotTokens)) ||
             p.options.pageSize != pageSize ||
             (p.options.mtp && (experts || !p.options.selectDraft)) ||
@@ -826,7 +848,11 @@ public:
                                                                p.capacityTokens, p.accepted + 1}).second;
                 if (!inserted) throw std::logic_error("duplicate MoE request registration");
                 if (probe == RegistrationProbe::After) throw std::bad_alloc();
-                if (p.restore) r.cache->Restore(info, *p.restore, *r.active.at(p.key.uuid).prompt, r.stream);
+                if (p.restore) {
+                    auto &req = r.active.at(p.key.uuid);
+                    r.cache->Restore(info, *p.restore, *req.prompt, r.stream);
+                    req.restored = info.restoredTokens != 0;
+                }
                 return Completion<BeginInfo>(std::move(info));
             } catch (...) {
                 if (inserted) r.active.erase(p.key.uuid);

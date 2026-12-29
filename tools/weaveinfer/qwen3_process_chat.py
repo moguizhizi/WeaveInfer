@@ -464,8 +464,7 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
             "model_features" not in report or "prefix_cache" in report or mtp):
         raise RuntimeError(f"incomplete scheduled {BATCH_EXECUTORS[family]} startup report")
     if family == QWEN35_MOE_BACKEND and ("startup_attempts" not in report or "model_features" not in report or
-                                       ("prefix_cache" in report and (mtp or expert_routing is not None)) or
-                                       (mtp and expert_routing is not None)):
+                                       (expert_routing is not None and ("prefix_cache" in report or mtp))):
         raise RuntimeError("incomplete or unsupported Qwen3.5 MoE startup report")
     if cuda_graph or mtp or "mtp" in report or "mtp_limit" in report or "model_features" in report:
         slots = report["startup_attempts"][-1]["max_batch"] if "startup_attempts" in report else 1

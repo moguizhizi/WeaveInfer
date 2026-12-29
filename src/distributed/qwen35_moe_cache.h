@@ -56,8 +56,15 @@ public:
     void EnablePrefixes(uint32_t tokens, uint32_t pages);
     /** 在新槽内引用匹配的完整页，复制对应状态并回报实际恢复位置、共享来源和容量。 */
     void Restore(BeginInfo &info, const RestorePlan &plan, const std::vector<uint32_t> &input, cudaStream_t stream);
-    /** 仅在前向确认后记入本次真实输入。满足保存边界时冻结整页并发布本槽独立快照。 */
-    void Publish(const BatchItem &item, const std::vector<uint32_t> &input, cudaStream_t stream);
+    /**
+     * 仅在主模型确认进度后记入真实输入，按完整页冻结共享引用并复制当前线性状态。
+     * @param item 原始批次项，验证时保留完整候选数，必须已完成接受或回退。
+     * @param input 本代原始输入，仅在 Prefill 时使用。
+     * @param stream 当前槽绑定的前向流，快照复制完成后才能复用该槽。
+     * @param candidates 本轮全部候选，只发布已保留位置覆盖的连续前缀，不含下一次输入。
+     */
+    void Publish(const BatchItem &item, const std::vector<uint32_t> &input, cudaStream_t stream,
+                 const std::vector<uint32_t> &candidates = std::vector<uint32_t>());
     /** 按本代冻结范围区分解除引用和归还私有页，核对仍由其他活动请求使用的页数。 */
     void DescribeRelease(ReleaseInfo &info, ContextRef context, const char *pool) const;
     /** 返回所有池中立即可用、安全回收后可用的最小页数，仅用于已启用前缀的实例。 */

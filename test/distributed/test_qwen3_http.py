@@ -88,6 +88,19 @@ class HTTPTests(unittest.TestCase):
         self.assertEqual(self.service.health()["model_load_count"], 1)
         self.assertFalse(self.tokenizer.apply_chat_template.call_args.kwargs["enable_thinking"])
 
+    def test_user_stop_hidden_in_completion(self):
+        self.tokenizer.decode.side_effect = lambda ids, **kwargs: str(ids) if ids else ""
+        status, body = self.call(payload=dict(self.payload, stop_token_ids=[1]))
+        self.assertEqual(status, 200)
+        self.assertEqual(body["choices"][0]["message"]["content"], "")
+        self.assertEqual(body["choices"][0]["finish_reason"], "stop")
+        self.assertEqual(body["usage"]["completion_tokens"], 1)
+
+    def test_user_stop_invalid_id(self):
+        self.assertEqual(self.call(payload=dict(self.payload, stop_token_ids=[False]))[0], 400)
+        self.assertEqual(self.call(payload=dict(self.payload, stop_token_ids=[17]))[0], 400)
+        self.assertFalse(list(self.session.output.glob("request-*.response.json")))
+
     def test_fifo_queue_full_and_cancel_waiter(self):
         active = self.pool.submit(self.call, payload=dict(self.payload, max_tokens=16), request_id="active")
         self.wait_health(lambda h: h["active_request_id"] == "active")

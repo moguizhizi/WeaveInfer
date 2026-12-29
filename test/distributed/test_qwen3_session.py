@@ -312,6 +312,9 @@ def fixture():
                       workers=workers, reusable=True, request=request, token_ids=[request["token_ids"][0]],
                       finish_reason="eos" if request["token_ids"][0] in request.get("eos_token_ids", []) else "length",
                       cache_after_generate=cache)
+        if (result["finish_reason"] != "eos" and result["token_ids"][0] in request.get("stop_token_ids", [])
+                and mode != "ignore_stop"):
+            result["finish_reason"] = "stop"
         if (mode in ('graph_normal', 'graph_stale', 'dp_smoke') or mode.startswith(('ar_', 'prefix_', 'dp_routing', 'dp_load'))) and request.get('max_new_tokens', 0) > 0:
             result['token_ids'] *= request['max_new_tokens']
             result['steps'] = [dict(token_id=token) for token in result['token_ids']]
@@ -522,6 +525,27 @@ class SessionTests(unittest.TestCase):
                 session.generate(dict(self.request, max_new_tokens=16), on_token=fail)
             self.assertEqual(session.state, "ready")
             self.assertEqual(session.generate(self.request)["id"], 2)
+
+    def test_user_stop_and_eos_precedence(self):
+        with self.session() as session:
+            seen = []
+            request = dict(self.request, max_new_tokens=5, stop_token_ids=[1])
+            self.assertEqual(session.generate(request, on_token=seen.append)["finish_reason"], "stop")
+            self.assertEqual(seen, [1])
+            self.assertEqual(session.generate(dict(request, eos_token_ids=[1]))["finish_reason"], "eos")
+            self.assertEqual(session.generate(self.request)["finish_reason"], "length")
+
+    def test_user_stop_past_boundary(self):
+        seen = []
+        with self.assertRaisesRegex(RuntimeError, "out-of-order token event"):
+            with self.session("stream_burst") as session:
+                session.generate(dict(self.request, max_new_tokens=2, stop_token_ids=[1]), on_token=seen.append)
+        self.assertEqual(seen, [1])
+
+    def test_user_stop_wrong_reason(self):
+        with self.assertRaisesRegex(RuntimeError, "invalid session stopping condition"):
+            with self.session("ignore_stop") as session:
+                session.generate(dict(self.request, stop_token_ids=[1]))
 
     def test_stream_protocol_corruption_fails_closed(self):
         for mode in ("stream_bad_index", "stream_bad_id", "stream_bad_token", "stream_missing", "stream_mismatch", "stream_error_float"):

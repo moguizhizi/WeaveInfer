@@ -66,8 +66,9 @@ std::string Peers(const std::string &name) {
  */
 std::string Generate(const std::string &name) {
     const bool pair = name == "startup_fail" || name == "basic" || name == "share" || name == "switch";
-    const bool single = name == "single" || name == "single_stop" || name == "single_switch";
-    const bool stop = name == "single_stop" || name == "stop";
+    const bool single = name == "single" || name == "single_stop" || name == "single_switch" || name == "single_user_stop";
+    const bool userStop = name == "single_user_stop" || name == "user_stop";
+    const bool stop = userStop || name == "single_stop" || name == "stop";
     const bool resume = name == "switch" || name == "single_switch" || name == "resume";
     const bool random = name == "random";
     const bool trace = name == "trace";
@@ -89,6 +90,7 @@ std::string Generate(const std::string &name) {
             reply.rankFeatures = {reply.enabled};
         } else if (cmd.op == ExecutorOp::BeginRequest) {
             Check(cmd.guard && held.emplace(id, 0).second);
+            if (userStop) Check(cmd.guard->eos == std::vector<uint32_t>({3, 9}));
             reply.usage.slots = 1;
         } else if (cmd.op == ExecutorOp::EndRequest) {
             Check(held.erase(id) == 1);
@@ -164,11 +166,18 @@ std::string Generate(const std::string &name) {
     GenerationOptions options;
     options.maxNewTokens = output;
     if (random) options.temperature = 0.7;
-    if (stop) options.eosTokenIds = {3};
+    if (userStop) {
+        options.eosTokenIds = {9};
+        options.stopTokenIds = {3, 3, 9};
+    } else if (stop) {
+        options.eosTokenIds = {3};
+        options.stopTokenIds = {3};
+    }
     const auto uuid = [](uint32_t id) { return std::to_string(id) + "0112233445546778899aabbccddeeff"; };
     auto confirm = [&](uint32_t id, const GenerationResult &result) {
         Check(held.count(id) == 0 && result.tokenIds == delivered.at(id));
         Check(result.tokenIds.size() == (stop ? 3 : output));
+        Check(result.finishReason == (userStop ? "stop" : stop ? "eos" : "length"));
         for (uint32_t j = 0; j < result.tokenIds.size(); ++j) Check(result.tokenIds[j] == j + 1);
     };
     if (single) {

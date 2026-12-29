@@ -68,6 +68,12 @@ class ProcessEntryTests(unittest.TestCase):
         self.assertEqual(model.state, 'closed')
         self.assertTrue((model.output / 'session/shutdown.json').exists())
 
+    def test_user_stop_text_and_stream(self):
+        with make_normal_llm_model(self.args()) as model:
+            self.assertEqual(model.response("你好", max_length=1, stop_token_ids=[1]), "")
+            self.assertEqual("".join(model.stream_response("你好", max_length=1, stop_token_ids=[1])), "")
+            self.assertEqual(model.response("你好", max_length=1), "答")
+
     def test_generator_close_cancels_and_next_request_reuses_session(self):
         with make_normal_llm_model(self.args()) as model:
             stream = model.stream_response('你好', max_length=16)

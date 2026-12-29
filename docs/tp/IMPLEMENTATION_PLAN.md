@@ -1998,10 +1998,25 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 1. [C++ 协调器](../../tools/src/moe_generate.cpp)通过 `round_request_identity=1` 声明支持。Begin 绑定，Decode、End 必须沿用原标识。带标识请求不能与无标识的活动动作混排。同轮重复标识在下发前拒绝。
 2. [C++ 进程组](../../src/distributed/process_group.cpp)使用动作高位标记附加的 16 字节 UUID。[Worker](../../tools/src/tp_worker.cpp)解码后由 [CUDA C++ 层执行器](../../src/distributed/qwen3_layer.cu)在本卡主机侧校验，收尾同步并归还页后清除绑定。原有 Eager、图回放和专家通信顺序保持不变。
-3. Worker 应答携带相同 UUID，包含无分数的 End。协调器先校验所有卡再采样，Python 再按卡核对整轮身份，错配时隔离进程组，禁止交付该轮 Token 或确认回收。
+3. Worker 应答携带相同 UUID，包含无分数的 End。协调器校验所有卡后再交付设备采样结果或执行兼容主机采样，Python 再按卡核对整轮身份，错配时隔离进程组，禁止交付该轮 Token 或确认回收。
 4. 未声明能力的旧协调器保留原帧，UUID 仅在 Python 侧保留。P/D 传输键继续独立使用。兼容协议不提供端到端身份确认。
 
 [Python 回归](../../test/distributed/test_moe_request_identity.py)覆盖取消、复用、重复、非法标识、错位回执和旧帧。[C++ 主机检查](../../test/distributed/compat_batch_check.cpp)由 `--qwen2-moe-batch-only` 的构建目录模式调度，另有 5 个 EP 槽绑定用例。主机检查、模拟轮次与实际设备执行分开验收，见 [TP-04Tc](../../project/TODO.md#tp-04tc)～[TP-04Te](../../project/TODO.md#tp-04te)。
+
+<a id="moe-round-sampling"></a>
+
+#### Qwen2 MoE 联合轮次的本卡采样
+
+此处对应 Attention DP/EP，单个请求的 Attention 为 TP1。专家层继续使用原 NCCL 组，采样仅使用请求所属卡的完整词表。普通 TP 使用[分片汇总与结果广播](#compat-device-sampling)。
+
+| 模块与语言 | 职责和边界 |
+| --- | --- |
+| [服务会话](../../tools/weaveinfer/qwen_moe_process_session.py)，Python | 依据就绪能力传递请求身份及从 1 开始的生成步。首步带提示词和固定参数。普通续算不携带主机 Token，教师强制诊断显式提供输入。先检查整轮回执、采样步和输出，再交付各卡结果 |
+| [协调器](../../tools/src/moe_generate.cpp)、[进程组](../../src/distributed/process_group.cpp)及[轮次协议](../../src/distributed/moe_round_protocol.h)，C++ | 各 Worker 在模型加载时确认完整词表宽度，宽度不一致或采样区分配失败则启动失败。有效词表不超过 250000 时发布设备能力。宽度超过此上限但仍能装入带 UUID 的兼容帧时明确报告主机参考路径。旧会话和 P/D 保留原输入及主机分数协议 |
+| [Worker](../../tools/src/tp_worker.cpp)及[本卡采样适配器](../../src/distributed/moe_round_sampling.h)，C++ | 每卡独立管理结果槽与排序区，计入本卡 512 MiB 工作区。保留原 EP 的 32 位 MT19937 抽样序列，重复惩罚仅使用本请求输出。检查请求身份、生成步和分数引用归还。End 同步回收后清除历史并撤销结果槽的读取资格 |
+| [前向](../../src/distributed/qwen3_layer.cu)与[公共采样](../../src/distributed/executor_sampling.cu)，CUDA C++ | 前向交付本卡 FP32 词表行，采样在图外执行。Eager 直接读取本卡结果槽，图回放前在设备上转换到固定输入。正常生成仅回传选中的 ID 和控制字段，诊断才读回原始分数。当前按轮确认，未启用跨轮提前提交 |
+
+[会话模拟](../../test/distributed/test_moe_round_sampling.py)和[协议主机检查](../../test/distributed/compat_batch_check.cpp)分别覆盖会话和二进制帧。[兼容对照](../../test/distributed/run_qwen2_moe_compat.py)核对新旧入口结果，[完整前向回归](../../test/distributed/run_qwen_moe_full.py)核对实际设备步、输入来源和逐步输出。验收范围见 [TP-04O5a](../../project/TODO.md#tp-04o5a) 至 [TP-04O5d](../../project/TODO.md#tp-04o5d)。
 
 <a id="dp-isolation"></a>
 

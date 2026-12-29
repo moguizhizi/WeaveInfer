@@ -3,6 +3,10 @@
 #include "json11.hpp"
 #include <cmath>
 #include <cstddef>
+#include <iomanip>
+#include <limits>
+#include <locale>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -74,6 +78,47 @@ inline json11::Json ParseSessionObject(const std::string &body) {
     }
     if (fields != SessionFields(result)) throw std::runtime_error("duplicate session JSON key");
     return result;
+}
+
+/**
+ * 将生成回执追加到单次报告或常驻响应帧，保留原请求中采样参数的双精度值。
+ *
+ * json11 默认只输出小数点后 12 位，可能将非零温度写成零。只展开回执和原请求
+ * 两层对象，Token 数组、步骤记录、诊断数据及不带请求的中间事件仍由原编码器输出。
+ * @param message 本次回执或其 request 对象，不修改请求及实际采样参数。
+ * @param out 调用方独占的输出，可已有帧头占位。编码失败时不得发送部分内容。
+ * @param request 仅递归写入原请求时为真，其他同名字段不受影响。
+ */
+inline void AppendSessionReport(const json11::Json &message, std::string &out, bool request = false) {
+    if (!request && !message["request"].is_object()) {
+        message.dump(out);
+        return;
+    }
+
+    out += "{\n";
+    bool first = true;
+    for (const auto &[name, value] : message.object_items()) {
+        if (!first) out += ",\n";
+        first = false;
+        out += request ? "\t\t" : "\t";
+        json11::Json(name).dump(out);
+        out += ": ";
+        if (!request && name == "request") {
+            AppendSessionReport(value, out, true);
+        } else if (request && (name == "temperature" || name == "top_p" || name == "repeat_penalty") &&
+                   value.is_number() && !value.ll_value()) {
+            // 解析得到的非零整数沿用原整数编码，避免转成 double 丢失低位。
+            if (!std::isfinite(value.number_value())) throw std::runtime_error("invalid session sampling value");
+            std::ostringstream number;
+            number.imbue(std::locale::classic());
+            number << std::setprecision(std::numeric_limits<double>::max_digits10) << value.number_value();
+            if (!number) throw std::runtime_error("cannot encode session sampling value");
+            out += number.str();
+        } else {
+            value.dump(out);
+        }
+    }
+    out += request ? "\n\t}" : "\n}";
 }
 
 } // namespace weaveinfer::distributed::session

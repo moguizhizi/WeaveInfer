@@ -1194,6 +1194,8 @@ int main(int argc, char **argv) {
     }
     ReportWorkerStops(group);
     if (!report.count("steps")) report["steps"] = Json::array{};
-    std::cout << Json(report).dump() << std::endl;
+    std::string response;
+    AppendSessionReport(Json(report), response);
+    std::cout << response << std::endl;
     return report["status"].string_value() == "PASS" ? 0 : 1;
 }

@@ -231,7 +231,7 @@ class ServiceIO {
             outgoing.pop_front();
         }
         frame.resize(sizeof(uint32_t));
-        message.dump(frame);
+        session::AppendSessionReport(message, frame);
         const auto length = frame.size() - sizeof(uint32_t);
         if (length > 512ULL * 1024 * 1024) throw std::runtime_error("session response exceeds 512 MiB");
         const uint32_t net = htonl(static_cast<uint32_t>(length));

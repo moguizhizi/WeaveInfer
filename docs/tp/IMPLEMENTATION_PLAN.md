@@ -2904,3 +2904,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 模型](../../src/models/qwen3_5.cpp)在序列融合关闭或不可用时，按实际验证宽度 T 借用连续的卷积与 BA 输入行。[CUDA C++ 原单步核](../../src/devices/cuda/fastllm-cuda.cu)按位置递增更新同一个活动状态，每步直接写到本卡 FP16 输出 `[1,T,H,D]` 的对应行。H 和 D 分别是本卡 V 头数与头宽。除最后一行外，更新后按原顺序保存可回退快照。
 - [C++ 执行器](../../src/distributed/qwen35_executor.cpp)在每次验证前清零本轮逐位置提交计数，沿用工作区的地址与容量检查。任一步失败后不重复提交，错误交给执行器隔离。视图不持有显存，不改变工作区预算。
 - [Python 正式入口测试](../../test/distributed/run_mtp_process.py)使用 `--mtp-process-only`。新增两例通过已有环境开关关闭融合，验证每段实际逐位置提交数等于本轮宽度乘线性层数，并与普通 Decode 做生成对照。脚本含 40 个模拟和 10 个单卡用例。
+
+<a id="mtp-verification-attention-mirror"></a>
+
+### 7.148 Qwen3.5 稠密验证的分页注意力元数据
+
+- [C++ 稠密模型](../../src/models/qwen3_5.cpp)在向本卡提交输入和页表后，通过[公共后端选择器](../../include/devices/cuda/attention/fastllm-attention-backend.h)声明验证段四份主机表与设备表同源，复用本卡预留的注意力输出。只在验证行持有映射期间有效，普通解码默认关闭。
+- [C++ 派发](../../src/devices/cuda/cudadevice.cpp)将声明传入[原生 CUDA C++ 分页后端](../../src/devices/cuda/attention/paged/fastllm-paged-attention-native.cu)。单请求多位置路径核对主机镜像与本层 K、V 页号、长度和尾页，免去逐层四次元数据回读。实际收集仍读取同流设备页号，保留分块 cuBLAS 计算。仅设备更新的元数据仍从设备读取。FlashInfer 沿用已有选型和计划机制。
+- [C++ 公共检查器](../../tools/src/tp_paged_cache_check.cpp)经真实页池追加与后端选择，对照跨页输出和四类错误输入。[Python 专项](../../test/distributed/run_ft_paged_cache.py)启用 `--cuda` 后总计 16 例，保存原始张量、误差和拒绝记录。此项不代表已捕获验证图或完成 GPU 性能验收。

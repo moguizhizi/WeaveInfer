@@ -1005,6 +1005,8 @@ Dense Qwen3使用FT正式页管理器、分页追加算子与分页Attention后�
 
 `run_ft_paged_cache.py`调用已有的`weaveinfer_tp_paged_cache_check`，验证真正的公共页管理器：完整页与实际数据、位置隔离、成员命中不同、活动引用清理、页池淘汰。加`--cuda`后还通过原FT公开分页追加、恢复和Attention入口，比较FP16/BF16输出与独立CPU均值。它不编译。
 
+分页专项共 8 个 CPU 用例，启用 GPU 时共 16 个用例。新增的 6 个 FP16 用例通过公共 C++ 派发入口严格选择原生 CUDA C++ 分页后端。两个正例分别读取已核对的主机镜像和仅在设备上有效的尾长，核对 7 个历史位置中最后 4 个查询的 64 个输出。另四例分别破坏查询区间、页数、页号和尾长，必须在启动计算前拒绝。Python 汇总检查实际后端及证据覆盖，数值告警单列，原始输出保存在 JSON 中。
+
 [run_qwen3_prefix_cache.py:259](run_qwen3_prefix_cache.py#L259) 使用 Python 编排普通 TP2 或 TP4 测试，支持 F16/BF16/F32 源权重、bias、共享 embedding、MHA/GQA、KV 复制、页池压力、重载和活动请求清理。默认设备为 `0,1`。传入 `--devices 0,1,2,3` 时四个 rank 共同计算一个请求，使用 NCCL。自定义 AllReduce 仅支持 TP2。每种模式的合成模型矩阵有 13 项，添加 `--cuda-graph` 可验证 Decode 回放。
 
 [tp_decode_check.cpp:117](../../tools/src/tp_decode_check.cpp#L117) 通过 C++ 进程组驱动正式 worker，CUDA C++ 完成分页 Attention 和规约。页边界用例省略页长和容量参数，各卡均应使用每页 128 Token、每池 300 页。[run_qwen3_prefix_cache.py:156](run_qwen3_prefix_cache.py#L156) 检查选择性清理。两层模型每卡缓存 4 个 K/V 页，清理 rank 1 的第 0 层后仅该卡减至 2 页。所有卡下一次共同复用 0 Token，重建后共同复用 4 Token。

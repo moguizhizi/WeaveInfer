@@ -1174,6 +1174,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ4n](#tp-04aq4n) | [稠密验证按原始布局直接写页](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-kv-layout) | 已接入非融合和融合前向 | 待编译和 GPU 运行 0/6 | 未验收 | 单卡验证跨页、回退和实际布局 |
 | [TP-04AQ4o](#tp-04aq4o) | [逐位置递归证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-recurrent-rows) | 已按验证宽度与线性层数复核 | 模拟 3/3 | 验收成功 | 仅覆盖逐位置记录和缺失检测 |
 | [TP-04AQ4p](#tp-04aq4p) | [稠密验证逐位置递归复用](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-recurrent-rows) | 已接入备用路径与快照回退 | 待编译和 GPU 运行 0/2 | 未验收 | 单卡关闭融合后核对短段、跨页及生成结果 |
+| [TP-04AQ4q](#tp-04aq4q) | [原生分页验证段镜像与设备读取](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-attention-mirror) | 已接入同源主机表复用 | 待编译和 GPU 运行 0/2 | 未验收 | 核对跨页因果结果和设备尾长 |
+| [TP-04AQ4r](#tp-04aq4r) | [原生分页验证段过期镜像拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-attention-mirror) | 已增加四类镜像核对 | 待编译和 GPU 运行 0/4 | 未验收 | 逐一拒绝错误查询区间、页数、页号及尾长 |
 | [TP-04AQ5](#tp-04aq5) | [18.5 MTP 验证图的匹配与回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已接公共选图与计划，待模型捕获及回放 | 待验证 | 未验收 | 按请求数与等长验证输入匹配全组共同规格，核对实际回放路径 |
 | [TP-04AQ5a](#tp-04aq5a) | [验证图逐卡能力与共同规格判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 Python 正式入口 | 模拟 21/21 | 验收成功 | 仅检查启动报告、候选上限及交集 |
 | [TP-04AQ5b](#tp-04aq5b) | [验证图选图与进程组计划](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 C++ 选图、编解码和本卡复核 | 待编译，主机 0/27 | 未验收 | 等长精确匹配、Eager 回退、拒绝错误帧 |
@@ -5655,6 +5657,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aq4p"></a>
 
 **TP-04AQ4p｜稠密验证逐位置递归复用**　[C++ 模型](../src/models/qwen3_5.cpp)逐行借用固定缓冲区的卷积、BA 和递归结果，执行原单步 CUDA C++ 算子。[进程专项](../test/distributed/run_mtp_process.py)的 `row_short` 与 `row_cross` 需要真机核对实际路径、输出和保留范围。
+
+<a id="tp-04aq4q"></a>
+
+**TP-04AQ4q｜原生分页验证段镜像与设备读取**　以 [C++ 页池检查器](../tools/src/tp_paged_cache_check.cpp) 中的 `ft_paged_mirror_current` 和 `ft_paged_mirror_device` 核对原生分页后端的单请求多位置入口。两例均需对照独立计算的因果均值，保留全部 64 个输出。模型端逐层实测仍见 [TP-04AQ4n](#tp-04aq4n)。
+
+<a id="tp-04aq4r"></a>
+
+**TP-04AQ4r｜原生分页验证段过期镜像拒绝**　[Python 报告](../test/distributed/run_ft_paged_cache.py)要求所有四个拒绝用例恰好出现一次。显式保证同源时，只要主机表与本层请求记录不符就拒绝。未声明同源时仍使用设备表。
 
 <a id="tp-04aq5"></a>
 

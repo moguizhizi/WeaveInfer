@@ -291,7 +291,8 @@ int main(int argc, char **argv) {
         const uint32_t restored = std::stoul(argv[3]);
         const bool cancel = std::string(argv[4]) == "1";
         const bool reenter = std::string(argv[1]).rfind("reenter_", 0) == 0;
-        if (reenter && (world != 2 || cancel || restored % 128 || restored > 1024))
+        // 主机回执固定模拟双卡。实机用同一正式调度路径，允许四卡各自恢复不同数量的页。
+        if (reenter && ((world != 2 && !(argc == 7 && world == 4)) || cancel || restored % 128 || restored > 1024))
             throw std::invalid_argument("invalid reentry arguments");
         if (argc == 7) {
             ProcessGroupOptions options;
@@ -306,6 +307,12 @@ int main(int argc, char **argv) {
                                       {2, reenter ? 256u : 2048u}, {}, PrefixOptions{reenter ? 1024u : 128u, 0});
             if (reenter) {
                 Reentry(session, true, restored);
+                // 验收结束后逐卡核对请求占用。允许缓存继续持有前缀，不在正式调度路径增加查询。
+                for (size_t rank = 0; rank < world; ++rank) {
+                    const auto state = group.QueryWorker(rank, {ExecutorOp::QueryState});
+                    if (state.usage.slots || state.usage.pages || state.usage.bytes)
+                        throw std::runtime_error("unreleased reentry request on rank " + std::to_string(rank));
+                }
             } else {
                 std::cout << "POOL " << session.ResidentLimit().pages << '\n';
                 Request(session, true, true, false);

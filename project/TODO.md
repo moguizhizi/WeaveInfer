@@ -1063,7 +1063,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Y](#tp-04y) | [请求主状态转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#request-state-transitions) | 已接主状态转换、调度抢占与异步归还，待核对各路径状态顺序 | 待编译及验证 | 未验收 | 核对七种转换及其触发条件，验证无法跳过收尾、从收尾恢复执行或重新激活已结束的请求 |
 | [TP-04Z](#tp-04z) | [执行阶段转换规则](../docs/tp/QWEN35_PROCESS_MIGRATION.md#execution-phase-transitions) | 已接[普通生成阶段检查](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-phase)及重入计划，设备恢复待接入 | 待编译及验证 | 未验收 | 核对首次执行、重新准入后重算或直接解码的阶段顺序，禁止 `DECODE` 直接转到 `PREFILL` |
 | [TP-04Z1](#tp-04z1) | [主状态与执行阶段的约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-validity) | 已接准入、分块、提前计划与抢占及收尾阶段失效 | 待编译及验证 | 未验收 | 核对排队、抢占和收尾时阶段不适用，取消后仍按卡跟踪在途访问，禁止提前复用资源 |
-| [TP-04Z2](#tp-04z2) | [主状态与结束原因的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-consistency) | C++ 同步写入状态与原因，归还失败独立报告，跨线程读取待接入 | 待编译及验证 | 未验收 | 核对各主状态下结束原因的取值。进入 `FINISHING` 时其他模块只能读到更新前或更新后的完整组合。清理故障单独记录，原结束原因不变 |
+| [TP-04Z2](#tp-04z2) | [主状态与结束原因的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-consistency) | 已接 C++ [状态与原因原子快照](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-finish)和独立清理错误 | 待编译及验证 | 未验收 | 核对各主状态下结束原因的取值。进入 `FINISHING` 时其他模块只能读到更新前或更新后的完整组合。清理故障单独记录，原结束原因不变 |
 | [TP-04Z3](#tp-04z3) | [主状态与资源回收状态的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#state-resource-consistency) | 已接分配待确认、暂停与再准入检查、未知状态隔离及结束条件 | 待编译及验证 | 未验收 | 逐卡核对组合和准入条件。任一卡为 `UNKNOWN` 时请求进入或保持 `FINISHING` 并隔离相关资源。所有参与卡均未分配或已归还资源，且其他清理完成后才可结束 |
 | [TP-04Z4](#tp-04z4) | [执行阶段与资源回收状态的一致性约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#phase-resource-consistency) | 已接本卡资源就绪检查，多卡通信及独立推进待验证 | 待编译及验证 | 未验收 | 核对请求阶段与本卡资源状态的六种组合。延迟一张卡的分配，其他卡可先执行独立计算，未就绪卡不得提前访问资源。核对计算前无额外全局屏障、集合通信顺序一致 |
 | [TP-04AA](#tp-04aa) | [结束原因的确定时机](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason) | 已接[收尾裁决](../docs/tp/IMPLEMENTATION_PLAN.md#lifecycle-finish)，抢占保留空原因，调度入口待联调 | 待编译及验证 | 未验收 | 核对从创建、等待和运行进入收尾的三条路径，进入 `FINISHED` 时保留原因，正式抢占不设置结束原因 |
@@ -5330,6 +5330,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04z2"></a>
 
 **TP-04Z2｜主状态与结束原因的一致性约束**　2026-12-24 用户确认[第 7.8.2 节的五条约束](../docs/tp/QWEN35_PROCESS_MIGRATION.md#finish-reason-consistency)。核对从 `CREATED`、`WAITING`、`RUNNING` 进入 `FINISHING` 的三条路径。对同一请求同时读取两个字段时，收尾前结束原因须为 `NONE`，进入收尾后须为具体原因。以[图 15](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-finish-reason-consistency)为例，确认取消时不得读到 `RUNNING / CANCELLED` 或 `FINISHING / NONE`。收尾异常须单独记录并上报，直至进入 `FINISHED` 及之后都保留原原因。具体同步方式见[线程设计议题](../docs/tp/QWEN35_PROCESS_MIGRATION.md#batching-and-threads)。
+
+2026-12-29　[生命周期记录](../include/distributed/request_lifecycle.h)以一份值发布主状态与首次结束原因。单次生成、等待结束、抢占归还和批次交付均使用快照。已补六种裁决的并发读取与复制隔离检查，尚未编译，Python 模拟不覆盖 C++ 并发。
 
 <a id="tp-04z3"></a>
 

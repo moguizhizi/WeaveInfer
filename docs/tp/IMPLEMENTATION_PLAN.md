@@ -579,11 +579,15 @@ test/distributed/launch_qwen35_process.sh --entry-only --build "$BUILD" --model 
 
 ### 5.1 结束事件与清理故障
 
+[状态与结束原因](../../project/TODO.md#tp-04z2)由 C++ 控制线程单独裁决，其他线程在请求存续且位置稳定时用一次原子读取取得两者的值。跨线程交接只传值，不向读者开放可变资源表或执行进度。抢占后回到等待时原因仍为空。进入收尾后，单次生成、批次归还和最终交付均按同一份快照判断状态和原因。调度试算复制出独立的值，不能改写原记录。
+
+[主机契约](../../test/distributed/executor_contract.cpp)用并发读者核对运行、收尾和完成三个阶段，逐一检查六种结束原因及副本隔离。需要编译后执行，Python 模拟只验证既有的清理故障协议。
+
 [结束原因](QWEN35_PROCESS_MIGRATION.md#finish-reason)只在首次收尾时确定。同一次裁决中优先处理独立执行故障，其次依次为取消、超时、EOS、停止条件和长度上限。取消引发的正常中止只报取消。已确定的原因不受迟到事件影响。
 
 | 模块 | 实现与边界 |
 | --- | --- |
-| [请求生命周期](../../include/distributed/request_lifecycle.h) | C++ 调度控制线程统一处理本次已知候选，忽略空值，先校验再更新主状态与原因。没有候选时继续执行，不为等待更高优先级事件增加同步 |
+| [请求生命周期](../../include/distributed/request_lifecycle.h) | C++ 调度控制线程统一处理本次已知候选，忽略空值，先校验再一次发布主状态与原因。没有候选时继续执行，不为等待更高优先级事件增加同步 |
 | [生成协调](../../src/distributed/process_generation.cpp) | C++ 在设备采样回调后一起判断取消、EOS、请求指定停止 ID 和长度。兼容主机采样保留下一次提交前探测取消的时机。归还失败隔离会话，保留生成异常并另存清理异常。稠密单卡常驻 HTTP 服务已传递[原始请求时限](#request-deadline-tp1)，其他入口的时限按各自能力检查 |
 | [连续批处理](../../src/distributed/generation_round.cpp)与[本卡续算](../../src/distributed/executor_batch.h) | C++ 协调器在准入及重入时将 EOS 和指定停止 ID 的并集写入已有的续算保护字段。各 Worker 在执行提前提交的行和接受 MTP 候选时检查该集合。协调器逐个核对有效输出，命中两类 ID 时优先记 EOS，拒绝越过边界的验证回执 |
 | [服务](../../tools/weaveinfer/qwen3_process_server.py)、[文本接口](../../tools/weaveinfer/process_tp.py)与[单次入口](../../tools/weaveinfer/qwen3_process_chat.py) | Python 接受可选的 `stop_token_ids` 列表，CLI 可重复指定 `--stop-token-id`。每个 ID 独立触发，关闭 EOS 不影响指定 ID。原始序列和用量保留命中步，文本与流式解码排除指定停止符。原生回执区分 `stop` 和 `eos`，HTTP 均返回 `stop`。不解析多 Token 停止字符串 |

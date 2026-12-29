@@ -2376,6 +2376,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.66 进程组重建后的容量复查
 
+<a id="replacement-execution"></a>
+
+**先核对执行条件，再移交请求。** [C++ 协调器](../../tools/src/tp_generate.cpp)在每次重建尝试内调用[公共生成流程](../../src/distributed/generation_round.cpp)，核对并行规模、词表大小、公共及逐卡能力、预测上限、Prefill 最小块长、对齐和尾块下限以及逻辑页长。条件不符时不发布就绪，按原有重建上限处理。[队列交接](../../include/distributed/process_generation.h)在移动原请求前复用此检查。检查只读已有回执，不增加跨卡等待。KV 页数按新组实际容量复查。
+
+[C++ 主机检查](../../test/distributed/capacity_recheck.cpp)在六种不兼容条件下确认旧请求仍能由下一次兼容重建接手。[Python 入口](../../test/distributed/run_capacity_recheck.py)沿用 `--capacity-recheck-only`，模拟协议及主机执行分别记录，见 [TP-04AR4e](../../project/TODO.md#tp-04ar4e)。
+
 1. [C++ 常驻协调器](../../tools/src/tp_generate.cpp)保留模型能力、设备、页长和最低容量校验。新组就绪事件在 `kv_capacity.rank_pages` 中按 Rank 携带本次装载确认的单池上限，同时报告共同上限和空闲量。上限来自新组自己的装载回执，正常调度不新增 Worker 查询。
 2. [C++ 请求调度](../../src/distributed/generation_round.cpp)交接原队列及符合重算条件的无输出请求。接手时先核对持久取消标记和原绝对时限，覆盖最后一次恢复轮询后的事件。取消和到期同时可见时按取消收尾，二者均不进入新组准入复查，不附带容量拒绝证据。已写入的终态保持不变。普通 TP 按参与卡的共同上限、EP 按可选归属卡中的最大上限判断是否缩容。只有上限下降才逐请求复查完整输入，EP 在实际准入时重新选择可用归属卡。满足上限的请求保留原序号、优先级、保护资格和期限。超限项直接从等待状态收尾，未执行的计算不申请 GPU 页。已有输出的中断请求沿用原处理。
 3. [C++ 应答](../../tools/src/tp_generation_queue.h)复用首次拒绝的输入长度、最低页数和上限。曾准入但还没有输出的恢复项另带本次等待代次和新组序号，保留原准入事实。[Python 服务](../../tools/weaveinfer/qwen3_process_session.py)用接收当时的容量核实应答和负载，避免慢回调跨过重建后引用新上限。[组事件校验](../../tools/weaveinfer/worker_recovery.py)要求逐卡数据、共同上限与新组空闲快照一致。旧版未给逐卡证明时只能沿用原容量。

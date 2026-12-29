@@ -354,7 +354,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B15f](#tp-04b15f) | [MoE 单层线性注意力](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-linear) | 已接 CUDA C++ 卷积、门控递归及 cuBLAS 投影 | 待编译及 GPU 验证 | 未验收 | 核对每轮输出、完整窗口与递归矩阵，含零键、不同稳定项及分块换序 |
 | [TP-04B15g](#tp-04b15g) | [MoE 混合前向记录与独立参考](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-forward) | Python 逐请求参考和异常注入 | 17/17 模拟通过 | 验收成功 | 检查每轮有效行、分数记录、空闲卡和缓存进度的判读 |
 | [TP-04B15h](#tp-04b15h) | [MoE 多轮混合模型前向](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-forward) | 已接 CUDA C++ 层执行、cuBLAS 投影、NCCL 专家通信 | 待编译及 GPU 验证 | 未验收 | 核对每轮词表分数、缓存占用、无分数的分块与 EP1、EP2、EP4 空闲卡参与 |
-| [TP-04B15i](#tp-04b15i) | [MoE 执行器记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-executor) | Python 独立重算与异常注入 | 13/13 模拟通过 | 验收成功 | 仅核对回执、四行词表分数和数值告警分级 |
+| [TP-04B15i](#tp-04b15i) | [MoE 执行器记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-executor) | Python 独立重算与异常注入 | 14/14 模拟通过 | 验收成功 | 仅核对回执、四行或九行词表分数和数值告警分级 |
 | [TP-04B15j](#tp-04b15j) | [MoE 单卡执行器与抢占重入](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-executor) | 已接 C++ 工厂、独立执行器和设备完成事件 | 待编译及 GPU 验证 | 未验收 | 检查实际预热、两请求混排、换序、旧代次回执、重算和资源归还 |
 | [TP-04B15k](#tp-04b15k) | [MoE 进程生成报告判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-native) | Python 路径与故障记录 | 16/16 模拟通过 | 验收成功 | 仅检查生成证据、三级接受规则和收尾报告 |
 | [TP-04B15l](#tp-04b15l) | [MoE 单卡权重加载回执](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-native) | 已接 C++ 协调器和主机检查器 | 待编译和主机验证 | 未验收 | 核对各层完整区间和错误回执触发单次卸载 |
@@ -1213,6 +1213,10 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AJ1a](#tp-04aj1a) | 原进程图会话证据 | Python | 5/5 方法 | 验收成功 | 仅模拟协调器和报告检查 |
 | [TP-04AJ1b](#tp-04aj1b) | 本卡图状态与失败保护 | C++ 主机检查已编写 | 待编译运行 17 例 | 未验收 | 覆盖持有、销毁、调用顺序和故障注入 |
 | [TP-04AJ1c](#tp-04aj1c) | 公共图机制接入既有进程计算 | CUDA C++ | 待编译及设备验证 | 未验收 | 核对稠密 Decode 和专家步骤的真实捕获、回放、生成及卸载 |
+| [TP-04AJ1d](#tp-04aj1d) | [MoE 单卡图模式入口](../docs/tp/IMPLEMENTATION_PLAN.md#moe-graph) | Python 入口、服务和回执已接 | 33/33 模拟通过 | 验收成功 | 含精确模式、缺失能力和 EP 冲突 |
+| [TP-04AJ1e](#tp-04aj1e) | [MoE 图生命周期判读](../docs/tp/IMPLEMENTATION_PLAN.md#moe-graph) | Python 合成证据 | 6/6 通过 | 验收成功 | 含零回放、虚报回放及缺少捕获或卸载 |
+| [TP-04AJ1f](#tp-04aj1f) | [MoE 双行换序与单行回放](../docs/tp/IMPLEMENTATION_PLAN.md#moe-graph) | C++ 已接扩池后的固定地址映射 | 0/1 待编译及 GPU 验证 | 未验收 | 两次双行、一次单行、借用保护和卸载 |
+| [TP-04AJ1g](#tp-04aj1g) | [MoE 单卡图生成对照](../docs/tp/IMPLEMENTATION_PLAN.md#moe-graph) | CUDA C++ 前向已接公共图回放 | 0/3 待编译及 GPU 验证 | 未验收 | 短输入、跨页、仅 Prefill |
 | [TP-04AJ2](#tp-04aj2) | [17.1 普通 Decode 预热捕获](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-graph-capture-replay) | 已接入[单行](../docs/tp/IMPLEMENTATION_PLAN.md#dense-single-graph)及[双行捕获](../docs/tp/IMPLEMENTATION_PLAN.md#dense-pair-graph)，待编译与设备验证 | 待验证 | 未验收 | 检查正式请求到达前已生成可执行图，预热状态不会被首个请求继承 |
 | [TP-04AJ2a](#tp-04aj2a) | 单行图参数和进程应答核对 | Python 模拟 | 12/12 | 验收成功 | 单次、命令行、服务和错误应答 |
 | [TP-04AJ2b](#tp-04aj2b) | 单行图入口实际加载和关闭 | Python 入口与 C++ 进程组 | 待编译及设备运行 5 例 | 未验收 | 核对首步结束或仅加载时的捕获及零回放 |
@@ -2433,7 +2437,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04b15i"></a>
 
-**TP-04B15i｜MoE 执行器记录判读**　20261228T173712Z_qwen35_moe_executor_f550327d 通过[模拟判读](../test/distributed/run_qwen35_moe_executor.py)覆盖四种权重布局、截断、错误容量与状态占用、非有限分数及数值偏差。该结果不包含设备执行。
+**TP-04B15i｜MoE 执行器记录判读**　2026-12-29 新增换序回放的九行参考，记录 `20261229T133459Z_qwen35_moe_executor_493008bb`。此前 20261228T173712Z_qwen35_moe_executor_f550327d 通过[模拟判读](../test/distributed/run_qwen35_moe_executor.py)覆盖四种权重布局、截断、错误容量与状态占用、非有限分数及数值偏差。该结果不包含设备执行。
 
 <a id="tp-04b15j"></a>
 
@@ -5983,6 +5987,22 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aj1c"></a>
 
 **TP-04AJ1c｜存量进程路径**　按原有 Qwen3 Decode、普通 TP 专家和 Attention DP/EP 设备验收，核对图工作区计数、每步结果、结束、清理及模型卸载。检查旧协议的请求级清理和已支持的模型级复用。Qwen3.5 实例的提前捕获另见 [TP-04AJ2](#tp-04aj2)。
+
+<a id="tp-04aj1d"></a>
+
+**TP-04AJ1d｜MoE 单卡图模式入口**　2026-12-29 [入口模拟](../test/distributed/run_qwen35_moe_entry.py)记录 `20261229T133305Z_qwen35_moe_entry_3e385e4d`，含单次和常驻入口的既有用例，仅检查参数和应答。
+
+<a id="tp-04aj1e"></a>
+
+**TP-04AJ1e｜MoE 图生命周期判读**　2026-12-29 [合成记录](../test/distributed/run_qwen35_moe_graph.py)为 `20261229T133606Z_qwen35_moe_graph_26136272`，不涉及原生执行。
+
+<a id="tp-04aj1f"></a>
+
+**TP-04AJ1f｜MoE 双行换序与单行回放**　2026-12-29 [执行器检查](../test/distributed/qwen35_moe_executor_check.cpp)先混排和重新准入，再运行两个请求换序与单行图。逐次确认进度、分数、空闲资源和最终回放计数。
+
+<a id="tp-04aj1g"></a>
+
+**TP-04AJ1g｜MoE 单卡图生成对照**　2026-12-29 [正式入口对照](../test/distributed/run_qwen35_moe_graph.py)同时检查独立参考、Eager 和 Graph，核实实际回放次数，未采集真实输出前不作设备结论。
 
 <a id="tp-04aj2"></a>
 

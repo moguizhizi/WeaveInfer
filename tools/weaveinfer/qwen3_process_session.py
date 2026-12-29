@@ -248,8 +248,6 @@ class Qwen3ProcessSession:
                                        expert_routing=expert_routing) if self._uses_executor else family)
         if expert_routing is not None and mtp:
             raise ValueError("Qwen3.5 MoE MTP requires a single GPU")
-        if family == QWEN35_MOE_BACKEND and prefix_cache and expert_routing is not None:
-            raise ValueError("Qwen3.5 MoE prefix cache requires a single GPU")
         self._release_retry = {}  # 显式设置时保存原生握手必须回显的两个整数。空字典沿用首次归还协议。
         if release_retry_limit is not None or release_retry_interval_ms is not None:
             worker_recovery.validate_release(release_retry_limit, release_retry_interval_ms)

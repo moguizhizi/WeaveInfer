@@ -614,7 +614,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         case ExecutorOp::LoadModel: {
             if (!active.empty())
                 throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "orphaned worker requests"});
-            if (expertParallel && (cmd.mtp || cmd.prefix))
+            if (expertParallel && cmd.mtp)
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Group, "unsupported expert features"});
             if ((auditSampling || benchmark != SamplingBenchmark::Disabled) &&
                 (cmd.modelType != "qwen3_5" || cmd.mtp || cmd.prefix))
@@ -651,7 +651,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 params.options.snapshotTokens = cmd.prefix->tokens;
                 params.options.snapshotPages = cmd.prefix->pages;
                 params.required.push_back("prefix_cache");
-                if (parallel.world > 1) {
+                if (vocabularyGroup.world > 1) {
                     // 只捕获长寿命的 Worker。初始化与逐行采样串行，采样返回前已完成通信区消费。
                     params.options.intersectPrefixes = [this](uint8_t *flags, size_t count) {
                         prefixVote.Submit(flags, count, [this](uint8_t *bits, size_t size) {
@@ -716,7 +716,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 output = memory.AllocateForLoad(startup, missing, resultBytes);
                 if (sampling.Bytes()) scratch = memory.AllocateForLoad(startup, missing, sampling.Bytes());
                 if (vocabulary->Bytes()) gathered = memory.AllocateForLoad(startup, missing, vocabulary->Bytes());
-                const bool collectivePrefix = cmd.prefix && parallel.world > 1;
+                const bool collectivePrefix = cmd.prefix && vocabularyGroup.world > 1;
                 if (collectivePrefix != bool(next.prefixPositions) || next.prefixPositions > vocabulary->Bytes())
                     throw std::runtime_error("invalid TP prefix width");
                 prefixVote = PrefixParticipation(next.prefixPositions);
@@ -778,7 +778,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             break;
         }
         case ExecutorOp::BeginRequest: {
-            const bool participating = cmd.restoreLimit && parallel.world > 1;
+            // EP 的 Attention 组只有本卡，其他专家卡不会收到此请求的初始化。
+            const bool participating = cmd.restoreLimit && vocabularyGroup.world > 1;
             prefixVote.Begin(participating);
             return prefixVote.Guard([&] { return Begin(std::move(cmd)); },
                                     [this](uint8_t *flags, size_t count) { IntersectPrefix(flags, count); });

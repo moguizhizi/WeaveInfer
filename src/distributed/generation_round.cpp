@@ -168,6 +168,8 @@ ExecutorReply ProcessGeneration::Control(const ExecutorCommand &cmd, const Gener
     }
 
     if (!reply) throw std::runtime_error("unconfirmed request resource change");
+    if (!expertPrefixes.empty() && reclaiming && reply->expertOwner != reclaiming->expertOwner)
+        throw std::runtime_error("incorrect expert release owner");
     ConfirmControl(cmd, *reply);
     return std::move(*reply);
 }
@@ -181,21 +183,32 @@ void ProcessGeneration::ConfirmControl(const ExecutorCommand &cmd, const Executo
         reply.usage.pages != ResidentLimit().Required(reply.computed) ||
         reply.usage.slots != (begin ? 1u : 0u) || (!begin && reply.usage.bytes))
         throw std::runtime_error("unconfirmed request resource change");
+    ExpertPrefix *local = nullptr;
+    if (!expertPrefixes.empty()) {
+        if (!reply.expertOwner || *reply.expertOwner >= expertPrefixes.size() ||
+            (begin && (!cmd.expertEligible.at(*reply.expertOwner) ||
+                (cmd.restoreLimit && (!reply.readyPages ||
+                 reply.usage.pages > uint64_t(reply.sharedPages) + cmd.expertRestorePages.at(*reply.expertOwner))))))
+            throw std::runtime_error("unconfirmed expert prefix assignment");
+        local = &expertPrefixes[*reply.expertOwner];
+    }
+    auto &refs = local ? local->refs : prefixRefs;
+    auto &duplicates = local ? local->shared : sharedPages;
     if (begin) {
         if (reply.sharedPages > reply.usage.pages || reply.usage.pages - reply.sharedPages > cmd.restorePages ||
             (!prefix && (reply.sharedPages || !reply.sharedWith.empty())))
             throw std::runtime_error("invalid restored page accounting");
         if (reply.readyPages || (safePages && reply.computed)) ObserveReadyPages(reply, reply.usage.pages);
-        if (prefix) prefixRefs.Attach(cmd.key, backend.ranks, reply.computed / ResidentLimit().pageTokens,
-                                      reply.sharedPages, reply.sharedWith);
-        sharedPages += reply.sharedPages;
+        if (prefix) refs.Attach(cmd.key, backend.ranks, reply.computed / ResidentLimit().pageTokens,
+                                reply.sharedPages, reply.sharedWith);
+        duplicates += reply.sharedPages;
     } else {
-        if (!reply.sharedWith.empty() || reply.sharedPages > sharedPages ||
-            (running.size() == 1 && reply.sharedPages != sharedPages))
+        if (!reply.sharedWith.empty() || reply.sharedPages > duplicates ||
+            (running.size() == 1 && reply.sharedPages != duplicates))
             throw std::runtime_error("invalid detached page accounting");
         ObserveReadyPages(reply);
-        if (prefix) prefixRefs.Detach(cmd.key, reply.sharedPages);
-        sharedPages -= reply.sharedPages;
+        if (prefix) refs.Detach(cmd.key, reply.sharedPages);
+        duplicates -= reply.sharedPages;
         slotsBlocked = false;
     }
 }
@@ -384,6 +397,8 @@ std::vector<uint64_t> ProcessGeneration::PreemptionPlan() const {
     for (size_t rank = 0; rank < Participants(); ++rank) {
         const auto occupied = backend.expertWorld ? WorkerPages(rank) : logical - sharedPages;
         auto pages = ResidentCapacity(rank) - occupied;
+        if (!expertPrefixes.empty() && expertPrefixes[rank].safe)
+            pages = std::min<uint64_t>(pages, *expertPrefixes[rank].safe);
         if (safePages)
             pages = std::min<uint64_t>(pages, backend.ranks == 1 ? *safePages : rankSafePages.at(rank));
         available.push_back(pages);
@@ -394,7 +409,8 @@ std::vector<uint64_t> ProcessGeneration::PreemptionPlan() const {
         const auto &item = running.at(row.order);
         if (backend.expertWorld && item.expertOwner != rank) return uint64_t{0};
         const auto held = limit.Required(item.request.Counts().computed);
-        const auto remaining = prefix ? prefixRefs.Shared(row.key, rank, excluded) : 0;
+        const auto remaining = !expertPrefixes.empty() ? expertPrefixes[rank].refs.Shared(row.key, 0, excluded) :
+                               prefix ? prefixRefs.Shared(row.key, rank, excluded) : 0;
         if (remaining > held) throw std::logic_error("invalid KV reference range");
         return held - remaining;
     });
@@ -439,7 +455,8 @@ void ProcessGeneration::DiagnoseKVBlockage(bool peersSelected) {
         if (status == KVStepAvailability::Busy) continue;
         const auto extra = ResidentLimit().Required(uint64_t(counts.computed) + count) -
                            ResidentLimit().Required(counts.computed);
-        if (status == KVStepAvailability::Writable && safePages && extra > *safePages) continue;
+        const auto safe = expertPrefixes.empty() ? safePages : expertPrefixes.at(item.expertOwner.value()).safe;
+        if (status == KVStepAvailability::Writable && safe && extra > *safe) continue;
         if (status == KVStepAvailability::Writable)
             throw std::logic_error("writable request omitted from generation batch");
         if (!counts.generated || uint64_t(counts.computed) + 1 != item.prompt.size() + counts.generated)
@@ -509,8 +526,9 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         const auto start = item.request.Counts().computed;
         const auto capacity = uint32_t(item.prompt.size()) + item.options.maxNewTokens - 1;
         const auto end = item.request.PrefillEnd();
-        const auto size = available ? room.Allowance(start, *available, end, item.expertOwner, true) :
-                                      room.Continuation(start, end, 0, item.expertOwner);
+        const auto size = ExpertChunk(start, end, available ?
+            room.Allowance(start, *available, end, item.expertOwner, true) :
+            room.Continuation(start, end, 0, item.expertOwner));
         if (!size) {
             // 只有已确认进入 Decode 且连单独执行也放不下下一位置时，才需要额外复核。
             if (!available && start >= end && ResidentLimit().Required(uint64_t(start) + 1) >
@@ -626,6 +644,8 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
                 if (available.tokens >= first && available.pages >= need) {
                     begin.restoreLimit = pages * page;
                     begin.restorePages = uint32_t(std::min<uint64_t>(pages, available.pages - need));
+                    if (!expertPrefixes.empty() && begin.restoreLimit)
+                        begin.expertRestorePages = room.RestoreLimits(need, begin.restorePages);
                 }
             }
             for (size_t rank = 0; rank < backend.ranks; ++rank) request.AllocationSubmitted(begin.key, rank);
@@ -667,8 +687,14 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             }
             if (initial) request.ResolveInitialAdmission(true);
             if (!init) return true;
-            room.RefreshReady(readyPages, false, safePages);
-            if (init->computed) room.Restore(init->computed, init->sharedPages, available);
+            if (!expertPrefixes.empty()) {
+                const auto rank = item.expertOwner.value();
+                const auto &local = expertPrefixes.at(rank);
+                room.ExpertRoom(rank, local.ready, local.safe);
+            } else {
+                room.RefreshReady(readyPages, false, safePages);
+            }
+            if (init->computed) room.Restore(init->computed, init->sharedPages, available, item.expertOwner);
             // 成功回执可能晚于取消或超时。只登记待归还的占用，不能重新启用前缀或派发首块。
             if (Stopped(item, events)) {
                 room.HoldCancelledAdmission();
@@ -683,7 +709,10 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         });
         // 此路径没有独立在途传输或归还。空副本仍不能容纳任何候选的最小一步时，
         // 保留等待项并报告动态资源异常，不空转，也不当成输入超出静态上限。
-        if (!attempted && running.empty() && !waiting.empty() && safePages && *safePages < ResidentLimit().pages) {
+        if (!attempted && running.empty() && !waiting.empty() &&
+            ((safePages && *safePages < ResidentLimit().pages) ||
+             std::any_of(expertPrefixes.begin(), expertPrefixes.end(),
+                         [](const auto &local) { return local.safe.has_value(); }))) {
             uncertain = false;
             throw std::runtime_error("no safe KV admission on idle replica");
         }
@@ -983,7 +1012,24 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
                                     const std::vector<uint64_t> &orders, const std::vector<ExecutorReply> &replies,
                                     bool split, bool ahead, bool ordinary) {
     CheckRoundProgress(plans, orders, replies, ordinary && !split && !ahead);
-    if (split) {
+    if (!expertPrefixes.empty()) {
+        // 每张参与卡只在其本地最后一行上报容量。空闲卡仅参加专家通信，不改变本卡余量。
+        std::vector<bool> seen(backend.expertWorld);
+        for (size_t n = 0; n < replies.size(); ++n) {
+            // 拆成单行执行时逐次接收，正常组批则从末尾定位每张卡最后一行。
+            const auto i = split ? n : replies.size() - 1 - n;
+            const auto owner = running.at(orders[i]).expertOwner.value();
+            const auto &reply = replies[i];
+            if (reply.expertOwner != owner || owner >= seen.size())
+                throw std::runtime_error("incorrect expert batch owner");
+            if (!split && seen[owner]) {
+                if (reply.readyPages || reply.safePages) throw std::runtime_error("duplicate expert page room");
+                continue;
+            }
+            ObserveReadyPages(reply);
+            seen[owner] = true;
+        }
+    } else if (split) {
         for (const auto &reply : replies) ObserveReadyPages(reply);
     } else if (!replies.empty()) {
         ObserveReadyPages(replies.back());
@@ -1041,7 +1087,10 @@ void ProcessGeneration::AcceptRound(const GenerationEvents &events, const std::v
             if (!split && plans.size() > 1 && cmd.phase == Phase::Decode)
                 ++item.result.continuation.sharedDecode;
         }
-        if (prefix) prefixRefs.Advance(cmd.key, reply.computed / ResidentLimit().pageTokens);
+        if (prefix) {
+            auto &refs = expertPrefixes.empty() ? prefixRefs : expertPrefixes.at(item.expertOwner.value()).refs;
+            refs.Advance(cmd.key, reply.computed / ResidentLimit().pageTokens);
+        }
         // 多卡共用的执行帧不能按请求撤销。保留各卡已执行区间和实际占页，丢弃这一行的输出。
         auto discard = [&] {
             TraceCounts("discard", request, cmd);

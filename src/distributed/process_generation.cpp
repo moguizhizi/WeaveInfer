@@ -1,5 +1,6 @@
 #include "continuation_trace.h"
 #include "distributed/mtp.h"
+#include "hicache.h"
 #include "distributed/process_generation.h"
 #include <algorithm>
 #include <cerrno>
@@ -111,7 +112,8 @@ GenerationBackend WorkerBackend(ProcessGroup &group) {
         backend.expertWorld = backend.ranks;
         backend.ranks = 1;
         backend.submit = [&group](const ExecutorCommand &cmd, const GenerationInput &) {
-            if (cmd.op == ExecutorOp::LoadModel || cmd.op == ExecutorOp::UnloadModel)
+            if (cmd.op == ExecutorOp::LoadModel || cmd.op == ExecutorOp::UnloadModel ||
+                cmd.op == ExecutorOp::ClearCache)
                 return group.ExecuteModel(cmd);
             if (cmd.op == ExecutorOp::ExecuteBatch && !cmd.release) {
                 auto rows = group.ExecuteRoutedBatchAsync({cmd}).get();
@@ -232,6 +234,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
         if (backend.expertWorld < 2 || backend.ranks != 1 || !backend.residentPageTokens ||
             pages.size() != backend.expertWorld || rankFeatures.size() != pages.size() || !confirmed.kvPages)
             throw std::runtime_error("incomplete expert capacity");
+        if (prefix) expertPrefixes.resize(backend.expertWorld);
     }
     // EP 请求仅有一个归属上下文，但加载快照按物理参与卡保存，供选卡和后续单卡核算。
     if (backend.residentPageTokens && (confirmed.kvPages || Participants() > 1))
@@ -326,6 +329,12 @@ std::vector<uint64_t> ProcessGeneration::ContinuationOrder(bool projected) const
     return order;
 }
 
+uint32_t ProcessGeneration::ExpertChunk(uint32_t start, uint32_t end, uint32_t count) const {
+    if (expertPrefixes.empty() || start >= end || !count) return count;
+    const auto interval = prefix->Interval(backend.residentPageTokens);
+    return uint32_t(hicache::ChunkLimit(int(start), int(std::min(end - start, count)), int(interval)));
+}
+
 void ProcessGeneration::PrepareNext(const GenerationEvents &events, const std::vector<ExecutorCommand> &current) {
     auto trial = NewBudget();
     for (const auto &entry : running) {
@@ -347,7 +356,8 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events, const std::v
         const auto start = progress.planned;
         // 本路径一次只有一个在途段。中间 Prefill 块不采样，未入选的请求沿用原输出数。
         const auto generated = progress.generated + (start > progress.computed && start >= request.PrefillEnd());
-        const auto size = trial.Continuation(start, request.PrefillEnd(), 0, item.expertOwner);
+        const auto size = ExpertChunk(start, request.PrefillEnd(),
+            trial.Continuation(start, request.PrefillEnd(), 0, item.expertOwner));
         ExecutorCommand cmd{ExecutorOp::ExecuteBatch, request.Key()};
         cmd.start = start;
         if (size) cmd = GenerationRange(request, start, generated, size, false);
@@ -377,16 +387,17 @@ ExecutorCommand ProcessGeneration::Plan(const std::vector<uint32_t> &prompt, uin
     auto allowed = chunkSize;
     const auto start = last->Counts().computed;
     const auto end = last->PrefillEnd();
-    if (readyPages) {
+    if (readyPages || !expertPrefixes.empty()) {
         auto room = NewBudget();
-        room.Hold(start);
-        allowed = room.Continuation(start, end);
-        if (!allowed && safePages)
+        const auto owner = confirmed.expertOwner;
+        room.Hold(start, owner);
+        allowed = room.Continuation(start, end, 0, owner);
+        if (!allowed && (safePages || owner))
             throw std::runtime_error("no safe KV growth at confirmed generation boundary");
     } else if (!backend.fusedPrefill && start < end) {
         allowed = prefill.Largest(start, end, chunkSize);
     }
-    auto compute = PlanGenerationStep(*last, allowed, trace);
+    auto compute = PlanGenerationStep(*last, ExpertChunk(start, end, allowed), trace);
     if (backend.fusedPrefill && !compute.start) {
         compute.prompt = prompt;
         compute.capacity = capacity;
@@ -453,8 +464,9 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
         for (size_t rank = 0; rank < backend.ranks; ++rank) last->AllocationSubmitted(cmd.key, rank);
     }
 
-    // 卸载属于整个模型组。即使每个请求只绑定一张卡，也必须核对全部物理卡。
-    const auto participants = cmd.op == ExecutorOp::UnloadModel ? Participants() : backend.ranks;
+    // 卸载和清缓存属于整个模型组。即使每个请求只绑定一张卡，也必须核对全部物理卡。
+    const auto participants = cmd.op == ExecutorOp::UnloadModel || cmd.op == ExecutorOp::ClearCache ?
+        Participants() : backend.ranks;
     uncertain = true;
     std::optional<ExecutorReply> reply;
     try {
@@ -486,6 +498,19 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
     if (backend.residentPageTokens && participants > 1 && cmd.op != ExecutorOp::LoadModel &&
         !reply->HasUsageFrom(participants))
         throw std::runtime_error("missing worker resource receipts");
+    if (!expertPrefixes.empty() && (batch || cmd.op == ExecutorOp::EndRequest ||
+                                    cmd.op == ExecutorOp::BeginRequest)) {
+        // 同步入口同一时刻仅持有一份上下文，不可能与另一活动请求共享领取页。
+        if (reply->sharedPages || !reply->sharedWith.empty() ||
+            (cmd.op != ExecutorOp::BeginRequest && reply->expertOwner != confirmed.expertOwner))
+            throw std::runtime_error("invalid single expert prefix owner");
+        if (cmd.op == ExecutorOp::BeginRequest &&
+            (reply->computed % backend.residentPageTokens ||
+             reply->usage.pages != ResidentLimit().Required(reply->computed) ||
+             (cmd.restoreLimit && (!reply->readyPages || !reply->expertOwner ||
+              reply->usage.pages > cmd.expertRestorePages.at(*reply->expertOwner)))))
+            throw std::runtime_error("invalid single expert prefix receipt");
+    }
     if (!reply->vocab && !batch) reply->vocab = confirmed.vocab;
     if (confirmed.vocab && confirmed.vocab != reply->vocab)
         throw std::runtime_error("changed worker vocabulary");
@@ -526,6 +551,17 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
 void ProcessGeneration::ObserveReadyPages(const ExecutorReply &reply, uint64_t restored) {
     const auto &ranks = reply.rankReadyPages;
     const auto &totals = reply.rankSafePages;
+    if (!expertPrefixes.empty()) {
+        if (!reply.expertOwner || *reply.expertOwner >= expertPrefixes.size() ||
+            !reply.ValidPageRoom() || !ranks.empty() || !totals.empty() ||
+            !reply.readyPages || !reply.safePages || restored > pools.Capacity(*reply.expertOwner) ||
+            *reply.safePages > pools.Capacity(*reply.expertOwner) - restored)
+            throw std::runtime_error("invalid expert prefix page room");
+        auto &local = expertPrefixes[*reply.expertOwner];
+        local.ready = reply.readyPages;
+        local.safe = reply.safePages;
+        return;
+    }
     if (!reply.ValidPageRoom() || (safePages && !reply.safePages) ||
         (reply.safePages ? totals.size() != ranks.size() : !totals.empty()))
         throw std::runtime_error("incomplete safe KV capacity");
@@ -560,16 +596,20 @@ uint64_t ProcessGeneration::WorkerPages(size_t rank) const {
     if (!backend.expertWorld) return ActivePages();
     const auto total = pools.Capacity(rank);
     uint64_t used = 0;
+    auto overlap = expertPrefixes.empty() ? uint64_t{0} : expertPrefixes.at(rank).shared;
     for (const auto &entry : running) {
         const auto &item = entry.second;
         if (!item.residentTokens) continue;
         if (!item.expertOwner || *item.expertOwner >= backend.expertWorld)
             throw std::logic_error("unassigned active expert request");
         if (*item.expertOwner != rank) continue;
-        const auto pages = ResidentLimit().Required(item.residentTokens);
+        const auto skip = std::min<uint64_t>(overlap, item.residentTokens / ResidentLimit().pageTokens);
+        overlap -= skip;
+        const auto pages = ResidentLimit().Required(item.residentTokens) - skip;
         if (pages > total - used) throw std::logic_error("invalid expert KV usage");
         used += pages;
     }
+    if (overlap) throw std::logic_error("unaccounted expert shared pages");
     return used;
 }
 
@@ -616,6 +656,8 @@ std::optional<GenerationCleanupFailure> ProcessGeneration::CleanupFailure() cons
 
 void ProcessGeneration::RequireIdle() const {
     if (uncertain || !running.empty() || sharedPages || !prefixRefs.Empty() ||
+        std::any_of(expertPrefixes.begin(), expertPrefixes.end(),
+                    [](const auto &local) { return local.shared || !local.refs.Empty(); }) ||
         last || delivery ||
         confirmed.computed || confirmed.usage.slots || confirmed.usage.pages || confirmed.usage.bytes)
         throw std::runtime_error("unconfirmed or active request resources");
@@ -625,8 +667,9 @@ void ProcessGeneration::Clear() {
     RequireIdle();
     if (!waiting.empty()) throw std::logic_error("pending generation before cache clear");
     if (!loaded) throw std::logic_error("no loaded model");
-    if (backend.expertWorld) throw std::logic_error("expert group prefix cache disabled");
+    if (backend.expertWorld && !prefix) throw std::logic_error("expert group prefix cache disabled");
     Run({ExecutorOp::ClearCache});
+    for (auto &local : expertPrefixes) local = {};
     readyPages.reset();
     safePages.reset();
     rankSafePages.clear();
@@ -642,6 +685,7 @@ void ProcessGeneration::Unload() {
     rankFeatures.clear();
     mtpLimit = 0;
     pools = {};
+    expertPrefixes.clear();
     readyPages.reset();
     safePages.reset();
     rankSafePages.clear();
@@ -830,6 +874,10 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
             if (prefix) {
                 begin.restorePages = uint32_t((prompt.size() - prefill.tailMinimum) / backend.residentPageTokens);
                 begin.restoreLimit = begin.restorePages * backend.residentPageTokens;
+                if (!expertPrefixes.empty() && begin.restoreLimit) {
+                    const auto need = ResidentLimit().Required(prefill.StartupMinimum(backend.residentPageTokens));
+                    begin.expertRestorePages = NewBudget().RestoreLimits(need, begin.restorePages);
+                }
                 if (safePages && begin.restoreLimit) {
                     // 单活动请求没有可重叠的其他请求引用，先保护恢复后首个实际分块。
                     const auto need = ResidentLimit().Required(prefill.StartupMinimum(backend.residentPageTokens));

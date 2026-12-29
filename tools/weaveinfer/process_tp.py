@@ -154,7 +154,7 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
     allowed.update(hicache.OPTIONS)
     if getattr(args, "prefix_cache_snapshot_interval_pages", -1) != -1:
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
-        if not allow_pd and not is_attention_ep(args) and model_backend(path) in (QWEN35_BACKEND, QWEN35_MOE_BACKEND):
+        if not allow_pd and model_backend(path) in (QWEN35_BACKEND, QWEN35_MOE_BACKEND):
             allowed.add("prefix_cache_snapshot_interval_pages")
     if offload:
         allowed.add('threads')
@@ -294,9 +294,10 @@ class ProcessTPModel:
             from .weight_offload import configuration
             family = compat or (QWEN35_BACKEND if self._dense_qwen35 else QWEN35_MOE_BACKEND)
             if compat or expert:
-                if (getattr(args, 'prefix_cache', '') == 'true' or
-                        getattr(args, 'enable_hierarchical_cache', False) or self.enable_metrics or _cache_config):
-                    raise ValueError('selected executor does not support prefix cache or HiCache')
+                if (getattr(args, 'enable_hierarchical_cache', False) or self.enable_metrics or _cache_config):
+                    raise ValueError('selected executor does not support HiCache')
+                if compat and getattr(args, 'prefix_cache', '') == 'true':
+                    raise ValueError('selected executor does not support prefix cache')
             # 受监督组由副本池同时交付逻辑设备和延迟启动标志。独立启动沿用本组公开参数。
             if (_device_ids is not None) != (_defer_startup or expert) or getattr(args, 'dp', 1) != 1:
                 raise ValueError('invalid Qwen3.5 replica assignment')

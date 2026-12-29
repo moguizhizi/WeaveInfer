@@ -17,6 +17,15 @@ struct PrefixOptions {
     uint32_t tokens{}; ///< 优先按 Token 指定间隔，正数必须与实际页长对齐。
     uint32_t pages{};  ///< 兼容按页指定，两个字段不能同时非零。
 
+    /**
+     * 将已校验的快照配置转换为本轮调度和设备执行共用的间隔。
+     * @param pageSize 每页包含的位置数。
+     * @return 快照间隔的 Token 数。按页配置的缺省间隔为 16 页。
+     */
+    uint32_t Interval(uint32_t pageSize) const {
+        return tokens ? tokens : (pages ? pages : 16u) * pageSize;
+    }
+
     /** 校验间隔可由分块接口表示。两字段均为零时使用模型默认值。 */
     bool Valid(uint32_t pageSize) const {
         return pageSize && !(tokens && pages) && tokens <= INT32_MAX && tokens % pageSize == 0 &&
@@ -161,6 +170,7 @@ struct ExecutorCommand {
     uint32_t retryPrefix{}; ///< 仅协调器内部缩短恢复时携带，单位 Token。非零表示撤销本代上次选中的位置。
     uint32_t mtp{}; ///< 本次加载要求的每请求候选上限。零关闭，非零须确认执行器支持，不代表实际验证数。
     uint32_t draftCount{}; ///< 本次 Decode 计划验证的候选数 K，正数时 count 必须为 K+1。与加载上限及最终接受数独立。
+    std::vector<uint32_t> expertRestorePages{}; ///< 组批时逐卡预留首块后可领取的零引用页上限。选卡后仅编码本卡额度。
     std::vector<bool> expertEligible{}; ///< 本次完整历史能常驻且首块可调度的候选卡，仅传给协调器通信线程，不写入 Worker 消息。
 };
 
@@ -312,7 +322,7 @@ struct ExecutorReply {
 
     std::optional<MtpOutput> verified{}; ///< 仅验证行携带。computed 已扣除未接受的输入位置。
     uint32_t nextDraftLimit{}; ///< 本代本次交付后可验证的候选上限。跨卡汇总取最小值，零表示尚未就绪。
-    std::optional<size_t> expertOwner{}; ///< 仅协调进程核实 EP 初始化后记录的本代归属卡，不写入线协议。
+    std::optional<size_t> expertOwner{}; ///< 协调进程按 EP 初始化、计算或归还的实际连接记录本代归属卡，不写入线协议。
     std::vector<KVPoolReport> rankKVPools{}; ///< 仅加载时有效。单卡帧只有本卡，协调器按卡号汇总。旧帧为空。
 
     bool missingState{}; ///< 仅拒绝行可置位，表示本代独占历史缺失，保留原占用直至收尾，禁止再提交该代。

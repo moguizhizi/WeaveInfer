@@ -920,8 +920,8 @@ int main(int argc, char **argv) {
                            std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD")))
                 throw std::invalid_argument("scheduled Qwen3 or Qwen2 MoE requires resident Eager TP without prefix cache or MTP");
             if (moe && ((!options.expertParallel && options.devices.size() != 1) ||
-                        (options.expertParallel && (options.cudaGraph || mtp || options.prefixCache))))
-                throw std::invalid_argument("Qwen3.5 MoE requires single GPU or Eager EP without prefix cache and MTP");
+                        (options.expertParallel && (options.cudaGraph || mtp))))
+                throw std::invalid_argument("Qwen3.5 MoE requires single GPU or Eager EP without MTP");
             if ((!dense3 && !moe2 && !moe && args.at("--model-type") != "qwen3_5") || !args.count("--devices") ||
                 options.customAllReduce || maxTensorBytes ||
                 (options.pageSize && options.pageSize != 128) || (options.cacheTokens && options.cacheTokens != 2048))

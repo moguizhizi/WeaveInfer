@@ -2540,8 +2540,8 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
         if (impl->options.expertParallel && !impl->expertOwners.empty())
             throw ModelBusy("expert requests in use");
         if (impl->options.expertParallel && command.op != ExecutorOp::UnloadModel &&
-            (command.op != ExecutorOp::LoadModel || command.modelType != impl->options.startupModelType ||
-             command.mtp || command.prefix))
+            command.op != ExecutorOp::ClearCache && (command.op != ExecutorOp::LoadModel ||
+            command.modelType != impl->options.startupModelType || command.mtp))
             throw std::invalid_argument("expert requests must target their owner");
         // BeginRequest 的停止条件随同一代上下文发往所有 TP 卡，供提前续算和 MTP 接受判断使用。
         // 只读查询仍应明确指定目标连接，不能将某张卡的应答当作整组状态。
@@ -2677,11 +2677,11 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
     const bool begin = command.op == ExecutorOp::BeginRequest;
     if ((!begin && command.op != ExecutorOp::EndRequest &&
          !(command.op == ExecutorOp::ExecuteBatch && command.release)) ||
-        command.retryPrefix || command.restoreLimit || command.restorePages)
+        command.retryPrefix || (!begin && (command.restoreLimit || command.restorePages ||
+                                           !command.expertRestorePages.empty())))
         throw std::invalid_argument("expected request-local expert control");
-    auto body = protocol::EncodeCommand(command);
     const auto progress = receipt;
-    return impl->Submit([this, target, begin, cmd = std::move(command), body = std::move(body), progress] {
+    return impl->Submit([this, target, begin, cmd = std::move(command), progress]() mutable {
         const auto world = impl->children.size();
         if (impl->state != ProcessGroupState::Ready || !impl->options.expertParallel || !impl->expertVocab ||
             world < 2 || (target && *target >= world) || impl->sequence == UINT64_MAX)
@@ -2713,6 +2713,16 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
             throw std::invalid_argument("incorrect expert request owner or generation");
         }
 
+        // 选卡后才编码本卡可领取页数，禁止从其他卡借用余量。低层定向操作由调用方给出本卡上限。
+        if (!cmd.expertRestorePages.empty()) {
+            if (target || !cmd.restoreLimit || cmd.expertRestorePages.size() != world ||
+                cmd.expertRestorePages[rank] > cmd.restorePages)
+                throw std::invalid_argument("invalid expert prefix allowance");
+            cmd.restorePages = cmd.expertRestorePages[rank];
+        } else if (cmd.restoreLimit && !target) {
+            throw std::invalid_argument("missing expert prefix allowances");
+        }
+        const auto body = protocol::EncodeCommand(cmd);
         try {
             const auto timeout = impl->options.operationTimeoutMs;
             Message reply{};
@@ -2735,8 +2745,8 @@ std::future<ExecutorReply> ProcessGroup::ExecuteExpertControlAsync(
 
             auto result = protocol::DecodeReply(cmd, reply.payload, rank);
             if (result.vocab != impl->expertVocab) throw std::runtime_error("expert vocabulary mismatch");
+            result.expertOwner = rank;
             if (begin) {
-                result.expertOwner = rank;
                 impl->expertOwners.emplace(cmd.key.uuid, std::make_pair(rank, cmd.key.generation));
                 if (!target) impl->expertCursor = (rank + 1) % world;
             } else {
@@ -2790,9 +2800,11 @@ std::vector<std::vector<ExecutorReply>> ProcessGroup::Impl::ExpertRound(
             ValidateExecution(message, session, nextSequence, uint32_t(rank), frames[rank].payload);
             replies[rank] = protocol::DecodeExpertReplies({uint32_t(rank), world, width}, plans[rank],
                                                          message.payload);
-            for (const auto &reply : replies[rank])
+            for (auto &reply : replies[rank]) {
                 if (reply.vocab != expertVocab || reply.nextDraftLimit)
                     throw std::runtime_error("unexpected expert execution capability");
+                reply.expertOwner = rank;
+            }
         });
         // 整批通过校验后按原卡号记录，空闲卡也要有该轮专家通信的完成证据。
         if (TraceExpertProgress()) {

@@ -285,7 +285,7 @@ void Cache::EnablePrefixes(uint32_t tokens, uint32_t pages) {
     if (!impl->active.empty() || impl->prefixes || page != 128 ||
         !PrefixOptions{tokens, pages}.Valid(page))
         throw std::invalid_argument("invalid MoE prefix configuration");
-    impl->interval = tokens ? tokens : (pages ? pages : 16u) * page;
+    impl->interval = PrefixOptions{tokens, pages}.Interval(page);
     impl->explicitTokens = tokens != 0;
     std::vector<PagedCacheManager *> pools;
     for (const auto &pool : impl->pools) pools.push_back(pool.get());

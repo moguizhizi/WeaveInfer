@@ -171,9 +171,20 @@ class GenerationBudget {
         uint64_t scheduled{}; ///< 仅本轮可撤回的新增页数，不能撤回已提交或原有占用。
         uint64_t protectedPages{}; ///< 仅本轮受保护请求的首块预留，不能作为在途占用或归还，预算重建后清空。
 
+        uint64_t overlap{}; ///< 仅抵扣本卡已核实的完整页重复引用，登记完全部活动行后必须耗尽。
+        std::optional<uint32_t> ready{}; ///< 本卡最近一次回执中的立即可用页数，首次上报前为空。
+        std::optional<uint32_t> safe{};  ///< 同一回执中含可安全回收页的总余量，尚未扣本轮计划。
+
+        /** 同时限制本卡未分配的物理页与设备确认可用的页，不借其他卡的额度。 */
+        uint64_t Usable() const {
+            if (overlap) throw std::logic_error("unaccounted expert shared pages");
+            return safe ? std::min(remaining, *safe - std::min<uint64_t>(*safe, scheduled)) : remaining;
+        }
+
         /** 返回可分给新请求的页数，运行项增长优先，等待保护只占剩余部分。 */
         uint64_t Available() const {
-            const auto spare = remaining - std::min(remaining, growth);
+            const auto usable = Usable();
+            const auto spare = usable - std::min(usable, growth);
             return spare - std::min(spare, protectedPages);
         }
     };
@@ -224,6 +235,39 @@ public:
     }
 
     /**
+     * 用归属卡的最近回执限制本轮分配。只在建账时传入活动重叠数，初始化后仅更新余量。
+     * @param rank 专家组内物理编号。
+     * @param now 本卡空闲栈容量，未取得首个回执时为空。
+     * @param total 含可回收页的容量，已扣除新领取的前缀，尚未扣除本轮待发计算。
+     * @param duplicates 登记现有活动请求时可以抵扣的共享页数。
+     */
+    void ExpertRoom(size_t rank, std::optional<uint32_t> now, std::optional<uint32_t> total,
+                    uint64_t duplicates = 0) {
+        auto &local = experts.at(rank);
+        if (now.has_value() != total.has_value() || (local.safe && !total) ||
+            (total && (*now > *total || *total > local.capacity || *total < local.scheduled)))
+            throw std::logic_error("unconfirmed expert page room");
+        local.ready = now;
+        local.safe = total;
+        local.overlap = duplicates;
+    }
+
+    /**
+     * 返回各候选卡在保证首次实际输入后可供恢复领取的额度。共享整页由本卡核实，零额度仍允许共享。
+     * @param first 需留给恢复后首次输入的页数。
+     * @param maximum 由有效前缀长度与等待保护共同限定的最大领取页数。
+     * @return 按物理 Rank 排列的本轮额度，仅在选卡时使用。
+     */
+    std::vector<uint32_t> RestoreLimits(uint64_t first, uint32_t maximum) const {
+        std::vector<uint32_t> result;
+        for (const auto &local : experts) {
+            const auto room = local.Available();
+            result.push_back(uint32_t(std::min<uint64_t>(maximum, room - std::min(room, first))));
+        }
+        return result;
+    }
+
+    /**
      * 在请求尚未绑定时筛选可容纳首块的卡，选卡仍由持有归属表的通信线程执行。
      * @param minimum 首个合法 Prefill 块需要的完整页数。
      * @param history 全部输入及已接受历史的驻留页数，仅核对静态上限，不预扣未来分块。
@@ -258,7 +302,8 @@ public:
     /** 按已确认进度登记进入本轮时的物理占用。未被选中续算的活动请求也计入。 */
     void Hold(uint32_t computed, std::optional<size_t> owner = std::nullopt) {
         CheckOwner(owner);
-        const auto skip = std::min<uint64_t>(overlap, computed / pool.pageTokens);
+        auto &duplicates = owner ? experts[*owner].overlap : overlap;
+        const auto skip = std::min<uint64_t>(duplicates, computed / pool.pageTokens);
         AdmissionRoom held{1, 0, pool.Required(computed) - skip, 1};
         auto available = free;
         if (owner) available.pages = experts[*owner].remaining;
@@ -268,7 +313,7 @@ public:
             held.pages = 0;
         }
         free.Withhold(held);
-        overlap -= skip;
+        duplicates -= skip;
     }
 
     /**
@@ -280,7 +325,8 @@ public:
     void HoldPlanned(uint32_t confirmed, uint32_t planned, std::optional<size_t> owner = std::nullopt) {
         if (planned < confirmed) throw std::logic_error("invalid in-flight KV interval");
         Hold(planned, owner);
-        if (!owner) appended += pool.Additional(confirmed, planned - confirmed);
+        if (owner) experts[*owner].scheduled += pool.Additional(confirmed, planned - confirmed);
+        else appended += pool.Additional(confirmed, planned - confirmed);
     }
 
     /**
@@ -288,11 +334,24 @@ public:
      * @param end 实际恢复位置，必须是完整页边界。
      * @param shared 已被其他活动请求使用的页数。
      * @param available 当前候选可见的剩余预算，可能已扣除等待保护。
+     * @param owner 专家组只扣实际归属卡，普通 TP 留空。
      */
-    void Restore(uint32_t end, uint32_t shared, AdmissionRoom &available) {
-        if (!experts.empty() || restored || !end || end % pool.pageTokens || shared > pool.Required(end))
+    void Restore(uint32_t end, uint32_t shared, AdmissionRoom &available,
+                 std::optional<size_t> owner = std::nullopt) {
+        CheckOwner(owner);
+        if (restored || !end || end % pool.pageTokens || shared > pool.Required(end))
             throw std::logic_error("invalid generation restore");
         const auto charge = pool.Required(end) - shared;
+        if (owner) {
+            auto &local = experts[*owner];
+            if (charge >= available.pages || charge >= local.remaining)
+                throw std::logic_error("no room for restored expert input");
+            local.remaining -= charge;
+            available.pages = std::min(available.pages - charge, local.Available());
+            if (!available.pages) throw std::logic_error("lost expert input reservation");
+            restored = end;
+            return;
+        }
         // available 来自恢复前。当前快照已扣除新领取的页，仅在静态账本再扣一次。
         if (charge >= available.pages || charge >= free.pages || reserved >= free.pages - charge)
             throw std::logic_error("no room for restored request input");
@@ -368,16 +427,18 @@ public:
         if (overlap) throw std::logic_error("unaccounted shared pages");
         const auto maximum = std::min(chunk, room.tokens);
         const auto minimum = rules.Next(start, end);
-        const auto ceiling = owner ? (newcomer ? experts[*owner].Available() : experts[*owner].remaining) :
+        const auto ceiling = owner ? (newcomer ? experts[*owner].Available() : experts[*owner].Usable()) :
                                      Spendable().pages;
         auto pages = std::min(room.pages, ceiling);
         if (maximum < minimum || pool.Additional(start, minimum) > pages)
             return 0;
 
-        if (immediate) {
+        const auto &stack = owner ? experts[*owner].ready : immediate;
+        if (stack) {
             // 恢复只读前缀不消耗空闲栈。实际追加、增长预留及其他请求的等待保护均须扣除。
             const auto protectedPages = ceiling - pages;
-            const auto ready = *immediate - std::min<uint64_t>(*immediate, appended);
+            const auto used = owner ? experts[*owner].scheduled : appended;
+            const auto ready = *stack - std::min<uint64_t>(*stack, used);
             pages = std::min(pages, ready - std::min(ready, protectedPages));
         }
         const auto tail = (pool.pageTokens - start % pool.pageTokens) % pool.pageTokens;
@@ -424,7 +485,7 @@ public:
         const uint32_t extra = newcomer ? 1 : 0;
         AdmissionRoom need{extra, count, Additional(start, count, capacity), extra};
         auto available = newcomer ? Available() : Spendable();
-        if (owner) available.pages = newcomer ? experts[*owner].Available() : experts[*owner].remaining;
+        if (owner) available.pages = newcomer ? experts[*owner].Available() : experts[*owner].Usable();
         if ((newcomer ? (start != restored || !count) : restored != 0) || !available.Fits(need))
             throw std::logic_error("generation budget exceeded");
         if (prefillEnd > capacity ||

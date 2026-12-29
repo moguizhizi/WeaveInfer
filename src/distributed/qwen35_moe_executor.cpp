@@ -331,13 +331,14 @@ struct Runtime {
      * 只在最后一批保留原采样顺序和 Decode 行。对外仍返回原计划的进度与新增页数。
      * @param items 预检过的有效项，返回时仅保留各自的末段，供异步完成路径确认。
      * @param tokens 紧凑输入。分段只拆 Prefill，Decode 保留设备输入引用和完整验证区间。
-     * @param expertRows 专家通信行数，专家组不启用本卡前缀分段。
+     * @param expertRows 专家通信行数，专家组的计划已经在协调端切至快照边界。
      * @return 首次提交前容量不足返回假。已写入后失败抛出异常，由调用方隔离本卡。
      */
     bool StartRanges(std::vector<BatchItem> &items, std::vector<uint32_t> &tokens, uint32_t expertRows) {
         if (!prefix || std::none_of(items.begin(), items.end(), [&](const BatchItem &item) {
                 return cache->SegmentCount(item) < item.count;
             })) return Start(items, tokens, expertRows);
+        if (expertRows) throw std::logic_error("expert Prefill crosses snapshot boundary");
         if (!cache->PrepareBatch(items)) return false;
 
         std::vector<BatchItem> parts;
@@ -811,7 +812,8 @@ class Executor final : public IModelExecutor {
                     if (item.draftCount) verifying = true;
                     else held->CommitInput(item);
                 }
-                held->ReportRoom(report);
+                // 空闲卡只执行专家通信，回执没有可附加本卡容量的请求行。
+                if (!items.empty()) held->ReportRoom(report);
                 if (verifying && held->prefix) {
                     // 所有请求的采样都完成后再读一遍。回退候选可能释放页，发布快照也可能改变引用。
                     report.retainedRoom = [held] {
@@ -849,7 +851,6 @@ public:
             bool(experts) != (group.world > 1) || group.device < 0 ||
             p.modelDir.empty() || p.limits.pages != minimumPages || !p.limits.slots || p.limits.slots > minimumPages ||
             p.limits.bytes || (p.options.graph && experts) || p.options.precision != "float16" ||
-            (p.options.prefixCache && experts) ||
             (!p.options.prefixCache && (p.options.snapshotPages || p.options.snapshotTokens)) ||
             p.options.pageSize != pageSize ||
             (p.options.mtp && (experts || !p.options.selectDraft)) ||

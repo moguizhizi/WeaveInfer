@@ -2,6 +2,7 @@
 """仅模拟 TP2 的进程消息。先返回一张卡的完整分片，另一卡按测试条件退出或回复。"""
 import os
 from pathlib import Path
+import select
 import socket
 import struct
 import sys
@@ -107,6 +108,57 @@ def release_peer(conn, root, mode, slow, session, rank):
     conn.sendall(frame(BYE, session, seq + 1))
 
 
+def heartbeat_peer(conn, root, mode, slow, session, rank, payload):
+    """/** 双卡快慢互换。各卡只接收一次探测，查询、批次与心跳分别核对序号。 */"""
+    broken = mode in ("beatseq", "beatbody", "beatid")
+    if slow:
+        (root / "blocked").touch()
+        if broken:
+            if conn.recv(1):
+                raise ValueError("heartbeat sent before computation")
+            return
+        wait_for((root / "release").exists)
+        if select.select([conn], [], [], 0)[0]:
+            raise ValueError("slow worker probed before reply")
+    conn.sendall(reply(payload, rank, "ok", session))
+    if not slow:
+        (root / "sent").touch()
+
+    def diagnostic(seq):
+        """/** 只有快卡接受定向诊断，保留独立响应内容。 */"""
+        query = struct.pack("<I16sQ", 5, bytes(16), 0)
+        if receive(conn) != (EXECUTE, session, seq, query):
+            raise ValueError("query out of order")
+        conn.sendall(frame(REPLY, session, seq, query + struct.pack("<QIIIQQQI", 0, 8, 0, 0, 2, 2, 128 + rank, 0)))
+
+    if not slow and mode == "beatbefore":
+        diagnostic(4)
+    seq = 5 if mode == "beatbefore" else 4
+    if receive(conn) != (6, session, seq, b""):
+        raise ValueError("wrong heartbeat")
+    pong = frame(7, session ^ int(mode == "beatid"), seq - int(mode == "beatseq" or
+                 (mode == "beatlate" and not slow)), b"x" if mode == "beatbody" else b"")
+    if not slow and mode in ("beatsplit", "beatlate"):
+        conn.sendall(pong[:13])
+        (root / "fast_ping").touch()
+        wait_for((root / "finish_pong").exists)
+        conn.sendall(pong[13:])
+    else:
+        conn.sendall(pong)
+        (root / ("slow_ping" if slow else "fast_ping")).touch()
+    if broken or mode == "beatlate":
+        if conn.recv(1):
+            raise ValueError("continued after bad Pong")
+        return
+    if mode == "beatafter":
+        seq += 1
+        if not slow:
+            diagnostic(seq)
+    if receive(conn) != (SHUTDOWN, session, seq + 1, b""):
+        raise ValueError("repeated heartbeat or wrong shutdown sequence")
+    conn.sendall(frame(BYE, session, seq + 1))
+
+
 def main():
     """/** 独立子进程只连接继承的模拟控制通道。放行前不产生故障，故障后绝不执行后续批次。 */"""
     args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
@@ -134,6 +186,8 @@ def main():
         raise ValueError("wrong request identity")
     accept(payload)
     inject = rank == int(target)
+    if mode.startswith("beat"):
+        return heartbeat_peer(conn, root, mode, inject, session, rank, payload)
     if inject:
         (root / "blocked").touch()
         wait_for((root / "release").exists)

@@ -211,6 +211,83 @@ void ExerciseRelease(ProcessGroup &group, const fs::path &root, const std::strin
     Require(group.LastError().empty() && group.ForcedStops().empty(), "wrong next command sequence");
 }
 
+/**
+ * 通过公开入口提交双卡批次，只允许快卡先探测。慢卡在检查器放行前不能交付结果。
+ * @param group 两张模拟卡所在的常驻组。
+ * @param root 各卡与检查器交接放行信号的本例目录。
+ * @param mode 自动、显式、查询交错、半帧及错误应答场景。
+ * @param fast 先返回计算的卡号。
+ * @param plans 两行独立请求，采样结果来自 Rank 0。
+ */
+void ExerciseHeartbeat(ProcessGroup &group, const fs::path &root, const std::string &mode, size_t fast,
+                       const std::vector<ExecutorCommand> &plans) {
+    const auto deadline = std::chrono::steady_clock::now() + 7s;
+    auto wait = [&](const char *name) {
+        while (!fs::exists(root / name)) {
+            Require(std::chrono::steady_clock::now() < deadline, name);
+            std::this_thread::sleep_for(2ms);
+        }
+    };
+    auto batch = group.ExecuteModelBatchAsync(plans);
+    wait("blocked");
+    wait("sent");
+    auto query = [&] { return group.QueryWorkerAsync(fast, ExecutorCommand{ExecutorOp::QueryState}); };
+    std::future<ExecutorReply> state;
+    if (mode == "beatbefore") state = query();
+    std::future<void> beat;
+    if (mode != "beatauto") beat = group.PingAsync();
+    if (mode == "beatafter") state = query();
+
+    auto failed = [&](auto &future, const char *reason) {
+        Require(future.wait_until(deadline) == std::future_status::ready, "fault hidden behind slow rank");
+        try {
+            future.get();
+        } catch (const std::runtime_error &e) {
+            Require(std::string(e.what()).find(reason) != std::string::npos, e.what());
+            return;
+        }
+        throw std::runtime_error("unexpected success after heartbeat error");
+    };
+    if (mode == "beatseq" || mode == "beatbody" || mode == "beatid") {
+        const char *why = mode == "beatbody" ? "response payload" : "session/sequence mismatch";
+        failed(batch, why);
+        failed(beat, why);
+        Require(group.State() == ProcessGroupState::Failed, "heartbeat error not isolated");
+        group.StopForRebuild();
+        return;
+    }
+
+    wait("fast_ping");
+    Require(batch.wait_for(0s) == std::future_status::timeout, "heartbeat completed batch");
+    if (beat.valid()) Require(beat.wait_for(0s) == std::future_status::timeout, "missing slow heartbeat");
+    if (mode == "beatbefore") {
+        Require(state.wait_until(deadline) == std::future_status::ready &&
+                state.get().usage.bytes == 128 + fast, "earlier query lost");
+    }
+    if (mode == "beatafter")
+        Require(state.wait_for(0s) == std::future_status::timeout, "query overtook heartbeat");
+    Require(fs::create_directory(root / "release"), "stale release gate");
+    Require(batch.wait_until(deadline) == std::future_status::ready, "batch held by heartbeat");
+    const auto replies = batch.get();
+    Require(replies.size() == 2 && replies[0].token == 5 && replies[1].token == 6, "wrong batch result");
+    if (mode == "beatsplit" || mode == "beatlate") {
+        wait("slow_ping");
+        Require(beat.wait_for(0s) == std::future_status::timeout, "accepted partial heartbeat");
+        Require(fs::create_directory(root / "finish_pong"), "stale Pong gate");
+        if (mode == "beatlate") {
+            failed(beat, "session/sequence mismatch");
+            Require(group.State() == ProcessGroupState::Failed, "late error not isolated");
+            group.StopForRebuild();
+            return;
+        }
+    }
+    if (beat.valid()) beat.get();
+    if (mode == "beatafter") Require(state.get().usage.bytes == 128 + fast, "next query lost");
+    group.Stop();
+    Require(group.LastError().empty() && group.ForcedStops().empty() && fs::exists(root / "slow_ping"),
+            "incomplete probe or shutdown");
+}
+
 /** 在一张卡已经回复时排队第二批，故障后不能交付第一批或下发第二批。 */
 void Exercise(const fs::path &root, const std::string &name) {
     const auto mode = name.substr(0, name.find('_'));
@@ -220,7 +297,8 @@ void Exercise(const fs::path &root, const std::string &name) {
     ProcessGroupOptions options;
     options.workerPath = (root / "worker").string();
     options.devices = {0, 1};
-    options.heartbeatIntervalMs = 30000;
+    options.heartbeatIntervalMs = mode == "beatauto" ? 1500 : 30000;
+    if (mode == "beatretry") options.queryRetry = {100, 1};
     options.startupTimeoutMs = 10000;
     if (mode == "tail") options.releaseRetry = {30, 1};
     if (mode == "reserved") options.releaseRetry = {8000, 1};
@@ -247,6 +325,11 @@ void Exercise(const fs::path &root, const std::string &name) {
         }
         std::cout << "CHECKED " << name << ' ' << workers[0].pid << ' ' << workers[1].pid << '\n';
     };
+    if (mode.rfind("beat", 0) == 0) {
+        ExerciseHeartbeat(group, root, mode, 1 - target, plans);
+        checkStopped();
+        return;
+    }
     if (mode == "return" || mode == "overlap" || mode == "reserved" || mode == "preempt" ||
         mode == "tail" || mode == "miss" || mode == "badquery") {
         ExerciseRelease(group, root, mode, target, plans);

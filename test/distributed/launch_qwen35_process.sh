@@ -129,6 +129,10 @@ elif [[ ${1:-} == --query-release-only ]]; then
     shift
     name=query_release
     runner=run_query_release.py
+elif [[ ${1:-} == --batch-heartbeat-only ]]; then
+    shift
+    name=batch_heartbeat
+    runner=run_batch_heartbeat.py
 elif [[ ${1:-} == --batch-peer-only ]]; then
     shift
     name=batch_peer

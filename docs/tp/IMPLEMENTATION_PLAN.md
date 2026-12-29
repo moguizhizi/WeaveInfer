@@ -3069,7 +3069,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.167 普通 TP 首次申请部分成功后的定向归还
 
-- [C++ 进程组](../../src/distributed/process_group.cpp)只在首次、不恢复前缀的初始化中接受成功和资源不足并存。先按连接核对会话、序号、身份、槽位和词表。拒绝卡须明确报告本次零占用，其他混合失败、缺失或损坏回执仍隔离。
+- [C++ 进程组](../../src/distributed/process_group.cpp)在首次初始化中接受成功和资源不足并存。带前缀时还需核对[空交集和双容量证据](#prefix-participation)。先按连接核对会话、序号、身份、槽位和词表。拒绝卡须明确报告本次零占用，其他混合失败、缺失或损坏回执仍隔离。
 - 通信线程只向成功卡发送同一代的错误归还。保留全部进程的退出监听，归还沿用原重试上限、在途反馈和尾帧校验。未收齐最终零占用回执前不允许撤销本次占用。未分配卡无需响应归还。
 - [C++ 请求级拒绝](../../include/distributed/executor_command.h)只在协调进程内携带按卡归还记录。[协议层](../../src/distributed/executor_failure.h)不允许 Worker 发送组级凭据。[请求生命周期](../../include/distributed/request_lifecycle.h)在[连续调度](../../src/distributed/generation_round.cpp)与[直接生成](../../src/distributed/process_generation.cpp)中分别登记未分配与已停止访问、已归还，不改写先裁定的终止原因。
 - [Python 检查入口](../../test/distributed/run_begin_partial.py) 使用 `--begin-partial-only`。[Python 对端](../../test/distributed/batch_peer_worker.py)独立模拟两张卡。[C++ 检查器](../../test/distributed/begin_rejection_check.cpp)分别验证通信、调度和真实 TP2、TP4 设备复用。见 [TP-04S4n](../../project/TODO.md#tp-04s4n) 至 [TP-04S4q](../../project/TODO.md#tp-04s4q)。
@@ -3081,3 +3081,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [MoE 本卡缓存](../../src/distributed/qwen35_moe_cache.cpp)以 C++ 核对撤销后的槽、句柄映射和空槽页表。[C++ 执行器](../../src/distributed/qwen35_moe_executor.cpp)核实原有请求的 UUID、代次和上下文后才报告零占用。核对失败时隔离本卡。检查只读取主机元数据，不发起 CUDA 或专家通信。
 - 默认关闭故障注入。仅当 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1` 且设置 `WEAVEINFER_QWEN35_MOE_TEST_REGISTER=<rank>:before` 或 `<rank>:after` 时，在指定卡已有一个活动请求且下一个新请求刚取得槽位时触发一次。两个位置分别位于插入活动表之前和之后，均在登记成功回执之前。重算与预热不消费注入。
 - [C++ 进程组检查器](../../test/distributed/expert_group_check.cpp)走正式单卡及专家组入口。保留旧请求首步结果，检查登记失败后的本卡查询、槽位重用和清空。后续沿用正式 CUDA C++ 前向和 GPU 采样。[Python 专项](../../test/distributed/run_qwen35_moe_registration.py) 通过 `--qwen35-moe-registration-only` 组织小模型和证据，复用[逐请求生成比较](../../test/distributed/run_expert_group.py)。范围见 [TP-04S4r](../../project/TODO.md#tp-04s4r) 至 [TP-04S4t](../../project/TODO.md#tp-04s4t)。
+
+<a id="prefix-participation"></a>
+
+### 7.169 前缀恢复前的局部拒绝与空上下文归还
+
+- [稠密执行器](../../src/distributed/qwen35_executor.cpp)通过 [C++ 加载信息](../../include/distributed/model_executor.h)声明本卡固定的候选位置数。[公共 Worker](../../src/distributed/executor_worker.cpp)在加载时备好[空候选数组](../../src/distributed/prefix_participation.h)。本卡在前缀求交前明确拒绝初次申请时，仍以全零数组参加同一次 NCCL 求交。其他卡得到空交集，不领取快照。单卡和无恢复上限路径不增加通信，求交失败不重发。
+- [C++ 进程组](../../src/distributed/process_group.cpp)仅接受首次申请中资源不足且有零占用证据的拒绝。其余卡必须确认未领取任何页，未报告快照失效或额外字节占用。只向已分配的卡发归还，每张卡的最终直接可用页及安全可用页必须与它自己初始化时相同。证据缺失或矛盾时隔离，重算及前缀缩短重试不适用此处理。
+- [Python 入口](../../test/distributed/run_prefix_participation.py)通过 `--prefix-participation-only` 分开运行双卡协议模拟、[C++ 主机检查及设备检查](../../test/distributed/begin_rejection_check.cpp)。TP2 和 TP4 设备检查在第三次申请前保留快照与另一个存活请求，核对第四次申请恢复位置及存活请求后续输出。沿用正式 CUDA C++ 前向与采样，未修改算子。见 [TP-04S4u](../../project/TODO.md#tp-04s4u) 至 [TP-04S4x](../../project/TODO.md#tp-04s4x)。

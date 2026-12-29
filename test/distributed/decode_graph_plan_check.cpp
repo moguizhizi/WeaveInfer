@@ -129,6 +129,16 @@ int Verify(const std::string &mode) {
     if (mode == "trace") plans.front().trace = true;
     if (mode == "silent") plans.back().step = 0;
     if (mode == "multiple") plans.back().count = 2;
+    if (mode == "silent" || mode == "multiple") {
+        if (graphs.Select(plans)) throw std::logic_error("invalid decode selected a graph");
+        try {
+            EncodeScheduledPlans(plans, graphs);
+        } catch (const RequestPlanError &error) {
+            if (error.key == plans.back().key) return 0;
+            throw;
+        }
+        throw std::logic_error("invalid decode sent to eager");
+    }
     const auto plain = EncodePlans(plans);
     auto encoded = EncodeScheduledPlans(plans, graphs);
     if (mode.rfind("bad_", 0) == 0) {

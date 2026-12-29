@@ -293,6 +293,10 @@ elif [[ ${1:-} == --executor-failure-only ]]; then
     shift
     name=executor_failure
     runner=run_executor_failure.py
+elif [[ ${1:-} == --batch-plan-only ]]; then
+    shift
+    name=batch_plan
+    runner=run_batch_plan.py
 elif [[ ${1:-} == --group-replies-only ]]; then
     shift
     name=group_replies

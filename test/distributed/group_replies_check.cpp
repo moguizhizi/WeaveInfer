@@ -69,17 +69,92 @@ void Verify(const std::vector<ExecutorCommand> &plans, const std::vector<Message
             throw std::runtime_error("wrong wire fields");
     }
 }
+
+/**
+ * 本地错误必须在下发前发现。禁止夹带的字段不得被静默省略，范围错误须定位具体请求。
+ * @param name 要注入的单项错误。
+ */
+void LocalPlan(const std::string &name) {
+    auto rows = Plans("mixed");
+    auto &cmd = rows.at(1);
+    if (name == "prompt") cmd.prompt = {1, 2};
+    else if (name == "capacity") cmd.capacity = 512;
+    else if (name == "slots") cmd.requestSlots = 2;
+    else if (name == "directory") cmd.modelDir = "unused";
+    else if (name == "model") cmd.modelType = "unused";
+    else if (name == "reason") cmd.reason = FinishReason::LENGTH;
+    else if (name == "owner") cmd.expertEligible = {true};
+    else if (name == "local_position") cmd.start = 0;
+    else if (name == "local_first") cmd.step = 1;
+    else if (name == "local_width") cmd.count = 2;
+    else throw std::logic_error("unknown field mutation");
+
+    const bool range = name.rfind("local_", 0) == 0;
+    for (bool single : {true, false}) {
+        try {
+            if (single) EncodeCommand(cmd);
+            else EncodePlans(rows);
+        } catch (const RequestPlanError &error) {
+            if (range && error.key == cmd.key) continue;
+            throw;
+        } catch (const std::invalid_argument &error) {
+            if (!range && std::string(error.what()) == "invalid or duplicate batch item") continue;
+            throw;
+        }
+        throw std::logic_error("invalid computation row sent");
+    }
+    std::cout << "BLOCKED " << name << '\n';
+}
+
+/**
+ * 用独立生成的小端消息体验证批次下发。逐行比对解码结果，避免对称的字段颠倒漏检。
+ * @param path Python 生成的单项或混排消息体，检查器不改写原始证据。
+ */
+void WirePlan(const char *path) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) throw std::runtime_error("cannot open batch input");
+    std::vector<uint8_t> bytes{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+    if (input.bad()) throw std::runtime_error("cannot read batch input");
+
+    std::vector<ExecutorCommand> rows;
+    try {
+        rows = DecodePlans(bytes);
+    } catch (const std::runtime_error &error) {
+        std::cout << "REJECTED " << error.what() << '\n';
+        return;
+    } catch (const std::invalid_argument &error) {
+        std::cout << "REJECTED " << error.what() << '\n';
+        return;
+    }
+    if (EncodePlans(rows) != bytes || (rows.size() == 1 && EncodeCommand(DecodeCommand(bytes)) != bytes))
+        throw std::logic_error("asymmetric plan encoding");
+    for (const auto &row : rows) {
+        if (row.op != ExecutorOp::ExecuteBatch || !ValidPlanFields(row, rows.size() > 1))
+            throw std::logic_error("unexpected request data");
+        for (auto byte : row.key.uuid) std::cout << unsigned(byte) << ' ';
+        std::cout << row.key.generation << ' ' << unsigned(row.phase) << ' ' << row.start << ' '
+                  << row.count << ' ' << row.step << ' ' << row.trace << ' ' << row.draftCount << '\n';
+    }
+}
 } // namespace
 
 /**
- * 主机协议检查器。只有正式汇总函数抛出的校验错误才可作为拒绝证据。
- * @param argc 进程名、组大小、批次形状和每个连接的输入文件。
- * @param argv 组大小独立于实际帧数，允许构造缺卡或多卡回执。
+ * 主机协议检查器。验证本地计划、独立指令帧或多卡汇总，仅接受正式实现产生的预期拒绝。
+ * @param argc 计划检查固定三个参数，应答检查另附每个连接的输入文件。
+ * @param argv 计划模式指定用例名或文件，应答模式指定组大小、批次形状和输入列表。
  * @return 正常汇总或输出拒绝原因时为零，检查器失败返回非零。
  */
 int main(int argc, char **argv) {
     if (argc < 3) return 2;
     try {
+        if (argc == 3 && std::string(argv[1]) == "--local-plan") {
+            LocalPlan(argv[2]);
+            return 0;
+        }
+        if (argc == 3 && std::string(argv[1]) == "--wire-plan") {
+            WirePlan(argv[2]);
+            return 0;
+        }
         const auto world = std::stoul(argv[1]);
         const auto plans = Plans(argv[2]);
         std::vector<Message> messages;

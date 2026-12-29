@@ -317,7 +317,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B7](#tp-04b7) | [11.3 执行器的本卡批次输入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已接本卡多请求的输入映射与采样槽位 | 待验证 | 未验收 | 逐请求核对实际 Token、位置、KV 页映射、上下文与采样位置，防止批次换序后错用其他请求的输入 |
 | [TP-04B8](#tp-04b8) | [11.3 采样位置与 GPU 端 Logits](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-batch-io) | 已接各卡有效词表分片和按行采样 | 待验证 | 未验收 | 核对中间 Prefill 分块无采样输出，需要生成的末块和 Decode 步分别提供对应的词表分片 |
 | [TP-04B9](#tp-04b9) | [11.3 执行器逐请求反馈进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已按完成回执核对逐请求进度，保留提交时的映射 | 待验证 | 未验收 | 对照计划与实际完成范围，核对 Worker 收到的进度和必要资源变化，未完成部分不得计入 |
-| [TP-04B10](#tp-04b10) | [11.3 执行器异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已接本地分类、跨进程终止错误与故障隔离，单卡 Prefill 越界、采样位置错误和普通 Decode 容量耗尽可保留其他行，请求独占状态缺失待补 | 待验证 | 未验收 | 核对错误原因、受影响的请求、批次或通信组及结果有效性，禁止使用不完整的分数采样 |
+| [TP-04B10](#tp-04b10) | [11.3 执行器异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已接本地分类、跨进程终止错误与故障隔离，单卡 Prefill 越界、采样位置错误和普通 Decode 容量耗尽可保留其他行，稠密单卡已接独占线性历史缺失的预检隔离 | 待验证 | 未验收 | 核对错误原因、受影响的请求、批次或通信组及结果有效性，禁止使用不完整的分数采样 |
 | [TP-04B10a](#tp-04b10a) | 真实进程执行终止错误 | 已接工作进程和协调器 | 待进程验证 | 未验收 | 核对来源、交错归还序号、异步异常和故障隔离 |
 | [TP-04B10b](#tp-04b10b) | 单卡批内拒绝合成帧 | 已提供独立证据检查 | 合成 24/24 | 验收成功 | 仅覆盖合成消息，原生另验 |
 | [TP-04B10c](#tp-04b10c) | 单卡拒绝行的完成与编解码 | 已接正式处理与主机检查 | 待编译及主机验证 | 未验收 | 核对紧凑行映射、原有占用及异常隔离 |
@@ -332,6 +332,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B10l](#tp-04b10l) | [MoE 共享前缀时拒绝行的证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-rejection) | Python 已覆盖已有整页及拒绝后续算 | 合成 24/24，含原 21 项 | 验收成功 | 仅判读逻辑 |
 | [TP-04B10m](#tp-04b10m) | [MoE 共享前缀时的 Prefill 行拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-rejection) | 已接入进程预检及批末页数回报 | 0/3 待编译与 GPU 验证 | 未验收 | 中间行、末行及整批拒绝 |
 | [TP-04B10n](#tp-04b10n) | [MoE 共享前缀时的 Decode 容量隔离](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-rejection) | 已接普通 Decode 预检与续算 | 0/1 待编译与 GPU 验证 | 未验收 | 保持已共享整页及独立尾页 |
+| [TP-04B10o](#tp-04b10o) | [独占历史缺失后的归还记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#private-history-rejection) | Python 合成记录 | 8/8 通过 | 验收成功 | 仅覆盖槽位、归属、原进度和归还数量判读 |
+| [TP-04B10p](#tp-04b10p) | [请求状态缺失的拒绝回执与调度](../docs/tp/IMPLEMENTATION_PLAN.md#private-history-rejection) | C++ 公共批次、协议和协调进程已接入 | 0/11 待编译与主机验证 | 未验收 | 核对错帧、未确认占用、单行收尾及其他行交付 |
+| [TP-04B10q](#tp-04b10q) | [稠密单卡独占历史缺失时的续算](../docs/tp/IMPLEMENTATION_PLAN.md#private-history-rejection) | 已接入分块 Prefill 与普通 Decode 的预检隔离 | 0/2 待编译与 GPU 验证 | 未验收 | 拒绝请求不再采样，其他两条在原 Worker 上续算 |
 | [TP-04B11](#tp-04b11) | [11.4 异步完成句柄](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-completion) | 公共 Worker 已接初始化、批次、抢占及普通归还跟踪，稠密前向末段已接非阻塞完成查询 | 待验证 | 未验收 | 核对初始化、批次计算和请求回收的立即完成、延迟完成与失败分支，最终结果只消费一次 |
 | [TP-04B11a](#tp-04b11a) | 本卡提交与完成的事件序列 | 已补独立 Python 合成检查 | 20/20 通过 | 验收成功 | 仅涵盖事件顺序和错误证据 |
 | [TP-04B11b](#tp-04b11b) | 初始化完成与槽位发布 | 已补 C++ 主机检查 | 未编译 | 未验收 | 核对立即、延迟、失败、重入、换代和占槽 |
@@ -2355,6 +2358,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04b10n"></a>
 
 **TP-04B10n｜MoE 共享前缀时的 Decode 容量隔离**　[设备采样检查](../test/distributed/run_decode_rejection.py)在三条请求都已生成首个 Token 后，让第二条在第 130 个输入位置耗尽容量。确认它保留两页且没有新增采样，另外两条可继续生成并归还。
+
+<a id="tp-04b10o"></a>
+
+**TP-04B10o｜归还记录判读**　[Python 离线用例](../test/distributed/run_history_rejection.py)核对两种正确归还记录，识别错上下文、进度前移、提前归还、旧代次、缺记录及重复槽。合成记录不代表真实设备归还。
+
+<a id="tp-04b10p"></a>
+
+**TP-04B10p｜独占历史缺失回执与调度**　[C++ 主机用例](../test/distributed/input_rejection_check.cpp)核对两种阶段的原占用及拒绝原因，拒绝空历史、错误页数、无依据的错误、越界及禁止隔离的执行窗口。连续调度只结束受影响请求，其他请求各交付一次。
+
+<a id="tp-04b10q"></a>
+
+**TP-04B10q｜稠密单卡实际续算**　通过[后台检查](../test/distributed/run_history_rejection.py)在索引诊断下清除第二个请求的逻辑历史，核对其实际页数与进度不变，另外两个请求能够续算，三个独立槽在各自收尾后归还。
 
 <a id="tp-04b11"></a>
 

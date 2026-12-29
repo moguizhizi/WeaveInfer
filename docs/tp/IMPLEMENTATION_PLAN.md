@@ -3539,3 +3539,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 公共调度](../../include/distributed/generation_budget.h)用完整历史长度在各池独立向上取整。[入队](../../src/distributed/process_generation.cpp)、[重建后容量缩小复查及增长诊断](../../src/distributed/generation_round.cpp)使用同一份快照。TP 要求各卡均可容纳，EP 入队至少有一卡可行，已选择归属后只核对该卡。动态占用和回收仍按已确认的整组逻辑页计量。
 - [稠密权重校验](../../src/distributed/qwen35_checkpoint.cpp)和 [MoE 加载校验](../../src/distributed/weight_validation.cpp)各自限定现有执行路径的 128 Token 页长。未修改设备分配、CUDA C++ 算子或启动默认值。非整数映射和独立增长的异构物理池尚无对应的动态记账及设备前向支持。
 - [Python 后台判读](../../test/distributed/run_kv_pool_geometry.py)通过 `--kv-pool-geometry-only` 提供离线检查及已有产物入口。[C++ 公共与稠密检查](../../test/distributed/qwen35_validation.cpp)和 [C++ MoE 检查](../../test/distributed/qwen35_moe_report_check.cpp)分别覆盖准入、模型限制和加载失败回滚。验收分列 [TP-04L23v](../../project/TODO.md#tp-04l23v) 至 [TP-04L23y](../../project/TODO.md#tp-04l23y)。
+
+<a id="private-history-rejection"></a>
+
+### 7.196 稠密单卡续算时隔离已丢失的独占历史
+
+- [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)在非零起点续算前核对本请求的卷积窗口和递归矩阵。若仅逻辑历史缺失，须在提交前核实整卡活动槽、独占地址、物理容量、KV 页及引用计数。物理归属无法确认时隔离 Worker。正常续算不新增全组查询。
+- [C++ 批次处理](../../src/distributed/executor_batch.h)只在允许独立拒绝的单卡普通多请求批次中保留其他行。历史缺失的请求不进入 CUDA C++ 前向和采样，保留原进度和占用，禁止同代续算、前缀重试和抢占复用。图回放、跨卡集合通信、提前提交和候选验证不能通过删行改变执行计划。
+- [C++ 二进制协议](../../src/distributed/executor_protocol.h)使用 BRS1 区分独占历史缺失和 BRI1 输入错误。[协调进程](../../src/distributed/generation_round.cpp)在交付任何结果前核对整批，按原规则处理取消、超时及独立归还。只有归还确认后才恢复可用额度。
+- [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)通过 `--history-rejection-only` 调用 [Python 判读](../../test/distributed/run_history_rejection.py)。[C++ 用例](../../test/distributed/input_rejection_check.cpp)检查主机协议和调度，设备用例分别在分块 Prefill 之间和首个 Token 生成后清除第二个请求的一层递归矩阵形状。验收分列 [TP-04B10o](../../project/TODO.md#tp-04b10o) 至 [TP-04B10q](../../project/TODO.md#tp-04b10q)。

@@ -2864,3 +2864,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 执行器](../../src/distributed/qwen35_executor.cpp)为每个验证槽按核准宽度预算 FP32 输入和绝对位置。上一轮只保留部分候选时，下一轮从实际保留的结束位置开始。只有显式诊断才在采样覆盖之前读取原始输入。
 - [CUDA C++ 输入准备](../../src/devices/cuda/attention/fastllm-attention.cu)按值传递短页表和候选编号，同一次提交中读取本卡上一轮的采样结果，生成输入、连续文本位置和分页元数据。[C++ 模型](../../src/models/qwen3_5.cpp)直接借用这两行设备数据。普通单步、非验证 Prefill 和多模态位置的处理保持原样。输入准备位于主模型捕获范围之外。
 - [Python 设备对照](../../test/distributed/run_mtp_cache.py)复用 `--mtp-cache-only` 的 6 个进程入口用例，检查本轮真实输入、全部候选及逐位置编号，包含被拒绝的后缀。另有 44 个模拟用例。见 [TP-04AQ4e](../../project/TODO.md#tp-04aq4e)、[TP-04AQ4f](../../project/TODO.md#tp-04aq4f)。
+
+<a id="mtp-verification-scores"></a>
+
+### 7.143 Qwen3.5 稠密进程的验证投影与批次输出
+
+- [C++ 模型](../../src/models/qwen3_5.cpp)按行输出本卡 FP16 词表投影。[执行器](../../src/distributed/qwen35_executor.cpp)为每个验证槽按最大验证宽度核算和分配投影区，核对地址、布局、行范围与批次容量。普通输出仍沿用原有 FP32 路径。
+- 验证时复用 [CUDA C++ 转换算子](../../src/devices/cuda/fastllm-cuda.cu)，将本请求全部位置的分数直接转入本批次 FP32 矩阵的对应区间。采样视图持有整批矩阵，验证槽保留至该请求的接受或回退结束。该步骤没有启用验证图。
+- [Python 进程测试](../../test/distributed/run_mtp_scores.py)使用 `--mtp-scores-only`。显式诊断时只保存首个包含验证请求的三请求 Decode 批次，在整批写完后核对每卡投影、词表范围、请求顺序和行转换。数值差异按张量规则记录，行错位及证据缺失视为功能错误。生成继续独立执行三级比对。见 [TP-04AQ4g](../../project/TODO.md#tp-04aq4g)、[TP-04AQ4h](../../project/TODO.md#tp-04aq4h)。

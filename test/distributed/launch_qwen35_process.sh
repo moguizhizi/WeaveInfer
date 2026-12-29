@@ -109,6 +109,10 @@ elif [[ ${1:-} == --capacity-recheck-only ]]; then
     shift
     name=capacity_recheck
     runner=run_capacity_recheck.py
+elif [[ ${1:-} == --kv-independent-only ]]; then
+    shift
+    name=kv_independent
+    runner=run_kv_independent.py
 elif [[ ${1:-} == --kv-demand-only ]]; then
     shift
     name=kv_demand

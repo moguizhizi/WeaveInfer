@@ -1,6 +1,7 @@
 #include "distributed/kv_page_demand.h"
 #include "distributed/worker_host_prefix.h"
 #include "distributed/worker_prefix.h"
+#include "distributed/worker_page_room.h"
 #include "hicache_store.h"
 #include <iostream>
 #include <string>
@@ -190,6 +191,82 @@ std::vector<size_t> Demand(const std::string &mode) {
     return {needed, size_t(ready), k0.freePages.size(), v0.freePages.size(), k1.freePages.size(), v1.freePages.size()};
 }
 
+/**
+ * 两个全注意力层使用独立 K、V 页表，最后一个池的空闲顺序与其他池不同。
+ * @param mode 试算需求、单池缺额、传输保护或独占页归属错误。
+ * @return 追加需求、预检结论、各池剩余页数、各池实际领取的页号，失败时不得有领取记录。
+ */
+std::vector<size_t> Independent(const std::string &mode) {
+    std::vector<std::unique_ptr<PagedCacheManager>> pools;
+    for (int capacity : {5, 4, 6, 4}) {
+        auto &pool = *pools.emplace_back(std::make_unique<PagedCacheManager>());
+        pool.type = PagedCacheManager::PAGED_CACHE_MANAGER_TYPE_KV_CACHE;
+        pool.pageLen = 128;
+        pool.SetMaxPages(capacity);
+        Take(pool, 2);
+    }
+    auto &last = *pools.back();
+    std::swap(last.freePages.front(), last.freePages.back());
+    const distributed::ResidentKVLimit unit{4, 128};
+    const auto needed = unit.Additional(mode == "tail" ? 127 : 128, 1) +
+                        unit.Additional(mode == "one" || mode == "tail" ? 127 : 128, 1);
+    std::string failure;
+    if (mode == "short_v") Take(last, 1);
+    else if (mode == "short_k") Take(*pools[2], 3);
+    else if (mode == "transfer" || mode == "external" || mode == "tail") {
+        auto &held = mode == "external" ? *pools.front() : last;
+        held.transfers[held.freePages.front()] = std::make_shared<hicache::Fence>([] {
+            throw std::runtime_error("unexpected transfer wait");
+        });
+    } else if (mode == "inventory") {
+        last.freePagesSet.erase(last.freePages.front());
+        failure = "inconsistent independent KV inventory";
+    } else if (mode == "width") {
+        last.pageLen = 64;
+        failure = "invalid independent KV page size";
+    } else if (mode == "duplicate") {
+        last.freePages.front() = last.freePages.back();
+        failure = "duplicate worker free page";
+    } else if (mode != "pair" && mode != "one") {
+        auto &page = last.freePages.front();
+        if (mode == "active") last.pageRefCount.at(page) = 1;
+        else if (mode == "prefix") last.triePagesSet.insert(page);
+        else if (mode == "stale") {
+            last.freePagesSet.erase(page);
+            last.freePagesSet.insert(3);
+        } else if (mode == "negative") page = -1;
+        else if (mode == "outside") page = last.maxPages;
+        else throw std::invalid_argument("unknown private pool scenario");
+        failure = "unsafe worker free page";
+    }
+
+    std::vector<std::vector<int>> before;
+    for (const auto &pool : pools) before.push_back(pool->freePages);
+    size_t verdict;
+    try {
+        verdict = distributed::WorkerIndependentPages(pools, 128, needed);
+        if (!failure.empty()) throw std::logic_error("missed corrupt page");
+    } catch (const std::exception &error) {
+        if (failure.empty() || failure != error.what()) throw;
+        verdict = 2;
+    }
+    std::vector<size_t> result{size_t(needed), verdict};
+    std::vector<int> ids;
+    for (size_t i = 0; i < pools.size(); ++i) {
+        auto &pool = *pools[i];
+        if (before[i] != pool.freePages) throw std::runtime_error("changed stack during preflight");
+        if (verdict == 1) {
+            auto taken = Take(pool, int(needed));
+            if (!std::equal(taken.begin(), taken.end(), before[i].rbegin()))
+                throw std::runtime_error("unexpected independent page order");
+            ids.insert(ids.end(), taken.begin(), taken.end());
+        }
+        result.push_back(pool.freePages.size());
+    }
+    result.insert(result.end(), ids.begin(), ids.end());
+    return result;
+}
+
 /** 检查容量统计、试算和实际领页顺序。返回各阶段的物理页计数供外部独立比对。 */
 std::vector<size_t> Observe(const std::string &mode) {
     PagedCacheManager k, v;
@@ -315,7 +392,8 @@ int main(int argc, char **argv) {
     if (argc != 2) return 2;
     try {
         const std::string name(argv[1]);
-        const auto counts = name.rfind("reload_", 0) == 0 ? ReloadRoom(name.substr(7)) :
+        const auto counts = name.rfind("independent_", 0) == 0 ? Independent(name.substr(12)) :
+                            name.rfind("reload_", 0) == 0 ? ReloadRoom(name.substr(7)) :
                             name.rfind("demand_", 0) == 0 ? Demand(name.substr(7)) : Observe(name);
         std::cout << R"({"backend":"worker/host","status":"PASS","scenario":")" << argv[1] << R"(","pages":[)";
         for (size_t i = 0; i < counts.size(); ++i) std::cout << (i ? "," : "") << counts[i];

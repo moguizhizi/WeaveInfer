@@ -97,6 +97,8 @@ def save_report(output, rows, metadata):
                 'search_limit', 'scan_rounds', 'checked_per_round', 'head_wait_rounds', 'queue_median_rounds',
                 'queue_p95_rounds', 'admissions_per_s', 'scan_median_us',
                 'batches', 'cpu_prepare_ns', 'kernel_ns', 'kernel_overlap_ns', 'gpu_gap_ns', 'overlapping_batches',
+                'sampling_calls', 'token_bytes', 'score_bytes', 'control_bytes', 'reply_bytes',
+                'gather_peer_bytes', 'broadcast_peer_bytes',
                 'continuation_mode', 'drafted', 'adopted', 'ahead', 'shared_decode', 'queue_p95_ms',
                 'reserved_kv_bytes', 'graph_workspace_bytes', 'effective_tops', 'baseline_median_ms',
                 'baseline_p95_ms', 'baseline_cv', 'baseline_tokens_per_second', 'elapsed_change_percent', 'comparison_eligible'):

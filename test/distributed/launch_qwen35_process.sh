@@ -305,6 +305,10 @@ elif [[ ${1:-} == --sample-failure-only ]]; then
     shift
     name=sample_failure
     runner=run_sample_failure.py
+elif [[ ${1:-} == --sampling-traffic-only ]]; then
+    shift
+    name=sampling_traffic
+    runner=run_sampling_traffic.py
 elif [[ ${1:-} == --sampling-group-only ]]; then
     shift
     name=sampling_group

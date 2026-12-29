@@ -1157,7 +1157,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ3](#tp-04aq3) | [18.5 TP 组的 MTP 有效缓存进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-tp-verify) | 已按保留位置恢复各卡缓存，待实际续算验证 | 待验证 | 未验收 | 各卡独立恢复到同一有效输入前缀，按同一 Token 续算 |
 | [TP-04AQ3a](#tp-04aq3a) | [多卡预测记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-tp-eager) | 已完成 | 模拟 24/24 | 验收成功 | 仅检查 Python 对候选、结果、位置及采样归属的核对 |
 | [TP-04AQ3b](#tp-04aq3b) | [稠密 TP 贪心预测对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-tp-eager) | 正式进程入口已接入 | 待运行 0/8 | 未验收 | TP2、TP4 逐卡输入和进度，对照同配置普通生成 |
-| [TP-04AQ4](#tp-04aq4) | [18.5 MTP 验证图的捕获范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 稠密单请求主模型验证已接图，待多请求规格 | 待验证 | 未验收 | 首版只捕获主模型批量验证前向，各 Worker 持有本卡验证图和固定缓冲区 |
+| [TP-04AQ4](#tp-04aq4) | [18.5 MTP 验证图的捕获范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已接稠密 1、2、4 请求主模型验证捕获 | 待验证 | 未验收 | 首版只捕获主模型批量验证前向，各 Worker 持有本卡验证图和固定缓冲区 |
 | [TP-04AQ4a](#tp-04aq4a) | [MTP 验证槽复用记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-slots) | 已核对每卡每轮记录 | 模拟 7/7 | 验收成功 | 仅覆盖并发槽及异常证据判读 |
 | [TP-04AQ4b](#tp-04aq4b) | [MTP 验证槽独占与复用](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-slots) | 稠密执行器已接入真实验证路径 | 待编译和设备实测 0/3 | 未验收 | TP1、TP2、TP4 分别核对三请求同轮验证、跨轮复用及生成结果 |
 | [TP-04AQ4c](#tp-04aq4c) | [验证段 KV 页表与拷贝记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-pages) | 已增加逐位置检查 | 模拟 17/17 | 验收成功 | 仅覆盖模拟记录完整性及错误检测 |
@@ -1178,11 +1178,13 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ4r](#tp-04aq4r) | [原生分页验证段过期镜像拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-attention-mirror) | 已增加四类镜像核对 | 待编译和 GPU 运行 0/4 | 未验收 | 逐一拒绝错误查询区间、页数、页号及尾长 |
 | [TP-04AQ4s](#tp-04aq4s) | [原生分页多位置图跨页回放](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-page-graph) | 已接入固定查询和设备页表预热 | 待编译和 GPU 运行 0/1 | 未验收 | 两页、单页及逆序双页因果输出 |
 | [TP-04AQ4t](#tp-04aq4t) | [FlashInfer 多位置图跨页回放](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-page-graph) | 已扩展私有动态计划 | 待编译和 GPU 运行 0/1 | 未验收 | 严格命中 FlashInfer 并复核三次输出 |
-| [TP-04AQ5](#tp-04aq5) | [18.5 MTP 验证图的匹配与回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 单请求已按共同规格回放，待多请求规格 | 待验证 | 未验收 | 按请求数与等长验证输入匹配全组共同规格，核对实际回放路径 |
+| [TP-04AQ5](#tp-04aq5) | [18.5 MTP 验证图的匹配与回放](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已接稠密单请求和等长多请求精确回放 | 待验证 | 未验收 | 按请求数与等长验证输入匹配全组共同规格，核对实际回放路径 |
 | [TP-04AQ5a](#tp-04aq5a) | [验证图逐卡能力与共同规格判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 Python 正式入口 | 模拟 21/21 | 验收成功 | 仅检查启动报告、候选上限及交集 |
 | [TP-04AQ5b](#tp-04aq5b) | [验证图选图与进程组计划](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-plan) | 已接 C++ 选图、编解码和本卡复核 | 待编译，主机 0/27 | 未验收 | 等长精确匹配、Eager 回退、拒绝错误帧 |
 | [TP-04AQ5c](#tp-04aq5c) | [单请求验证图执行记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-one-graph) | 已区分验证回放、普通图和短候选验证 | 模拟 31/31 | 验收成功 | 仅验证记录判读与错误检测 |
 | [TP-04AQ5d](#tp-04aq5d) | [稠密单请求验证图与变长回退](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-one-graph) | 已接入单请求最大候选宽度 | 待编译和 GPU 运行 0/15 | 未验收 | TP1、TP2、TP4 逐卡复核实际路径与生成 |
+| [TP-04AQ5e](#tp-04aq5e) | [等长多请求验证图记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-batch-graphs) | 已接逐卡事件、请求顺序和槽号核对 | 模拟 31/31 | 验收成功 | 仅判读规格与各卡执行证据 |
+| [TP-04AQ5f](#tp-04aq5f) | [两请求和四请求等长验证图及三请求回退](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-batch-graphs) | 已接入稠密进程模型和正式在线用例 | 待编译和 GPU 运行 0/9 | 未验收 | 核验 3、5 两种宽度、真实生成、回退与卸载 |
 | [TP-04AQ6](#tp-04aq6) | [18.5 MTP 验证前的 Eager 回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已接入无验证图时的全组 Eager 回退和普通图预测历史维护 | 待验证 | 未验收 | 无共同兼容图或验证长度不同时，全组在提交前保留原候选执行 Eager |
 | [TP-04AQ6a](#tp-04aq6a) | [验证回退与普通图证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-fallback) | 已完成 | 模拟 20/20 | 验收成功 | 仅检查记录覆盖、各卡回放与预测历史的核对 |
 | [TP-04AQ6b](#tp-04aq6b) | [验证回退与普通图设备对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-fallback) | 已扩展正式生成对照 | 待运行 0/15 | 未验收 | TP1、TP2、TP4 普通图、验证图与 Eager 验证共存 |
@@ -5697,6 +5699,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aq5d"></a>
 
 **TP-04AQ5d｜稠密单请求验证图与变长回退**　[进程对照](../test/distributed/run_mtp_graph.py)对每种 TP 规模分别覆盖无验证、候选缩短、单候选、跨页、分块五个场景。逐卡检查选择和实际回放次数，与普通 Eager 的真实生成对照。复用 TP-04AQ6b 原有用例并额外核验验证图，不重复累计执行数。
+
+<a id="tp-04aq5e"></a>
+
+**TP-04AQ5e｜等长多请求验证图记录判读**　[Python 专项检查](../test/distributed/run_mtp_batch_graph.py)在 `20261229T031454Z_mtp_batch_graph_042388dd` 退出码 0。核对不同请求排列、规格声明、阶段边界、重复和丢失的回放、非共同规格及错误槽位。此结论仅适用于模拟记录。
+
+<a id="tp-04aq5f"></a>
+
+**TP-04AQ5f｜两请求和四请求等长验证图及三请求回退**　[常驻在线入口](../test/distributed/run_generation_rounds.py)在 TP1、TP2、TP4 分别以 2、3、4 个请求运行，要求在同一实例中观察 5 和 3 两个验证宽度，三请求禁用验证补齐。实际捕获、换序、保留与生成结果须通过设备检查。
 
 <a id="tp-04aq6"></a>
 

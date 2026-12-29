@@ -17,7 +17,8 @@ BROKEN = {"missing": "invalid rebuilt KV capacity", "fraction": "invalid rebuilt
 INVALID = {"stale": "inconsistent KV rejection evidence", "unmarked": "invalid KV rejection result",
            "leak": "invalid recovered capacity rejection"}
 FIXTURES = ("grow", "redistribute", "slow", "waiting", "retry", "old_reject", *BROKEN, *INVALID)
-HOST = ("equal", "shrink", "multiple", "grow", "same", "retry", "cancel", "late", "priority", "reversed")
+HOST = ("equal", "shrink", "multiple", "grow", "same", "retry", "cancel", "late", "priority", "reversed",
+        "shrink_cancel", "shrink_late", "retry_cancel", "retry_late", "both")
 
 
 def fixture(directory, name, row):

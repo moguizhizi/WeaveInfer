@@ -23,9 +23,16 @@ void Require(bool ok, const char *what) {
  */
 void Check(const std::string &mode) {
     const bool priority = mode == "priority";
+    const bool retry = mode == "retry" || mode == "retry_cancel" || mode == "retry_late";
+    const uint32_t target = retry ? 1 : 2;
+    const bool cancel = mode == "cancel" || mode == "shrink_cancel" || mode == "retry_cancel" || mode == "both";
+    const bool expire = mode == "late" || mode == "shrink_late" || mode == "retry_late" || mode == "both";
+    Require(priority || retry || cancel || expire || mode == "equal" || mode == "grow" || mode == "same" ||
+            mode == "shrink" || mode == "multiple" || mode == "reversed", "unknown recovery scenario");
+
     const uint64_t limit = mode == "grow" ? 1000 : mode == "same" ? 980 :
                            mode == "equal" || priority || mode == "cancel" || mode == "late" ? 960 : 950;
-    const std::vector<uint32_t> pages{0, mode == "retry" ? 960u : 1u, 960u,
+    const std::vector<uint32_t> pages{0, retry ? 960u : 1u, 960u,
                                       mode == "multiple" ? 955u : 1u, 2u};
     bool failed = false, replacing = false;
     std::vector<uint32_t> begins, ends;
@@ -77,7 +84,7 @@ void Check(const std::string &mode) {
     GenerationEvents events;
     events.groupFailed = [&] { return failed && !replacing; };
     events.noOutput = [](uint32_t) { return true; };
-    events.cancelled = [&](uint32_t id) { return replacing && mode == "cancel" && id == 2; };
+    events.cancelled = [&](uint32_t id) { return replacing && cancel && id == target; };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
         Require(replacing && results.emplace(id, result).second, "wrong completion");
         errors.emplace(id, error);
@@ -90,7 +97,7 @@ void Check(const std::string &mode) {
         old.Enqueue(id, std::to_string(id) + "0112233445546778899aabbccddeeff",
                     std::vector<uint32_t>(pages.at(id) * 128, id), options,
                     RequestPriority(priority && id == 2 ? "1" : "0"),
-                    mode == "late" && id == 2 ? deadline : Clock::time_point::max());
+                    expire && id == target ? deadline : Clock::time_point::max());
     }
     try {
         old.Advance(events);
@@ -100,13 +107,13 @@ void Check(const std::string &mode) {
     Require(old.Interrupted() && results.empty() && old.RecoveryRequests().size() == 4, "missing original requests");
 
     replacing = true;
-    if (mode == "late") std::this_thread::sleep_until(deadline);
+    if (expire) std::this_thread::sleep_until(deadline);
     ProcessGeneration next(backend, "host", "history", 2048, 0.9, {1, 2048}, {priority});
     next.RecoverFrom(old, events);
     Require(!old.Interrupted() && begins.empty() && ends.empty() && !next.ActivePages(), "early allocation");
     std::vector<uint32_t> expected;
     for (uint32_t id = 1; id <= 4; ++id) {
-        const bool stopped = id == 2 && (mode == "late" || mode == "cancel");
+        const bool stopped = id == target && (cancel || expire);
         if (pages[id] <= limit && !stopped) {
             Require(!results.count(id), "admissible request was dropped");
             expected.push_back(id);
@@ -115,7 +122,9 @@ void Check(const std::string &mode) {
         const auto &out = results.at(id);
         Require(out.admitted == (id == 1) && out.tokenIds.empty() && !next.CancelWaiting(id), "stale queue index");
         if (stopped) {
-            Require(!out.kvRejection && out.finishReason == (mode == "late" ? "timeout" : "cancelled"),
+            Require(!out.kvRejection && !out.rejectedGeneration &&
+                    out.finishReason == (cancel ? "cancelled" : "timeout") &&
+                    errors.at(id) == (cancel ? GenerationCancelled().what() : "request deadline exceeded"),
                     "stop reason overwritten");
             continue;
         }

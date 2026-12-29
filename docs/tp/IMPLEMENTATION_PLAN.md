@@ -3574,7 +3574,8 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 公共解码](../../tools/src/tp_session_json.h)检查完整对象、UTF-8 文本和数值范围。合法 JSON 每个字符串外的冒号对应一个字段，逐层统计解析后保留的键数，识别重复键造成的覆盖。检查发生在[常驻消息分发](../../tools/src/tp_service_io.h)、[单次请求读取](../../tools/src/tp_generate.cpp)和[既有 MoE 通道](../../tools/src/moe_generate.cpp)交给业务逻辑之前。各模型保留自己的执行器和请求参数约束。
 - [Python 会话收发](../../tools/weaveinfer/tp_session_io.py)在登记前完成请求编码和长度检查。同步与并发响应及[单次报告](../../tools/weaveinfer/qwen3_process_chat.py)都在分发前拒绝重复键、非有限值和非法文本。[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)和[专家会话](../../tools/weaveinfer/qwen_moe_process_session.py)制作本地请求副本时也核对序列化后的字段。长度头、取消标识和提交顺序不变。
 - 并发会话按唯一读者完成校验并交付应答的单调时刻判断通信期限。调用者因回调延迟而超过截止时间时，仍按原顺序消费已按时入队的 Token、负载、终帧和故障。队列为空且已到期，或帧交付时已到期，均报通信超时。中间帧不延长时限，C++ 请求自身的执行期限和取消规则不变。
-- [Python 检查](../../test/distributed/run_session_json.py)经 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--session-json-only`。添加 `--fixtures-only` 运行 33 项 Python 检查（含 4 项回调与收包时限交错），或用 `--build` 指向已有 [C++ 检查器](../../tools/src/tp_check.cpp)运行 12 项主机检查。全模型双向联调独立验收。
+- [C++ 回执编码](../../tools/src/tp_session_json.h)在[单次生成](../../tools/src/tp_generate.cpp)与[常驻会话](../../tools/src/tp_service_io.h)中保留原请求的 `temperature`、`top_p` 和 `repeat_penalty`。小数使用与区域设置无关的双精度往返格式。Python 继续严格核对原请求，避免小温度回传为零或高精度概率被舍入后误报参数不一致。该规则只影响回执，采样计算、Token 事件与诊断数据的精度不变。
+- [Python 检查](../../test/distributed/run_session_json.py)经 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--session-json-only`。添加 `--fixtures-only` 运行 33 项 Python 检查（含 4 项回调与收包时限交错），或用 `--build` 指向已有 [C++ 检查器](../../tools/src/tp_check.cpp)运行 13 项主机检查。其中 1 项对照单次回执和常驻帧，再由 Python 解析原始正文核对采样参数。全模型双向联调独立验收。
 
 <a id="worker-frame-header"></a>
 

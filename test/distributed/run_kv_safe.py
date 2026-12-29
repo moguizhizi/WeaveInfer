@@ -8,6 +8,7 @@ from run_qwen35_batch import run_suite
 
 POOLS = {
     # 跨池立即可用、回收后总量，以及两池实际淘汰页数。
+    "claim_pages": [20, 1, 20, 20, 23],
     "two_limits": [3, 7, 0, 0], "logical_limit": [3, 4, 0, 0],
     "room_transfer": [2, 3, 0, 0], "room_child": [3, 3, 0, 0], "room_ready": [3, 23, 0, 0],
 }
@@ -55,7 +56,12 @@ def host(args, directory, row, *, peer=False):
 def fixture(directory, name, row):
     """/** 依据构造场景生成计数和轮次，使用错误证据检查报告是否会误判通过。 */"""
     mode, override = BAD.get(name, (name, None))
-    if mode in ("two_limits", "logical_limit"):
+    if mode == "claim_pages":
+        owners = [set(range(3)), set(range(3))]
+        observed = [23 - len(set.union(*owners)), 1]
+        for n in (2, 1, 0):
+            observed.append(23 - len(set().union(*owners[:n])))
+    elif mode in ("two_limits", "logical_limit"):
         ceiling = 20 if mode == "logical_limit" else 23
         observed = [min(23 - 20, ceiling - 16), min(ceiling, ceiling - 16), 0, 0]
     elif mode.startswith("room_"):

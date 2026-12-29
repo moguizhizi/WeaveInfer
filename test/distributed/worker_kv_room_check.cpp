@@ -278,6 +278,31 @@ std::vector<size_t> Observe(const std::string &mode) {
     }
     auto fence = std::make_shared<hicache::Fence>([] { throw std::runtime_error("retired a protected page"); });
     Cache cache({&k, &v}, 1, 4, 4);
+    if (mode == "claim_pages") {
+        // 原请求发布三页。另两个请求共享，先归还原请求，再清空索引并逐个解除引用。
+        auto ids = Take(k, 3);
+        if (Take(v, 3) != ids ||
+            !cache.Publish(1, {7, 8, 9}, ids, [] { return std::make_unique<int>(3); }))
+            throw std::runtime_error("cannot publish test prefix");
+        std::vector<std::vector<int>> a(2), b(2);
+        const auto &entry = cache.Entries().front();
+        if (!cache.ClaimPages(entry, a) || !cache.ClaimPages(entry, b) || a != b || a[0] != ids || a[1] != ids)
+            throw std::runtime_error("prefix maps differ");
+
+        for (auto *pool : {&k, &v}) pool->ReleasePageIndices(ids);
+        std::vector<size_t> result{cache.PageRoom(capacity).second, cache.Clear()};
+        for (int remaining : {2, 1, 0}) {
+            for (auto *pool : {&k, &v})
+                for (int page : ids)
+                    if (pool->pageRefCount.at(page) != remaining) throw std::runtime_error("wrong page reference");
+            result.push_back(cache.PageRoom(capacity).second);
+            if (!remaining) break;
+            auto &owner = remaining == 2 ? a : b;
+            k.ReleasePageIndices(owner[0]);
+            v.ReleasePageIndices(owner[1]);
+        }
+        return result;
+    }
     if (mode == "two_limits" || mode == "logical_limit") {
         // K 剩 3 空闲加 20 可回收，V 余 7 空闲但已有 16 张活动页。
         Seed(k, 20);

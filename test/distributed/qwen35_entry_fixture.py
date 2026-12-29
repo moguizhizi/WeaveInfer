@@ -848,7 +848,7 @@ def serve(args, report, children, stack):
                         reject_resize(channel, Path(args["--model"]), report, ready, children, stack, cache, data)
                         continue
                     resident_events(channel, ready if resize or restarting == "resize_ep" else report, data, case)
-                if case.startswith(("resident_prefix_", "resident_load_dp_")) and data["op"] == "clear_prefix_cache":
+                if case.startswith(("resident_prefix_", "resident_load_dp_", "resident_moe_prefix")) and data["op"] == "clear_prefix_cache":
                     send(channel, dict(event="prefix_cache_cleared", id=data["id"], status="PASS",
                                        execution="eager", cache=cache))
                     continue
@@ -885,9 +885,12 @@ def serve(args, report, children, stack):
                               token_ids=[3], finish_reason="length", reusable=True, cache_after_generate=cache)
                 if case == "graph_changed_result":
                     result["execution"] = "eager"
-                if case == "resident_load_dp_cache":
+                if case in ("resident_load_dp_cache", "resident_load_dp_moe_cache"):
                     result.pop("prefix_cache", None)
                     result["restored_tokens"] = 0 if data["id"] == 1 else 128
+                if case.startswith("resident_moe_prefix"):
+                    result.pop("prefix_cache", None)
+                    result["restored_tokens"] = 128 if data["id"] == 2 else 0
                 if case.startswith("resident_prefix_"):
                     result.pop("prefix_cache", None)
                     result["restored_tokens"] = {
@@ -1056,9 +1059,15 @@ def main():
                 raise ValueError("incorrect worker reader count")
             expert = model.name.startswith("resident_load_moe_ep_")
             if ((not expert and len(devices) != 1) or args.get("--cuda-graph") == "1" or
-                    args.get("--prefix-cache") == "1"):
+                    (args.get("--prefix-cache") == "1" and (expert or "--mtp" in args))):
                 raise ValueError("unexpected MoE options")
             names = ["text", "greedy", "gpu_sampling", "chunked_prefill", "preempt_release"]
+            if args.get("--prefix-cache") == "1":
+                report["prefix_cache"] = {
+                    "snapshot_" + unit: int(args.get("--prefix-cache-snapshot-interval-" + unit, 0))
+                    for unit in ("tokens", "pages")}
+                if model.name != "resident_moe_missing_prefix":
+                    names.append("prefix_cache")
             if "--mtp" in args:
                 if expert or args["--mtp"] != "7":
                     raise ValueError("unexpected MoE prediction configuration")

@@ -14,13 +14,17 @@ from run_qwen35_entry import exercise
 from weaveinfer.qwen3_process_chat import model_backend, text_config, QWEN35_MOE_BACKEND
 from weaveinfer.qwen3_process_session import Qwen3ProcessSession
 
-VALID = ("single", "run", "chat", "serve", "server", "flat", "bare", "budget", "mtp")
+PREFIX = ("prefix", "prefix_pages")
+DEVICE_PREFIX = (*PREFIX, "decode_prefix", "changed_prefix", "cross_intervals", "shorter_match")
+VALID = (*PREFIX, "single", "run", "chat", "serve", "server", "flat", "bare", "budget", "mtp")
 BAD_CONFIG = ("dense_text", "quant", "topk", "zero", "bool", "conflict", "vocab")
 BAD_OPTIONS = {"graph": ({"cuda_graph": True}, "single GPU Eager"), "tp": ({}, "single GPU Eager"),
-               "prefix": ({"prefix_cache": True}, "prefix cache"), "negative_mtp": ({"mtp": -1}, "--mtp"),
+               "prefix_mtp": ({"prefix_cache": True, "mtp": 1}, "prefix cache"),
+               "ep_prefix": ({"expert_routing": "load", "prefix_cache": True}, "prefix cache"),
+               "negative_mtp": ({"mtp": -1}, "--mtp"),
                "ep_mtp": ({"expert_routing": "load", "mtp": 1}, "MTP requires a single GPU"),
                "snapshot": ({"snapshot_pages": 1}, "snapshot interval")}
-BAD_REPORT = {"bad_mtp": "inconsistent mtp limit", "identity": "executor or execution mode", "features": "MoE startup report"}
+BAD_REPORT = {"missing_prefix": "MoE capability report", "bad_mtp": "inconsistent mtp limit", "identity": "executor or execution mode", "features": "MoE startup report"}
 
 
 def config(name):
@@ -59,7 +63,7 @@ def fixture(directory, name, row):
     if name in BAD_CONFIG or name in BAD_OPTIONS:
         options, reason = BAD_OPTIONS.get(name, ({}, "MoE text config"))
         try:
-            Qwen3ProcessSession(binary, binary, model, "0,1" if name in ("tp", "ep_mtp") else "0", directory, **options)
+            Qwen3ProcessSession(binary, binary, model, "0,1" if name in ("tp", "ep_mtp", "ep_prefix") else "0", directory, **options)
         except ValueError as error:
             if reason not in str(error) or (model / "started.json").exists():
                 raise
@@ -69,7 +73,68 @@ def fixture(directory, name, row):
 
     if model_backend(model) != QWEN35_MOE_BACKEND or text_config(data)["eos_token_id"] != 15:
         raise ValueError("wrong executor selection or EOS")
+    if name in PREFIX or name == "missing_prefix":
+        return prefix_entry(directory, name, row, model, binary, binary, True)
     run_entry(directory, name, row, model, binary, binary, True)
+
+
+def prefix_entry(directory, name, row, path, binary, worker, simulated):
+    """/** 用同一常驻会话核实 MoE 模型身份、暖命中、清空及冷重算。设备模式比对完整生成结果。 */"""
+    from generation_alignment import compare_generation_top5
+    from run_qwen35_prefix import options, request
+    from weaveinfer.util import make_normal_llm_model
+
+    pages = name == "prefix_pages"
+    flags = ["--prefix-cache", "true", "--prefix-cache-snapshot-interval-pages" if pages
+             else "--prefix-cache-snapshot-interval-tokens", "1" if pages else "128"]
+    args = options(directory / "logs", path, binary, worker, flags)
+    tokenizer = SimpleNamespace(decode=lambda ids, **kw: " ".join(map(str, ids)))
+    mock = SimpleNamespace(AutoTokenizer=SimpleNamespace(from_pretrained=lambda *a, **kw: tokenizer))
+    env = {"CUDA_VISIBLE_DEVICES": "0"} if simulated else {}
+    with (patch.dict(sys.modules, transformers=mock),
+          patch.dict(os.environ, WEAVEINFER_CUDA_GRAPH="0", WEAVEINFER_PREFIX_CACHE="0", USE_TORCH="0",
+                     WEAVEINFER_QWEN35_ENABLE_MTP="0", WEAVEINFER_SKIP_WARMUP="0", **env)):
+        try:
+            with make_normal_llm_model(args) as model:
+                row["ready"] = model.ready
+                interval = dict(snapshot_tokens=0 if pages else 128, snapshot_pages=int(pages))
+                if model.backend != QWEN35_MOE_BACKEND or model.ready.get("prefix_cache") != interval:
+                    raise ValueError("incorrect MoE prefix execution path")
+                # 一次 257 位置的 Prefill 需保留 128、256 两份真实状态。
+                cross = name in ("cross_intervals", "shorter_match")
+                base = [i % 11 for i in range(257 if cross else 128)]
+                seed = base[:-1] if name == "decode_prefix" else base
+                first = row["seed"] = model.generate(request(seed, 2 if name == "decode_prefix" else 1))
+                if first["restored_tokens"]:
+                    raise ValueError("unexpected MoE warm startup")
+                if name == "decode_prefix":
+                    base[-1] = first["token_ids"][0]
+                elif name == "changed_prefix":
+                    base[23] = 15
+                elif name == "shorter_match":
+                    base[177] = 15
+                expected = {"changed_prefix": 0, "cross_intervals": 256}.get(name, 128)
+                job = request(base + [7, 8, 9], 1 if simulated else 5)
+                if not simulated:
+                    job["trace_top5"] = True
+                for key, restored in (("warm", expected), ("cold", 0)):
+                    if key == "cold":
+                        row["clear"] = model.clear_prefix_cache()
+                    data = row[key] = model.generate(job)
+                    if data["restored_tokens"] != restored or (simulated and data["token_ids"] != [3]):
+                        raise ValueError("incorrect MoE prefix restore or output")
+                    data["text"] = tokenizer.decode(data["token_ids"])
+                if not simulated:
+                    row["comparison"] = compare_generation_top5(row["warm"], row["cold"])
+                    if row["comparison"]["status"] != "PASS":
+                        raise ValueError("MoE warm and cold outputs differ")
+        except RuntimeError as error:
+            if name != "missing_prefix" or BAD_REPORT[name] not in str(error):
+                raise
+            row["rejected"] = str(error)
+            return
+    if name == "missing_prefix" or not model.session.process_group_reaped:
+        raise ValueError("missing rejection or incomplete MoE shutdown")
 
 
 def run_entry(directory, name, row, model, binary, worker, simulated):
@@ -127,11 +192,15 @@ def probe(args, directory, row, *, peer=False):
 
 def audit(directory, model, build, row):
     """/** 仅执行已有协调器和 Worker 产物，服务用例在监听前验证健康回执。 */"""
+    if row["case"] in DEVICE_PREFIX:
+        return prefix_entry(directory, row["case"], row, model, build / "weaveinfer_tp_generate",
+                            build / "weaveinfer_tp_worker", False)
     run_entry(directory, row["case"], row, model, build / "weaveinfer_tp_generate",
               build / "weaveinfer_tp_worker", False)
 
 
 if __name__ == "__main__":
     raise SystemExit(run_suite("Qwen3.5 MoE 显式单卡入口", (*VALID, *BAD_CONFIG, *BAD_OPTIONS, *BAD_REPORT),
-                               (), ("run", "serve", "single", "budget"), fixture, audit, probe=probe,
+                               (), ("run", "serve", "single", "budget", *DEVICE_PREFIX),
+                               fixture, audit, probe=probe,
                                model_free=True, device_backend="Python / C++ 协调器 / CUDA C++ 单卡 MoE"))

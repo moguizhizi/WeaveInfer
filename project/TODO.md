@@ -875,7 +875,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q9e](#tp-04q9e) | 双连接归还进行中与最终确认 | C++ 主机套接字检查已编写 | 11 例待编译运行 | 未验收 | 仅明确报告进行中的卡停止补发，其他卡的新增序号不能用于该卡 |
 | [TP-04Q9f](#tp-04q9f) | 回收进度报告判定 | Python 合成报告 | 18/18 后台通过 | 验收成功 | 只验轮数、时间、状态和路径判定 |
 | [TP-04Q10](#tp-04q10) | [10.2 公共协议的扩展方式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ipc-extensions) | 已接加载回执中的可选能力段与逐层页布局扩展，存量协议分开迁移 | 待验证 | 未验收 | 核对七条指令职责稳定，按功能共用扩展。仅独立操作考虑新增指令，模型内部计算留在执行器 |
-| [TP-04Q11](#tp-04q11) | [10.2 模型加载时的能力上报](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-extensions) | 已接 Qwen3.5 稠密与 MoE 加载回执、逐卡约束和交集，其他模型待接 | 待验证 | 未验收 | 核对各 Worker 上报的能力与当前模型和运行配置实际支持的能力一致 |
+| [TP-04Q11](#tp-04q11) | [10.2 模型加载时的能力上报](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-extensions) | 已接 Qwen3.5 稠密与 MoE 以及 Qwen3、Qwen2 MoE 普通 TP 的加载回执和逐卡核对 | 待编译与实机验证 | 未验收 | 核对各 Worker 上报的能力与当前模型和运行配置实际支持的能力一致 |
 | [TP-04Q11a](#tp-04q11a) | [加载能力的会话核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-model-features) | Python 模拟协调器 | 20 例后台通过 | 验收成功 | 核对逐卡能力、顺序、汇总、畸形报告及卸载快照 |
 | [TP-04Q11b](#tp-04q11b) | 公共协议的能力帧与汇总 | 已接 C++ 编解码与主机检查 | 待编译及运行 | 未验收 | 20 例检查单卡、多卡交集、缺报、重复、截断、磁盘依赖及失败回滚 |
 | [TP-04Q11c](#tp-04q11c) | Qwen3.5 稠密进程实际能力 | 已接多卡加载与主机前缀检查 | 待 GPU 验证 | 未验收 | 逐卡对照工作区、前缀配置和实际执行结果 |
@@ -4558,7 +4558,7 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 <a id="tp-04q11"></a>
 
-**TP-04Q11｜模型加载时的能力上报**　2026-12-26 用户确认各 GPU Worker 通过 [`LoadModel` 应答](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-payload-roles)向协调器报告支持的能力。沿正式加载入口核对不同模型和运行配置下各卡实际支持的能力、应答内容及协调器收到的信息。
+**TP-04Q11｜模型加载时的能力上报**　2026-12-26 用户确认各 GPU Worker 通过 [`LoadModel` 应答](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-payload-roles)向协调器报告支持的能力。沿正式加载入口核对不同模型和运行配置下各卡实际支持的能力、应答内容及协调器收到的信息。兼容模型的[加载边界](../docs/tp/IMPLEMENTATION_PLAN.md#tp-model-features)与[模拟会话](../test/distributed/test_qwen3_session.py)覆盖单请求、主机采样、模型类型和卸载快照。专用 EP 协议不纳入普通 TP 的回执校验。
 
 <a id="tp-04q11a"></a>
 

@@ -1859,6 +1859,17 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 
 验收拆为 [Qwen3 加载](../../project/TODO.md#tp-04b18e)、[Qwen2 MoE 会话](../../project/TODO.md#tp-04b19d)、[专家分片加载](../../project/TODO.md#tp-04b19e)、[TP1](../../project/TODO.md#tp-04b19f) 和 [TP2](../../project/TODO.md#tp-04b19g)。两套模拟会话均不读取 C++ 权重索引，也不证明真实生成和回收。
 
+<a id="compat-service-batch"></a>
+
+#### 兼容模型的服务入口与重建
+
+普通进程 TP 在现有服务命令上追加 `--tp-backend process --tp 2 --tp-compat-batch --max-batch 2` 即可选择常驻组批。独立 HTTP 入口使用 `--devices 0,1 --tp-compat-batch --max-batch 2`。两者都按模型目录识别稠密 Qwen3 和 Qwen2 MoE。开关默认关闭，原有线程、单请求及自动选择专家并行的行为保持不变。
+
+- Python [并行配置](../../tools/weaveinfer/parallel_config.py)仅在显式组批且未指定专家组时选择普通 TP。显式 EP、线程模式、P/D、前缀或分层缓存、非默认读线程、权重卸载、Graph、MTP 和自定义规约均不适用于这条路径。
+- Python [模型工厂](../../tools/weaveinfer/process_tp.py)和[独立 HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)将选定架构、并发、每轮预算及准入配置交给常驻会话。普通副本由[监督器](../../tools/weaveinfer/process_dp.py)沿用首次启动的配置和设备映射，重新校验新组身份及能力后再接单。
+- C++ 协调器负责组批、请求状态和 Worker 重建。C++ 与 CUDA C++ 执行器负责权重、前向、设备采样及资源归还。原生范围和限制沿用[兼容模型普通 TP](#compat-resident-tp)。
+- Python [稠密](../../test/distributed/run_qwen3_batch.py)和[专家](../../test/distributed/run_qwen2_moe_batch.py)套件各增加 9 项入口回归。通过真实进程间通信模拟协调器断开、回收、设备检查、替换和并发结果反序返回。测试在监听前直接向服务持有的模型提交请求，未走网络或真实 GPU。分项见 [TP-04B18f](../../project/TODO.md#tp-04b18f) 和 [TP-04B19h](../../project/TODO.md#tp-04b19h)。
+
 <a id="tp-control-retry"></a>
 
 ### 7.25 归还和按卡查询的有界重试

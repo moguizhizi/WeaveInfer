@@ -25,7 +25,7 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def audit(log, uid, tokens, world, vocab, mode, row):
+def audit(log, uid, tokens, world, vocab, mode, row, *, independent=False):
     """/**
      * 只核对一次独占会话中的单请求常规生成，不把模型加载、初始化和释放计入生成回执。
      * @param log 全部 Worker 的标准错误，各 Rank 之间允许乱序。
@@ -35,6 +35,7 @@ def audit(log, uid, tokens, world, vocab, mode, row):
      * @param vocab 模型全局有效词表宽度。
      * @param mode 固定随机、贪心或带候选的贪心。协调器提取 Top5 前要先取得完整分数。
      * @param row 当前用例原始证据和汇总计数，单位为字节或调用次数。
+     * @param independent 仅逐步核对模式为真，禁止把核对通信计作 Token 广播。
      */"""
     require(len(tokens) == OUTPUT and all(type(t) is int and 0 <= t < vocab for t in tokens), "invalid output")
     top5 = mode == "top5"
@@ -60,8 +61,10 @@ def audit(log, uid, tokens, world, vocab, mode, row):
         progress[rank] = step
         require(entry["vocab"] == vocab and entry["begin"] == rank * base + min(rank, extra) and
                 entry["columns"] == base + (rank < extra) and entry["width"] == width, "gather layout")
-        require(entry["samples"] == int(rank == 0) and entry["broadcast"] == int(world > 1), "sampling role")
-        require(entry["random"] == int(mode == "random" and rank == 0), "random stream")
+        sampler = independent or rank == 0
+        require(entry["samples"] == int(sampler) and entry["broadcast"] == int(world > 1 and not independent),
+                "sampling role")
+        require(entry["random"] == int(mode == "random" and sampler), "random stream")
         require(entry["token"] == tokens[step - 1], "rank token mismatch")
         tail = entry["ahead"]
         require(tail in (0, 1) and ahead.setdefault(step, tail) == tail and
@@ -82,7 +85,7 @@ def audit(log, uid, tokens, world, vocab, mode, row):
         row["reply_bytes"] += reply
         # 每个接收者只计来自其他卡的部分，广播源的本地槽不重复统计。
         row["gather_peer_bytes"] += 4 * width * (world - 1)
-        row["broadcast_peer_bytes"] += 4 * (rank != 0)
+        row["broadcast_peer_bytes"] += 4 * (rank != 0 and not independent)
     require(progress == [OUTPUT] * world, "missing rank or step")
 
 
@@ -97,7 +100,7 @@ def request(mode):
     return data
 
 
-def execute(args, world, mode, row, meta):
+def execute(args, world, mode, row, meta, *, independent=False):
     """/** 仅显式取证会话开启日志，沿用正式稠密模型加载、采样、回传与流式输出。 */"""
     devices = list(range(world))
     expected = qwen35_backend(devices)
@@ -110,6 +113,8 @@ def execute(args, world, mode, row, meta):
                 "WEAVEINFER_BENCH_CONTINUATION", "WEAVEINFER_CONTINUATION_TIMELINE"):
         env.pop(key, None)
     env[MARK] = "1"
+    if independent:
+        env["WEAVEINFER_TEST_VERIFY_TP_SAMPLING"] = "1"
     session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker",
                                   model, ",".join(map(str, devices)), path, environment=env, online=True,
                                   request_log=False, max_batch=2, max_batched_tokens=128,
@@ -121,6 +126,8 @@ def execute(args, world, mode, row, meta):
         require(ready["backend"] == expected and ready["execution"] == "eager" and
                 ready.get("continuous_batching") == 1 and not ready.get("mtp") and
                 "prefix_cache" not in ready and len(ready["workers"]) == world, "unexpected backend")
+        require(ready.get("sampling_audit") == ("independent_checked" if independent else None),
+                "unconfirmed sampling mode")
         for rank, worker in enumerate(ready["workers"]):
             require(worker["rank"] == worker["device"] == rank, "unexpected rank")
             for name, value in (("gpu", worker["gpu"]), ("cuda", worker["cuda_runtime_version"])):
@@ -135,7 +142,11 @@ def execute(args, world, mode, row, meta):
         require(step["token_id"] == token and ("top5" in step) == (mode == "top5"), "wrong step")
         if mode == "top5":
             _native_top5(step, token, vocab)
-    audit((path / "native.stderr.log").read_text(), result["uuid"], streamed, world, vocab, mode, row)
+    log = (path / "native.stderr.log").read_text()
+    audit(log, result["uuid"], streamed, world, vocab, mode, row, independent=independent)
+    if not independent:
+        require("WEAVEINFER_SAMPLE_AGREEMENT" not in log, "unexpected verification in deployment mode")
+    return log
 
 
 FAULTS = {

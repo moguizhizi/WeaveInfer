@@ -1,4 +1,5 @@
 #include "distributed/process_sampling.h"
+#include "distributed/sampling_agreement.h"
 #include "json11.hpp"
 #include <cmath>
 #include <exception>
@@ -78,12 +79,49 @@ static int CheckStream(const std::string &name) {
 }
 
 /**
+ * 对照正式多卡采样核对规则，分别破坏请求身份、步号、角色或结果。
+ * @param name 唯一主机用例名，未知用例不返回成功回执。
+ * @return 结果符合预期返回 0，证据错误返回 1，名称非法返回 2。
+ */
+static int CheckAgreement(const std::string &name) {
+    RequestKey key{};
+    key.uuid.front() = 9;
+    key.uuid.back() = 42;
+    key.generation = 3;
+    const uint64_t draw = name == "greedy" ? UINT64_MAX : (uint64_t{1} << 53) - 1;
+    const auto local = MakeSamplingProof(key, 5, draw, 0);
+    std::vector<SamplingProof> rows(4, local);
+    const bool expected = name == "greedy" || name == "random";
+    if (name == "uuid_first") {
+        key.uuid.front()++;
+        rows[0] = MakeSamplingProof(key, 5, draw, 0);
+    } else if (name == "uuid_last") {
+        key.uuid.back()++;
+        rows[3] = MakeSamplingProof(key, 5, draw, 0);
+    } else if (name == "generation") {
+        ++key.generation;
+        rows[1] = MakeSamplingProof(key, 5, draw, 0);
+    } else if (name == "step") rows[2] = MakeSamplingProof(key, 6, draw, 0);
+    else if (name == "draw") rows[2] = MakeSamplingProof(key, 5, draw - 1, 0);
+    else if (name == "receiver") rows[1] = MakeSamplingProof(key, 5, UINT64_MAX, 0);
+    else if (name == "token") rows[3] = MakeSamplingProof(key, 5, draw, 1);
+    else if (name == "missing") rows.pop_back();
+    else if (!expected) return 2;
+
+    const bool accepted = MatchingSamples(local, rows, 4);
+    std::cout << Json(Json::object{{"status", accepted == expected ? "PASS" : "FAIL"}, {"agreement", name},
+        {"accepted", accepted}, {"ranks", int(rows.size())}}).dump() << std::endl;
+    return accepted == expected ? 0 : 1;
+}
+
+/**
  * 用确定的概率边界验证正式 CPU 采样入口，不启动 worker 或 CUDA。
  * @param argc 无参数时保留旧版全部黄金用例，指定单项时传入两个附加参数。
- * @param argv --case 选择采样用例，--stream 选择随机数状态用例。
+ * @param argv --case 选择采样用例，--stream 选择随机数状态用例，--agreement 检查多卡记录。
  * @return 所有黄金输出和拒绝路径符合预期时为 0，否则为 1；输出逐例 JSON。
  */
 int main(int argc, char **argv) {
+    if (argc == 3 && std::string(argv[1]) == "--agreement") return CheckAgreement(argv[2]);
     if (argc == 3 && std::string(argv[1]) == "--stream") return CheckStream(argv[2]);
     if (argc != 1 && (argc != 3 || std::string(argv[1]) != "--case")) return 2;
     Json::array cases;

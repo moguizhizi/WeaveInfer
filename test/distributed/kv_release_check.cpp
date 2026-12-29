@@ -112,6 +112,12 @@ void Run(const std::string &mode) {
     backend.releaseAsync = [&](const ExecutorCommand &cmd, const std::shared_ptr<WorkerReceipt> &signal) {
         std::promise<ExecutorReply> promise;
         auto future = promise.get_future();
+        // 原回执迟到，覆盖单卡最终核实、多卡部分核实及核实期间超时。
+        if (cmd.key == first) {
+            signal->PublishRelease({cmd.key, 0, 0, RankRelease::Stage::Rechecking});
+            if (world > 1) signal->PublishRelease({cmd.key, 1, 0, RankRelease::Stage::Rechecking});
+            if (prefill) signal->PublishRelease({cmd.key, 0, 0, RankRelease::Stage::Draining});
+        }
         if (world > 1) signal->PublishRelease({cmd.key, 1, 32});
         if (timeout && cmd.key == first) {
             promise.set_exception(std::make_exception_ptr(std::runtime_error("process TP control timeout")));
@@ -129,6 +135,7 @@ void Run(const std::string &mode) {
         window->batch.push_back(compute(plans[0], 0));
         window->batchLast.assign(world, 0);
         window->released = group(ExecutorReply{32}, 1);
+        window->first->PublishRelease({end.key, 1, 0, RankRelease::Stage::Rechecking});
         window->Publish(ReleaseBatchWindow::First::Batch);
         window->done->PublishRelease({end.key, 1, 32});
         std::promise<void> promise;

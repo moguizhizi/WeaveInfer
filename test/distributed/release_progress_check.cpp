@@ -127,6 +127,12 @@ void Respond(Connections &io, const ExecutorCommand &cmd, const std::string &mod
         const auto retry = Receive(io.remote[1], end);
         Validate(retry, Kind::ExecutorCommand, session, original + 1);
         Check(retry.payload == first.payload, "changed peer retry");
+        if (mode == "mixed") {
+            // 收到补发时本卡尚未回报，另一卡已明确在途，不应再进入未知状态。
+            const auto records = receipt.TakeReleases();
+            Check(records.size() == 1 && records[0].stage == RankRelease::Stage::Rechecking &&
+                  records[0].key == cmd.key && records[0].rank == 1 && !records[0].vocab, "wrong retry scope");
+        }
         if (race) {
             const auto joined = Receive(fd, end);
             pending.Join(joined);
@@ -188,8 +194,15 @@ void Exchange(const std::string &mode, const ExecutorCommand &cmd) {
     const auto remaining = receipt.TakeReleases();
     size_t draining = mode == "plain" || mode == "mixed" || mode == "silent" || mode == "error" ? 1 : 0;
     size_t finals = 0;
+    unsigned rechecking = 0;
     for (const auto &event : remaining) {
         Check(event.key == cmd.key, "wrong event owner");
+        if (event.stage == RankRelease::Stage::Rechecking) {
+            Check(event.rank < 2 && !event.vocab && !(rechecking & (1u << event.rank)), "duplicate retry event");
+            rechecking |= 1u << event.rank;
+            continue;
+        }
+        if (mode == "race") Check(rechecking == 3, "missing retry before late response");
         if (event.stage == RankRelease::Stage::Draining) {
             Check(!event.rank && !event.vocab, "invalid progress identity");
             ++draining;
@@ -199,6 +212,7 @@ void Exchange(const std::string &mode, const ExecutorCommand &cmd) {
         }
     }
     const bool invalid = mode == "identity" || mode == "session" || mode == "sequence";
+    Check(rechecking == (mode == "race" ? 3u : mode == "unsent" ? 2u : 0u), "invalid retry participants");
     Check(draining == (invalid ? 0u : 1u), "incorrect progress count");
     if (mode == "unsent") Check(finals <= 1, "accepted unsent confirmation");
     else Check(finals == (mode == "delayed" || mode == "race" ? 1u : 0u), "wrong rank receipt count");

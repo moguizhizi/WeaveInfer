@@ -1351,6 +1351,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ5d](#tp-04aq5d) | [稠密单请求验证图与变长回退](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-one-graph) | 已接入单请求最大候选宽度 | 待编译和 GPU 运行 0/15 | 未验收 | TP1、TP2、TP4 逐卡复核实际路径与生成 |
 | [TP-04AQ5e](#tp-04aq5e) | [等长多请求验证图记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-batch-graphs) | 已接逐卡事件、请求顺序和槽号核对 | 模拟 31/31 | 验收成功 | 仅判读规格与各卡执行证据 |
 | [TP-04AQ5f](#tp-04aq5f) | [两请求和四请求等长验证图及三请求回退](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-verification-batch-graphs) | 已接入稠密进程模型和正式在线用例 | 待编译和 GPU 运行 0/9 | 未验收 | 核验 3、5 两种宽度、真实生成、回退与卸载 |
+| [TP-04AQ5g](#tp-04aq5g) | [MoE 验证图启动与计数判读](../docs/tp/IMPLEMENTATION_PLAN.md#moe-verification-graph) | Python 入口和单批、多批模拟已接 | 入口 35/35，图记录 17/17 | 验收成功 | 仅模拟，含原用例 |
+| [TP-04AQ5h](#tp-04aq5h) | [MoE 单请求验证图生成](../docs/tp/IMPLEMENTATION_PLAN.md#moe-verification-graph) | 主模型前向已接独立验证图 | 0/5 待编译与 GPU 对照 | 未验收 | 预测上限、接受、页回退及短输出 |
+| [TP-04AQ5i](#tp-04aq5i) | [MoE 多请求等长验证图](../docs/tp/IMPLEMENTATION_PLAN.md#moe-verification-graph) | 同批等长选择及在线对照已接 | 0/3 待编译与 GPU 对照 | 未验收 | 2、3、4 请求分别检查宽度 3 和 5 |
 | [TP-04AQ6](#tp-04aq6) | [18.5 MTP 验证前的 Eager 回退](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-mtp-graph-selection) | 已接入无验证图时的全组 Eager 回退和普通图预测历史维护 | 待验证 | 未验收 | 无共同兼容图或验证长度不同时，全组在提交前保留原候选执行 Eager |
 | [TP-04AQ6a](#tp-04aq6a) | [验证回退与普通图证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-fallback) | 已完成 | 模拟 20/20 | 验收成功 | 仅检查记录覆盖、各卡回放与预测历史的核对 |
 | [TP-04AQ6b](#tp-04aq6b) | [验证回退与普通图设备对照](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-graph-fallback) | 已扩展正式生成对照 | 待运行 0/15 | 未验收 | TP1、TP2、TP4 普通图、验证图与 Eager 验证共存 |
@@ -6539,6 +6542,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04aq5f"></a>
 
 **TP-04AQ5f｜两请求和四请求等长验证图及三请求回退**　[常驻在线入口](../test/distributed/run_generation_rounds.py)在 TP1、TP2、TP4 分别以 2、3、4 个请求运行，要求在同一实例中观察 5 和 3 两个验证宽度，三请求禁用验证补齐。实际捕获、换序、保留与生成结果须通过设备检查。
+
+<a id="tp-04aq5g"></a>
+
+**TP-04AQ5g｜MoE 验证图启动与计数判读**　2026-12-29 [入口模拟](../test/distributed/run_qwen35_moe_entry.py) `20261229T134354Z_qwen35_moe_entry_c05ed00b` 核对预测配置及超上限拒绝。[图专项](../test/distributed/run_qwen35_moe_graph.py) `20261229T134622Z_qwen35_moe_graph_709b985a` 检查缩短验证、变长批次、重复与缺失回放等合成记录。
+
+<a id="tp-04aq5h"></a>
+
+**TP-04AQ5h｜MoE 单请求验证图生成**　[正式生成对照](../test/distributed/run_qwen35_moe_graph.py)核对普通解码和验证图分别计数、保留位置、回退后页数、逐请求三级准确性及退出释放。单卡 FP16，不包含 EP。
+
+<a id="tp-04aq5i"></a>
+
+**TP-04AQ5i｜MoE 多请求等长验证图**　[常驻入口](../test/distributed/run_generation_rounds.py)用长输出和逆序短输出触发对应验证宽度。对每个请求核对完整输出和采样行，提交记录与执行器实际回放次数必须相符。
 
 <a id="tp-04aq6"></a>
 

@@ -54,10 +54,16 @@ void KVProbe::Write(int layer, bool value, int position, int page, int offset, i
 }
 
 void KVProbe::BeforeAppend(int layer, bool value, const Data &input) {
+    const auto length = end - start;
+    const uint64_t width = layout.width;
+    const bool byToken = verification && input.dims == std::vector<int>{1, length, layout.heads, layout.width} &&
+        input.strides.size() == 4 && input.strides[3] == 1 && input.strides[2] == width &&
+        input.strides[1] == width * layout.heads && input.strides[0] == width * layout.heads * length;
+    const bool byHead = input.dims == std::vector<int>{layout.heads, length, layout.width} &&
+        input.strides.size() == 3 && input.strides[2] == 1 &&
+        input.strides[1] == width && input.strides[0] == uint64_t(length) * width;
     if (input.dataDevice != DataDevice::CUDA || !input.cudaData || input.dataType != DataType::FLOAT16 ||
-        input.dims != std::vector<int>{layout.heads, end - start, layout.width} ||
-        input.strides.size() != 3 || input.strides[2] != 1 ||
-        input.strides[1] != uint64_t(layout.width) || input.strides[0] != uint64_t(end - start) * layout.width)
+        (!byToken && !byHead))
         throw std::runtime_error("invalid pre-append Qwen3.5 KV layout");
 
     // 仅诊断模式在复用临时 K/V 前等待本卡计算。参考寻址不依赖分页实现或目标页号。
@@ -67,11 +73,14 @@ void KVProbe::BeforeAppend(int layer, bool value, const Data &input) {
     const int first = verification ? start : std::max(start, layout.pageLen - 2);
     const int limit = verification ? end : std::min(end, layout.pageLen + 1);
     for (int pos = first; pos < limit; ++pos) {
-        const auto *src = static_cast<const uint16_t *>(input.cudaData) + size_t(pos - start) * layout.width;
-        if (cudaMemcpy2D(row.data(), bytes, src, bytes * (end - start), bytes, layout.heads,
-                         cudaMemcpyDeviceToHost) != cudaSuccess)
-            throw std::runtime_error("cannot read pre-append Qwen3.5 KV");
-        Write(layer, value, pos, -1, pos - start, end - start);
+        const auto *src = static_cast<const uint16_t *>(input.cudaData);
+        // 参考读取按布局直接取整行或跨头收集，不复用写页内核的步长参数。
+        const auto status = byToken
+            ? cudaMemcpy(row.data(), src + size_t(pos - start) * row.size(), bytes * layout.heads, cudaMemcpyDeviceToHost)
+            : cudaMemcpy2D(row.data(), bytes, src + size_t(pos - start) * layout.width, bytes * length,
+                           bytes, layout.heads, cudaMemcpyDeviceToHost);
+        if (status != cudaSuccess) throw std::runtime_error("cannot read pre-append Qwen3.5 KV");
+        Write(layer, value, pos, byToken ? -2 : -1, pos - start, length);
     }
 }
 

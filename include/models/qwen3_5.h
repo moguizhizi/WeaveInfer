@@ -168,7 +168,7 @@ namespace weaveinfer {
         struct ProcessVerificationWork {
             Data attenInput; ///< 归一化的隐藏状态，各层和 MLP 依次复用。
             Data merged; ///< 本卡拼接的 Q、门控、K 和 V 投影。
-            Data qgate; ///< 全注意力非融合路径拆出的 Q 和门控。
+            Data qgate; ///< 非融合全注意力的 Q 和门控，拆分后复用为头优先的验证查询。
             Data gate; ///< 全注意力逐通道门控。
             Data q; ///< 旋转后的本卡查询。
             Data k; ///< 本卡写入页池前的键。
@@ -216,7 +216,7 @@ namespace weaveinfer {
             Qwen35CacheProgress *progress = nullptr;  ///< 仅借用至本次前向返回，算子提交后记录，线程路径不启用。
             bool recordLayers = true;  ///< 执行器仅在请求层序诊断时打开，避免常规推理逐层拼接字符串。
             std::string visited;  ///< 实际分派的层号和类型，前向开始时清空，成功后由 Worker 读取。
-            // 单卡 Prefill 写页前借用本层 K、V，均为 [本卡头数, 本轮长度, 头维度]。回调返回后不得引用。
+            // 写页前借用 K、V，普通或融合路径为 [H,T,D]，非融合验证为 [1,T,H,D]。回调返回后不得引用。
             std::function<void(int, const Data &, const Data &)> beforeAppend;
             // 线性层完成卷积后借用原始合并投影和活动窗口，末参标记是否实际走融合 Prefill。
             std::function<void(int, const Data &, const Data &, bool)> convHistory;

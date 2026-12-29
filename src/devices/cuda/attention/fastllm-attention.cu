@@ -2286,7 +2286,7 @@ bool FastllmCudaPreparePagedVerification(
 /**
  * 每个线程块搬运一个位置中一个头的 K 和 V。页表、页数和尾长都在执行时读取，
  * 跨页时无需把新页号或尾页偏移固化到图节点。两个池使用同一映射，寻址以 FP16 元素为单位。
- * @param key 连续源 K [H,L,D]，仅借用到当前流完成。
+ * @param key 连续源 K [H,L,D] 或 [1,L,H,D]，仅借用到当前流完成。
  * @param value 与 K 同布局的源 V。
  * @param keys 本卡 K 页池 [P,T,H,D]，调用者已保留可写后缀。
  * @param values 与 K 同布局的独立 V 页池。
@@ -2295,14 +2295,17 @@ bool FastllmCudaPreparePagedVerification(
  * @param tail INT32 末页有效长度，范围为 [1, T]。
  * @param pageLen 页长 T，网格沿 x、y 依次覆盖 H 和 L。
  * @param width 头宽 D。
+ * @param headStride 源张量相邻头之间的 FP16 元素数。
+ * @param tokenStride 源张量相邻位置之间的 FP16 元素数。
  */
 static __global__ void FastllmAppendPagedKVPairKernel(
         const uint16_t *key, const uint16_t *value, uint16_t *keys, uint16_t *values,
-        const int32_t *pages, const int32_t *sizes, const int32_t *tail, int pageLen, int width) {
+        const int32_t *pages, const int32_t *sizes, const int32_t *tail, int pageLen, int width,
+        size_t headStride, size_t tokenStride) {
     const size_t end = size_t(sizes[1] - 1) * pageLen + tail[0];
     const size_t position = end - gridDim.y + blockIdx.y;
     const size_t slot = size_t(pages[position / pageLen]) * pageLen + position % pageLen;
-    const size_t src = (size_t(blockIdx.x) * gridDim.y + blockIdx.y) * width;
+    const size_t src = blockIdx.x * headStride + blockIdx.y * tokenStride;
     const size_t dst = (slot * gridDim.x + blockIdx.x) * width;
 
     for (unsigned d = threadIdx.x; d < unsigned(width); d += blockDim.x) {
@@ -2326,11 +2329,14 @@ bool FastllmCudaAppendPagedKVPairFP16(const weaveinfer::Data &key, const weavein
         }
         return true;
     };
-    if (!dense(key, DataType::FLOAT16, 3) || !dense(value, DataType::FLOAT16, 3) ||
+    const size_t rank = key.dims.size();
+    if (rank != 3 && (rank != 4 || key.dims[0] != 1)) return false;
+    const size_t head = rank == 4 ? 2 : 0;
+    if (!dense(key, DataType::FLOAT16, rank) || !dense(value, DataType::FLOAT16, rank) ||
         !dense(keys, DataType::FLOAT16, 4) || !dense(values, DataType::FLOAT16, 4) ||
         !dense(pages, DataType::INT32, 1) || !dense(sizes, DataType::INT32, 1) || !dense(tail, DataType::INT32, 1) ||
         key.dims != value.dims || keys.dims != values.dims || keys.cudaData == values.cudaData ||
-        key.dims[0] != keys.dims[2] || key.dims[2] != keys.dims[3] || key.dims[1] > 65535 ||
+        key.dims[head] != keys.dims[2] || key.dims.back() != keys.dims[3] || key.dims[1] > 65535 ||
         sizes.dims[0] != 2 || tail.dims[0] != 1 || key.cudaData == keys.cudaData ||
         key.cudaData == values.cudaData || value.cudaData == keys.cudaData || value.cudaData == values.cudaData)
         return false;
@@ -2344,12 +2350,13 @@ bool FastllmCudaAppendPagedKVPairFP16(const weaveinfer::Data &key, const weavein
     for (int page : pages.cpuIntDatas)
         if (page < 0 || page >= keys.dims[0]) return false;
 
-    const dim3 grid(key.dims[0], key.dims[1]);
+    const dim3 grid(key.dims[head], key.dims[1]);
     FastllmAppendPagedKVPairKernel<<<grid, 128, 0, cudaStreamPerThread>>>(
         static_cast<const uint16_t *>(key.cudaData), static_cast<const uint16_t *>(value.cudaData),
         static_cast<uint16_t *>(keys.cudaData), static_cast<uint16_t *>(values.cudaData),
         static_cast<const int32_t *>(pages.cudaData), static_cast<const int32_t *>(sizes.cudaData),
-        static_cast<const int32_t *>(tail.cudaData), keys.dims[1], key.dims[2]);
+        static_cast<const int32_t *>(tail.cudaData), keys.dims[1], key.dims.back(),
+        key.strides[head], key.strides[1]);
     return cudaGetLastError() == cudaSuccess;
 }
 

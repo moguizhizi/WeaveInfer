@@ -5036,6 +5036,7 @@ namespace weaveinfer {
             }
 
             if (isPrefill) {
+                auto *verify = trace ? trace->verification : nullptr;
                 bool fusedPrefill = Qwen35CudaTryQGateKVPrefill(
                     runner, *merged, *qNormWeight, *kNormWeight,
                     *allPositionIds, *q, *gate, *k, *v,
@@ -5063,23 +5064,31 @@ namespace weaveinfer {
                     Qwen35CudaApplyRotary(runner, *k, *allPositionIds,
                                           rotaryDim, mropeSections, ropeBase, ropeScale);
 
-                    Qwen3CudaPermuteSelf(runner, *q, {0, 2, 1, 3});
-                    Qwen3CudaPermuteSelf(runner, *k, {0, 2, 1, 3});
-                    Qwen3CudaPermuteSelf(runner, *v, {0, 2, 1, 3});
+                    if (verify) {
+                        // 门控已拆出，原 Q+Gate 区可承接头优先的查询。K、V 直接按位置写页。
+                        if (bsz != 1 || qgate->cudaData == q->cudaData || qgate->expansionSize < q->Count(0))
+                            throw std::runtime_error("invalid Qwen3.5 verification query scratch");
+                        Qwen3CudaPermuteTo(runner, *q, {0, 2, 1, 3}, *qgate);
+                        q = qgate;
+                    } else {
+                        Qwen3CudaPermuteSelf(runner, *q, {0, 2, 1, 3});
+                        Qwen3CudaPermuteSelf(runner, *k, {0, 2, 1, 3});
+                        Qwen3CudaPermuteSelf(runner, *v, {0, 2, 1, 3});
+                        k->Reshape({-1, seqlen, headDim});
+                        v->Reshape({-1, seqlen, headDim});
+                    }
                     q->Reshape({-1, seqlen, headDim});
-                    k->Reshape({-1, seqlen, headDim});
-                    v->Reshape({-1, seqlen, headDim});
                 }
 
                 if (trace && trace->heads) trace->heads(layerIdx, "query", *q);
-                auto *verify = trace ? trace->verification : nullptr;
                 if (verify) {
                     Data &pastKey = *(*batchPastKeys)[0];
                     Data &pastValue = *(*batchPastValues)[0];
                     if (batch != 1 || !pastKey.pagedKVCacheData || !pastValue.pagedKVCacheData ||
                         pastKey.pageIndex != verify->pages.cpuIntDatas || pastValue.pageIndex != pastKey.pageIndex ||
                         pastKey.lastPageLen != verify->tail.cpuIntDatas.at(0) || pastValue.lastPageLen != pastKey.lastPageLen ||
-                        k->dims.size() != 3 || k->dims[1] != seqlen || seqlen != verify->queries.cpuIntDatas.at(1))
+                        k->dims.size() != (fusedPrefill ? 3u : 4u) || k->dims[1] != seqlen ||
+                        seqlen != verify->queries.cpuIntDatas.at(1))
                         throw std::runtime_error("inconsistent Qwen3.5 verification KV table");
 
                     if (trace->beforeAppend) trace->beforeAppend(layerIdx, *k, *v);

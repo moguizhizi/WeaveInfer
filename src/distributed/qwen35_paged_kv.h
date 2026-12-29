@@ -42,7 +42,7 @@ class KVProbe {
      * @param layer 模型层号。
      * @param value 为 true 时记录 V，否则记录 K。
      * @param position 请求内从零计数的逻辑位置。
-     * @param page 本卡物理页号，写页前的参考张量用 -1 表示。
+     * @param page 本卡物理页号，写页前的参考张量按头排列时记 -1，按位置排列时记 -2。
      * @param offset 页内或参考张量内的 Token 偏移。
      * @param capacity 页池总页数，参考张量则为本轮 Token 数。
      */
@@ -63,7 +63,7 @@ public:
      * 从写页前的独立张量收集参考值，返回前结束对临时张量的读取。
      * @param layer 模型层号。
      * @param value 为 true 时读取 V，否则读取旋转位置编码后的 K。
-     * @param input 本轮 FP16 张量 [heads, end-start, width]。
+     * @param input 本轮 FP16 张量 [heads, end-start, width]，验证时也允许 [1, end-start, heads, width]。
      */
     void BeforeAppend(int layer, bool value, const Data &input);
 

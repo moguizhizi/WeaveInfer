@@ -402,7 +402,7 @@ bool FastllmCudaPagedCacheCopyMultiPage(uint8_t *pagedData, const int *pageIdxHo
                                         weaveinfer::DataType srcType, int seqLen);
 /**
  * 用一份设备页表将一条序列的 K 和 V 同时追加到本卡两个页池，按 FP16 位模式复制。
- * @param key 本卡连续的 [头数, 本段长度, 头维度] K 张量。
+ * @param key 本卡连续的 [头数, 本段长度, 头维度] 或 [1, 本段长度, 头数, 头维度] K 张量。
  * @param value 与 key 同布局的 V 张量。
  * @param keys [物理页数, 页长, 头数, 头维度] K 目标池。
  * @param values 与 keys 同布局的独立 V 目标池。

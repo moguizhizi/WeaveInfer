@@ -1,4 +1,5 @@
 #include "distributed/executor_protocol.h"
+#include "distributed/process_generation.h"
 #include "distributed/qwen35_moe_shard_loader.h"
 #include "distributed/weight_validation.h"
 
@@ -75,6 +76,64 @@ void Check(const std::string &directory, const std::string &mode) {
 }
 
 /**
+ * 检查 EP 组交集对直接初始化、重新准入和等待队列的约束，不实际分配设备资源。
+ * @param load 已通过权重和容量校验的整组加载回执。
+ * @param supported 所有卡均能采样时为真。否则同一请求改用贪心后应仍取得首个序号。
+ */
+void CheckSamplingAdmission(const ExecutorReply &load, bool supported) {
+    SamplingCapability capability(load.enabled);
+    auto check = [&](auto submit) {
+        try {
+            submit();
+        } catch (const std::invalid_argument &error) {
+            if (supported || std::string(error.what()) != "unsupported model feature: random_sampling") throw;
+            return;
+        }
+        if (!supported) throw std::logic_error("unsupported EP sampling accepted");
+    };
+    ExecutorCommand begin{ExecutorOp::BeginRequest, {{1}, 1}};
+    begin.sampling.temperature = 0.5;
+    check([&] { capability.CheckBegin(begin); });
+    begin.key.generation = 2;
+    check([&] { capability.CheckBegin(begin); });
+    begin.sampling.temperature = 0;
+    capability.CheckBegin(begin);
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.expertWorld = load.rankFeatures.size();
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &options, uint32_t) {
+        if (!ValidSamplingParameters(options)) throw std::logic_error("invalid test parameters");
+    };
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        if (cmd.op == ExecutorOp::LoadModel) return load;
+        if (cmd.op != ExecutorOp::UnloadModel) throw std::logic_error("unexpected EP allocation");
+        ExecutorReply reply{load.vocab};
+        reply.rankUsage.resize(load.rankFeatures.size());
+        return reply;
+    };
+
+    ProcessGeneration session(std::move(backend), "host", "qwen3_5_moe", 2, 0.9, {1, 2});
+    GenerationOptions options;
+    options.temperature = 0.5;
+    options.maxNewTokens = 1;
+    auto enqueue = [&] {
+        if (session.Enqueue(1, "10112233445546778899aabbccddeeff", {1}, options) != 1)
+            throw std::logic_error("EP rejection consumed queue order");
+    };
+    check(enqueue);
+    if (!supported) {
+        options.temperature = 0;
+        enqueue();
+    }
+    if (!session.CancelWaiting(1)) throw std::logic_error("EP request not queued");
+    session.Unload();
+    if (!session.Features().empty() || !session.RankFeatures().empty())
+        throw std::logic_error("stale EP features");
+}
+
+/**
  * 通过真实加载回执协议核验 EP 组归属。不同卡可用页数不同，部分预热失败不能掩盖其他卡的坏回执。
  * @param directory 本轮合成的单一模型目录。
  * @param mode 损坏类型或 valid，故障注入只作用于最后一个 Rank。
@@ -88,7 +147,9 @@ void CheckExpertGroup(const std::string &directory, const std::string &mode, int
     cmd.prefillLimit = 2;
     cmd.requestSlots = 2;
     const bool shortage = mode == "shortage" || mode == "both" || mode == "pool_partial";
-    const bool detailed = mode == "valid" || mode.rfind("pool_", 0) == 0;
+    const bool sampling = mode == "sample_all" || mode == "sample_none" ||
+                          mode == "sample_no_first" || mode == "sample_no_last";
+    const bool detailed = mode == "valid" || sampling || mode.rfind("pool_", 0) == 0;
     std::vector<int> devices;
     std::vector<protocol::Message> messages;
     std::vector<uint64_t> pages;
@@ -97,13 +158,16 @@ void CheckExpertGroup(const std::string &directory, const std::string &mode, int
         Qwen35MoeShardLoader loader(directory, rank, world);
         ExecutorReply reply{loader.Plan().vocab};
         reply.enabled = {"text", "greedy", "chunked_prefill", "preempt_release", "gpu_sampling", "expert_parallel"};
+        if (mode == "sample_all" || (mode == "sample_no_first" && rank) ||
+            (mode == "sample_no_last" && rank + 1 < world))
+            reply.enabled.push_back("random_sampling");
         reply.kvPages = 16 + world - rank;
         reply.prefill = PrefillLimits{};
         reply.weights = loader.WeightReport();
         devices.push_back(world - rank);
         pages.push_back(reply.kvPages);
         if (detailed) reply.rankKVPools = {{{1, reply.kvPages, reply.kvPages + 1}}};
-        if (rank + 1 == world && mode != "valid" && mode != "shortage") {
+        if (!sampling && rank + 1 == world && mode != "valid" && mode != "shortage") {
             expected = "MoE weight expected=";
             if (mode == "pool_absent") {
                 reply.rankKVPools.clear();
@@ -145,15 +209,21 @@ void CheckExpertGroup(const std::string &directory, const std::string &mode, int
     unsigned unloads = 0;
     try {
         const auto result = ConfirmWeightLoad(cmd, devices, messages, [&] { ++unloads; });
-        if (mode != "valid" || unloads || result.rankKVPages != pages || result.kvPages != 17 ||
+        if ((!sampling && mode != "valid") || unloads || result.rankKVPages != pages || result.kvPages != 17 ||
             result.rankFeatures.size() != devices.size() || result.rankKVPools.size() != devices.size())
             throw std::logic_error("unexpected EP result");
+        if (sampling) {
+            CheckSamplingAdmission(result, mode == "sample_all");
+            std::cout << "ADMISSION " << mode << (mode == "sample_all" ? " random" : " rejected_then_greedy")
+                      << " order=1 cancelled unloaded\n";
+        }
         for (int rank = 0; rank < world; ++rank) {
             const auto &local = result.rankKVPools.at(rank);
             if (local.size() != 1 || local.front().layer != 1 || local.front().keys != pages[rank] ||
                 local.front().values != pages[rank] + 1)
                 throw std::logic_error("wrong per-owner KV limits");
             const auto reply = protocol::DecodeReply(cmd, messages[rank].payload);
+            if (reply.enabled != result.rankFeatures.at(rank)) throw std::logic_error("lost EP capability");
             for (const auto &s : reply.weights)
                 std::cout << rank << " " << s.source << " " << s.rowBegin << " " << s.rowEnd << " "
                           << s.columnBegin << " " << s.columnEnd << "\n";

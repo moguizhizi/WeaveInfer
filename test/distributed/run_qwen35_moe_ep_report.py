@@ -17,6 +17,7 @@ BAD = ("stride", "foreign", "count", "copy", "missing", "duplicate", "extra", "c
 FAULTS = ("capability", "foreign", "copy", "missing", "expert", "shortage", "both")
 POOL_ERRORS = {"pool_linear": "layout", "pool_absent": "mixed", "pool_k": "capacity",
                "pool_v": "capacity", "pool_extra": "layout", "pool_partial": "layout"}
+SAMPLING = ("sample_all", "sample_none", "sample_no_first", "sample_no_last")
 MARK = ".mlp.experts."
 
 
@@ -165,7 +166,12 @@ def probe(args, directory, row, *, peer=False):
     if result["status"] != "PASS":
         raise ValueError("EP confirmation failed")
     lines = (directory / f"{name}.stdout.log").read_text().splitlines()
-    if mode == "valid":
+    if mode in SAMPLING:
+        decision = "random" if mode == "sample_all" else "rejected_then_greedy"
+        row["admission"] = lines.pop(0) if lines else ""
+        if row["admission"] != f"ADMISSION {mode} {decision} order=1 cancelled unloaded":
+            raise ValueError("incorrect EP sampling admission")
+    if mode == "valid" or mode in SAMPLING:
         audit(directory, world, lines, row)
     else:
         unloads = int(mode not in ("both", "pool_partial"))
@@ -176,5 +182,5 @@ def probe(args, directory, row, *, peer=False):
 
 if __name__ == "__main__":
     raise SystemExit(run_suite("Qwen3.5 MoE 专家并行加载回执", (*VALID, *BAD, *POOL_ERRORS),
-                               (*VALID, *FAULTS, *POOL_ERRORS), (),
+                               (*VALID, *FAULTS, *POOL_ERRORS, *SAMPLING), (),
                                fixture, None, probe=probe))

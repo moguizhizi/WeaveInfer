@@ -1,6 +1,7 @@
 #include "distributed/process_generation.h"
 #include "distributed/executor_failure.h"
 #include <algorithm>
+#include <chrono>
 #include <iomanip>
 #include <iostream>
 
@@ -221,6 +222,85 @@ void CheckInputCapacity(const std::string &mode) {
 }
 
 /**
+ * 以固定单调时钟驱动真实等待队列，核对受保护请求和同轮短请求分别可用的额度。
+ * @param mode 区分保护阈值、资源竞争、归还、取消及不同卡容量。全程不分配显存。
+ */
+void CheckProtection(const std::string &mode) {
+    using Clock = AdmissionTicket::Clock;
+    using namespace std::chrono_literals;
+    const auto origin = Clock::time_point{} + 10s;
+    const bool early = mode == "budget_guard_before";
+    const bool cancel = mode == "budget_guard_cancel";
+    const bool retry = mode == "budget_guard_retry";
+    const bool tp = mode == "budget_guard_tp";
+    const bool full = mode == "budget_guard_full";
+    const bool best = mode == "budget_guard_best";
+    const bool conflict = cancel || retry || mode == "budget_guard_conflict";
+    const bool peer = mode == "budget_guard_peer";
+    Check(early || tp || full || best || conflict || peer || mode == "budget_guard_boundary", "unknown guard case");
+
+    AdmissionQueue queue;
+    AdmissionTicket first{RequestPriority{}, 1};
+    AdmissionTicket second{RequestPriority{}, 2};
+    queue.Insert(first, origin);
+    queue.Insert(second, origin + 1s);
+    const auto now = origin + (early ? 4999ms : 5000ms);
+    const uint32_t minimum = best ? 257 : 129;
+    const std::vector<uint64_t> pools = tp ? std::vector<uint64_t>{} :
+        std::vector<uint64_t>{best || peer ? 4u : 2u, 4};
+    std::vector<uint64_t> admitted;
+    size_t reservations = 0;
+    auto scan = [&](bool again) {
+        GenerationBudget budget({tp ? 4u : pools.front(), 128}, 6, 1024, 6, 512, 0, std::nullopt,
+                                {minimum, 1, 1}, std::nullopt, pools);
+        if (tp) budget.Hold(384);
+        else {
+            budget.Hold(conflict ? 256 : best || peer ? 384 : 128, 0);
+            budget.Hold(full ? 512 : best || (again && retry) ? 256 : 384, 1);
+        }
+
+        auto remaining = [&](uint64_t order) { return budget.Available(order == 1 ? 4 : 1); };
+        auto need = [&](uint64_t order) { return budget.Minimum(order == 1 ? 385 : 1); };
+        queue.Scan(now, remaining, need, [&](uint64_t order, AdmissionRoom available) {
+            Check(!tp && available.Fits(need(order)), "admission exceeded protected room");
+            admitted.push_back(order);
+            if (order == 1) {
+                Check(again && retry && queue.Remove(first, now), "wrong protected admission");
+                return false;
+            }
+
+            const auto mask = budget.Eligible(1, 1);
+            if (peer) Check(std::count(mask.begin(), mask.end(), true) == 1, "duplicate EP reservation");
+            else Check(mask == std::vector<bool>{!again, early || again}, "incorrect protected EP mask");
+            const auto retained = early || again ? 0u : minimum;
+            Check(available.tokens == 1024 - retained && available.slots == (retained ? 3u : 4u) &&
+                  available.stateSlots == available.slots, "incorrect shared hold");
+            Check(!queue.Remove(second, now), "short request claimed protection");
+            return true;
+        }, 2, [&](uint64_t order, uint64_t pages) {
+            Check(order == 1 && pages == (best ? 3u : 2u), "wrong protected request");
+            ++reservations;
+            return budget.ProtectPages(4, pages);
+        });
+
+        // 运行请求可以继续使用被保护的新请求尚未分配的页。
+        if (!tp && !full && !again)
+            Check(budget.Continuation(best ? 256 : 384, 0, 0, 1) > 0, "protected pages stalled running request");
+    };
+
+    scan(false);
+    Check(reservations == (early ? 0u : 1u), "wrong protection threshold");
+    if (conflict || tp) Check(admitted.empty(), "protected pool stolen");
+    else Check(admitted == std::vector<uint64_t>{2}, "independent worker blocked");
+    if (cancel) Check(queue.Remove(first, now), "cancel did not clear protection");
+    if (cancel || retry) {
+        scan(true);
+        Check(admitted == std::vector<uint64_t>{cancel ? 2u : 1u} && reservations == 1,
+              "stale reservation after cancellation or page return");
+    }
+}
+
+/**
  * 在主机按卡验证续算、增长保护及撤回边界。每次只创建一轮独立的调度预算。
  * @param mode 用例名称，未知值直接失败。
  */
@@ -284,6 +364,7 @@ void BudgetCase(const std::string &mode) {
 void Host(const std::string &mode) {
     if (mode.rfind("budget_", 0) == 0) {
         if (mode.rfind("budget_input_", 0) == 0) CheckInputCapacity(mode);
+        else if (mode.rfind("budget_guard_", 0) == 0) CheckProtection(mode);
         else BudgetCase(mode);
         std::cout << "HOST " << mode << " OK\n";
         return;

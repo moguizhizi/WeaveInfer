@@ -6,6 +6,8 @@ from weaveinfer.qwen3_process_session import _capacity_evidence, _check_kv_growt
 from weaveinfer.tp_load import validate_load
 
 HOST = tuple("budget_input_" + name for name in ("single", "chunk", "reject", "wrong", "busy", "growth"))
+HOST += tuple("budget_guard_" + name for name in (
+    "before", "boundary", "full", "best", "peer", "conflict", "cancel", "retry", "tp"))
 REJECT = ("reject_max", "reject_min", "reject_sum", "reject_equal", "reject_tp", "reject_new_group")
 GROW = ("grow_large", "grow_small", "grow_swapped", "grow_bad", "grow_negative", "grow_missing", "grow_bool",
         "grow_tp", "grow_tp_forged", "grow_wrong_error", "grow_new_group")

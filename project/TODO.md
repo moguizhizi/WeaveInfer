@@ -966,6 +966,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q13d](#tp-04q13d) | [并发会话慢回调与收包时限](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | Python 读者记录交付时刻 | 4/4 套接字检查通过 | 验收成功 | 仅覆盖按时、缺失、恰好到期和迟到应答 |
 | [TP-04Q13e](#tp-04q13e) | [生成回执的采样参数精度](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 单次和常驻 C++ 回执已接入 | 待编译及主机运行 0/1 | 未验收 | 对照网络序帧长、正文与 Python 原请求，独立于 GPU 采样结果 |
 | [TP-04Q13f](#tp-04q13f) | [Python 提交与回显的精度、类型一致性](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 已接单次与常驻生成 | 5/5 新增模拟通过 | 验收成功 | 仅覆盖 Python 入口，原生收发仍见 TP-04Q13e |
+| [TP-04Q13g](#tp-04q13g) | [Python 会话握手与同步事件归属](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 已接常驻接收路径 | 5/5 新增模拟通过 | 验收成功 | 仅 Python 模拟，检查握手字段类型及回调前逐帧校验 |
+| [TP-04Q13h](#tp-04q13h) | [C++ 生成中间事件归属](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 已接发送队列入口 | 待编译及主机运行 0/2 | 未验收 | 校验 Token 和负载帧，不提前解除取消关联 |
 | [TP-04Q14](#tp-04q14) | [10.3 C++ 协调器与 GPU Worker 的指令和应答编码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding) | 公共指令和应答已用二进制，批次专项见 [TP-04Q14b](#tp-04q14b) | 待多模型联调 | 未验收 | 核对各模型共用编解码逻辑，收发双方对指令、请求归属及应答内容的解释一致 |
 | [TP-04Q14a](#tp-04q14a) | [混排指令的独立二进制样本](../docs/tp/IMPLEMENTATION_PLAN.md#batch-plan-fields) | 已补单项、混排、逆序和 MTP 样本 | Python 布局检查 4/4 | 验收成功 | 只核对样本中的字段偏移和扩展字节 |
 | [TP-04Q14b](#tp-04q14b) | [混排指令的主机收发](../docs/tp/IMPLEMENTATION_PLAN.md#batch-plan-fields) | 已统一单项与批次校验 | 待编译和主机运行 0/26 | 未验收 | 核对 16 项线上收帧及 10 项本地下发约束，另复查图选择的两项非法输入 |
@@ -5039,6 +5041,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04q13f"></a>
 
 **TP-04Q13f｜提交与回显的精度及类型**　2026-12-29 修复前，[单次模拟](../test/distributed/run_qwen35_tp_generate.py) 3 项、[并发模拟](../test/distributed/run_session_json.py) 2 项失败。19 位整数形式的温度或重复惩罚经双精度回传后误报请求不匹配，另外布尔值和浮点 ID 可冒充等值的合法字段。修复后后台 `20261229T204142Z_qwen35_tp_generate_8d22ce56` 43/43、`20261229T204142Z_session_json_1f6bf7ad` 35/35，覆盖保留 18 位整数、原请求不变、同组另一请求正常收尾和错误回显隔离。另回归并发收发 17、取消与拒绝 41、KV 准入 13、时限 30、组恢复 37 项。仅验证 Python 与模拟协调器，本地证据按最近 5 条轮换。
+
+<a id="tp-04q13g"></a>
+
+**TP-04Q13g｜Python 会话握手与同步事件归属**　2026-12-29 [常驻模拟](../test/distributed/run_resident_load.py)修复前复现 4 项失败。协议版本为布尔值、加载次数为浮点数时握手通过，终帧正确时缺少 UUID 的负载和 UUID 指向其他请求的 Token 已交给回调。修复后后台 `20261229T204756Z_resident_load_ffeb746f` 30/30，包含正常同步交付对照、拒绝错帧、保留此前的合法回调及回收进程组。另回归会话 JSON 35、并发收发 17、组恢复 37 项，均为离线模拟。
+
+<a id="tp-04q13h"></a>
+
+**TP-04Q13h｜C++ 生成中间事件归属**　[主机检查器](../tools/src/tp_check.cpp)在同一常驻连接登记两个请求，分别尝试发送属于另一请求的 Token 和缺少 UUID 的负载。预期发送前拒绝错误事件，纠正后能读到正确事件、两个请求仍可取消且终帧按序交付。[Python 清单](../test/distributed/run_session_json.py)核对具体错误及连接回收结果。未编译或运行原生用例。
 
 <a id="tp-04q14"></a>
 

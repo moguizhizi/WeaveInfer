@@ -50,6 +50,19 @@ flowchart TD
 | 9 · 暂不开发 | 将进程后端扩展至其余模型、平台和存量能力。保留其他架构及 MoE、多模态、量化、权重卸载、CPU 混合、非 CUDA 平台和 DP、Attention DP/EP、PD 的全项目覆盖要求 | TP-04A。恢复后按模型、格式、平台、入口逐项留证。当前模型已确认的功能与现有兼容回归仍按原范围执行 |
 | 10 · 暂不开发 | 仅为通过验证的组合切换默认入口。全部保留能力验收并完成切换后，保存可回滚版本和构建信息，再移除旧推理后端 | TP-04J/AU1 至 AU14、TP-04。干净构建、安装发行包、入口逐项回归，覆盖 Qwen3、Qwen2 MoE、DP/EP、PD。保留无关线程与通用算子 |
 
+<a id="m1-m2-handoff"></a>
+
+### M1、M2 编码范围与 M3 验证顺序
+
+本轮按[当前阶段](QWEN35_PROCESS_MIGRATION.md#delivery-scope)交接。M1、M2 覆盖上表第 1～8 步及第 9 步的当前模型故障恢复。以[主表](../../project/TODO.md#tp-checklist)逐项区分代码接入、离线检查和设备验收。M3 需另获编译和实机操作授权，按以下依赖执行。
+
+1. **构建与主机回归。** 分开核对[主机目标](../../project/TODO.md#tp-04a1)和 [CUDA 目标](../../project/TODO.md#tp-04a2)。从控制契约开始，验证命令与应答归属、超时、取消、跨代回执及资源回滚。
+2. **单卡基线。** 从[首轮 Qwen3.5-4B](#first-round-tasks)的短、长、短三次生成开始。再用常驻入口检查并发混排、跨页续算、抢占恢复、前缀复用和回收。分别验证稠密及 MoE 的单卡路径。Qwen3 与 Qwen2 MoE 的旧入口和显式常驻组批分开回归。
+3. **多卡与高级功能。** 稠密 TP2、TP4 核对权重分片、逐卡缓存、集合通信和采样结果。按支持组合分别对照 Eager 与 Decode Graph、普通生成与贪心 MTP。[MoE 专家组](#tp-moe-ep-generation)检查 TP=1 的 EP2、EP4，使用 Eager，关闭前缀缓存、Graph 与 MTP。
+4. **故障与性能。** 注入慢卡、断连和进程退出，分别复验 [Worker 组](../../project/TODO.md#tp-04ar1)与[协调进程](../../project/TODO.md#tp-04at3b)重建、请求终态和资源隔离。正确性通过后，采集[调度重叠时间线](#continuation-timeline)并执行[固定负载三路采样对照](#sampling-comparison)。[普通 TP](QWEN35_PROCESS_MIGRATION.md#tp-sampling)在一致性验证前保持 Rank 0 采样并广播。
+
+**保留的限制。** 当前常驻执行器采用 FP16、每页 128 个位置、容量 2048 个位置。[非整数页映射与独立增长的异构页池](#kv-pool-geometry)、[同组在线扩缩容](../../project/TODO.md#tp-04l23e)没有对应的设备执行路径。[随机 MTP](../../project/TODO.md#tp-04an8)仍须确定接受和补采样算法。任何离线结果均不解除这些限制，也不触发默认入口切换。
+
 <a id="first-round-tasks"></a>
 
 ## 二、首轮分工

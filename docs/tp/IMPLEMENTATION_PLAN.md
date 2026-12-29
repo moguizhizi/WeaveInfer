@@ -1405,7 +1405,7 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 
 ### 7.8 按卡保存加载容量与检查预热失败
 
-按[设计第 8.7.2 节](QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages)，每张卡上报本卡逐池确认的逻辑页上限。当前稠密执行器的全注意力层 K、V 池在卡内同规格，故一张卡可以用一个值表示，通信和调度都不跨卡相加。异构层、不同页长和动态扩缩容留在原待办中。
+按[设计第 8.7.2 节](QWEN35_PROCESS_MIGRATION.md#kv-maximum-pages)，每张卡上报本卡逐池确认的逻辑页上限。普通稠密 TP 当前按[逐层 K、V 回执](#kv-layer-report)保存各池上限。全组旧帧沿用同页长下的卡内最小值，通信和调度都不跨卡相加。不同页长和动态扩缩容留在原待办中。
 
 | 模块与语言 | 职责 |
 | --- | --- |
@@ -3037,3 +3037,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 进程组](../../src/distributed/process_group.cpp)在普通多卡批次及抢占归还时继续监听自动心跳期限和队首的[显式心跳](../../include/distributed/process_group.h)。最先空闲的卡启动本次全组探测，后续卡逐个在本卡原应答确认后使用同一序号。未确认卡继续监听原批次。每个批次最多交错一次心跳。
 - 控制连接只由原通信线程读写。已出队的单卡查询先完成，已发出的心跳先于后续指令完成。半帧按连接保留，已校验的卡不再探测。批次完成后可独立返回计算结果，尚未完成的心跳继续沿用首次发送的时限。只有整组回执均通过会话、序号、类型与空正文校验后才算探测成功。协议故障隔离整组并唤醒等待者。
 - [C++ 主机用例](../../test/distributed/batch_peer_check.cpp)用文件事件控制[两个 Python 对端](../../test/distributed/batch_peer_worker.py)先后返回的时机。[Python 检查入口](../../test/distributed/run_batch_heartbeat.py)使用 `--batch-heartbeat-only`，附加 `--fixtures-only` 只验证模拟对端。见 [TP-04L3k1](../../project/TODO.md#tp-04l3k1) 和 [TP-04L3k2](../../project/TODO.md#tp-04l3k2)。
+
+<a id="kv-layer-report"></a>
+
+### 7.164 稠密模型按层报告 K 和 V 池容量
+
+- [稠密执行器](../../src/distributed/qwen35_executor.cpp)在 C++ 中从每个实际页池取得可用上限。重建和捕获后重新核实，计算图确认持有固定页后在对应 K、V 明细和共同上限各扣一次。线性状态、临时占用和动态空闲量不进入静态上限。
+- [C++ Worker](../../src/distributed/executor_worker.cpp)在加载时转交[模型信息](../../include/distributed/model_executor.h)中的[逐池明细](../../include/distributed/kv_page_demand.h)。[二进制协议](../../src/distributed/executor_protocol.h)在原容量字段之后可附加 `KPL1`、层数和按模型层号递增的记录，每条包括 32 位层号、64 位 K 页数和 64 位 V 页数。单卡帧只含本卡，整组按连接顺序保存在[加载结果](../../include/distributed/executor_command.h)。
+- [C++ 加载校验](../../src/distributed/weight_validation.cpp)拒绝同组部分卡缺失明细，整组旧帧可按原上限处理。[模型层校验](../../src/distributed/qwen35_checkpoint.cpp)独立核对全注意力层集合。[常驻调度器](../../src/distributed/process_generation.cpp)在入队和重建复查时通过[页池快照](../../include/distributed/generation_budget.h)逐卡比较同页长的各个 K、V 上限。各池页数允许不同，动态组批仍按同等需求折算，不增加逐请求查询。
+- [Python 模拟与主机入口](../../test/distributed/run_kv_pool_report.py)通过 `--kv-pool-report-only` 分开核对模拟帧与 [C++ 加载检查器](../../test/distributed/qwen35_validation.cpp)。[设备重载检查器](../../test/distributed/model_lifetime_check.cpp)使用正式 Worker。范围见 [TP-04L23j](../../project/TODO.md#tp-04l23j)、[TP-04L23k](../../project/TODO.md#tp-04l23k)、[TP-04L23l](../../project/TODO.md#tp-04l23l)。

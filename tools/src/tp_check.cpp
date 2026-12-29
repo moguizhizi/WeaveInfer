@@ -559,12 +559,17 @@ struct SessionPair {
         Require(send(fds[1], data.data(), data.size(), MSG_NOSIGNAL) == ssize_t(data.size()), "session short write");
     }
 
-    /** 读取一帧并核对实际内容，包括背压下的长响应。 */
-    void Expect(const json11::Json &message) {
-        const auto expected = Frame(message);
+    /** 按预期原始正文核对网络序长度和每个字节，包括背压下的长响应。 */
+    void ExpectBody(const std::string &body) {
+        const auto expected = RawFrame(body);
         std::string data(expected.size(), ' ');
         Require(recv(fds[1], data.data(), data.size(), MSG_WAITALL) == ssize_t(data.size()) && data == expected,
                 "session response truncated or reordered");
+    }
+
+    /** 普通事件沿用默认 JSON 编码作为独立对照。 */
+    void Expect(const json11::Json &message) {
+        ExpectBody(message.dump());
     }
 };
 
@@ -1249,6 +1254,7 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
         stream.Put(SessionPair::Frame(a));
         Require(service.Read(command) && command == a, "missing first session command");
         std::string expected;
+        Json::object end{{"event", "result"}, {"id", 2}, {"uuid", "B"}};
         if (mode.rfind("session_json_", 0) == 0) {
             // 所有负例都在首个合法请求仍然活动时发送，不能误取消、登记或推进提交。
             const std::map<std::string, std::string> malformed{
@@ -1271,6 +1277,13 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
                 Require(service.Read(command) && command["uuid"].string_value() == "B" &&
                         command["items"][0]["k"].string_value() == "中:\"\\:" &&
                         command["items"][1]["k"].string_value() == "\xf0\x9f\x9a\x80", "lost escaped text");
+            } else if (name == "precision") {
+                stream.Put(SessionPair::RawFrame(
+                    R"({"op":"generate","id":2,"uuid":"B","request":{"temperature":1e-15,)"
+                    R"("top_p":0.3333333333333333,"repeat_penalty":1.0000000000000002,)"
+                    R"("seed":4294967295,"token_ids":[12,34]}})"));
+                Require(service.Read(command) && command["uuid"].string_value() == "B", "lost sampling command");
+                end["request"] = command["request"];
             } else {
                 stream.Put(SessionPair::RawFrame(malformed.at(name)));
                 if (name == "cancel") Require(shutdown(stream.fds[1], SHUT_WR) == 0, "end cancellation stream");
@@ -1335,11 +1348,19 @@ void RunSessionCase(const std::string &mode, json11::Json::object &report) {
             stream.Put(SessionPair::Frame(Json::object{{"op", "cancel"}, {"id", 1}, {"uuid", "A"}}));
             stream.Put(SessionPair::Frame(Json::object{{"op", "shutdown"}, {"id", 3}}));
             Require(service.Read(command) && command["op"].string_value() == "shutdown", "late cancel changed sequence");
-            const Json end = Json::object{{"event", "result"}, {"id", 2}, {"uuid", "B"}};
             service.Write(end);
             service.Finish();
             stream.Expect(result);
-            stream.Expect(end);
+            if (mode == "session_json_precision") {
+                // 对照单次报告和常驻帧，保留原始正文给 Python 核对，避免报告再次格式化小数。
+                std::string body;
+                session::AppendSessionReport(end, body);
+                Require(session::ParseSessionObject(body) == Json(end), "changed sampling request");
+                stream.ExpectBody(body);
+                report["response_json"] = body;
+            } else {
+                stream.Expect(end);
+            }
         }
     }
     Require(OpenFdCount() == baseline, "service thread leaked descriptors");

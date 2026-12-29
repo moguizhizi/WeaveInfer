@@ -9,7 +9,7 @@ import time
 from unittest.mock import patch
 
 from run_qwen35_batch import run_suite
-from run_session_io import probe
+from run_session_io import probe as probe_session
 from weaveinfer import tp_session_io
 from weaveinfer.qwen3_process_chat import parse_report
 from weaveinfer.qwen3_process_session import Qwen3ProcessSession
@@ -27,7 +27,18 @@ FIXTURES = tuple("mux_" + name for name in MUX) + tuple("sync_" + name for name 
 FIXTURES += tuple("file_" + name for name in FILE)
 FIXTURES += ("deadline_ready", "deadline_missing", "deadline_boundary", "deadline_late")
 HOST = tuple("session_json_" + name for name in (
-    "valid", "id", "alias", "op", "uuid", "cancel", "child", "array", "surrogate", "badkey", "utf8", "overflow"))
+    "valid", "precision", "id", "alias", "op", "uuid", "cancel", "child", "array", "surrogate", "badkey", "utf8", "overflow"))
+SAMPLING = dict(temperature=1e-15, top_p=1 / 3, repeat_penalty=1.0000000000000002,
+                seed=4294967295, token_ids=[12, 34])
+
+
+def probe(args, directory, row, *, peer=False):
+    """/** 复用原生收发验证，再以 Python 单次生成入口解析原始回执并逐项比对。 */"""
+    probe_session(args, directory, row, peer=peer)
+    if row["case"] == "session_json_precision":
+        result = parse_report(row["result"]["response_json"])
+        if result != dict(event="result", id=2, uuid="B", request=SAMPLING):
+            raise AssertionError(f"changed sampling parameters: {result}")
 
 
 def body(name):
@@ -98,6 +109,8 @@ def check_mux(name, raw, row):
         try:
             messages = [dict(op="generate", id=i, uuid=key, stream_tokens=True,
                              request=dict(token_ids=[i], max_new_tokens=1)) for i, key in ((1, "A"), (2, "B"))]
+            if name == "valid":
+                messages[1]["request"].update(SAMPLING)
             first = mux.submit(messages[0])
             if name in ("oversize", "nonfinite"):
                 value = "X" * (1024 * 1024) if name == "oversize" else float("inf")
@@ -113,13 +126,15 @@ def check_mux(name, raw, row):
             server.sendall(packet(raw))
             if name in ("valid", "oversize", "nonfinite"):
                 for message in reversed(messages):
-                    reply = dict(event="result", id=message["id"], uuid=message["uuid"])
+                    reply = dict(event="result", id=message["id"], uuid=message["uuid"], request=message["request"])
                     server.sendall(packet(json.dumps(reply).encode()))
                 tokens = []
                 a = mux.wait(first)
                 b = mux.wait(second, on_event=tokens.append)
                 if (a["uuid"], b["uuid"]) != ("A", "B") or observed != tokens + [b, a] or tokens != [json.loads(raw)]:
                     raise AssertionError("incorrect response association")
+                if b["request"] != messages[1]["request"]:
+                    raise AssertionError("changed sampling parameters")
             else:
                 for ticket in (first, second):
                     try:

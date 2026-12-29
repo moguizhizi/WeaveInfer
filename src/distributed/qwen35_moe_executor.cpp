@@ -629,7 +629,7 @@ class Executor final : public IModelExecutor {
     }
 
     /**
-     * 校验整个计划后再预留。仅单卡普通批次可在预检阶段逐项拒绝越界的 Prefill。
+     * 校验整个计划后再预留。仅单卡普通批次可在预检阶段逐项拒绝非法 Prefill 和容量耗尽的普通 Decode。
      * @param input Worker 提交的本卡计划副本。紧凑排列只作用于前向和完成事件，回执保留原序。
      * @return 全部被拒绝时直接完成。身份、位置或代次异常仍拒绝整批，提交后失败隔离整卡。
      */
@@ -644,7 +644,8 @@ class Executor final : public IModelExecutor {
         scores.stride = scores.vocabCount = r.info.vocabSize;
         BatchReport report;
         const ResidentKVLimit limit{r.info.capacity.pages, pageSize};
-        const bool isolateInput = input.allowInputRejection && !r.prefix && !input.graphRows && !input.expertRows &&
+        // 已恢复的完整前缀页只读。先核对整批身份和原有占用，后续仅让有效行进入分段与快照发布。
+        const bool isolateInput = input.allowInputRejection && !input.graphRows && !input.expertRows &&
                                   !experts && input.items.size() > 1 &&
                                   std::none_of(input.items.begin(), input.items.end(), [](const auto &item) {
                                       return item.draftCount != 0;
@@ -709,8 +710,11 @@ class Executor final : public IModelExecutor {
             ++valid;
         }
         input.items.resize(valid);
-        if (!valid && !experts)
+        if (!valid && !experts) {
+            // 整批没有设备提交，也要按批末协议报告原有页容量，不能把共享页提前算回可用空间。
+            r.ReportRoom(report);
             return BatchSubmission{std::nullopt, Completion<BatchReport>(std::move(report))};
+        }
         if (experts && (tokens.size() > input.expertRows || input.expertRows > slots * r.chunk))
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Batch, "invalid MoE communication rows"};
 

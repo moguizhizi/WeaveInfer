@@ -2217,6 +2217,10 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 3. [Python 会话读者](../../tools/weaveinfer/tp_session_io.py)只为隔离时已登记的请求接受恢复回执。[会话适配器](../../tools/weaveinfer/qwen3_process_session.py)核对新组身份、资源代次和交付进度，保存请求级故障记录。[HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)将生成中断映射为 503，不把部分输出当作成功。
 4. [C++ 调度检查](../../project/TODO.md#tp-04as1a)、[Python 模拟协调器](../../project/TODO.md#tp-04as3a)和真实设备分别验收。重建期间及时处理取消与到期、最终失败时逐请求反馈分别见 [TP-04AS6](../../project/TODO.md#tp-04as6) 和 [TP-04AS7](../../project/TODO.md#tp-04as7)。
 
+**生成中断与收尾的区别。** C++ 调度器在每个已接受的 Token 上裁决停止条件。若最后一步已命中 EOS、指定停止 ID 或生成长度上限，随后发生的组故障只能影响收尾，须保留原结束原因。仍能继续生成的请求才可能收到生成中断回执。取消和超时保持原有的同一步裁决优先级。
+
+[Python 会话适配器](../../tools/weaveinfer/qwen3_process_session.py)依据原始请求及逐步记录核对中断回执。流式与非流式都要核对最后一步。回执与已确定的结束条件冲突时，隔离会话，禁止用错误的中断结果继续服务。[在途恢复用例](../../test/distributed/run_inflight_recovery.py)覆盖三种停止条件的合法收尾、矛盾回执以及可继续生成的非流式对照，见 [TP-04AS3c](../../project/TODO.md#tp-04as3c)。
+
 <a id="worker-final-failure"></a>
 
 ### 7.44 重建最终失败时交付请求错误

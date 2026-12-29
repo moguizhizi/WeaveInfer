@@ -1441,6 +1441,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AS2a](#tp-04as2a) | [在途故障注入与进度判定模拟](../docs/tp/IMPLEMENTATION_PLAN.md#inflight-recovery-device) | Python 专用会话及轨迹检查 | 11/11 模拟通过 | 验收成功 | 限模拟进程、流式交付和合成轨迹 |
 | [TP-04AS2b](#tp-04as2b) | [分块 Prefill 中途故障后重算](../docs/tp/IMPLEMENTATION_PLAN.md#inflight-recovery-device) | 已补 TP1、TP2 设备入口 | 待实机验证 | 未验收 | 旧代仅完成部分输入，新代从零重算，核对完整生成 |
 | [TP-04AS3b](#tp-04as3b) | [流式 Decode 中断后停止生成](../docs/tp/IMPLEMENTATION_PLAN.md#inflight-recovery-device) | 已补 TP1、TP2 设备入口 | 待实机验证 | 未验收 | 中断片段与原生轨迹一致，原请求不重放，后续请求正常 |
+| [TP-04AS3c](#tp-04as3c) | [重建成功后的中断与收尾判定](../docs/tp/IMPLEMENTATION_PLAN.md#worker-request-handoff) | Python 常驻会话按原停止条件核对中断前缀 | 7/7 模拟通过 | 验收成功 | 仅限服务回执，覆盖生成上限、EOS、指定停止 ID 和合法中断 |
 | [TP-04AS6a](#tp-04as6a) | [等待重建的停止回执模拟](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-stop) | Python 常驻会话已接入 | 10/10 模拟通过 | 验收成功 | 新组放行前按原提交取消或到期，拒绝无效回执 |
 | [TP-04AS6b](#tp-04as6b) | [等待重建的调度主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#worker-recovery-stop) | 已补 3 个 C++ 场景 | 待编译运行 | 未验收 | 装载未结束时消费取消和时限，核对同时到达的事件裁决 |
 | [TP-04AS7a](#tp-04as7a) | [重建最终失败的服务反馈模拟](../docs/tp/IMPLEMENTATION_PLAN.md#worker-final-failure) | 已接会话和普通 DP | 12/12 模拟通过 | 验收成功 | 核对错序回执、未确认提交、故障隔离与健康副本，不含原生执行 |
@@ -6951,6 +6952,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04as3a"></a>
 
 **TP-04AS3a｜在途请求的服务回执模拟**　2026-12-28 [恢复专项](../test/distributed/run_worker_recovery.py) 20261228T061456Z_worker_recovery_3a1f47e7 中新增 6 项。模拟重建成功后重算、逐步交付后中断、收尾时保留长度原因，以及错误组序号、非法资源代次、输出记录不符。该次专项合计 37 项，同轮另有 1172 项兼容模拟。仅检查 Python 服务的应答与故障记录，未运行原生检查或设备推理。
+
+<a id="tp-04as3c"></a>
+
+**TP-04AS3c｜重建成功后的中断与收尾判定**　2026-12-29 [在途恢复专项](../test/distributed/run_inflight_recovery.py) 在 `20261229T191415Z_inflight_recovery_290e2fa7` 复现三种错误中断。修复后 `20261229T191442Z_inflight_recovery_d2bb6429` 共 30 项通过，其中 7 项经 [Python 会话](../tools/weaveinfer/qwen3_process_session.py) 对照错误中断与合法交接。三种矛盾回执均使会话失效，三种合法收尾及一次非流式中断均能继续处理后续请求。另有组重建 37 项、重建失败 38 项、取消 41 项、时限 30 项和会话收发 17 项模拟通过。未编译或运行 GPU，真实故障注入仍见 [TP-04AS3b](#tp-04as3b)。
 
 <a id="tp-04as2a"></a>
 

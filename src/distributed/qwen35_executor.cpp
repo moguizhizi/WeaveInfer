@@ -1,5 +1,6 @@
 #include "qwen35_executor.h"
 #include "devices/cuda/fastllm-cuda.cuh"
+#include "devices/cuda/worker_cache_release.h"
 #include "devices/cuda/worker_memory_probe.h"
 #include "devices/cuda/worker_restore.h"
 #include "distributed/kv_page_demand.h"
@@ -851,16 +852,19 @@ class DenseExecutor final : public IModelExecutor {
     /**
      * 读取当前单卡实例所持有的设备缓存，按底层分配地址核对独占关系。
      * 逐层统计常驻页池，不遍历请求的页表累加物理字节。分别核对快照及已恢复或计算的私有状态。
+     * @param audit 卸载前可选的本卡归还记录，普通查询不注册释放通知。
      * @return 各类存储的分配字节数。布局、指针归属或容量不明时返回空值。
      */
-    std::optional<CacheStorage> Storage() const {
-        if (!model || !CheckOwnership(false)) return std::nullopt;
+    std::optional<CacheStorage> Storage(CacheReleaseLedger *audit = nullptr) const {
+        if (!model || !CheckOwnership(audit != nullptr)) return std::nullopt;
         CacheStorage storage;
         std::unordered_set<const void *> seen;
         auto add = [&](const Data &buffer, uint64_t &bytes) {
             if (buffer.dataDevice != DataDevice::CUDA || !buffer.cudaData ||
                 buffer.cudaDataBorrowed || buffer.isFake || !buffer.expansionBytes ||
-                buffer.expansionBytes > UINT64_MAX - bytes || !seen.insert(buffer.cudaData).second)
+                buffer.expansionBytes > UINT64_MAX - bytes ||
+                (audit ? !audit->Track(buffer.cudaData, buffer.expansionBytes, buffer.directMemory)
+                       : !seen.insert(buffer.cudaData).second))
                 return false;
             bytes += buffer.expansionBytes;
             return true;
@@ -3655,6 +3659,15 @@ public:
             return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unload synchronization failed",
                                  std::nullopt, int(status)};
         }
+        // 在图、前缀和空闲槽仍可枚举时清点。解除图引用后才允许相应池块重新使用。
+        const auto rank = parallel.rank;
+        CacheReleaseLedger ledger(parallel.device);
+        const auto storage = Storage(&ledger);
+        if (!storage) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "invalid cache inventory on unload"};
+        }
+        CudaCacheReleaseProbe probe(ledger);
         if (graphReady) {
             try {
                 if (paddingPage >= 0 && !CheckOwnership(true))
@@ -3732,6 +3745,17 @@ public:
         parallel = {};
         traceCompletion = false;
         ClearAllPagedCacheManagers();
+        if (!ledger.Confirmed()) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unconfirmed cache release on unload"};
+        }
+        std::fprintf(stderr, "QWEN35_CACHE_RELEASE rank=%u kv=%llu conv=%llu recurrent=%llu "
+                             "direct=%llu pooled=%llu allocations=%zu\n",
+                     rank, static_cast<unsigned long long>(storage->kvPool),
+                     static_cast<unsigned long long>(storage->convolution),
+                     static_cast<unsigned long long>(storage->recurrent),
+                     static_cast<unsigned long long>(ledger.DirectBytes()),
+                     static_cast<unsigned long long>(ledger.PooledBytes()), ledger.Count());
         released.Clear();
         return Done{};
     }

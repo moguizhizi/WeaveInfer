@@ -7,6 +7,7 @@
 
 #define WEAVEINFER_CUDA_NO_MALLOC_CHECK_MACRO
 #include "fastllm-cuda.cuh"
+#include "devices/cuda/worker_cache_release.h"
 #include "devices/cuda/worker_memory_probe.h"
 #include "devices/cuda/worker_restore.h"
 #include "fastllm.h"
@@ -303,6 +304,21 @@ static void FastllmCudaPrintMallocStack(size_t size, const char *file, int line,
 }
 
 namespace weaveinfer {
+thread_local CacheReleaseLedger *CudaCacheReleaseProbe::active = nullptr;
+
+/**
+ * 注册本次卸载记录，嵌套调用会破坏外层核对，因此在修改指针前拒绝。
+ * @param ledger 由当前线程持有，生存期必须覆盖本次注册。
+ */
+CudaCacheReleaseProbe::CudaCacheReleaseProbe(CacheReleaseLedger &ledger) {
+    if (active) throw std::logic_error("nested CUDA cache release");
+    active = &ledger;
+}
+
+CudaCacheReleaseProbe::~CudaCacheReleaseProbe() {
+    active = nullptr;
+}
+
 thread_local CudaWarmupProbe *CudaWarmupProbe::active = nullptr;
 
 /** 注册前检查设备和起始读数，构造失败时不留下活动指针。 */
@@ -4581,8 +4597,10 @@ void FastllmCudaDirectFree(void *ret) {
 #ifdef CUDA_MEM_DEBUG
     CudaMemDebugRemove(ret);
 #endif
+    const auto address = reinterpret_cast<uintptr_t>(ret);
     cudaError_t state = cudaFree(ret);
-    //checkCudaErrors("Error: CUDA error when release memory!", state);
+    if (auto *audit = weaveinfer::CudaCacheReleaseProbe::Current())
+        audit->Direct(address, state == cudaSuccess);
 }
 
 void FastllmCudaMemset0(void *ret, size_t size) {
@@ -5486,6 +5504,11 @@ void FastllmCudaFree(void *ret) {
     // 不调用 CUDA API。若本地未命中，再在不持锁时查询指针真实设备，
     // 仅检查 owner 的池；避免其它 rank 为释放本地临时张量而先抢 device 0 的锁。
     std::vector<FastllmCudaMemPoolView> views = FastllmSnapshotCudaMemPoolViews();
+    auto returned = [&](const FastllmCudaMemPoolView &view, const CudaMemoryBuffer &buffer, bool wasBusy) {
+        if (auto *audit = weaveinfer::CudaCacheReleaseProbe::Current())
+            audit->Pooled(ret, view.device, buffer.size,
+                          wasBusy && !buffer.busy && !buffer.graphPins && !buffer.reusePending);
+    };
     auto releaseFromPool = [&](FastllmCudaMemPoolView &view) {
         std::lock_guard<std::mutex> lock(*view.lock);
         auto &cudaBuffers = *view.smallBuffers;
@@ -5495,13 +5518,15 @@ void FastllmCudaFree(void *ret) {
                         ret, captureIdentity)) {
                     return true;
                 }
-                if (cudaBuffers[i].busy) {
+                const bool wasBusy = cudaBuffers[i].busy;
+                if (wasBusy) {
                     cudaBuffers[i].busy = false;
                     if (cudaBuffers[i].graphPins == 0) {
                         *view.noBusy += cudaBuffers[i].size;
                         *view.minId = std::min(*view.minId, i);
                     }
                 }
+                returned(view, cudaBuffers[i], wasBusy);
 #ifdef CUDA_MEM_DEBUG
                 CudaMemDebugRemove(ret);
 #endif
@@ -5515,7 +5540,9 @@ void FastllmCudaFree(void *ret) {
                         ret, captureIdentity)) {
                     return true;
                 }
+                const bool wasBusy = bigBuffers[i].busy;
                 bigBuffers[i].busy = false;
+                returned(view, bigBuffers[i], wasBusy);
 #ifdef CUDA_MEM_DEBUG
                 CudaMemDebugRemove(ret);
 #endif

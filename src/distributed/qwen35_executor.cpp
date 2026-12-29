@@ -1492,6 +1492,7 @@ public:
                 if (fixedScratch > scratch || fixedStates > stateBytes)
                     throw std::logic_error("invalid verification graph reservation");
                 scratch -= fixedScratch;
+                info.residentScratch = fixedScratch;
             }
 
             std::optional<CudaWarmupProbe> probe;
@@ -1508,7 +1509,7 @@ public:
                 try {
                     p.options.recordWarmup({measured.samples, measured.total, measured.minFree, info.weightBytes,
                                             minimum.totalBytes, info.convolution.perSlot + info.recurrent.perSlot + fixedStates,
-                                            stateBytes, scratch, info.vocabSize});
+                                            stateBytes, scratch, info.vocabSize, info.residentScratch});
                 } catch (const WarmupCapacityError &failure) {
                     capacityError = failure.what();
                 }
@@ -1648,7 +1649,10 @@ public:
                 exclusivePools = std::move(pools);
             }
             scoreWorkspace.emplace(scoreRows > 1 ? scoreRows : 0);
-            if (draftLimit && !p.options.graph) allocateWork();
+            if (draftLimit && !p.options.graph) {
+                allocateWork();
+                info.residentScratch = verificationWork->bytes;
+            }
             stateSlots = std::make_unique<qwen35::DenseStateSlots>(info.capacity.slots);
             graphReady = p.options.graph;
             graphReplays = batchGraphReplays = fourGraphReplays = paddedGraphReplays = 0;

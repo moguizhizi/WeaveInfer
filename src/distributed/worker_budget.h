@@ -51,9 +51,25 @@ struct WorkerStartupMemory {
     DeviceMemoryInfo before; ///< 绑定设备后、开始加载前的读数，已存在的外部占用只影响空闲量。
     size_t engineLimit{};    ///< 总显存乘以使用比例后的字节上限，已扣除安全余量。
     size_t modelStorageLimit{};    ///< 给后续托管分配留出空间后，权重及必需缓存的字节上限。
-    size_t pending{};        ///< 发布前还需申请的托管字节，核对可行性时预留，实际申请后才记账。
+    size_t pending{};        ///< 托管申请总字节与尚未落实的工作区预留之和，托管申请进度另由管理器记录。
     std::optional<size_t> warmupKVLimit{}; ///< 预热观测给出的 KV 总量上限，未观测时只按常驻量核算。
-    size_t batchScratch{}; ///< 执行器合并采样行的工作区预留，加载后不得计入托管可分配余额。
+    size_t batchScratch{}; ///< 尚未分配的执行器工作区字节，不能挪作托管额度。
+    size_t residentScratch{}; ///< 已分配工作区字节，只计入常驻下限，与驱动观测取较大值。
+
+    /**
+     * 在确认常驻资源前，按执行器最终报告的绝对字节量扣除已落实的预留。
+     * 预热时已经限制过 KV 和模型存储，转为常驻后保持这两个上限不变。
+     * @param bytes 本卡工作区的常驻总字节。重复核对同一读数不再扣费，缩减或超出预留则拒绝发布。
+     */
+    void ConfirmScratch(uint64_t bytes) {
+        if (bytes < residentScratch || bytes - residentScratch > batchScratch || batchScratch > pending)
+            throw std::runtime_error("inconsistent worker resident workspace");
+
+        const size_t allocated = size_t(bytes - residentScratch);
+        batchScratch -= allocated;
+        pending -= allocated;
+        residentScratch = size_t(bytes);
+    }
 
     /**
      * 用预热期间的最小空闲量限制扩容。设备占用增长与已知布局取较大值，
@@ -69,7 +85,10 @@ struct WorkerStartupMemory {
             sample.states > modelStorageLimit - sample.weights - sample.kv)
             throw std::runtime_error("inconsistent worker warmup memory plan");
 
-        const size_t floor = size_t(sample.weights + sample.kv + sample.activeState);
+        const size_t storageRoom = modelStorageLimit - size_t(sample.weights + sample.kv + sample.states);
+        if (sample.residentScratch > storageRoom)
+            throw WarmupCapacityError("insufficient worker resident workspace");
+        const size_t floor = size_t(sample.weights + sample.kv + sample.activeState + sample.residentScratch);
         const size_t growth = before.free > sample.minFree ? before.free - size_t(sample.minFree) : 0;
         const size_t peak = std::max(floor, growth);
         const size_t extra = size_t(sample.states - sample.activeState);
@@ -79,15 +98,15 @@ struct WorkerStartupMemory {
                 " engine_bytes=" + std::to_string(engineLimit) + " min_free=" + std::to_string(sample.minFree) +
                 " additional_states=" + std::to_string(extra) + " pending_bytes=" + std::to_string(pending));
 
-        const auto available = std::min<uint64_t>(room - pending - extra,
-                                                 modelStorageLimit - sample.weights - sample.kv - sample.states);
+        const auto available = std::min(room - pending - extra, storageRoom - size_t(sample.residentScratch));
         if (sampling > available)
             throw WarmupCapacityError("insufficient worker sampling workspace");
         if (sample.batchScratch > available - sampling)
             throw WarmupCapacityError("insufficient worker batch workspace");
         batchScratch = size_t(sample.batchScratch);
         pending += batchScratch + sampling;
-        modelStorageLimit -= batchScratch + sampling;
+        residentScratch = size_t(sample.residentScratch);
+        modelStorageLimit -= batchScratch + sampling + residentScratch;
         warmupKVLimit = size_t(sample.kv) + (room - pending - extra);
     }
 };
@@ -157,8 +176,10 @@ public:
 
         const auto freeWithoutKV = now.free + size_t(existing);
         const auto growth = startup.before.free > freeWithoutKV ? startup.before.free - freeWithoutKV : 0;
-        const auto resident = std::max(size_t(weights), growth);
-        if (resident >= startup.engineLimit || weights >= startup.modelStorageLimit) return 0;
+        if (weights >= startup.modelStorageLimit || startup.residentScratch >= startup.engineLimit - weights)
+            return 0;
+        const auto resident = std::max(size_t(weights) + startup.residentScratch, growth);
+        if (resident >= startup.engineLimit) return 0;
         const auto room = std::min(startup.engineLimit - resident, freeWithoutKV);
         if (room <= startup.pending) return 0;
 
@@ -194,7 +215,9 @@ public:
             known += size_t(bytes);
         }
         const size_t growth = startup.before.free > after.free ? startup.before.free - after.free : 0;
-        const size_t resident = std::max(known, growth);
+        if (startup.residentScratch > startup.engineLimit - known)
+            throw std::runtime_error("resident workspace exceeds worker budget");
+        const size_t resident = std::max(known + startup.residentScratch, growth);
         if (resident >= startup.engineLimit)
             throw std::runtime_error("no worker memory after warmup: engine_bytes=" +
                                      std::to_string(startup.engineLimit) + " resident_bytes=" +

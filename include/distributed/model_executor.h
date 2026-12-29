@@ -125,6 +125,7 @@ struct WarmupMemory {
     uint64_t states{};      ///< 计划中的全部状态容量，含活动请求和额外槽位。
     uint64_t batchScratch{}; ///< 单请求预热没有覆盖的批次临时工作区上限，按字节额外预留。
     uint32_t vocab{};        ///< 本卡提交给公共采样器的有效词表列数，用于规划逐行复用的空间。
+    uint64_t residentScratch{}; ///< 预热前已分配且保留到卸载的工作区字节，独立于待分配量和缓存池。
 };
 
 /** 加载时固定的运行参数。 */
@@ -182,6 +183,7 @@ struct ModelInfo {
     StatePoolDemand convolution{}; ///< 本卡卷积历史需求，仅供 Worker 核算，不随加载回执传输。
     StatePoolDemand recurrent{};   ///< 本卡递归状态需求，不可用卷积池余量抵扣。
     PrefillLimits prefill{}; ///< 本次加载的文本分块限制，Worker 随资源上限一起回报。
+    uint64_t residentScratch{}; ///< 加载完成时本卡已落实的常驻工作区总字节，含预热前部分，仅供本地预算核对。
 };
 using TokenBufferRef = std::shared_ptr<const std::vector<uint32_t>>;
 using ContextRef = uint64_t;

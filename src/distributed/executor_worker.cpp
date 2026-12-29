@@ -413,7 +413,13 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 const auto state = Require(candidate->QueryState(query));
                 if (!state.loaded || !state.storage) throw std::runtime_error("missing startup cache storage");
                 const auto pools = StatePoolPlan::Plan(next);
+                const auto warmupScratch = startup.residentScratch;
+                const auto reservedScratch = startup.batchScratch;
+                startup.ConfirmScratch(next.residentScratch);
                 const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage, pools);
+                if (startup.residentScratch)
+                    std::fprintf(stderr, "WORKER_BATCH_WORKSPACE rank=%u warmup=%zu reserved=%zu resident=%zu pending=%zu\n",
+                                 parallel.rank, warmupScratch, reservedScratch, startup.residentScratch, startup.batchScratch);
 
                 const auto missing = pools.Additional(*state.storage);
                 output = memory.AllocateForLoad(startup, missing, resultBytes);

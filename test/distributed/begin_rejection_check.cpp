@@ -146,12 +146,13 @@ void VerifyAllocation(const std::string &mode) {
  * 用内存后端驱动正式调度器。拒绝 B 后 A、C 仍可使用完整预算，严禁向 B 发归还指令。
  * @param mode 直接调用、同步连续批次或带等待通知的异步连续批次。
  * @param allocation 为真时走零占用分配拒绝协议，默认模拟输入越界。
+ * @param partial 模拟两张卡分别确认未分配和归还，调度器不应再次归还或重复增加额度。
  */
-void Drive(const std::string &mode, bool allocation = false) {
+void Drive(const std::string &mode, bool allocation = false, bool partial = false) {
     std::set<uint8_t> held;
     std::vector<uint8_t> executed, released;
     GenerationBackend backend;
-    backend.ranks = 1;
+    backend.ranks = partial ? 2 : 1;
     backend.residentPageTokens = 128;
     backend.validate = [](const auto &, const auto &, uint32_t) {};
     const auto forward = [&](const ExecutorCommand &cmd) {
@@ -162,6 +163,7 @@ void Drive(const std::string &mode, bool allocation = false) {
         reply.computed = 1;
         reply.usage = {1, 1, 0};
         reply.token = id / 16 + 7;
+        if (partial) reply.rankUsage.assign(2, reply.usage);
         return reply;
     };
     backend.batch = [&](const std::vector<ExecutorCommand> &commands) {
@@ -176,11 +178,15 @@ void Drive(const std::string &mode, bool allocation = false) {
         if (cmd.op == ExecutorOp::LoadModel) {
             reply.kvPages = 16;
             reply.prefill = PrefillLimits{1, 1, 1};
-            return DecodeReply(cmd, EncodeReply(cmd, reply));
+            auto loaded = DecodeReply(cmd, EncodeReply(cmd, reply));
+            if (partial) loaded.rankKVPages.assign(2, loaded.kvPages);
+            return loaded;
         }
         if (cmd.op == ExecutorOp::BeginRequest) {
             if (id == 0x20) {
                 if (!allocation) throw BeginRejected(cmd.key, ExecutorCode::INVALID_ARGUMENT, "bad token", 1);
+                if (partial) throw BeginRejected(cmd.key, ExecutorCode::RESOURCE_EXHAUSTED,
+                                                 "allocation failed", 2, ResourceUsage{}, {1, 0});
                 const auto frame = EncodeBeginRejection(BeginRejected(cmd.key, ExecutorCode::RESOURCE_EXHAUSTED,
                     "allocation failed", 0, ResourceUsage{}), {19, 8, 0, cmd.op});
                 throw ConfirmBeginRejection(cmd, {frame}, 19, 8, 1);
@@ -191,6 +197,7 @@ void Drive(const std::string &mode, bool allocation = false) {
             Check(held.erase(id) == 1, "foreign release");
             released.push_back(id);
         } else if (cmd.op == ExecutorOp::ExecuteBatch) return forward(cmd);
+        if (partial) reply.rankUsage.assign(2, reply.usage);
         return reply;
     };
     backend.submit = control;
@@ -231,7 +238,7 @@ void Drive(const std::string &mode, bool allocation = false) {
             session.Generate({5}, options, id(2), false, {}, {});
             Check(false, "unexpected successful generation");
         } catch (const BeginRejected &error) {
-            Check(error.confirmedRanks == 1 && bool(error.usage) == allocation, "incomplete evidence");
+            Check(error.confirmedRanks == (partial ? 2u : 1u) && bool(error.usage) == allocation, "incomplete evidence");
         }
         for (uint32_t seq : {1u, 3u}) {
             const auto result = session.Generate({5}, options, id(seq), false, {}, {});
@@ -389,6 +396,55 @@ void DriveBusy(const std::string &mode) {
 }
 
 /**
+ * 通过真实通信线程对接两个独立协议对端，验证非对称首次申请的定向归还。
+ * @param name 场景名及实际持有槽位的卡号。
+ * @param worker 只模拟控制协议的可执行文件。
+ */
+void Partial(const std::string &name, const std::string &worker) {
+    const auto mode = name.substr(0, name.find('_'));
+    const bool valid = mode == "rollok" || mode == "rollretry" || mode == "rollpending";
+    ProcessGroupOptions options;
+    options.workerPath = worker;
+    options.devices = {0, 1};
+    options.heartbeatIntervalMs = 30000;
+    options.operationTimeoutMs = 3000;
+    if (mode == "rollretry") options.releaseRetry = {100, 1};
+    ProcessGroup group;
+    group.Start(options);
+
+    ExecutorCommand begin{ExecutorOp::BeginRequest, {{1}, 1}};
+    begin.capacity = 3;
+    begin.prompt = {1};
+    try {
+        group.ExecuteModelAsync(begin).get();
+        Check(false, "accepted partial allocation");
+    } catch (const BeginRejected &error) {
+        const uint8_t owner = name.back() == '1' ? 1 : 0;
+        Check(valid && error.Confirmed(begin.key, 2) && error.released.size() == 2 &&
+              error.released[owner] == 1 && error.released[1 - owner] == 0 &&
+              std::string(error.what()) == "test" && group.State() == ProcessGroupState::Ready,
+              "invalid partial allocation evidence");
+    } catch (const std::runtime_error &error) {
+        const std::string why = error.what();
+        const std::string expected = mode == "rollbusy" ? "inconsistent process TP replies" :
+            mode == "rollrank" ? "invalid executor failure source" :
+            mode == "rollkey" || mode == "rollusage" ? "inconsistent initial request rejection" :
+            mode == "rollvocab" ? "inconsistent rollback receipt" :
+            mode == "rollstale" ? "unmatched control reply sequence" : "invalid executor progress or usage";
+        Check(!valid && why.find(expected) != std::string::npos &&
+              group.State() == ProcessGroupState::Failed && group.Workers().empty(), error.what());
+        std::cout << "ISOLATED " << name << '\n';
+        return;
+    }
+
+    group.Ping();
+    group.Stop();
+    Check(group.State() == ProcessGroupState::Stopped && group.Workers().empty() &&
+          group.LastError().empty(), "failed after selective release");
+    std::cout << "RECOVERED " << name << '\n';
+}
+
+/**
  * 使用正式独立 GPU Worker，验证未知模型类型的终止错误或首次请求冲突后的续算。
  * @param mode 对应真实设备用例。
  * @param worker 已构建的工作进程可执行文件。
@@ -429,7 +485,7 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     }
 
     const bool guarded = mode == "guarded";
-    const bool allocation = mode == "allocation";
+    const bool allocation = mode == "allocation" || mode == "partial";
     Check(mode == "duplicate" || mode == "invalid" || busy || guarded || allocation, "unknown device case");
     const auto loaded = group.ExecuteModel(load);
     Check(loaded.vocab > 1001, "unexpected vocabulary");
@@ -473,6 +529,11 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
         if (allocation)
             Check(error.usage && !error.SlotsBusy() && std::string(error.what()) == "request descriptor allocation failed",
                   "missing verified descriptor rollback");
+        if (mode == "partial") {
+            Check(error.released.size() == ranks, "missing per-rank release");
+            for (size_t rank = 0; rank < ranks; ++rank)
+                Check(error.released[rank] == (ranks == 2 ? rank : 1 - rank % 2), "wrong rollback rank");
+        } else Check(error.released.empty(), "unexpected owner");
     }
 
     for (size_t i = 0; i < ranks; ++i) {
@@ -527,9 +588,12 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
 /** 每次进程只检查一个场景，任何证据异常以非零状态保留。 */
 int main(int argc, char **argv) {
     try {
-        Check(argc == 2 || argc == 5, "expected case [worker model world]");
+        Check(argc == 2 || argc == 5 || (argc == 3 && std::string(argv[1]).rfind("roll", 0) == 0),
+              "expected case [worker [model world]]");
         const std::string mode = argv[1];
         if (argc == 5) Device(mode, argv[2], argv[3], std::stoul(argv[4]));
+        else if (argc == 3) Partial(mode, argv[2]);
+        else if (mode.rfind("rollback_", 0) == 0) Drive(mode.substr(9), true, true);
         else if (mode.rfind("alloc_drive_", 0) == 0) Drive(mode.substr(12), true);
         else if (mode.rfind("alloc_", 0) == 0) VerifyAllocation(mode.substr(6));
         else if (mode == "defer" || mode == "defer_cancel" || mode == "defer_wait" || mode == "untracked")

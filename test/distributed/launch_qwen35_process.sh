@@ -265,6 +265,10 @@ elif [[ ${1:-} == --input-rejection-only ]]; then
     shift
     name=input_rejection
     runner=run_input_rejection.py
+elif [[ ${1:-} == --begin-partial-only ]]; then
+    shift
+    name=begin_partial
+    runner=run_begin_partial.py
 elif [[ ${1:-} == --begin-allocation-only ]]; then
     shift
     name=begin_allocation

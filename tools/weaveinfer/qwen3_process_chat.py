@@ -13,7 +13,7 @@ import uuid
 
 from .qwen3_limits import MAX_CONTEXT_TOKENS, MAX_PROMPT_TOKENS
 from .tp_process_utils import isolated_process, wait_case
-from .tp_session_io import decode_session_object, token_finish
+from .tp_session_io import decode_session_object, generation_wire_request, matches_generation_request, token_finish
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = "qwen3_process_generate_cublas_nccl"
@@ -678,6 +678,7 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
                utilization=DEFAULT_GPU_MEMORY_UTILIZATION, max_batch=-1, max_batched_tokens=-1,
                cuda_graph=False, cuda_graph_padding=True, mtp=0):
     """运行同一个正式生成程序；文件记录输出，超时/中断终止整个进程组。"""
+    request = generation_wire_request(request)
     (output / "request.json").write_text(json.dumps(request, ensure_ascii=False, allow_nan=False))
     command = [str(binary), "--worker", str(worker), "--model", str(model),
                "--request", str(output / "request.json"), "--devices", devices]
@@ -716,7 +717,7 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
             raise RuntimeError("CUDA Graph execution mode mismatch")
         validate_graph(report.get("graph"), len(selected), True)
         validate_graph(report.get("graph_after_unload"), len(selected), True)
-    if report.get("request") != request or report.get("shutdown_complete") is not True:
+    if not matches_generation_request(request, report.get("request")) or report.get("shutdown_complete") is not True:
         raise RuntimeError("generation request mismatch or incomplete shutdown")
     check_generation_stop(request, report, vocab_size=vocab_size, require_steps=family in QWEN35_EXECUTORS)
     return report

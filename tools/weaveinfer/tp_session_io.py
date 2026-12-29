@@ -66,6 +66,48 @@ def decode_session_object(data):
     return result
 
 
+_SAMPLING_NUMBERS = ("temperature", "top_p", "repeat_penalty")
+
+
+def generation_wire_request(request):
+    """/**
+     * 对齐生成请求与 C++ 协调器实际使用的采样精度。json11 将超过 18 位的整数
+     * （含符号）解析为 double。只转换这些采样参数，保留可原样回传的整数及离散字段。
+     * @param request 调用者持有的生成参数，禁止改写。
+     * @return 用于发送、记录和核对回执的浅副本，超出双精度范围时在提交前拒绝。
+     */"""
+    result = request.copy()
+    for name in _SAMPLING_NUMBERS:
+        value = result.get(name)
+        if type(value) is int and (value >= 10**18 or value <= -(10**17)):
+            try:
+                result[name] = float(value)
+            except OverflowError as error:
+                raise ValueError(f"invalid {name}") from error
+    return result
+
+
+def matches_generation_request(request, echo):
+    """/**
+     * 按生成协议核对回显字段。浮点采样参数允许等值整数，布尔标志、计数和 ID 严格区分类型。
+     * @param request 已发出的请求副本，数组为一维 Token ID 列表。
+     * @param echo 响应携带的请求对象，缺失时为 None。
+     * @return 字段、数值及类型均符合提交记录时为真。
+     */"""
+    if echo != request:
+        return False
+    for name, value in request.items():
+        received = echo[name]
+        if name in _SAMPLING_NUMBERS and type(value) in (int, float):
+            if type(received) not in (int, float):
+                return False
+        elif type(value) is not type(received):
+            return False
+        elif isinstance(value, list) and any(type(a) is not type(b) for a, b in zip(value, received)):
+            return False
+    return True
+
+
 def encode_session_frame(message):
     """/**
      * 统一生成常驻连接的请求帧。编码或长度错误必须在登记提交之前返回给调用者。

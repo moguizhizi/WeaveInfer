@@ -19,7 +19,8 @@ from . import process_admission
 from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
-from .tp_session_io import SessionResponses, decode_session_object, encode_session_frame
+from .tp_session_io import (SessionResponses, decode_session_object, encode_session_frame,
+                            generation_wire_request, matches_generation_request)
 from . import worker_recovery
 from .qwen3_process_chat import (BACKEND, SESSION_EXECUTORS, BATCH_EXECUTORS, QWEN3_BATCH_BACKEND,
                                  QWEN2_MOE_BATCH_BACKEND, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
@@ -86,8 +87,8 @@ def _check_kv_rejection(result, request, capacity):
             or result.get("cancelled") is not False or result.get("steps") != [] or result.get("status") != "FAIL"
             or result.get("reusable") is not True or "request_cleanup" in result or "token_ids" in result
             or "cache_after_generate" in result or ("worker_recovery" in result and not restarted)
-            or ("request" in result and result["request"] != request)
-            or (restarted and (result.get("request") != request or result.get("finish_reason") != "error"))):
+            or ("request" in result and not matches_generation_request(request, result["request"]))
+            or (restarted and ("request" not in result or result.get("finish_reason") != "error"))):
         raise RuntimeError("invalid KV rejection result")
     tokens = len(request["token_ids"])
     size = capacity["page_tokens"]
@@ -159,7 +160,8 @@ def _check_generation_rejection(result, request, vocab_size):
     error = result.get("error")
     if (not isinstance(error, str) or not error.strip() or result.get("cancelled") is not False
             or not _valid_stopped_progress(result, request, vocab_size)
-            or (not before_queue and (result.get("finish_reason") != "error" or result.get("request") != request))):
+            or (not before_queue and (result.get("finish_reason") != "error"
+                                      or not matches_generation_request(request, result.get("request"))))):
         raise RuntimeError("invalid generation rejection")
 
 
@@ -176,7 +178,7 @@ def _check_kv_growth(result, request, capacity, vocab_size):
             raise RuntimeError("unexpected KV growth owner")
         return
     if (not capacity or result.get("finish_reason") != "error" or result.get("admitted") is not True
-            or result.get("cancelled") is not False or result.get("request") != request
+            or result.get("cancelled") is not False or not matches_generation_request(request, result.get("request"))
             or not _valid_stopped_progress(result, request, vocab_size)):
         raise RuntimeError("invalid KV growth result")
     steps = result["steps"]
@@ -211,7 +213,7 @@ def _check_cancelled(result, request, sent, vocab_size):
             or result.get("finish_reason", "cancelled") != "cancelled"
             or result.get("error") not in ("generation cancelled", "request cancelled")
             or ((result["admitted"] or "request" in result or "finish_reason" in result)
-                and result.get("request") != request)):
+                and not matches_generation_request(request, result.get("request")))):
         raise RuntimeError("invalid request cancellation receipt")
 
 
@@ -229,7 +231,8 @@ def _check_timeout(result, request, deadline_ns, vocab_size):
         return
     if (not timed_out or not error or deadline_ns is None or result.get("deadline_ns") != str(deadline_ns)
             or time.monotonic_ns() < deadline_ns or result.get("cancelled") is not False
-            or result.get("request") != request or not _valid_stopped_progress(result, request, vocab_size)):
+            or not matches_generation_request(request, result.get("request"))
+            or not _valid_stopped_progress(result, request, vocab_size)):
         raise RuntimeError("invalid request deadline receipt")
 
 
@@ -878,7 +881,7 @@ class Qwen3ProcessSession:
                                         not can_cancel):
                 raise ValueError("token callback requires native token events and cancellation support")
             # 先检查本地序列化；尚未提交的非法输入不能破坏正在复用的会话。
-            request = decode_session_object(json.dumps(request, allow_nan=False))
+            request = generation_wire_request(decode_session_object(json.dumps(request, allow_nan=False)))
             message = dict(id=self._next_id, op="generate", request=request)
             if _deadline_ns is not None:
                 if (type(_deadline_ns) is not int or not 0 < _deadline_ns < 2**63 - 1
@@ -995,7 +998,8 @@ class Qwen3ProcessSession:
                 if "request_cleanup" in result:
                     _check_cleanup(result, message.get("uuid"))
                 if ("worker_recovery" in result and result.get("status") == "FAIL" and "kv_rejection" not in result and
-                        (result.get("request") != request or not _valid_stopped_progress(result, request, self._vocab_size))):
+                        (not matches_generation_request(request, result.get("request"))
+                         or not _valid_stopped_progress(result, request, self._vocab_size))):
                     raise RuntimeError("invalid interrupted generation progress")
                 _check_kv_growth(result, request, capacity, self._vocab_size)
                 _check_timeout(result, request, _deadline_ns, self._vocab_size)
@@ -1010,7 +1014,7 @@ class Qwen3ProcessSession:
                 elif result.get("status") == "PASS":
                     self._empty(result.get("cache_after_generate"))
                     ids = result.get("token_ids")
-                    if result.get("request") != request:
+                    if not matches_generation_request(request, result.get("request")):
                         raise RuntimeError("invalid session generated output")
                     check_generation_stop(request, result, vocab_size=self._vocab_size)
                     if self._prefix_options is not None:

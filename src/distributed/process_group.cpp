@@ -1331,6 +1331,7 @@ struct ProcessGroup::Impl {
     std::vector<Child> children;              ///< 按 Rank 排列，回收未确认时保留所有权。
     uint64_t session = 0;                    ///< 每次启动生成非零会话号，整组共用。
     uint64_t sequence = 0;                   ///< 仅在实际下发事务前递增，重启清零。
+    bool moeStateReplies{}; ///< 当前加载的所有 EP 卡均支持随轮返回状态时启用，卸载或组重建后清零。
     uint32_t moeSamplingVocab = 0; ///< 联合 EP 全组加载核对后的完整词表宽度，卸载或组重建后清零。
     bool moeModel = false;                   ///< 成功加载 MoE 后置位，卸载或重新启动时清除。
 
@@ -1864,6 +1865,165 @@ struct ProcessGroup::Impl {
         }).get();
     }
 
+    /**
+     * 统一核对独立查询和联合轮次中的逐卡 KV、前缀、通信与图状态，不发送额外指令。
+     * @param replies 按本组连接顺序排列的完整状态帧。
+     * @param end 是否要求所有请求都已结束。
+     * @param clearAll 是否要求前缀目录已经清空。
+     * @return 已核实的逐卡状态。普通 TP 还须对前缀目录求交集。
+     */
+    std::vector<Qwen3RequestInfo> DecodeRequestStates(const std::vector<Message> &replies,
+                                                      bool end, bool clearAll) const {
+        if (replies.size() != children.size()) throw std::runtime_error("incomplete worker states");
+        std::vector<Qwen3RequestInfo> result;
+        for (const auto &reply : replies) {
+            const auto &bytes = reply.payload;
+            if (bytes.size() < 184 || (Get32(bytes, 176) != 1 && Get32(bytes, 176) != 2) || Get32(bytes, 0) > 1 || Get32(bytes, 104) > 1 ||
+                Get32(bytes, 24) > 1 || Get32(bytes, 28) > 1 ||
+                Get32(bytes, 72) > 1 || Get32(bytes, 76) > 1) {
+                throw std::runtime_error("invalid Qwen3 request state header; rebuild coordinator and worker together");
+            }
+            Qwen3RequestInfo info{Get32(bytes, 0) != 0, Get32(bytes, 4), Get32(bytes, 8),
+                                  Get32(bytes, 12), Get64(bytes, 16)};
+            info.graph = {Get32(bytes, 24) != 0, Get32(bytes, 28) != 0,
+                Get64(bytes, 32), Get64(bytes, 40), Get64(bytes, 48), Get64(bytes, 56), Get64(bytes, 64)};
+            info.allReduce = {Get32(bytes, 72) != 0, Get32(bytes, 76) != 0,
+                Get64(bytes, 80), Get64(bytes, 88), Get64(bytes, 96)};
+            info.prefix = {Get32(bytes, 104) != 0, Get32(bytes, 108), Get64(bytes, 112),
+                Get64(bytes, 120), Get64(bytes, 128), Get64(bytes, 136), Get64(bytes, 144),
+                Get64(bytes, 152), Get64(bytes, 160), Get64(bytes, 168)};
+            info.prefix.directoryVersion = Get32(bytes, 176);
+            const bool paged = info.prefix.directoryVersion == 2;
+            if (moeModel && !paged)
+                throw std::runtime_error("Attention DP/EP requires paged workers; rebuild worker and coordinator");
+            const uint32_t entries = Get32(bytes, 180);
+            if ((!paged && entries > 8) || entries > (bytes.size() - 184) / 12 || entries != info.prefix.entries) {
+                throw std::runtime_error("invalid Qwen3 prefix directory count");
+            }
+            size_t offset = 184;
+            for (uint32_t i = 0; i < entries; ++i) {
+                const uint32_t position = Get32(bytes, offset), length = Get32(bytes, offset + 4);
+                offset += 8;
+                if (!length || length > kQwen3MaxPromptTokens || position > 1048576 || length - 1 > 1048576 - position ||
+                    offset > bytes.size() || length > (bytes.size() - offset) / 4) {
+                    throw std::runtime_error("invalid Qwen3 prefix directory entry");
+                }
+                std::vector<uint32_t> ids;
+                for (uint32_t j = 0; j < length; ++j, offset += 4) ids.push_back(Get32(bytes, offset));
+                auto snapshot = std::make_pair(position, ids);
+                if (std::find(info.prefix.snapshots.begin(), info.prefix.snapshots.end(), snapshot) != info.prefix.snapshots.end()) {
+                    throw std::runtime_error("duplicate Qwen3 prefix directory entry");
+                }
+                info.prefix.snapshots.push_back(std::move(snapshot));
+            }
+            info.reservedKVBytes = Get64(bytes, offset);
+            offset += 8;
+            if (paged) {
+                info.prefix.pageLen = Get32(bytes, offset); info.prefix.maxPages = Get32(bytes, offset + 4);
+                info.prefix.poolBytes = Get64(bytes, offset + 8); info.prefix.activePages = Get64(bytes, offset + 16);
+                info.prefix.cachedPages = Get64(bytes, offset + 24);
+                auto length = Get32(bytes, offset + 32); offset += 36;
+                if (length > bytes.size() - offset) throw std::runtime_error("invalid paged backend name");
+                info.prefix.backend.assign(bytes.begin() + offset, bytes.begin() + offset + length); offset += length;
+                if (moeModel) {
+                    info.freePages = Get32(bytes, offset);
+                    info.contextLimit = Get32(bytes, offset + 4);
+                    offset += 8;
+                    if (info.freePages > info.prefix.maxPages || !info.contextLimit ||
+                        info.contextLimit > kQwen3MaxContextTokens ||
+                        info.contextLimit > uint64_t(info.prefix.maxPages) * info.prefix.pageLen ||
+                        info.capacity > info.contextLimit || !info.prefix.poolBytes ||
+                        info.reservedKVBytes != info.prefix.poolBytes)
+                        throw std::runtime_error("invalid Attention DP paged capacity");
+                }
+                if (!info.prefix.pageLen || !info.prefix.maxPages || info.prefix.deviceBytes > info.prefix.poolBytes ||
+                    info.deviceBytes > info.prefix.poolBytes) throw std::runtime_error("invalid FT paged resources");
+            }
+            if (options.batchInvariant) {
+                info.expertGemmSubmissions = Get64(bytes, offset);
+                offset += 8;
+            }
+            if (offset != bytes.size()) throw std::runtime_error("trailing Qwen3 prefix directory bytes");
+            const auto &prefix = info.prefix;
+            const auto &ar = info.allReduce;
+            const auto &g = info.graph;
+            bool invalid = info.active ?
+                (end || !info.capacity || info.tokens > info.capacity || info.capacity > kQwen3MaxContextTokens ||
+                 info.positionBegin > 1048576 || info.capacity - 1 > 1048576 - info.positionBegin ||
+                 (info.tokens && !info.deviceBytes) || (!paged && info.deviceBytes > (moeModel ? 512ULL : 256ULL) * 1024 * 1024)) :
+                (info.tokens || info.capacity || info.positionBegin || info.deviceBytes);
+            invalid = invalid || ar.enabled != options.customAllReduce || ar.active != ar.enabled ||
+                !ar.workspaceBytes || ar.workspaceBytes > 3ULL * 1024 * 1024 ||
+                (!ar.enabled && ar.customCalls) || g.enabled != options.cudaGraph ||
+                g.captures != g.warmups || g.replays < g.captures ||
+                g.active != (g.workspaceBytes != 0) || g.workspaceBytes > (moeModel ? 512ULL : 256ULL) * 1024 * 1024 ||
+                (g.active && ((!moeModel && !info.active) || !g.captures)) ||
+                (g.enabled ? (!moeModel && g.eagerDecodes != 0) : (g.active || g.captures || g.replays || g.warmups)) ||
+                (!moeModel && info.reservedKVBytes);
+            invalid = invalid || prefix.enabled != options.prefixCache || (!paged && (prefix.entries > 8 ||
+                prefix.deviceBytes > (moeModel ? 512ULL : 64ULL) * 1024 * 1024 || bool(prefix.entries) != bool(prefix.deviceBytes))) ||
+                prefix.hits > prefix.lookups || prefix.reusedTokens < prefix.hits ||
+                prefix.lastReusedTokens >= kQwen3MaxPromptTokens || prefix.lastComputedTokens > kQwen3MaxPromptTokens ||
+                prefix.lastReusedTokens + prefix.lastComputedTokens > kQwen3MaxPromptTokens ||
+                (prefix.lookups && !prefix.lastComputedTokens) ||
+                (clearAll && (prefix.entries || prefix.deviceBytes)) ||
+                (!prefix.enabled && (prefix.entries || prefix.deviceBytes || prefix.lookups || prefix.hits ||
+                    prefix.reusedTokens || prefix.lastReusedTokens || prefix.lastComputedTokens || prefix.evictions || prefix.clears));
+            if (moeModel && !result.empty()) {
+                const auto &first = result.front().graph;
+                invalid = invalid || prefix.pageLen != result.front().prefix.pageLen ||
+                          prefix.maxPages != result.front().prefix.maxPages ||
+                          info.contextLimit != result.front().contextLimit;
+                invalid = invalid || g.active != first.active || g.captures != first.captures ||
+                    g.replays != first.replays || g.warmups != first.warmups;
+            }
+            if (!moeModel && !result.empty()) {
+                const auto &first = result.front();
+                invalid = invalid || info.active != first.active || info.tokens != first.tokens ||
+                          info.capacity != first.capacity || info.positionBegin != first.positionBegin ||
+                          g.active != first.graph.active || g.captures != first.graph.captures ||
+                          g.replays != first.graph.replays || g.warmups != first.graph.warmups ||
+                          g.eagerDecodes != first.graph.eagerDecodes ||
+                          ar.customCalls != first.allReduce.customCalls || ar.ncclCalls != first.allReduce.ncclCalls ||
+                          ar.workspaceBytes != first.allReduce.workspaceBytes;
+                const auto &f = first.prefix;
+                invalid = invalid || (!paged && prefix.entries != f.entries) || prefix.lookups != f.lookups ||
+                    prefix.hits != f.hits || prefix.reusedTokens != f.reusedTokens ||
+                    prefix.lastReusedTokens != f.lastReusedTokens || prefix.lastComputedTokens != f.lastComputedTokens ||
+                    (!paged && (prefix.clears != f.clears || prefix.evictions != f.evictions || prefix.snapshots != f.snapshots)) ||
+                    prefix.directoryVersion != f.directoryVersion || prefix.pageLen != f.pageLen || prefix.maxPages != f.maxPages;
+            }
+            if (invalid) {
+                throw std::runtime_error("invalid/inconsistent Qwen3 request state");
+            }
+            result.push_back(info);
+        }
+        // 路由目录必须是整个TP组的交集；各rank的物理页和淘汰计数可不同。
+        if (!moeModel && !result.empty() && result.front().prefix.directoryVersion == 2) {
+            std::vector<std::pair<uint32_t, std::vector<uint32_t>>> common;
+            const auto page = result.front().prefix.pageLen;
+            for (auto entry : result.front().prefix.snapshots) {
+                size_t length = entry.second.size();
+                for (const auto &rank : result) {
+                    size_t best = 0;
+                    for (const auto &candidate : rank.prefix.snapshots) {
+                        if (candidate.first != entry.first) continue;
+                        size_t matched = 0;
+                        while (matched < length && matched < candidate.second.size() &&
+                               entry.second[matched] == candidate.second[matched]) ++matched;
+                        best = std::max(best, matched / page * page);
+                    }
+                    length = std::min(length, best);
+                }
+                if (length) { entry.second.resize(length); common.push_back(std::move(entry)); }
+            }
+            std::sort(common.begin(), common.end());
+            common.erase(std::unique(common.begin(), common.end()), common.end());
+            for (auto &rank : result) { rank.prefix.snapshots = common; rank.prefix.entries = common.size(); }
+        }
+        return result;
+    }
+
     /** 查询或释放请求缓存；验证各 rank 的活动状态、长度和容量一致。 */
     std::vector<Qwen3RequestInfo> RequestStates(bool end, bool clearPrefix = false, int clearRank = -1,
                                                  int clearLayer = -1, const ExecutorCommand *finish = nullptr) {
@@ -1888,153 +2048,7 @@ struct ProcessGroup::Impl {
                 auto replies = Exchange(clearPrefix ? Kind::ClearQwen3Prefix : end ? Kind::EndQwen3Request : Kind::QueryQwen3Request,
                     clearPrefix ? Kind::Qwen3PrefixCleared : end ? Kind::Qwen3RequestEnded : Kind::Qwen3RequestState, payload,
                     Clock::now() + std::chrono::milliseconds(options.operationTimeoutMs));
-                std::vector<Qwen3RequestInfo> result;
-                for (const auto &reply : replies) {
-                    const auto &bytes = reply.payload;
-                    if (bytes.size() < 184 || (Get32(bytes, 176) != 1 && Get32(bytes, 176) != 2) || Get32(bytes, 0) > 1 || Get32(bytes, 104) > 1 ||
-                        Get32(bytes, 24) > 1 || Get32(bytes, 28) > 1 ||
-                        Get32(bytes, 72) > 1 || Get32(bytes, 76) > 1) {
-                        throw std::runtime_error("invalid Qwen3 request state header; rebuild coordinator and worker together");
-                    }
-                    Qwen3RequestInfo info{Get32(bytes, 0) != 0, Get32(bytes, 4), Get32(bytes, 8),
-                                          Get32(bytes, 12), Get64(bytes, 16)};
-                    info.graph = {Get32(bytes, 24) != 0, Get32(bytes, 28) != 0,
-                        Get64(bytes, 32), Get64(bytes, 40), Get64(bytes, 48), Get64(bytes, 56), Get64(bytes, 64)};
-                    info.allReduce = {Get32(bytes, 72) != 0, Get32(bytes, 76) != 0,
-                        Get64(bytes, 80), Get64(bytes, 88), Get64(bytes, 96)};
-                    info.prefix = {Get32(bytes, 104) != 0, Get32(bytes, 108), Get64(bytes, 112),
-                        Get64(bytes, 120), Get64(bytes, 128), Get64(bytes, 136), Get64(bytes, 144),
-                        Get64(bytes, 152), Get64(bytes, 160), Get64(bytes, 168)};
-                    info.prefix.directoryVersion = Get32(bytes, 176);
-                    const bool paged = info.prefix.directoryVersion == 2;
-                    if (moeModel && !paged)
-                        throw std::runtime_error("Attention DP/EP requires paged workers; rebuild worker and coordinator");
-                    const uint32_t entries = Get32(bytes, 180);
-                    if ((!paged && entries > 8) || entries > (bytes.size() - 184) / 12 || entries != info.prefix.entries) {
-                        throw std::runtime_error("invalid Qwen3 prefix directory count");
-                    }
-                    size_t offset = 184;
-                    for (uint32_t i = 0; i < entries; ++i) {
-                        const uint32_t position = Get32(bytes, offset), length = Get32(bytes, offset + 4);
-                        offset += 8;
-                        if (!length || length > kQwen3MaxPromptTokens || position > 1048576 || length - 1 > 1048576 - position ||
-                            offset > bytes.size() || length > (bytes.size() - offset) / 4) {
-                            throw std::runtime_error("invalid Qwen3 prefix directory entry");
-                        }
-                        std::vector<uint32_t> ids;
-                        for (uint32_t j = 0; j < length; ++j, offset += 4) ids.push_back(Get32(bytes, offset));
-                        auto snapshot = std::make_pair(position, ids);
-                        if (std::find(info.prefix.snapshots.begin(), info.prefix.snapshots.end(), snapshot) != info.prefix.snapshots.end()) {
-                            throw std::runtime_error("duplicate Qwen3 prefix directory entry");
-                        }
-                        info.prefix.snapshots.push_back(std::move(snapshot));
-                    }
-                    info.reservedKVBytes = Get64(bytes, offset);
-                    offset += 8;
-                    if (paged) {
-                        info.prefix.pageLen = Get32(bytes, offset); info.prefix.maxPages = Get32(bytes, offset + 4);
-                        info.prefix.poolBytes = Get64(bytes, offset + 8); info.prefix.activePages = Get64(bytes, offset + 16);
-                        info.prefix.cachedPages = Get64(bytes, offset + 24);
-                        auto length = Get32(bytes, offset + 32); offset += 36;
-                        if (length > bytes.size() - offset) throw std::runtime_error("invalid paged backend name");
-                        info.prefix.backend.assign(bytes.begin() + offset, bytes.begin() + offset + length); offset += length;
-                        if (moeModel) {
-                            info.freePages = Get32(bytes, offset);
-                            info.contextLimit = Get32(bytes, offset + 4);
-                            offset += 8;
-                            if (info.freePages > info.prefix.maxPages || !info.contextLimit ||
-                                info.contextLimit > kQwen3MaxContextTokens ||
-                                info.contextLimit > uint64_t(info.prefix.maxPages) * info.prefix.pageLen ||
-                                info.capacity > info.contextLimit || !info.prefix.poolBytes ||
-                                info.reservedKVBytes != info.prefix.poolBytes)
-                                throw std::runtime_error("invalid Attention DP paged capacity");
-                        }
-                        if (!info.prefix.pageLen || !info.prefix.maxPages || info.prefix.deviceBytes > info.prefix.poolBytes ||
-                            info.deviceBytes > info.prefix.poolBytes) throw std::runtime_error("invalid FT paged resources");
-                    }
-                    if (options.batchInvariant) {
-                        info.expertGemmSubmissions = Get64(bytes, offset);
-                        offset += 8;
-                    }
-                    if (offset != bytes.size()) throw std::runtime_error("trailing Qwen3 prefix directory bytes");
-                    const auto &prefix = info.prefix;
-                    const auto &ar = info.allReduce;
-                    const auto &g = info.graph;
-                    bool invalid = info.active ?
-                        (end || !info.capacity || info.tokens > info.capacity || info.capacity > kQwen3MaxContextTokens ||
-                         info.positionBegin > 1048576 || info.capacity - 1 > 1048576 - info.positionBegin ||
-                         (info.tokens && !info.deviceBytes) || (!paged && info.deviceBytes > (moeModel ? 512ULL : 256ULL) * 1024 * 1024)) :
-                        (info.tokens || info.capacity || info.positionBegin || info.deviceBytes);
-                    invalid = invalid || ar.enabled != options.customAllReduce || ar.active != ar.enabled ||
-                        !ar.workspaceBytes || ar.workspaceBytes > 3ULL * 1024 * 1024 ||
-                        (!ar.enabled && ar.customCalls) || g.enabled != options.cudaGraph ||
-                        g.captures != g.warmups || g.replays < g.captures ||
-                        g.active != (g.workspaceBytes != 0) || g.workspaceBytes > (moeModel ? 512ULL : 256ULL) * 1024 * 1024 ||
-                        (g.active && ((!moeModel && !info.active) || !g.captures)) ||
-                        (g.enabled ? (!moeModel && g.eagerDecodes != 0) : (g.active || g.captures || g.replays || g.warmups)) ||
-                        (!moeModel && info.reservedKVBytes);
-                    invalid = invalid || prefix.enabled != options.prefixCache || (!paged && (prefix.entries > 8 ||
-                        prefix.deviceBytes > (moeModel ? 512ULL : 64ULL) * 1024 * 1024 || bool(prefix.entries) != bool(prefix.deviceBytes))) ||
-                        prefix.hits > prefix.lookups || prefix.reusedTokens < prefix.hits ||
-                        prefix.lastReusedTokens >= kQwen3MaxPromptTokens || prefix.lastComputedTokens > kQwen3MaxPromptTokens ||
-                        prefix.lastReusedTokens + prefix.lastComputedTokens > kQwen3MaxPromptTokens ||
-                        (prefix.lookups && !prefix.lastComputedTokens) ||
-                        (clearAll && (prefix.entries || prefix.deviceBytes)) ||
-                        (!prefix.enabled && (prefix.entries || prefix.deviceBytes || prefix.lookups || prefix.hits ||
-                            prefix.reusedTokens || prefix.lastReusedTokens || prefix.lastComputedTokens || prefix.evictions || prefix.clears));
-                    if (moeModel && !result.empty()) {
-                        const auto &first = result.front().graph;
-                        invalid = invalid || prefix.pageLen != result.front().prefix.pageLen ||
-                                  prefix.maxPages != result.front().prefix.maxPages ||
-                                  info.contextLimit != result.front().contextLimit;
-                        invalid = invalid || g.active != first.active || g.captures != first.captures ||
-                            g.replays != first.replays || g.warmups != first.warmups;
-                    }
-                    if (!moeModel && !result.empty()) {
-                        const auto &first = result.front();
-                        invalid = invalid || info.active != first.active || info.tokens != first.tokens ||
-                                  info.capacity != first.capacity || info.positionBegin != first.positionBegin ||
-                                  g.active != first.graph.active || g.captures != first.graph.captures ||
-                                  g.replays != first.graph.replays || g.warmups != first.graph.warmups ||
-                                  g.eagerDecodes != first.graph.eagerDecodes ||
-                                  ar.customCalls != first.allReduce.customCalls || ar.ncclCalls != first.allReduce.ncclCalls ||
-                                  ar.workspaceBytes != first.allReduce.workspaceBytes;
-                        const auto &f = first.prefix;
-                        invalid = invalid || (!paged && prefix.entries != f.entries) || prefix.lookups != f.lookups ||
-                            prefix.hits != f.hits || prefix.reusedTokens != f.reusedTokens ||
-                            prefix.lastReusedTokens != f.lastReusedTokens || prefix.lastComputedTokens != f.lastComputedTokens ||
-                            (!paged && (prefix.clears != f.clears || prefix.evictions != f.evictions || prefix.snapshots != f.snapshots)) ||
-                            prefix.directoryVersion != f.directoryVersion || prefix.pageLen != f.pageLen || prefix.maxPages != f.maxPages;
-                    }
-                    if (invalid) {
-                        throw std::runtime_error("invalid/inconsistent Qwen3 request state");
-                    }
-                    result.push_back(info);
-                }
-                // 路由目录必须是整个TP组的交集；各rank的物理页和淘汰计数可不同。
-                if (!moeModel && !result.empty() && result.front().prefix.directoryVersion == 2) {
-                    std::vector<std::pair<uint32_t, std::vector<uint32_t>>> common;
-                    const auto page = result.front().prefix.pageLen;
-                    for (auto entry : result.front().prefix.snapshots) {
-                        size_t length = entry.second.size();
-                        for (const auto &rank : result) {
-                            size_t best = 0;
-                            for (const auto &candidate : rank.prefix.snapshots) {
-                                if (candidate.first != entry.first) continue;
-                                size_t matched = 0;
-                                while (matched < length && matched < candidate.second.size() &&
-                                       entry.second[matched] == candidate.second[matched]) ++matched;
-                                best = std::max(best, matched / page * page);
-                            }
-                            length = std::min(length, best);
-                        }
-                        if (length) { entry.second.resize(length); common.push_back(std::move(entry)); }
-                    }
-                    std::sort(common.begin(), common.end());
-                    common.erase(std::unique(common.begin(), common.end()), common.end());
-                    for (auto &rank : result) { rank.prefix.snapshots = common; rank.prefix.entries = common.size(); }
-                }
-                return result;
+                return DecodeRequestStates(replies, end, clearAll);
             } catch (const std::exception &failure) {
                 Fail(failure.what());
                 throw std::runtime_error(error);
@@ -2329,6 +2343,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
     impl->sequence = 0;
     impl->moeModel = false;
     impl->moeSamplingVocab = 0;
+    impl->moeStateReplies = false;
     impl->Publish();
 
     std::promise<void> started;
@@ -3018,11 +3033,15 @@ std::vector<ProcessModelInfo> ProcessGroup::LoadModel(const std::string &directo
             const bool features = impl->options.reportCompatFeatures && !moe;
             const bool epSampling = impl->options.reportCompatFeatures && moe;
             uint32_t moeVocab = 0;
+            bool withState = epSampling;
             std::vector<ProcessModelInfo> results;
             for (const auto &reply : replies) {
                 const auto expectedConfig = MoeBatchInvariantConfig();
                 const size_t expectedSize = impl->options.batchInvariant ? 24 + 4 * expectedConfig.size() : 20;
-                if (epSampling) moeVocab = ConfirmMoeSampling(reply.payload, expectedSize, moeVocab);
+                if (epSampling) {
+                    moeVocab = ConfirmMoeSampling(reply.payload, expectedSize, moeVocab);
+                    withState = withState && Get32(reply.payload, expectedSize) == kMoeRoundDeviceV2;
+                }
                 if ((features ? reply.payload.size() <= expectedSize : reply.payload.size() != expectedSize + (epSampling ? 8 : 0)) ||
                     !Get32(reply.payload, 0) || (!Get64(reply.payload, 4) &&
                     (!std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") || !Get64(reply.payload, 12)))) {
@@ -3056,6 +3075,7 @@ std::vector<ProcessModelInfo> ProcessGroup::LoadModel(const std::string &directo
             }
             impl->moeModel = moe;
             impl->moeSamplingVocab = moeVocab;
+            impl->moeStateReplies = withState;
             return results;
         } catch (const std::exception &e) {
             impl->Fail(e.what());
@@ -3110,6 +3130,7 @@ void ProcessGroup::UnloadQwen3() {
             }
             impl->moeModel = false;
             impl->moeSamplingVocab = 0;
+            impl->moeStateReplies = false;
         } catch (const std::exception &e) {
             impl->Fail(e.what());
             throw std::runtime_error(impl->error);
@@ -3251,15 +3272,23 @@ std::vector<std::vector<float>> ProcessGroup::StepQwenMoe(const std::vector<Qwen
 }
 
 std::vector<QwenMoeResult> ProcessGroup::RunQwenMoeRound(const std::vector<QwenMoeStep> &steps,
-                                                         bool graph, int timeoutMs) {
+                                                         bool graph, int timeoutMs, QwenMoeRoundState *states) {
     return impl->Submit([&]() -> std::vector<QwenMoeResult> {
         if (impl->state != ProcessGroupState::Ready || !impl->moeModel || steps.size() != impl->children.size() ||
             timeoutMs <= 0 || (graph && !impl->options.cudaGraph)) {
             throw std::invalid_argument("invalid joint MoE round state");
         }
         std::vector<uint8_t> payload;
+        if (states && ((!states->ranks.empty() && states->ranks.size() != steps.size()) ||
+                       std::any_of(steps.begin(), steps.end(), [](const auto &step) {
+                           return step.action == QwenMoeAction::Hold || step.action == QwenMoeAction::Prepared;
+                       })))
+            throw std::invalid_argument("invalid MoE state tracking context");
+        // 兼容路径可能回传完整词表和 16 字节 UUID，先确保结果本身放得下追加的长度标记。
+        const bool withState = states && impl->moeStateReplies &&
+            impl->moeSamplingVocab <= (kMaxPayload - 20 - kMoeStateTail) / 4;
         Put32(payload, steps.size());
-        Put32(payload, graph);
+        Put32(payload, uint32_t(graph) | (withState ? kMoeWithState : 0u));
         Put32(payload, timeoutMs);
         std::set<RequestId> roundIds;
         for (const auto &step : steps) {
@@ -3280,18 +3309,48 @@ std::vector<QwenMoeResult> ProcessGroup::RunQwenMoeRound(const std::vector<QwenM
         }
         if (payload.size() > kMaxPayload) throw std::invalid_argument("MoE round exceeds protocol limit");
         try {
-            auto replies = impl->Exchange(Kind::StepMoe, Kind::MoeLogits, payload,
-                Clock::now() + std::chrono::milliseconds(timeoutMs));
+            const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+            auto replies = impl->Exchange(Kind::StepMoe, Kind::MoeLogits, payload, deadline);
+            std::vector<uint32_t> sizes;
+            bool complete = withState;
             std::vector<QwenMoeResult> result;
             uint32_t vocabulary = 0;
             if (replies.size() != steps.size()) throw std::runtime_error("incomplete MoE round");
             for (size_t rank = 0; rank < replies.size(); ++rank) {
-                auto row = DecodeMoeResult(steps[rank], replies[rank].payload);
+                auto &frame = replies[rank].payload;
+                std::vector<uint8_t> state;
+                if (withState) {
+                    sizes.push_back(TakeMoeState(frame, state));
+                    if (state.empty()) complete = false;
+                }
+                auto row = DecodeMoeResult(steps[rank], frame);
+                frame.swap(state);
                 if (row.vocab && ((vocabulary && row.vocab != vocabulary) ||
                                   (impl->moeSamplingVocab && row.vocab != impl->moeSamplingVocab)))
                     throw std::runtime_error("inconsistent MoE vocabulary");
                 if (row.vocab) vocabulary = row.vocab;
                 result.push_back(std::move(row));
+            }
+
+            if (states) {
+                // 旧版连接和确实超出单帧的目录仍按原查询核对。保持同一次通信任务和绝对截止时间。
+                if (!complete) {
+                    auto queried = impl->Exchange(Kind::QueryQwen3Request, Kind::Qwen3RequestState, {}, deadline);
+                    if (queried.size() != steps.size()) throw std::runtime_error("incomplete MoE states");
+                    for (size_t rank = 0; rank < sizes.size(); ++rank) {
+                        const auto &attached = replies[rank].payload;
+                        if (queried[rank].payload.size() != sizes[rank] ||
+                            (!attached.empty() && attached != queried[rank].payload))
+                            throw std::runtime_error("changed MoE round state");
+                    }
+                    replies.swap(queried);
+                }
+                auto current = impl->DecodeRequestStates(replies, false, false);
+                const Qwen3RequestInfo empty{};
+                for (size_t rank = 0; rank < current.size(); ++rank)
+                    CheckMoeProgress(steps[rank], states->ranks.empty() ? empty : states->ranks[rank], current[rank]);
+                states->ranks.swap(current);
+                states->inlineReply = complete;
             }
             return result;
         } catch (const std::exception &error) {

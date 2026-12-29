@@ -383,7 +383,7 @@ struct DeviceRuntime {
                 moeSampler = std::make_unique<MoeRoundSampling>(device, uint32_t(plan.vocabSize));
                 layerExecutor->ReserveMoeSampling(moeSampler->Bytes());
             }
-            Put32(result, kMoeRoundDeviceV1);
+            Put32(result, kMoeRoundDeviceV2);
             Put32(result, uint32_t(plan.vocabSize));
         }
         return result;
@@ -531,13 +531,17 @@ struct DeviceRuntime {
      */
     std::vector<uint8_t> StepMoe(int rank, int world, const std::vector<uint8_t> &payload) {
         if (controlOnly || payload.size() < 12 || Get32(payload, 0) != uint32_t(world) ||
-            Get32(payload, 4) > 1 || !Get32(payload, 8) || Get32(payload, 8) > INT_MAX) {
+            !Get32(payload, 8) || Get32(payload, 8) > INT_MAX) {
             throw std::runtime_error("invalid joint MoE payload");
         }
 #ifdef WEAVEINFER_PROCESS_TP_CUDA
         using namespace weaveinfer::distributed;
         if (!weights || weights->Plan().model != ShardModel::Qwen2Moe) throw std::runtime_error("MoE weights not loaded");
-        const bool graph = Get32(payload, 4);
+        const auto flags = Get32(payload, 4);
+        const bool graph = flags & 1u;
+        const bool withState = flags & kMoeWithState;
+        if ((flags & ~(1u | kMoeWithState)) || (withState && !reportCompatFeatures))
+            throw std::runtime_error("unsupported joint MoE flags");
         QwenMoeStep local;
         size_t offset = 12;
         for (int peer = 0; peer < world; ++peer) {
@@ -584,7 +588,10 @@ struct DeviceRuntime {
             result.logits = layerExecutor->StepMoe(local, graph);
             if (local.action == QwenMoeAction::End && moeSampler) moeSampler->End();
         }
-        return EncodeMoeResult(local, result);
+        auto row = EncodeMoeResult(local, result);
+        // 只读快照与当前动作在同一个 Worker 线程完成，收尾行也报告释放后的真实占用。
+        if (withState) AppendMoeState(row, RequestState(false, false, -1, false, {}));
+        return row;
 #else
         throw std::runtime_error("worker built without CUDA");
 #endif

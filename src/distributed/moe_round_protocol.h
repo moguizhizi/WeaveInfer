@@ -8,10 +8,15 @@ namespace weaveinfer::distributed::protocol {
 
 // 兼容加载回执尾部追加版本和本卡完整词表长度，位于可选专家配置之后。
 inline constexpr uint32_t kMoeRoundDeviceV1 = 0x31445045; // EPD1
+inline constexpr uint32_t kMoeRoundDeviceV2 = 0x32445045; // EPD2，允许随结果返回分页与图状态。
+inline constexpr uint32_t kMoeWithState = 2; // 轮次标志的低位仍为 Graph。
+inline constexpr uint32_t kMoeStateTag = 0x31535045; // EPS1
+inline constexpr size_t kMoeStateTail = 12; // 结果字节数、完整状态字节数、标记。
 
 /** 各卡完整词表必须相同。超出设备采样范围但旧帧可容纳的词表保留主机兼容路径。 */
 inline uint32_t ConfirmMoeSampling(const std::vector<uint8_t> &bytes, size_t offset, uint32_t expected) {
-    if (offset > bytes.size() || bytes.size() - offset != 8 || Get32(bytes, offset) != kMoeRoundDeviceV1)
+    if (offset > bytes.size() || bytes.size() - offset != 8 ||
+        (Get32(bytes, offset) != kMoeRoundDeviceV1 && Get32(bytes, offset) != kMoeRoundDeviceV2))
         throw std::runtime_error("missing MoE sampling capability");
     const auto vocab = Get32(bytes, offset + 4);
     if (!vocab || vocab > (kMaxPayload - 20) / 4 || (expected && expected != vocab))
@@ -136,5 +141,66 @@ inline QwenMoeResult DecodeMoeResult(const QwenMoeStep &step, const std::vector<
         if (!std::isfinite(result.logits[i])) throw std::runtime_error("nonfinite joint MoE logits");
     }
     return result;
+}
+
+/**
+ * 将同一动作完成后的本卡状态附在原生成结果之后。两者合计超出控制帧时仅附长度证明，
+ * 由协调器在下轮开始前查询已完成的状态，不得重发前向指令或截断前缀目录。
+ * @param row 本卡旧格式的完整结果帧，原地追加。
+ * @param state 本卡只读状态查询的完整编码。
+ */
+inline void AppendMoeState(std::vector<uint8_t> &row, const std::vector<uint8_t> &state) {
+    if (row.size() < 4 || row.size() > kMaxPayload - kMoeStateTail ||
+        state.size() < 184 || state.size() > kMaxPayload)
+        throw std::runtime_error("invalid MoE state or result length");
+
+    const size_t length = row.size();
+    if (length + state.size() + kMoeStateTail <= kMaxPayload)
+        row.insert(row.end(), state.begin(), state.end());
+    Put32(row, uint32_t(length));
+    Put32(row, uint32_t(state.size()));
+    Put32(row, kMoeStateTag);
+}
+
+/**
+ * 拆出逐卡状态，原结果继续由带 UUID 和步号的采样协议核实。
+ * @param row 本次轮次的完整应答，成功后只保留原结果。
+ * @param state 接收状态的完整字节，只有确实超帧时才为空。
+ * @return 声明的状态长度，超帧后须和补查结果一致。缺失、截断或非法退回时抛出。
+ */
+inline uint32_t TakeMoeState(std::vector<uint8_t> &row, std::vector<uint8_t> &state) {
+    if (row.size() < kMoeStateTail + 4 || row.size() > kMaxPayload ||
+        Get32(row, row.size() - 4) != kMoeStateTag)
+        throw std::runtime_error("missing MoE state trailer");
+    const auto tail = row.size() - kMoeStateTail;
+    const auto length = Get32(row, tail);
+    const auto expected = Get32(row, tail + 4);
+    if (length < 4 || length > tail || expected < 184 || expected > kMaxPayload)
+        throw std::runtime_error("invalid MoE state boundary");
+    const bool fits = expected <= kMaxPayload - kMoeStateTail - length;
+    if (tail - length != (fits ? expected : 0u))
+        throw std::runtime_error("truncated or unexpected MoE state");
+    state.assign(row.begin() + length, row.begin() + tail);
+    row.resize(length);
+    return expected;
+}
+
+/**
+ * 核对普通生成的动作和本卡实际 KV 游标，避免旧状态或相邻卡的进度被当成本轮结果。
+ * @param step 该卡本轮操作。P/D 继续使用独立协议。
+ * @param before 上一轮已确认的本卡状态，首次生成使用空状态。
+ * @param after 本轮按连接核实的完整状态。
+ */
+inline void CheckMoeProgress(const QwenMoeStep &step, const Qwen3RequestInfo &before,
+                             const Qwen3RequestInfo &after) {
+    const bool begin = step.action == QwenMoeAction::Begin;
+    const bool decode = step.action == QwenMoeAction::Decode;
+    if (after.active != (begin || decode) ||
+        (begin && (before.active || after.tokens != step.tokenIds.size() ||
+                   after.capacity != step.capacity || after.positionBegin != step.positionBegin)) ||
+        (decode && (!before.active || after.tokens != uint64_t(before.tokens) + 1 ||
+                    after.capacity != before.capacity || after.positionBegin != before.positionBegin)) ||
+        (step.action == QwenMoeAction::Idle && before.active))
+        throw std::runtime_error("MoE round state disagrees with request progress");
 }
 } // namespace weaveinfer::distributed::protocol

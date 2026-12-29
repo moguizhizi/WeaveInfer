@@ -427,6 +427,9 @@ class QwenMoeProcessSession:
         received = result.get('sample_steps')
         if received != sample_steps or (received is not None and any(type(i) is not int for i in received)):
             raise RuntimeError('MoE device sampling step mismatch')
+        state_source = result.get('state_source')
+        if 'state_source' in result and state_source not in ('inline', 'query'):
+            raise RuntimeError('invalid MoE round state source')
         states, tokens = result['states'], result['token_ids']
         if len(states) != self.concurrency or len(tokens) != self.concurrency:
             raise RuntimeError('MoE round rank count mismatch')
@@ -467,6 +470,8 @@ class QwenMoeProcessSession:
                     item = dict(token_id=token, round_ms=result['round_ms'], execution=result['execution'],
                                 attention_backend=state['prefix_cache']['attention_backend'],
                                 elapsed_ms=(time.monotonic() - job['start']) * 1000)
+                    if state_source is not None:
+                        item['state_source'] = state_source
                     if round_trace and (self.trace_token_positions is None or len(job['tokens']) in self.trace_token_positions):
                         item['logits'] = result['logits'][rank]
                     if device_sampling:

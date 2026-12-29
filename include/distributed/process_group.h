@@ -156,6 +156,15 @@ struct QwenMoeResult {
     std::vector<float> logits; ///< 完整 FP32 [vocab]，仅诊断、旧帧或 P/D 计算返回。
 };
 
+/**
+ * 常驻 EP 服务独占的逐卡轮次状态。新会话从空表开始，整轮校验成功才替换上一轮快照。
+ * 所有字段均为主机副本，不持有设备资源或页引用，独立 P/D 操作不使用该表。
+ */
+struct QwenMoeRoundState {
+    std::vector<Qwen3RequestInfo> ranks; ///< 按本次进程组的卡号保存最近一次确认的状态，供下一轮核对进度。
+    bool inlineReply{}; ///< 真表示全部状态随本轮结果返回。旧协议或超帧时经独立查询确认。
+};
+
 /** 仅允许三种非空请求动作携带服务 UUID，旧帧不调用此校验。 */
 inline void CheckMoeIdentityField(const QwenMoeStep &step) {
     if ((step.uuid[6] >> 4) != 4 || (step.uuid[8] >> 6) != 2 ||
@@ -397,10 +406,11 @@ public:
      * @param steps 有序的每卡操作，设备续算仅传步号和请求身份。
      * @param graph 是否整组使用 Decode Graph。
      * @param timeoutMs 整轮截止毫秒数。
+     * @param states 常驻生成传入本组的上轮状态，成功后更新。旧调用和 P/D 传空指针，沿用原帧。
      * @return 逐卡核验后的结果，任一确认失败即隔离整组。
      */
     std::vector<QwenMoeResult> RunQwenMoeRound(const std::vector<QwenMoeStep> &steps,
-                                              bool graph, int timeoutMs);
+                                              bool graph, int timeoutMs, QwenMoeRoundState *states = nullptr);
 
     /**
      * 按共同轮次执行完整 MoE 模型，各 Attention rank 独立持有请求及 KV。

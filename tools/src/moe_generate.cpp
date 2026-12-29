@@ -82,11 +82,10 @@ public:
 
 /**
  * 返回真实请求及设备状态，额外报告持久 KV 预留，不能把预留冒充活动请求。
- * @param group 已就绪的进程组。
+ * @param states 已经核实的同一时点的逐卡状态，既可来自轮次回执，也可来自管理查询。
  * @return 每个 Attention rank 的 KV、Graph 和分页目录证据。
  */
-Json::array States(ProcessGroup &group) {
-    auto states = group.Qwen3Requests();
+Json::array States(const std::vector<Qwen3RequestInfo> &states) {
     auto graph = GraphState(states);
     for (size_t i = 0; i < states.size(); ++i) {
         auto item = graph[i].object_items();
@@ -110,6 +109,11 @@ Json::array States(ProcessGroup &group) {
     return graph;
 }
 
+/** 启动、清理、卸载和显式 P/D 检查沿用独立的状态查询。 */
+Json::array States(ProcessGroup &group) {
+    return States(group.Qwen3Requests());
+}
+
 #include "pd_moe.h"
 
 /**
@@ -121,6 +125,7 @@ Json::array States(ProcessGroup &group) {
  * @param timeout 每轮包含全部 worker 的截止毫秒数。
  */
 void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int timeout) {
+    QwenMoeRoundState progress;
     std::vector<GenerationOptions> sampling(world);
     std::vector<RequestId> active(world); // 与本地 Attention 槽同寿命，整轮应答核实后再发布。
     std::vector<RepeatHistory> histories(world); // 每个独立 Attention 槽位仅在本请求内累积。
@@ -219,7 +224,7 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
         if (device && host) throw std::runtime_error("mixed MoE sampling modes");
         useGraph = useGraph && hasDecode;
         const auto start = std::chrono::steady_clock::now();
-        auto rows = group.RunQwenMoeRound(steps, useGraph, timeout);
+        auto rows = group.RunQwenMoeRound(steps, useGraph, timeout, &progress);
         const double elapsed = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         Json::array tokens, traces;
         for (size_t rank = 0; rank < world; ++rank) {
@@ -242,7 +247,8 @@ void Serve(ProcessGroup &group, Channel &channel, size_t world, bool graph, int 
             traces.push_back(values);
         }
         Json::object reply{{"id", static_cast<long long>(id)}, {"status", "PASS"},
-            {"token_ids", tokens}, {"logits", traces}, {"states", States(group)},
+            {"token_ids", tokens}, {"logits", traces}, {"states", States(progress.ranks)},
+            {"state_source", progress.inlineReply ? "inline" : "query"},
             {"execution", useGraph ? "decode_cuda_graph" : "eager"}, {"round_ms", elapsed}};
         active.swap(next);
         if (identified) reply["request_uuids"] = std::move(identities);

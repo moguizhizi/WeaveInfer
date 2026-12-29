@@ -8,13 +8,14 @@ import shutil
 
 from generation_alignment import compare_generation_all
 from run_process_tp import case_process, wait_case
-from run_qwen35_batch import run_suite
+from run_qwen35_batch import cache_layout, run_suite
 from run_qwen35_graph import build_fixture, inspect_run, require
 from weaveinfer.qwen3_process_chat import check_mtp_report
 
 DEVICE = {"one": (1, 8, 1, 0), "two": (37, 12, 2, 0), "page": (127, 10, 4, 0),
           "boundary": (128, 9, 5, 0), "chunk": (257, 12, 7, 0), "prefix": (127, 12, 4, 1),
-          "no_budget": (128, 2, 3, 0), "no_decode": (201, 1, 3, 0)}
+          "no_budget": (128, 2, 3, 0), "no_decode": (201, 1, 3, 0),
+          "row_short": (31, 8, 1, 0), "row_cross": (127, 12, 5, 0)}
 FIXTURES = {"accept": "", "reject": "", "middle": "", "successive": "", "limit": "", "off": "",
             "stale": "identity", "duplicate": "identity", "late": "identity", "lost": "missing verification",
             "extra": "identity", "invalid": "draft", "too_many": "draft", "zero": "draft",
@@ -26,7 +27,8 @@ FIXTURES = {"accept": "", "reject": "", "middle": "", "successive": "", "limit":
 WORK = {"work_reuse": "", "work_empty": "", "work_short": "coverage", "work_duplicate": "coverage",
         "work_spurious": "coverage", "work_rank": "binding", "work_owner": "binding",
         "work_generation": "binding", "work_step": "binding", "work_width": "binding",
-        "work_limit": "binding", "work_bytes": "binding", "work_reset": "binding", "work_resize": "binding"}
+        "work_limit": "binding", "work_bytes": "binding", "work_reset": "binding", "work_resize": "binding",
+        "work_partial": "row count", "work_fused": "row path"}
 
 
 def work_bytes(text, width):
@@ -51,12 +53,18 @@ def check_work(log, row):
     records = row["work_records"] = [list(map(int, line.split()[1:])) for line in log.splitlines()
                                      if line.startswith("QWEN35_VERIFY_WORK ")]
     require(len(records) == len(row["retention"]), "verification work coverage")
+    if row["force_rows"]:
+        require(records and row["linear_layers"] > 0, "missing row path")
     for use, (actual, entry) in enumerate(zip(records, row["retention"], strict=True), 1):
         width = 1 + len(entry["candidates"])
         maximum = min(row["requested"], 5) + 1
         require(2 <= width <= maximum and
-                actual == [0, 1, 1, entry["step"], width, maximum, row["work_bytes"], use],
+                actual[:-1] == [0, 1, 1, entry["step"], width, maximum, row["work_bytes"], use],
                 f"verification work binding at {use}")
+        expected = width * row["linear_layers"]
+        require(0 <= actual[-1] <= expected and actual[-1] % width == 0, f"row count at {use}")
+        if row["force_rows"]:
+            require(actual[-1] == expected, f"row path at {use}")
 
 
 def work_fixture(directory, name, row):
@@ -67,7 +75,12 @@ def work_fixture(directory, name, row):
     row.update(requested=3, work_bytes=work_bytes(text, 4), retention=[
         dict(step=2, candidates=[1, 2, 3]), dict(step=5, candidates=[0])])
     require(row["work_bytes"] == 3904, "workspace byte calculation")
-    records = [[0, 1, 1, 2, 4, 4, 3904, 1], [0, 1, 1, 5, 2, 4, 3904, 2]]
+    row.update(force_rows=name in ("work_reuse", "work_partial", "work_fused"), linear_layers=3)
+    records = [[0, 1, 1, 2, 4, 4, 3904, 1, 12], [0, 1, 1, 5, 2, 4, 3904, 2, 6]]
+    if name == "work_partial":
+        records[1][-1] -= 1
+    if name == "work_fused":
+        records[1][-1] = 0
     if name in ("work_empty", "work_spurious"):
         row["retention"] = []
     if name == "work_empty":
@@ -206,7 +219,10 @@ def probe(args, directory, row, *, peer=False, cases=DEVICE, progress=False, wor
                    temperature=0, top_k=0, top_p=1, eos_token_ids=[])
     row["requested"] = requested
     if world == 1:
-        row["work_bytes"] = work_bytes(config.get("text_config", config), min(requested, 5) + 1)
+        text = config.get("text_config", config)
+        row.update(work_bytes=work_bytes(text, min(requested, 5) + 1),
+                   linear_layers=cache_layout(text)[0].count("L"),
+                   force_rows=cases is DEVICE and row["case"] in ("row_short", "row_cross"))
     for label in ("eager", "mtp"):
         generate(args, directory, row, request, label, world, prefix, graph=graph, progress=progress)
     return request, vocab, decoder
@@ -243,6 +259,8 @@ def generate(args, directory, row, request, label, world, prefix, *, graph=False
                     WEAVEINFER_SKIP_WARMUP="0", WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0")
     if world > 1 or graph:
         settings["WEAVEINFER_QWEN35_GRAPH_TRACE_DIR"] = str(path)
+    if row.get("force_rows"):
+        settings["WEAVEINFER_QWEN35_MTP_FUSED_LINEAR_SEQ"] = "0"
     if "verification_source" in row:
         # 同一用例两侧固定相同的融合开关和阈值，最终按写页前证据判定实际布局。
         settings.update(WEAVEINFER_CUDA_QWEN35_FUSED_ATTN_PREFILL="1",

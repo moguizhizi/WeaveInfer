@@ -1093,7 +1093,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
                 std::all_of(batch.begin(), batch.end(), [](const auto &cmd) { return !cmd.trace && cmd.step; })) {
                 window = std::make_shared<BatchWindow>(events.wake);
                 completion = backend.windowAsync(batch, window);
-                PrepareNext(events);
+                PrepareNext(events, batch);
                 offered = SubmitNext(events, *window);
                 Await(events, *window->first, offered ? window.get() : nullptr);
                 if (window->replies.empty()) {
@@ -1106,7 +1106,7 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
             auto pending = backend.batchAsync(batch, receipt);
             if (events.continuationMode != ContinuationMode::Serial && !verifying && !split &&
                 pending.wait_for(std::chrono::seconds(0)) == std::future_status::timeout)
-                PrepareNext(events);
+                PrepareNext(events, batch);
             Await(events, *receipt);
             return pending.get();
         };

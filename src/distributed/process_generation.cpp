@@ -1,3 +1,4 @@
+#include "continuation_trace.h"
 #include "distributed/mtp.h"
 #include "distributed/process_generation.h"
 #include <algorithm>
@@ -328,7 +329,7 @@ std::vector<uint64_t> ProcessGeneration::ContinuationOrder(bool projected) const
     return order;
 }
 
-void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
+void ProcessGeneration::PrepareNext(const GenerationEvents &events, const std::vector<ExecutorCommand> &current) {
     auto trial = NewBudget();
     for (const auto &entry : running) {
         const auto &item = entry.second;
@@ -340,6 +341,7 @@ void ProcessGeneration::PrepareNext(const GenerationEvents &events) {
         trial.HoldPlanned(request.Counts().computed, start, item.expertOwner);
     }
 
+    const ContinuationTrace timeline(current);
     nextRound.reserve(running.size());
     for (auto order : ContinuationOrder(true)) {
         auto &item = running.at(order);

@@ -762,7 +762,7 @@ if (BUILD_PROCESS_TP)
     add_library(weaveinfer_process_tp STATIC src/distributed/process_group.cpp
         src/distributed/weight_validation.cpp src/distributed/process_sampling.cpp
         src/distributed/qwen3_generation.cpp src/distributed/process_generation.cpp
-        src/distributed/generation_round.cpp)
+        src/distributed/generation_round.cpp src/distributed/continuation_trace.cpp)
     set_target_properties(weaveinfer_process_tp PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_include_directories(weaveinfer_process_tp PUBLIC ${PROJECT_SOURCE_DIR}/include)
     target_link_libraries(weaveinfer_process_tp PUBLIC Threads::Threads)
@@ -897,6 +897,13 @@ if (BUILD_PROCESS_TP)
     target_include_directories(weaveinfer_tp_worker PRIVATE ${PROJECT_SOURCE_DIR}/src)
     target_link_libraries(weaveinfer_tp_worker PRIVATE weaveinfer_process_tp)
     if(USE_CUDA)
+        find_path(WEAVEINFER_PROCESS_NVTX3_INCLUDE nvtx3/nvToolsExt.h
+            HINTS ${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES})
+        if(WEAVEINFER_PROCESS_NVTX3_INCLUDE)
+            target_compile_definitions(weaveinfer_process_tp PRIVATE WEAVEINFER_HAVE_NVTX3)
+            target_include_directories(weaveinfer_process_tp PRIVATE ${WEAVEINFER_PROCESS_NVTX3_INCLUDE})
+            target_link_libraries(weaveinfer_process_tp PUBLIC ${CMAKE_DL_LIBS})
+        endif()
         find_library(WEAVEINFER_PROCESS_CUDART cudart HINTS ${CMAKE_CUDA_IMPLICIT_LINK_DIRECTORIES})
         if(NOT WEAVEINFER_PROCESS_CUDART)
             message(FATAL_ERROR "Process TP worker requires the CUDA runtime library (cudart)")

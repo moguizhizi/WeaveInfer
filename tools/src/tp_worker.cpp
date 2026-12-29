@@ -29,6 +29,7 @@
 #include "fastllm.h"
 #include "hicache.h"
 #include "distributed/process_allreduce.h"
+#include "distributed/continuation_trace.h"
 #include "distributed/executor_worker.h"
 #include "distributed/worker_collective.h"
 #include "distributed/worker_cuda.h"
@@ -1029,6 +1030,9 @@ int main(int argc, char **argv) {
                         response = Kind::ExecutorReply;
                         break;
                     }
+                    const weaveinfer::distributed::ContinuationTrace timeline(
+                        execution->op == weaveinfer::distributed::ExecutorOp::ExecuteBatch &&
+                        Get32(message.payload, 4) != 0);
                     auto prefetch = [&] {
                         if (deferred || queued) return;
                         // 普通批次前向提交后、采样前最多取一条完整计划，不等半帧。

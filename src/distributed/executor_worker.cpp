@@ -1,5 +1,6 @@
 #include "distributed/mtp.h"
 #include "executor_worker.h"
+#include "continuation_trace.h"
 #include "expert_batch.h"
 #include "distributed/process_sampling.h"
 #include "qwen35_executor.h"
@@ -387,6 +388,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
         const bool ahead = protocol::IsAhead(payload);
         uint32_t graphRows = 0;
         auto plans = protocol::DecodePlans(payload, ahead, &graphRows);
+        ContinuationTrace::MarkBatch(plans, ahead);
         if (releasing && (ahead || std::any_of(plans.begin(), plans.end(), [&](const ExecutorCommand &plan) {
             return releasing->Owns(plan.key);
         }))) throw ExecutorFailure({ExecutorCode::BUSY, ErrorScope::Batch, "batch conflicts with pending release"});

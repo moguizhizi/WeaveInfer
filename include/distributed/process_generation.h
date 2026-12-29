@@ -422,7 +422,7 @@ private:
     /** 按实际或预计输入位置排列续算请求，保持 Decode 优先和 Prefill 跨轮轮转。 */
     std::vector<uint64_t> ContinuationOrder(bool projected) const;
     /** 在当前单帧批次提交后，只用私有预算准备续算项，禁止推进真实生命周期或发出指令。 */
-    void PrepareNext(const GenerationEvents &events);
+    void PrepareNext(const GenerationEvents &events, const std::vector<ExecutorCommand> &current);
     /** 核对候选覆盖的整个运行集合。成员、代次或已确认进度变化时重新排序和规划。 */
     bool MatchesNext() const;
     /** 在已确认的边界选取运行请求和新请求，准入和组批共同更新本轮预算。 */

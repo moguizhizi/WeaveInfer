@@ -1,6 +1,7 @@
 """进程会话的 JSON 帧适配。只按已提交请求分发事件，调度和资源决策留在 C++。"""
 
 import json
+import math
 import queue
 import socket
 import struct
@@ -8,6 +9,73 @@ import threading
 import time
 
 from . import worker_recovery
+
+
+def _unique(pairs):
+    """/**
+     * 校验每层 JSON 对象的已解码键，避免覆盖原始提交或采样字段。
+     * @param pairs 标准解码器产生的有序键值对。
+     * @return 键唯一的字典，重复时拒绝整帧。
+     */"""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate session JSON key")
+    return result
+
+
+def _finite(text):
+    """/**
+     * 同时检查非标准常量及十进制指数溢出。
+     * @param text 原始浮点数字面量。
+     * @return 有限浮点值，无法表示时拒绝整帧。
+     */"""
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError("invalid session JSON value")
+    return value
+
+
+def _check_unicode(value):
+    """/**
+     * 核实转义还原后的文本可无损返回 UTF-8，拒绝孤立代理码点。
+     * @param value 已解码的 JSON 节点。
+     */"""
+    if isinstance(value, str):
+        value.encode("utf-8")
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            key.encode("utf-8")
+            _check_unicode(item)
+    elif isinstance(value, list):
+        for item in value:
+            _check_unicode(item)
+
+
+def decode_session_object(data):
+    """/**
+     * 在分发事件、更新负载或关联请求前解码一份 JSON 正文。
+     * @param data 网络帧的 UTF-8 字节，或文件入口已解码的 JSON 文本。
+     * @return 合法的顶层对象。编码、键和数字有歧义时抛出 ValueError。
+     */"""
+    text = data if isinstance(data, str) else data.decode("utf-8")
+    result = json.loads(text, object_pairs_hook=_unique, parse_float=_finite, parse_constant=_finite)
+    if not isinstance(result, dict):
+        raise ValueError("session response must be object")
+    if "\\u" in text or isinstance(data, str) and not data.isascii():
+        _check_unicode(result)
+    return result
+
+
+def encode_session_frame(message):
+    """/**
+     * 统一生成常驻连接的请求帧。编码或长度错误必须在登记提交之前返回给调用者。
+     * @param message 已确定提交序号的请求、取消或管理命令。
+     * @return 网络序 uint32 正文长度与 UTF-8 JSON 正文。
+     */"""
+    data = json.dumps(message, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if len(data) > 1024 * 1024:
+        raise ValueError("session request exceeds 1 MiB")
+    return struct.pack("!I", len(data)) + data
 
 
 class _Pending:
@@ -47,15 +115,13 @@ class SessionResponses:
         with self._lock:
             return self._error is not None
 
-    def _send(self, message):
-        data = json.dumps(message, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        if len(data) > 1024 * 1024:
-            raise ValueError("session request exceeds 1 MiB")
+    def _send(self, frame):
         with self._writer:
-            self._socket.sendall(struct.pack("!I", len(data)) + data)
+            self._socket.sendall(frame)
 
     def submit(self, message):
         """/** 会话持有提交锁时调用。先登记再发送，避免小应答早于登记返回。 */"""
+        frame = encode_session_frame(message)
         ticket = _Pending(message, self._timeout)
         with self._lock:
             if self._error is not None:
@@ -63,7 +129,7 @@ class SessionResponses:
             if ticket.sequence in self._pending:
                 raise RuntimeError("duplicate session request id")
             self._pending[ticket.sequence] = ticket
-        self._send(message)
+        self._send(frame)
         return ticket
 
     def cancel(self, ticket):
@@ -73,7 +139,7 @@ class SessionResponses:
         with self._lock:
             if ticket.sequence not in self._pending:
                 return
-        self._send(dict(op="cancel", id=ticket.sequence, uuid=ticket.uuid))
+        self._send(encode_session_frame(dict(op="cancel", id=ticket.sequence, uuid=ticket.uuid)))
         ticket.cancel_sent = True
 
     def wait(self, ticket, on_event=None, on_load=None, cancel_event=None):
@@ -118,8 +184,8 @@ class SessionResponses:
                 size = struct.unpack("!I", self._exact(4))[0]
                 if not 0 < size <= 512 * 1024 * 1024:
                     raise RuntimeError("invalid session response size")
-                result = json.loads(self._exact(size))
-                if (isinstance(result, dict) and "id" not in result and "uuid" not in result and
+                result = decode_session_object(self._exact(size))
+                if ("id" not in result and "uuid" not in result and
                         result.get("event") in ("worker_group_unavailable", "worker_group_ready", "worker_group_failed")):
                     if result["event"] == "worker_group_unavailable":
                         with self._lock:
@@ -127,7 +193,7 @@ class SessionResponses:
                                 ticket.exposed = True
                     self._observe(result)
                     continue
-                if not isinstance(result, dict) or type(result.get("id")) is not int:
+                if type(result.get("id")) is not int:
                     raise RuntimeError("invalid session response id")
                 with self._lock:
                     ticket = self._pending.get(result["id"])

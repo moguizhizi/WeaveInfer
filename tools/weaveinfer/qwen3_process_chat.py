@@ -13,6 +13,7 @@ import uuid
 
 from .qwen3_limits import MAX_CONTEXT_TOKENS, MAX_PROMPT_TOKENS
 from .tp_process_utils import isolated_process, wait_case
+from .tp_session_io import decode_session_object
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = "qwen3_process_generate_cublas_nccl"
@@ -496,10 +497,7 @@ def parse_report(text):
     for line in text.splitlines(keepends=True):
         stripped = line.lstrip()
         if stripped.startswith("{"):
-            result = json.loads(text[offset + len(line) - len(stripped):])
-            if not isinstance(result, dict):
-                raise ValueError("generation report must be an object")
-            return result
+            return decode_session_object(text[offset + len(line) - len(stripped):])
         offset += len(line)
     raise ValueError("no generation JSON report")
 

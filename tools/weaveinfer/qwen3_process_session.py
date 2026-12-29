@@ -19,7 +19,7 @@ from . import process_admission
 from .tp_process_utils import isolated_process, wait_case
 from .tp_graph import validate_graph, validate_allreduce, validate_prefix, validate_prefix_directory
 from .tp_load import validate_load
-from .tp_session_io import SessionResponses
+from .tp_session_io import SessionResponses, decode_session_object, encode_session_frame
 from . import worker_recovery
 from .qwen3_process_chat import (BACKEND, QWEN35_EXECUTORS, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
                                  check_qwen35_process, gpu_memory_utilization, model_backend, qwen35_backend,
@@ -354,23 +354,21 @@ class Qwen3ProcessSession:
         size = struct.unpack("!I", self._receive(4, deadline))[0]
         if not 0 < size <= 512 * 1024 * 1024:
             raise RuntimeError("invalid session response size")
-        result = json.loads(self._receive(size, deadline))
-        if not isinstance(result, dict):
-            raise RuntimeError("session response must be object")
-        return result
+        try:
+            return decode_session_object(self._receive(size, deadline))
+        except ValueError as error:
+            raise RuntimeError(f"invalid session response: {error}") from error
 
     def _exchange(self, message, on_event=None, on_load=None):
         if self._responses is not None:
             ticket = self._responses.submit(message)
             self._next_id += 1
             return self._responses.wait(ticket)
-        data = json.dumps(message, ensure_ascii=False, allow_nan=False).encode("utf-8")
-        if len(data) > 1024 * 1024:
-            raise ValueError("session request exceeds 1 MiB")
+        frame = encode_session_frame(message)
         deadline = time.monotonic() + self.timeout
         self._send_cancel()
         self._socket.settimeout(self.timeout)
-        self._socket.sendall(struct.pack("!I", len(data)) + data)
+        self._socket.sendall(frame)
         while True:
             result = self._read(deadline)
             if type(result.get("id")) is not int or result["id"] != message["id"]:
@@ -801,7 +799,7 @@ class Qwen3ProcessSession:
                                         not can_cancel):
                 raise ValueError("token callback requires native token events and cancellation support")
             # 先检查本地序列化；尚未提交的非法输入不能破坏正在复用的会话。
-            request = json.loads(json.dumps(request, allow_nan=False))
+            request = decode_session_object(json.dumps(request, allow_nan=False))
             message = dict(id=self._next_id, op="generate", request=request)
             if _deadline_ns is not None:
                 if (type(_deadline_ns) is not int or not 0 < _deadline_ns < 2**63 - 1

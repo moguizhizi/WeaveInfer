@@ -129,6 +129,10 @@ elif [[ ${1:-} == --kv-safe-only ]]; then
     shift
     name=kv_safe
     runner=run_kv_safe.py
+elif [[ ${1:-} == --kv-release-waiting-only ]]; then
+    shift
+    name=kv_release_waiting
+    runner=run_kv_release_waiting.py
 elif [[ ${1:-} == --kv-release-only ]]; then
     shift
     name=kv_release

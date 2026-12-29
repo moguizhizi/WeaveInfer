@@ -1,6 +1,7 @@
 // 常驻调度主机检查。用模拟的逐卡容量和回执驱动公共调度器，不创建 CUDA 上下文。
 #include "distributed/process_generation.h"
 
+#include <algorithm>
 #include <future>
 #include <iostream>
 #include <set>
@@ -42,7 +43,7 @@ void Budget(const std::string &mode) {
 
 /**
  * 用真实常驻队列核对 A 归还时 B 的跨页追加、C 的尾页追加及实际交付。
- * @param mode 选择单卡、跨卡、超时、分块、空闲页及整页保留路径。
+ * @param mode 选择单卡、跨卡、超时、分块、空闲页、整页保留及等待队列缺页路径。
  */
 void Run(const std::string &mode) {
     const bool prefill = mode == "flow_prefill";
@@ -50,9 +51,13 @@ void Run(const std::string &mode) {
     const bool full = mode == "flow_full";
     const bool ready = mode == "flow_ready";
     const bool timeout = mode == "flow_timeout";
-    const bool paired = full || ready || third;
+    const bool blocked = mode == "flow_waiting_blocked";
+    const bool waiting = blocked || mode == "flow_waiting_evictable";
+    const bool paired = full || ready || third || blocked;
     const size_t world = mode == "flow_single" ? 1 : 2;
-    const size_t rows = third ? 3 : 2;
+    const size_t rows = third || waiting ? 3 : 2;
+    const size_t initial = third ? 3 : 2;
+    const uint32_t secondInput = waiting ? 1 : 128;
     size_t batches = 0, pairs = 0, failures = 0;
     std::set<uint32_t> done;
     std::vector<size_t> partial;
@@ -67,6 +72,12 @@ void Run(const std::string &mode) {
             reply.rankUsage.assign(world, reply.usage);
             if (available) {
                 reply.rankReadyPages = {*available + 1, *available};
+                if (waiting) {
+                    // 第二张卡决定共同余量。可淘汰用例中没有直接空闲页，但仍能准入一个新请求。
+                    const uint32_t safe = std::max(*available, uint32_t(!blocked));
+                    reply.safePages = safe;
+                    reply.rankSafePages = {safe + 1, safe};
+                }
             }
         }
         return reply;
@@ -78,6 +89,8 @@ void Run(const std::string &mode) {
             if (world > 1) reply.rankKVPages.assign(world, 16);
         } else if (cmd.op == ExecutorOp::BeginRequest) {
             if (!first.generation) first = cmd.key;
+            if (waiting && cmd.key.uuid[0] == 0x30)
+                Require(done.count(1) && pairs == size_t(blocked), "queued request used pending release");
             reply.usage.slots = 1;
         } else {
             Require(cmd.op == ExecutorOp::UnloadModel, "unexpected synchronous operation");
@@ -95,8 +108,15 @@ void Run(const std::string &mode) {
     backend.batch = [&](const std::vector<ExecutorCommand> &plans) {
         std::vector<ExecutorReply> results;
         if (++batches == 1) {
-            Require(plans.size() == rows && plans.front().key == first && plans[1].count == 128,
+            Require(plans.size() == initial && plans.front().key == first && plans[1].count == secondInput,
                     "unexpected first batch");
+        } else if (waiting) {
+            Require(batches == 2 && done.count(1) && plans.size() == (blocked ? 1u : 2u) &&
+                    plans.back().key.uuid[0] == 0x30 && plans.back().phase == Phase::Prefill &&
+                    !plans.back().start && plans.back().count == 1, "queued request not resumed normally");
+            if (!blocked)
+                Require(plans.front().key.uuid[0] == 0x20 && plans.front().phase == Phase::Decode &&
+                        plans.front().start == 1, "unnecessary waiting queue bypass");
         } else {
             Require(batches == 2 && done.count(1) && !timeout && plans.size() == 1 && plans[0].start == 128 &&
                     plans[0].count == 1 && plans[0].phase == (prefill ? Phase::Prefill : Phase::Decode),
@@ -130,7 +150,8 @@ void Run(const std::string &mode) {
     backend.releaseBatchAsync = [&](const ExecutorCommand &end, const std::vector<ExecutorCommand> &plans,
                                     const std::shared_ptr<ReleaseBatchWindow> &window) {
         Require(paired && ++pairs == 1 && end.key == first && plans.size() == 1 &&
-                plans[0].phase == Phase::Decode && plans[0].start == (third ? 1u : 128u),
+                plans[0].phase == Phase::Decode && plans[0].start == (third ? 1u : secondInput) &&
+                (!waiting || plans[0].key.uuid[0] == 0x20),
                 "invalid independent continuation");
         window->batch.push_back(compute(plans[0], 0));
         window->batchLast.assign(world, 0);
@@ -145,13 +166,16 @@ void Run(const std::string &mode) {
         return future;
     };
 
-    ProcessGeneration engine(std::move(backend), "host", "text", 128, 0.9, {3, 2048}, {}, PrefixOptions{128});
+    // 三个 Token 的首轮预算由 A、B 用完，C 留在等待队列，同时保留一个空并发槽。
+    ProcessGeneration engine(std::move(backend), "host", "text", 128, 0.9, {3, waiting ? 3u : 2048u}, {},
+                             PrefixOptions{128});
     GenerationOptions options;
     options.maxNewTokens = 1;
-    engine.Enqueue(1, "10112233445546778899aabbccddeeff", std::vector<uint32_t>(full ? 128 : 1, 1), options);
+    engine.Enqueue(1, "10112233445546778899aabbccddeeff", std::vector<uint32_t>(full ? 128 : waiting ? 2 : 1, 1), options);
     options.maxNewTokens = prefill ? 1 : 2;
-    engine.Enqueue(2, "20112233445546778899aabbccddeeff", std::vector<uint32_t>(prefill ? 129 : 128, 2), options);
-    if (third) engine.Enqueue(3, "30112233445546778899aabbccddeeff", {3}, options);
+    engine.Enqueue(2, "20112233445546778899aabbccddeeff", std::vector<uint32_t>(prefill ? 129 : secondInput, 2), options);
+    if (waiting) options.maxNewTokens = 1;
+    if (third || waiting) engine.Enqueue(3, "30112233445546778899aabbccddeeff", {3}, options);
 
     GenerationEvents events;
     events.wake = std::make_shared<SchedulerWake>();
@@ -163,7 +187,8 @@ void Run(const std::string &mode) {
     events.rankReleased = [&](const RequestKey &key, size_t rank) {
         if (key == first) {
             // 独立批次先确认时，跨页 Decode 已增加 B 的一页，A 的旧页此时仍须计入。
-            const auto expected = rows + (ready || full ? 1u : 0u);
+            const auto expected = initial + (ready || full ? 1u : 0u);
+            if (waiting) Require(engine.NextWaiting() == 3, "lost queue head during release");
             Require(engine.ActivePages() == expected && done.empty(), "early credit");
             partial.push_back(rank);
         }
@@ -173,7 +198,8 @@ void Run(const std::string &mode) {
         ++failures;
     };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
-        const auto expected = id == 1 || prefill ? std::vector<uint32_t>{7} : std::vector<uint32_t>{7, 8};
+        const bool single = id == 1 || prefill || (waiting && id == 3);
+        const auto expected = single ? std::vector<uint32_t>{7} : std::vector<uint32_t>{7, 8};
         Require(!timeout && id && id <= rows && done.insert(id).second && error.empty() &&
                 result.finishReason == "length" && result.tokenIds == expected, "incorrect final output");
     };

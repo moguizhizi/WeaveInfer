@@ -37,9 +37,9 @@ def fields(mode):
     return ("batches", "paired", "done", "failures", "partial")
 
 
-def verify(mode, result):
+def verify(mode, result, *, flow=FLOW):
     """/** 缺失字段、错误路径、错误记账和未执行均拒绝。 */"""
-    expected = BUDGET[mode] if mode in BUDGET else FLOW[mode]
+    expected = BUDGET[mode] if mode in BUDGET else flow[mode]
     if result.get("status") != "PASS" or result.get("backend") != "scheduler/kv-release":
         raise ValueError(f"{mode} 未取得调度器结果")
     for key, value in zip(fields(mode), expected):
@@ -47,10 +47,10 @@ def verify(mode, result):
             raise ValueError(f"{mode} 字段 {key} 应为 {value}，实际 {result.get(key)!r}")
 
 
-def fixture(directory, name, row):
+def fixture(directory, name, row, *, flow=FLOW, bad=BAD):
     """/** 用合成报告验证判定逻辑，不执行 C++ 调度。 */"""
-    mode, key, value = BAD.get(name, (name, None, None))
-    data = dict(zip(fields(mode), BUDGET[mode] if mode in BUDGET else FLOW[mode]))
+    mode, key, value = bad.get(name, (name, None, None))
+    data = dict(zip(fields(mode), BUDGET[mode] if mode in BUDGET else flow[mode]))
     data.update(status="PASS", backend="scheduler/kv-release")
     if key and value is None:
         del data[key]
@@ -59,7 +59,7 @@ def fixture(directory, name, row):
     row["report"] = data
     (directory / "evidence.json").write_text(json.dumps(data))
     try:
-        verify(mode, data)
+        verify(mode, data, flow=flow)
     except ValueError as error:
         if not key:
             raise
@@ -69,12 +69,12 @@ def fixture(directory, name, row):
             raise AssertionError(f"{name} 误接受错误证据")
 
 
-def probe(args, directory, row, *, peer=False):
+def probe(args, directory, row, *, peer=False, flow=FLOW):
     """/** 仅调用预先构建的主机检查器，验证真实调度器与模拟 Worker 的交互。 */"""
     name = row["case"]
     command = [str(args.build.resolve() / "weaveinfer_kv_release_check"), name]
     row["result"] = run_case(name, command, directory, 15)
-    verify(name, row["result"])
+    verify(name, row["result"], flow=flow)
 
 
 if __name__ == "__main__":

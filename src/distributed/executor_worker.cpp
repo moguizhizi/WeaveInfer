@@ -399,6 +399,29 @@ std::optional<std::vector<uint8_t>> ExecutorWorker::PollRelease() {
 }
 
 /**
+ * 读取普通归还的独立证据。活动记录仍在、代次不符或模型无法确认时不返回成功。
+ * @param original 本连接首发且已经过通信层匹配的归还命令。
+ * @return 依据本代历史生成的回执，调用者还要逐字节核对首发结果。失败交给进程组隔离。
+ */
+std::vector<uint8_t> ExecutorWorker::QueryRelease(const ExecutorCommand &original) const {
+    const auto &key = original.key;
+    if (!executor || original.op != ExecutorOp::EndRequest || releasing || active.count(key.uuid))
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "release still active", key});
+
+    const auto state = Require(executor->QueryState({QueryScope::Release, key.uuid, key.generation}));
+    if (!state.loaded || state.request || !state.usage || state.usage->slots || state.usage->pages || state.usage->bytes ||
+        !state.released || !(state.released->key == key) || state.released->returned.empty() ||
+        !state.released->DistinctResources())
+        throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "unverified release", key});
+
+    ExecutorReply reply{model.vocabSize};
+    reply.sharedPages = state.released->sharedPages;
+    reply.readyPages = state.released->readyPages;
+    reply.safePages = state.released->safePages;
+    return protocol::EncodeReply(original, reply);
+}
+
+/**
  * 在本卡通信区对候选位置原地求交。采样结果与候选协商按指令顺序独占此区。
  * @param flags 主机端连续的 0/1 候选标记，返回时为全组交集。
  * @param count 固定标记数，单位字节。

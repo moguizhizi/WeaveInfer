@@ -379,6 +379,7 @@ public:
         if (!runtime || runtime->isolated) return ExecutorError{Code::NOT_READY, Scope::Worker, "TP unavailable"};
         state.loaded = true;
         const auto &r = *runtime;
+        if (p.scope == QueryScope::Release) return released.QueryRelease(p);
         if (p.scope == QueryScope::Request) {
             if (!p.uuid || p.cacheStorage || (p.generation && !*p.generation))
                 return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "invalid TP query"};

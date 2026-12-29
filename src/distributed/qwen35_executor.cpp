@@ -3656,6 +3656,10 @@ public:
         StateSnapshot snapshot{model != nullptr, std::nullopt, std::nullopt};
         if (p.cacheStorage && p.scope != QueryScope::Resources)
             return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "expected worker storage query"};
+        if (p.scope == QueryScope::Release) {
+            if (!snapshot.loaded) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
+            return released.QueryRelease(p);
+        }
         if (p.scope == QueryScope::Request) {
             if (!p.uuid) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "missing UUID"};
             // 显式按代次诊断时，即使所有请求已离开，也要排除页池中无法解释的残留引用。

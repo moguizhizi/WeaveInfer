@@ -1260,7 +1260,10 @@ int main(int argc, char **argv) {
                                          args.count("--executor-ep") != 0, args.count("--audit-tp-sampling") != 0,
                                          runtime.allReduce.get());
                     if (retryControl) {
-                        payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
+                        if (IsReleaseQuery(message))
+                            payload = replay.QueryRelease(message, [&](const auto &end) { return executor->QueryRelease(end); });
+                        else
+                            payload = replay.Dispatch(message, [&](const auto &body) { return executor->Dispatch(body); });
                         response = Kind::ExecutorReply;
                         break;
                     }

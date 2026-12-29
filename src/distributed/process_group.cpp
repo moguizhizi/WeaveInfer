@@ -523,6 +523,7 @@ struct ControlAttempts {
     std::function<void(size_t)> onRecheck{}; ///< 普通归还首次补发前通知该卡结果未明，不代表已回收。
     std::function<void(size_t)> onDraining{}; ///< 仅普通归还设置，在首发身份核实后通知所属事务。
     const std::vector<uint8_t> *owners{}; ///< 部分初始化回滚期间借用已核实的持有卡位图，首发和重发使用同一范围。
+    uint64_t lookup{}; ///< 仅最后一次重试改为只读核实时设置。序号仍来自原事务的预算。
 
     /** 接受本卡对首发归还的一次进度通知。后续继续监视这张卡的最终回执。 */
     void Progress(size_t rank, const Message &reply, uint64_t session) {
@@ -548,7 +549,11 @@ struct ControlAttempts {
         const auto limit = sent.begin() + count;
         const auto accepted = std::find(sent.begin(), limit, reply.sequence);
         if (accepted == limit) throw std::runtime_error("unmatched control reply sequence");
-        ValidateExecution(reply, watch.session, *accepted, uint32_t(watch.workers[rank].rank), cmd);
+        const auto worker = uint32_t(watch.workers[rank].rank);
+        if (lookup && *accepted == lookup)
+            ValidateExecution(reply, watch.session, *accepted, worker, ExecutorCommand{ExecutorOp::QueryState, cmd.key});
+        else
+            ValidateExecution(reply, watch.session, *accepted, worker, cmd);
         // 未命中的查询交给调用方按原类型处理。归还则逐卡立即验证身份和零占用。
         uint32_t vocab = 0;
         if (release) {
@@ -577,13 +582,18 @@ struct ControlAttempts {
             return;
         }
         if (sequence == UINT64_MAX) throw std::overflow_error("control retry sequence exhausted");
+        // 首发和首次幂等补发均无反馈时，用最后一次机会查模型回收记录。仍受原操作总时限约束。
+        // 部分初始化回滚仅有已分配卡参与，继续沿用原回滚凭证检查。
+        const bool query = release && !owners && sent.size() >= 2 && sent.size() == policy.retries;
         sent.push_back(++sequence);
+        if (query) lookup = sequence;
         watch.sequence = sequence;
         next = sent.size() > policy.retries ? end : std::min(end, now + std::chrono::milliseconds(policy.intervalMs));
+        const Message message{Kind::ExecutorCommand, watch.session, sequence, query ? ReleaseQuery(body) : body};
         for (size_t i = 0; i < watch.workers.size(); ++i) {
             if (fds[i].fd < 0 || frozen[i]) continue;
             if (sent.size() == 2 && onRecheck) onRecheck(i);
-            Send(fds[i].fd, {Kind::ExecutorCommand, watch.session, sequence, body}, end, &watch);
+            Send(fds[i].fd, message, end, &watch);
         }
     }
 };

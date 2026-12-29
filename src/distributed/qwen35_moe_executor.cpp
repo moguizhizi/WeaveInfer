@@ -534,6 +534,7 @@ public:
             return ExecutorError{Code::NOT_READY, Scope::Worker, "MoE model unavailable"};
         }
         auto &r = *runtime;
+        if (p.scope == QueryScope::Release) return released.QueryRelease(p);
         if (p.scope == QueryScope::Request) {
             if (!p.uuid || *p.uuid == RequestId{} || (p.generation && !*p.generation) || p.cacheStorage)
                 return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "invalid MoE request query"};

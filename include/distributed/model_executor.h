@@ -385,12 +385,17 @@ struct EndParams {
     FinishReason reason;  ///< 已确定的结束原因。
 };
 /** 明确指定查询范围，避免正常执行隐式查询全组。 */
-enum class QueryScope { Model, Request, Resources };
+enum class QueryScope {
+    Model,     ///< 模型实例的加载状态。
+    Request,   ///< 本卡活动请求，可指定代次。
+    Resources, ///< 本卡资源占用和可选的存储统计。
+    Release    ///< 本次加载期间已核实的普通归还，UUID 与资源代次均必填。
+};
 /** 指定本卡只读查询目标。 */
 struct StateQuery {
     QueryScope scope;                    ///< 查询对象。
-    std::optional<RequestId> uuid{};      ///< 查请求时必填。
-    std::optional<uint64_t> generation{}; ///< 需要限定代次时指定。
+    std::optional<RequestId> uuid{};      ///< 查活动请求或归还记录时必填。
+    std::optional<uint64_t> generation{}; ///< 查归还时必须指定非零代次，禁止以新代确认旧代。
     bool cacheStorage{};                 ///< 仅查询本卡资源时按需统计缓存存储，不在前向过程中采集。
 };
 /** 当前执行器独立持有的设备存储字节数。池容量不随槽位借还变化，不包含公共管理器已登记的分配。 */
@@ -410,6 +415,7 @@ struct StateSnapshot {
     std::optional<RequestProgress> request;   ///< 指定请求的进度。
     std::optional<ResourceUsage> usage;       ///< 所查询的占用。
     std::optional<CacheStorage> storage{};    ///< 仅显式查询时返回，未采集和零占用分别表示。
+    std::optional<ReleaseInfo> released{};    ///< 仅核实指定普通归还时携带原回执副本，不表示当前页池余量。
 };
 /** 明确选择整库。 */
 struct AllPrefixes {};

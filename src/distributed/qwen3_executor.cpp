@@ -226,6 +226,10 @@ public:
         if (p.cacheStorage)
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "legacy storage statistics unavailable"};
         StateSnapshot state{io.weights && !isolated, std::nullopt, std::nullopt};
+        if (p.scope == QueryScope::Release) {
+            if (!state.loaded) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
+            return released.QueryRelease(p);
+        }
         if (p.scope == QueryScope::Request) {
             if (!p.uuid) return ExecutorError{Code::INVALID_ARGUMENT, Scope::Operation, "missing UUID"};
             RequestKey key{*p.uuid, p.generation.value_or(current ? current->begin.key.generation : 0)};

@@ -44,6 +44,9 @@ void Check(const std::string &directory, const std::string &mode) {
     } else if (mode == "vocabulary") {
         reply.vocab += 1;
         expected = "MoE vocabulary expected=";
+    } else if (mode == "physical_pages") {
+        reply.rankKVPools = {{{1, 16, 32, 128, 64}}};
+        expected = "unexpected MoE KV page length";
     } else if (mode == "capacity") {
         reply.kvPages = 33;
         expected = "invalid MoE cache";

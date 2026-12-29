@@ -218,6 +218,11 @@ std::vector<uint8_t> PoolFrame(const ExecutorCommand &cmd, ExecutorReply reply, 
     const auto pages = reply.kvPages;
     KVPoolReport report{{1, pages + 2, pages}};
     if (mode == "pool_keys") std::swap(report.front().keys, report.front().values);
+    if (last && mode == "pool_sized_dense") {
+        reply.rankKVPools = {{{1, 2 * pages, pages, 64, 128}}};
+        reason = {"unexpected dense KV page length at layer=1"};
+        return protocol::EncodeReply(cmd, reply);
+    }
     if (last && mode == "pool_linear") {
         report.front().layer = 0;
         reason = {"missing KV pools for layer=1"};
@@ -251,22 +256,11 @@ std::vector<uint8_t> PoolFrame(const ExecutorCommand &cmd, ExecutorReply reply, 
 }
 
 /**
- * 将逐层加载结果交给正式调度器。超限请求不得进入等待队列，等于最小池时必须能入队。
- * @param load 完整校验后的逐卡加载结果。
- * @param world 本次 TP 组规模。
- * @param key K 池为瓶颈时为真，其他用例验证 V 池。
+ * 将公共加载快照交给正式调度器，核对拒绝和入队边界，禁止为已知上限额外发起查询。
+ * @param load 已校验的逐卡容量快照。
+ * @param world 参与卡数。
  */
-void CheckPoolAdmission(const ExecutorReply &load, uint32_t world, bool key) {
-    if (load.kvPages != 16 || load.rankKVPools.size() != world)
-        throw std::runtime_error("lost KV pool reports");
-    for (size_t rank = 0; rank < world; ++rank) {
-        const auto &layer = load.rankKVPools.at(rank).at(0);
-        const uint64_t pages = rank + 1 == world ? 16 : 21;
-        if (layer.layer != 1 || layer.keys != pages + (key ? 0 : 2) ||
-            layer.values != pages + (key ? 2 : 0) || load.rankKVPools[rank].size() != 1)
-            throw std::runtime_error("wrong KV pool order");
-    }
-
+void CheckAdmissionLimit(const ExecutorReply &load, uint32_t world) {
     GenerationBackend backend;
     backend.ranks = world;
     backend.residentPageTokens = 128;
@@ -294,6 +288,106 @@ void CheckPoolAdmission(const ExecutorReply &load, uint32_t world, bool key) {
     if (enqueue(2048) != 1 || !session.CancelWaiting(1)) throw std::runtime_error("wrong queue boundary");
     session.Unload();
     if (session.ResidentLimit().pages) throw std::runtime_error("stale capacity");
+}
+
+/**
+ * 将逐层加载结果交给正式调度器。超限请求不得进入等待队列，等于最小池时必须能入队。
+ * @param load 完整校验后的逐卡加载结果。
+ * @param world 本次 TP 组规模。
+ * @param key K 池为瓶颈时为真，其他用例验证 V 池。
+ */
+void CheckPoolAdmission(const ExecutorReply &load, uint32_t world, bool key) {
+    if (load.kvPages != 16 || load.rankKVPools.size() != world)
+        throw std::runtime_error("lost KV pool reports");
+    for (size_t rank = 0; rank < world; ++rank) {
+        const auto &layer = load.rankKVPools.at(rank).at(0);
+        const uint64_t pages = rank + 1 == world ? 16 : 21;
+        if (layer.layer != 1 || layer.keys != pages + (key ? 0 : 2) ||
+            layer.values != pages + (key ? 2 : 0) || load.rankKVPools[rank].size() != 1)
+            throw std::runtime_error("wrong KV pool order");
+    }
+    CheckAdmissionLimit(load, world);
+}
+
+/**
+ * 通过正式加载帧与调度器检查每卡不同的 K、V 页长。此处只模拟模型的加载回执，
+ * 不把异构页长声明为当前 Qwen3.5 的前向能力。旧帧与新帧可分别来自同组不同卡。
+ * @param cmd 加载指令，用于生成应答头。
+ * @param world 组内卡数，最后一张卡的瓶颈固定为 2048 个位置。
+ * @param mode 物理池边界或单字段损坏场景。
+ */
+void SizedPools(const ExecutorCommand &cmd, uint32_t world, const std::string &mode) {
+    ExecutorReply load{32};
+    load.kvPages = 16;
+    for (uint32_t rank = 0; rank < world; ++rank) {
+        const bool last = rank + 1 == world;
+        const uint64_t pages = last ? 16 : 21;
+        ExecutorReply local{32};
+        local.kvPages = pages;
+        const auto offset = protocol::EncodeReply(cmd, local).size();
+        KVPoolReport report{{1, pages * 4 + 1, pages * 2 + 1, 32, 64},
+                            {3, pages * 2, pages + 1, 64, 128}};
+        if (!last) report.front() = {1, pages * 8, pages * 4, 16, 32};
+        if (mode == "sized_values") report.back() = {3, pages + 1, pages * 8, 128, 16};
+        if (!last && mode == "sized_legacy") report = {{1, pages, pages + 1}, {3, pages + 2, pages}};
+        if (last && mode == "sized_partial") {
+            report.front().keyPageTokens = 0;
+            local.rankKVPools.push_back(report);
+            Rejected([&] { protocol::EncodeReply(cmd, local); }, {"invalid loaded KV pools"});
+            return;
+        }
+        local.rankKVPools.push_back(report);
+        auto data = protocol::EncodeReply(cmd, local);
+        const bool sized = report.front().keyPageTokens != 0;
+        if (protocol::Get32(data, offset) != (sized ? protocol::kKVSizedLayers : protocol::kKVLayerPages))
+            throw std::runtime_error("wrong physical KV format");
+
+        if (last) {
+            const auto first = offset + 8;
+            const auto second = first + protocol::kKVSizedLayerBytes;
+            std::string why = "invalid loaded KV pools";
+            if (mode == "sized_zero") {
+                data.at(first + 24) = 0;
+                why = "missing KV physical page length";
+            } else if (mode == "sized_odd") data.at(first + 20) = 3;
+            else if (mode == "sized_oversize") data.at(first + 21) = 1;
+            else if (mode == "sized_short") {
+                data.pop_back();
+                why = "truncated process TP integer";
+            } else if (mode == "sized_count") {
+                data.at(offset + 4) = 255;
+                why = "invalid loaded KV pool count";
+            } else if (mode == "sized_repeat") data.at(second) = 1;
+            else if (mode == "sized_overflow") {
+                data.at(first + 11) = 1;
+                why = "oversized loaded KV pool";
+            } else if (mode == "sized_inexact") ++data.at(second + 4);
+            else if (mode == "sized_shortage") data.at(first + 12) -= 2;
+            else if (mode == "sized_keys" || mode == "sized_values" || mode == "sized_legacy") why.clear();
+            else throw std::runtime_error("unknown KV geometry case");
+            if (!why.empty()) {
+                Rejected([&] { protocol::DecodeReply(cmd, data); }, {why});
+                return;
+            }
+        }
+
+        auto decoded = protocol::DecodeReply(cmd, data);
+        if (decoded.rankKVPools.size() != 1 || decoded.rankKVPools[0].size() != report.size() ||
+            decoded.kvPages != pages || protocol::EncodeReply(cmd, decoded) != data)
+            throw std::runtime_error("lost physical KV geometry");
+        load.rankKVPools.push_back(std::move(decoded.rankKVPools.front()));
+        if (world > 1) load.rankKVPages.push_back(pages);
+    }
+
+    const ResidentKVPools pools(world, {16, 128}, load.rankKVPages, load.rankKVPools);
+    if (!pools.FitsInput(2048, false) || pools.FitsInput(2049, false) ||
+        pools.FitsInput(2049, true) != (world > 1) || pools.FitsInput(UINT64_MAX, true) ||
+        pools.CheckNext(2047, 16) != KVStepAvailability::Writable ||
+        pools.CheckNext(2048, 16) != KVStepAvailability::Exceeded ||
+        pools.CheckNext(1920, 16) != KVStepAvailability::Busy ||
+        (world > 1 && pools.CheckNext(2048, 16, 1, 0) != KVStepAvailability::Writable))
+        throw std::runtime_error("incorrect TP or EP pool boundary");
+    CheckAdmissionLimit(load, world);
 }
 
 /** 从各卡读取结果编码真实应答，在指定的 Rank 注入错误，记录整组清理回调次数。 */
@@ -482,6 +576,8 @@ int main(int argc, char **argv) {
             WorkerFailure(cmd, argv[4], std::stoi(argv[5]), rejected.at(mode));
         } else if (rejected.count(mode)) {
             Rejected([&] { Read(cmd, {0, 0, world}, mode); }, rejected.at(mode));
+        } else if (mode.rfind("sized_", 0) == 0) {
+            SizedPools(cmd, world, mode);
         } else if (mode == "capacity_exact") {
             checkpoint::CheckWeightCapacity("Qwen3.5", 4096, 4096, 8192);
         } else if (mode == "capacity_short") {

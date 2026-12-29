@@ -101,6 +101,10 @@ elif [[ ${1:-} == --prefix-budget-only ]]; then
     shift
     name=prefix_budget
     runner=run_prefix_budget.py
+elif [[ ${1:-} == --kv-pool-geometry-only ]]; then
+    shift
+    name=kv_pool_geometry
+    runner=run_kv_pool_geometry.py
 elif [[ ${1:-} == --kv-pool-report-only ]]; then
     shift
     name=kv_pool_report

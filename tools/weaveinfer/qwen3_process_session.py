@@ -358,6 +358,7 @@ class Qwen3ProcessSession:
         self._graph_state = None
         self._resident_load_limit = None  # v2 负载协议各卡共同页容量，握手或重建确认后可用。
         self._capacity_evidence = None  # 对应当前组的静态容量快照，换组时整体替换，旧结果继续引用原快照。
+        self._retired_capacity = None  # 最近一次成功换组前的容量，仅供核实旧组已裁决、由新组交付的终态。
         self.timeout, self.trace = timeout, trace
         self.state = "new"
         # 只有隔离进程组退出且回收成功后才置位。会话不能重启，P/D 可据此清理失效的本地记录。
@@ -471,6 +472,7 @@ class Qwen3ProcessSession:
                 frame["nccl_libraries"] = [verify_process(w["pid"], w.get("nccl_version")) for w in frame["workers"]]
             self._workers = copy.deepcopy(frame["workers"])
             self._resident_load_limit = limit
+            self._retired_capacity = self._capacity_evidence
             self._capacity_evidence = _capacity_evidence(capacity, load, self._expert_routing is not None)
             self.load_state = load
             self.ready = dict(frame, event="ready")
@@ -492,9 +494,6 @@ class Qwen3ProcessSession:
         # 有重建时必须在线序上验证应答，调用者执行慢回调期间可能已经切换了进程组。
         if self.worker_recovering:
             worker_recovery.check_stop(result, self.ready.get("worker_epoch"))
-        if self._restart_limit is not None and result.get("event") in ("load", "result"):
-            # 在读者线程绑定收到此帧时的就绪记录。即使慢回调跨过重建，也只核对本帧对应的页池。
-            result["_received_capacity"] = self._capacity_evidence
         if result.get("event") == "result":
             if self._restart_limit is not None and not worker_recovery.same(result.get("workers"), self._workers):
                 raise RuntimeError("wrong worker generation in response")
@@ -504,6 +503,11 @@ class Qwen3ProcessSession:
                 detail = {key: result[key] for key in ("id", "uuid", "worker_recovery", "finish_reason")}
                 with (self.output / "worker-events.jsonl").open("a", encoding="utf-8") as log:
                     log.write(json.dumps(dict(detail, event="request_recovery")) + "\n")
+        if self._restart_limit is not None and result.get("event") in ("load", "result"):
+            # 旧组已裁决的终态在重建后补交，增长上限仍属旧组。负载和新组重新准入用当前页池。
+            # 唯一读者绑定快照，慢回调跨过后续换组也不会改变本帧证据。
+            retired = result["event"] == "result" and result.get("worker_recovery", {}).get("kind") == "cleanup"
+            result["_received_capacity"] = self._retired_capacity if retired else self._capacity_evidence
         if result.get("event") == "result" and result.get("reusable") is True:
             decodes = None
             if result.get("status") == "PASS":

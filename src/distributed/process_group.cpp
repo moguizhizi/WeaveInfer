@@ -531,19 +531,21 @@ struct ControlAttempts {
 /**
  * 多卡同一指令按连接就绪顺序读取和校验，输出保持原有 Rank 布局。
  * @param context 当前指令借用的连接、退出监听及可选取消通知。
- * @param deadline 包含发送和接收时间的统一截止时间。
+ * @param deadline 当前截止时间。只有提前续算窗口可在核实首轮后切换到下一轮时限。
  * @param validate 一帧收齐即传入连接下标和完整应答，检查序号与响应类型，错误不等待慢卡。
  * @param attempts 仅控制操作提供。跨补发保留所有连接的半帧和已确认的结果。
- * @param paired 归还和独立计算交错时负责两种帧的校验。返回真才停止本卡接收。
+ * @param paired 联合接收时按原指令分发消息。返回真表示本卡已不再需要任何应答。
  * @param limit 握手只接收身份和错误帧，其他事务默认沿用协议上限。
  * @param shutdown 仅关闭时允许已发送完整回执的进程先退出，退出码由回收阶段核验。
+ * @param waiting 提前续算窗口在每次监听前复核各连接是否仍需读取，已读半帧仍由原读者持有。
  * @return 按 Worker 顺序排列的完整回复，任一失败由调用方隔离进程组。
  */
-std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
+std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline,
                                   const std::function<void(size_t, const Message&)> &validate,
                                   ControlAttempts *attempts = nullptr,
                                   const std::function<bool(size_t, Message&)> &paired = nullptr,
-                                  uint32_t limit = kMaxPayload, bool shutdown = false) {
+                                  uint32_t limit = kMaxPayload, bool shutdown = false,
+                                  const std::function<bool(size_t)> &waiting = nullptr) {
     const size_t size = context.workers.size();
     std::vector<PendingFrame> pending(size);
     std::vector<Message> messages(size);
@@ -562,6 +564,16 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
     }
     if (attempts) attempts->SendPending(context, deadline, fds);
     while (remaining) {
+        if (waiting) {
+            // 首轮先到的卡暂时停读。续算计划被接受后重新监听，不能等其余卡首轮全部到齐。
+            remaining = 0;
+            for (size_t i = 0; i < size; ++i) {
+                const bool active = waiting(i);
+                fds[i].fd = active ? context.workers[i].fd : -1;
+                remaining += active;
+            }
+            if (!remaining) break;
+        }
         const auto now = Clock::now();
         if (now >= deadline) throw std::runtime_error("process TP control timeout");
         const auto until = attempts ? attempts->next : deadline;
@@ -628,13 +640,13 @@ std::vector<Message> ReceiveGroup(WaitContext &context, Deadline deadline,
 }
 } // namespace
 
-std::vector<Message> ReceiveWindowGroup(WaitContext &context, Deadline deadline,
-                                        const std::vector<ExecutorCommand> &plans,
-                                        const std::function<void(size_t, const Message &)> &onValidated) {
-    return ReceiveGroup(context, deadline, [&](size_t rank, const Message &message) {
-        ValidateExecution(message, context.session, context.sequence, uint32_t(context.workers[rank].rank), plans);
-        onValidated(rank, message);
-    });
+void ReceiveWindowGroup(WaitContext &context, const Deadline &deadline,
+                        const std::function<bool(size_t)> &waiting,
+                        const std::function<void(size_t, Message &)> &observe) {
+    ReceiveGroup(context, deadline, {}, nullptr, [&](size_t rank, Message &message) {
+        observe(rank, message);
+        return false; // 下轮监听前由窗口按两份指令共同确定仍在途的连接。
+    }, kMaxPayload, false, waiting);
 }
 
 bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> &finish) {

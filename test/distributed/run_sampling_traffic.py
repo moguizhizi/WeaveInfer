@@ -100,7 +100,7 @@ def request(mode):
     return data
 
 
-def execute(args, world, mode, row, meta, *, independent=False):
+def execute(args, world, mode, row, meta, *, independent=False, reference_dir=None):
     """/** 仅显式取证会话开启日志，沿用正式稠密模型加载、采样、回传与流式输出。 */"""
     devices = list(range(world))
     expected = qwen35_backend(devices)
@@ -112,6 +112,8 @@ def execute(args, world, mode, row, meta, *, independent=False):
     for key in ("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR", "WEAVEINFER_TRACE_VOCAB_SHARDS",
                 "WEAVEINFER_BENCH_CONTINUATION", "WEAVEINFER_CONTINUATION_TIMELINE"):
         env.pop(key, None)
+    if reference_dir is not None:
+        env["WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"] = str(reference_dir.resolve())
     env[MARK] = "1"
     if independent:
         env["WEAVEINFER_TEST_VERIFY_TP_SAMPLING"] = "1"

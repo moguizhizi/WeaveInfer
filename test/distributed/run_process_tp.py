@@ -99,6 +99,7 @@ def save_report(output, rows, metadata):
                 'batches', 'cpu_prepare_ns', 'kernel_ns', 'kernel_overlap_ns', 'gpu_gap_ns', 'overlapping_batches',
                 'sampling_calls', 'token_bytes', 'score_bytes', 'control_bytes', 'reply_bytes',
                 'gather_peer_bytes', 'broadcast_peer_bytes', 'verification_peer_bytes',
+                'reference_rows', 'diagnostic_score_bytes', 'different_words',
                 'continuation_mode', 'drafted', 'adopted', 'ahead', 'shared_decode', 'queue_p95_ms',
                 'reserved_kv_bytes', 'graph_workspace_bytes', 'effective_tops', 'baseline_median_ms',
                 'baseline_p95_ms', 'baseline_cv', 'baseline_tokens_per_second', 'elapsed_change_percent', 'comparison_eligible'):

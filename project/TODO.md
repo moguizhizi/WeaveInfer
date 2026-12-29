@@ -608,9 +608,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L13h](#tp-04l13h) | [单卡提交预算与实际批次一致](../docs/tp/IMPLEMENTATION_PLAN.md#generation-budget) | 已接混排及并发 Decode 生成回归 | 待编译及 GPU 验证 | 未验收 | 对照提交前余量和已确认的多请求帧 |
 | [TP-04L14](#tp-04l14) | [8.3.2 每轮 Token 预算配置入口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#round-token-option) | 稠密单卡已接自动和显式预算，常驻会话最多 16 槽 | 待验证 | 未验收 | 核对启动参数独立传入调度器，不覆盖并发上限或 Prefill 分块大小 |
 | [TP-04L15a](#tp-04l15a) | [8.5.1 进程端新增 KV 页数计算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 调度和 Worker 已共用[完整历史追加规则](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-demand) | 待验证 | 未验收 | 按本轮追加量和独占尾页可写余量核对页数，覆盖首次计算、跨页和分块缩小 |
-| [TP-04L15b](#tp-04l15b) | [8.5.1 进程端逐池汇总需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 稠密同规格池已接独占及前缀两条预检路径，异构池待接 | 待验证 | 未验收 | 按卡、层及 K/V 页池分别汇总逐请求取整后的需求 |
+| [TP-04L15b](#tp-04l15b) | [8.5.1 进程端逐池汇总需求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 已接稠密同页号池和 [MoE 独立页表](#tp-04l15b4)预检，仅同页长 | 待验证 | 未验收 | 按卡、层及 K/V 页池分别汇总逐请求取整后的需求 |
 | [TP-04L15b1](#tp-04l15b1) | KV 追加与回载模拟报告 | Python | 26/26 | 验收成功 | 仅覆盖合成记录判定 |
 | [TP-04L15b2](#tp-04l15b2) | 本卡追加预检与主机需求核算 | C++ 检查器已接 | 待编译运行 | 未验收 | 16 项，核对实际页池余量及异常路径 |
+| [TP-04L15b3](#tp-04l15b3) | [独立 K/V 页号及预检回执判读](../docs/tp/IMPLEMENTATION_PLAN.md#kv-independent) | Python 已补正常与损坏证据 | 模拟 27/27 | 验收成功 | 仅覆盖主机报告判定，检查各池实领页号、顺序及剩余页数 |
+| [TP-04L15b4](#tp-04l15b4) | [MoE 独立页表领页前的全批核对](../docs/tp/IMPLEMENTATION_PLAN.md#kv-independent) | C++ 已接预热与正式路径 | 待编译及主机运行 0/15 | 未验收 | 单个池缺页或有传输保护时不能部分领取，检查页号和归属异常，设备验证见 [TP-04C4e2](#tp-04c4e2) |
 | [TP-04L15c](#tp-04l15c) | [8.5.1 进程端前缀页需求计数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-demand) | 已接显存复用、主机回载与后续追加计数，实际传输待验 | 待验证 | 未验收 | 已驻留且直接复用的完整页不重复计入，回载新占的目标页只计一次 |
 | [TP-04L16](#tp-04l16) | [8.5.2 KV 页分配策略 · Prefill 逐轮分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-allocation) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 核对仅按本轮实际分块补页，保留已有有效页，不提前占齐整个输入所需页 |
 | [TP-04L16a](#tp-04l16a) | [8.5.2 Decode 按需补页](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-allocation) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 核对尾页余量足够时不取新页，跨页时只补足缺口 |
@@ -3432,6 +3434,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l15b2"></a>
 
 **TP-04L15b2｜本卡追加预检**　[主机检查器](../test/distributed/worker_kv_room_check.cpp)直接调用正式的新增页计算和预检。两个请求分别跨页应各领一页。最后一个 V 池不足或页面受传输保护时，其他池空闲页不得减少。完整页回载计数通过计划对象检查，不包含设备传输。
+
+<a id="tp-04l15b3"></a>
+
+**TP-04L15b3｜独立 K/V 页号及预检回执判读**　记录 `20261229T055852Z_kv_independent_ebb4fab7` 退出码为 0。15 项预期结果和 12 个报告反例通过。未运行 C++ 页池检查器。
+
+<a id="tp-04l15b4"></a>
+
+**TP-04L15b4｜MoE 独立页表领页前的全批核对**　按 K、V、K、V 顺序建立容量为 5、4、6、4 页的四个主机池，各先占两页，逆转最后一池领页顺序。两个请求各跨页追加一步需各池分别领取两页。只在全部满足时实际领取，零增量和无关传输不阻塞追加。核对 [MoE 归属与状态隔离](#tp-04c4e2)前还需设备侧验证。
 
 <a id="tp-04l15c"></a>
 

@@ -3116,3 +3116,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - 已提交求交后禁止补发。设备错误码、资源状态未知和进程组故障仍走原隔离路径。只有首次申请且占用证据符合约定时才能返回可恢复的拒绝。单卡和无前缀的请求不增加集合通信。
 - [C++ 主机检查](../../test/distributed/begin_rejection_check.cpp)通过公共完成句柄核对调用次数与错误类型。[Python 入口](../../test/distributed/run_prefix_participation.py)沿用 `--prefix-participation-only`，16 项模拟、24 项主机和 2 项原有设备检查分开运行。设备检查仅覆盖首次拒绝，多卡重入故障仍需实机验证。
 - 回载与抢占的先后顺序沿用[调度器](../../src/distributed/generation_round.cpp)的事务边界。等待初始化回执期间可接收事件，不能重入组批。确认实际恢复量后刷新各卡额度，再按最新占用评估后续请求。
+
+<a id="kv-independent"></a>
+
+### 7.173 独立 K、V 页表的整批预检
+
+- C++ [公共预检](../../src/distributed/worker_page_room.h)逐池核对实际领取区间、页引用、空闲集合、前缀归属和传输保护。独立页表允许同页长的各层容量和物理页号不同。[同页号路径](../../src/distributed/worker_prefix.h)保留领取顺序检查，只复用单页归属判断。
+- C++ [Qwen3.5 MoE 缓存](../../src/distributed/qwen35_moe_cache.cpp)按本卡有效请求分别向上取整后汇总。同一池内不能合并独占尾页余量。所有池可用才修改槽位，预领途中异常按原进度撤回增量。[MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)预热和正式提交共用此路径。目标页不足时不进入 CUDA 前向，归属矛盾时仍交给 Worker 隔离。沿用原有 CUDA C++ 设备索引和专家计算。
+- Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)增加 `--kv-independent-only`。Python [判读器](../../test/distributed/run_kv_independent.py)可用 `--fixtures-only` 检查报告。指定 `--build` 后调用已有的 [C++ 主机检查器](../../test/distributed/worker_kv_room_check.cpp)核对四个真实页池的独立领取顺序。不同页长的索引计算和异构模型适配不在本项范围内。

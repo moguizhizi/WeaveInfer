@@ -253,7 +253,7 @@ void Reentry(ProcessGeneration &session, bool device, uint32_t expected, bool re
     };
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
         if (rejected && id == 2) {
-            if (done[id] || error != "registration refused" || result.finishReason != "error" ||
+            if (done[id] || !result.admitted || error != "registration refused" || result.finishReason != "error" ||
                 delivered[id] != std::vector<uint32_t>{17} || result.tokenIds != delivered[id] || result.restoredTokens)
                 throw std::runtime_error("lost earlier delivery on allocation failure");
             done[id] = true;

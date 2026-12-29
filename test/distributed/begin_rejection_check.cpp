@@ -254,6 +254,7 @@ void Drive(const std::string &mode, bool allocation = false, bool partial = fals
         std::set<uint32_t> done;
         events.done = [&](uint32_t seq, const GenerationResult &result, const std::string &error) {
             Check(done.insert(seq).second, "duplicate delivery");
+            Check(result.admitted == (seq != 2), "incorrect admission after initial rejection");
             if (seq == 2)
                 Check(result.tokenIds.empty() &&
                       (notified ? (result.finishReason == "cancelled" && error == GenerationCancelled().what()) :

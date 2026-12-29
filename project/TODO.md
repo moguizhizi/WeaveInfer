@@ -528,6 +528,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04F](#tp-04f) | [Qwen3.5 稠密 TP1 显式进程入口](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-entry-identity) | C++ 协调器已报告模型类型与 PID，Python 入口已接进程组和身份校验 | 待编译及设备验证 | 未验收 | 用实际加载的模型核对单次调用与 CLI 的执行后端、进程身份及退出回收。服务入口见 [TP-04Fb](#tp-04fb) |
 | [TP-04Fa](#tp-04fa) | 进程入口选择与错误握手判定 | Python 子进程模拟与非法应答检查 | 31/31 通过 | 验收成功 | 仅验证 Python 入口与回收，覆盖不支持的组合、错误 PID、代替协调器的 Worker 及进程组不符 |
 | [TP-04Fb](#tp-04fb) | HTTP 监听前的 TP1 身份核对 | 已接正式模型工厂、服务创建和健康状态检查 | 待编译及设备验证 | 未验收 | 使用原生产物检查服务启动、Worker 身份、加载次数和停止回收，不含网络请求 |
+| [TP-04Fc](#tp-04fc) | [稠密单卡 Eager 单次回收凭据](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-entry-identity) | 已接 Python 入口 | 5/5 模拟通过 | 验收成功 | 限生成后和卸载后两次零占用核对，设备验证见 [TP-04F](#tp-04f) |
+| [TP-04Fd](#tp-04fd) | 单次生成的逐步记录与最终输出 | 已接 Python 入口 | 4/4 模拟通过 | 验收成功 | 仅验证缺失、数量、ID 类型和取值冲突的拒绝 |
+| [TP-04Fe](#tp-04fe) | 常驻生成的成功回执一致性 | 已接 Python 会话 | 3/3 模拟通过 | 验收成功 | 仅验证未准入、缺步或混入其他请求的记录导致会话隔离 |
 | [TP-04G](#tp-04g) | Qwen3.5-4B 双卡进程文本生成 | 已接[显式单次生成入口](../docs/tp/IMPLEMENTATION_PLAN.md#tp-dense-generate)和 TP1 对照 | 待编译及设备验证 | 未验收 | 核对两类注意力分片，取得单卡基准后比对 TP2 输出 |
 | [TP-04Ga](#tp-04ga) | 多卡单次生成的启动身份与退出回执 | Python 子进程模拟及异常回执 | 21/21 通过 | 验收成功 | 仅覆盖入口判定，逐卡核对顺序、进程身份、容量、重试及回收 |
 | [TP-04Gb](#tp-04gb) | Qwen3.5-4B 四卡进程文本生成 | 已接显式单次生成和 TP1 对照 | 待编译及 TP4 验证 | 未验收 | 短输入和分块输入各生成 16 个 Token，保留三级判定和原始输出 |
@@ -3215,6 +3218,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04fb"></a>
 
 **TP-04Fb｜HTTP 监听前的 TP1 身份核对**　分别从 `serve`、`server` 启动，核对[Python 服务进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#python-service)、[C++ 协调进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cpp-coordinator)与[单卡 Worker](../docs/tp/QWEN35_PROCESS_MIGRATION.md#one-worker-per-gpu)身份。比较服务健康信息与会话记录，确认只加载一次且结束后没有残留进程。
+
+<a id="tp-04fc"></a>
+
+**TP-04Fc｜稠密单卡 Eager 回收凭据**　2026-12-29 [单次入口模拟](../test/distributed/run_qwen35_tp_generate.py) `20261229T183723Z_qwen35_tp_generate_7ca0f067` 退出码 0。TP1 正常对照通过，生成后少一张卡、卸载记录缺失、仍有活动请求和布尔值冒充零页均拒绝。
+
+<a id="tp-04fd"></a>
+
+**TP-04Fd｜单次输出核对**　同次模拟中逐步记录缺失、额外一步、不同 ID 和浮点 ID 四种冲突在修复前均未被识别，修复后均按预期拒绝。
+
+<a id="tp-04fe"></a>
+
+**TP-04Fe｜常驻成功回执**　2026-12-29 [常驻收发](../test/distributed/run_session_io.py) `20261229T183723Z_session_io_d9fb1e60` 退出码 0。两条并发请求中，B 的成功回执声明未准入、已准入却缺步、误带 A 的 Token 时均关闭会话并唤醒等待者。
 
 <a id="tp-04g"></a>
 

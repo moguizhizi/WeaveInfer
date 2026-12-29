@@ -21,6 +21,8 @@
 #include "weight_transfer.h"
 #include "worker_collective.h"
 #include "worker_cuda.h"
+#include "worker_cuda_graph.h"
+#include "devices/cuda/attention/fastllm-attention-backend.h"
 #include "executor_result.h"
 #include "worker_forward_trace.h"
 #include "worker_prefix.h"
@@ -31,6 +33,8 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <functional>
+#include <tuple>
 #include <map>
 #include <cstdint>
 #include <cstdio>
@@ -293,11 +297,13 @@ uint32_t RankDiagnostic(std::string_view text, const ParallelConfig &parallel, C
  * @param diagnosticLimit 仅索引诊断可收紧实测预算，单位为每池页数。零表示不额外限制。
  * @param graphGroup 多卡图使用的本副本通信组。其他路径为空，不参与图规格或页数协商。
  * @param sums 可选的单行解码诊断，捕获时录制固定地址的 SUM 拷贝节点。
+ * @param verification 在每次更换页池前传入 false 销毁旧图，完成分配后传入 true 重新捕获。
  * @return 全部池共同确认的可用页数。无法满足最低保障时中止加载。
  */
 uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, const FullHistoryKV &minimum,
                        const LoadParams &params, const ModelInfo &info, uint64_t states, bool trace,
-                       uint32_t diagnosticLimit, ncclComm_t graphGroup, qwen35::DecodeSumTrace *sums) {
+                       uint32_t diagnosticLimit, ncclComm_t graphGroup, qwen35::DecodeSumTrace *sums,
+                       const std::function<void(bool)> &verification) {
     const auto device = params.parallel.device;
     const auto &budget = params.options.kvBudget;
     const auto perPage = minimum.totalBytes / minimum.pages;
@@ -316,6 +322,7 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
             else capture();
             if (info.capacity.slots >= 2) model.CaptureProcessGraph(2);
             if (info.capacity.slots >= 4) model.CaptureProcessGraph(4);
+            verification(true);
             usable = PrepareStartupKV(model, layout, minimum, layers, count, device, false);
         }
         return usable;
@@ -342,7 +349,10 @@ uint64_t SizeStartupKV(Qwen3_5Model &model, const qwen35::KVLayout &layout, cons
                          device, size_t(pages), size_t(perPage), size_t(available), size_t(target));
             if (target == pages) break;
 
-            if (params.options.graph) model.ReleaseProcessGraph();
+            if (params.options.graph) {
+                verification(false);
+                model.ReleaseProcessGraph();
+            }
             model.ResetCudaServingForKvCacheResize();
             if (cudaDeviceSynchronize() != cudaSuccess)
                 throw std::runtime_error("Qwen3.5 cannot confirm KV resize safety");
@@ -542,6 +552,23 @@ class DenseExecutor final : public IModelExecutor {
     using Verification = Qwen3_5Model::ProcessVerification;
     std::optional<BatchWorkspace<Verification>> verificationPool; ///< 每请求验证行独占一份，确认回调释放前不可覆盖。
     std::unique_ptr<VerificationWorkspace> verificationWork; ///< 验证前向逐行复用，保留回调只持有各自的验证槽。
+    /**
+     * 单请求验证图在本模型和当前页池代次内有效。图独占中转层，借用槽零和逐层工作区的固定地址。
+     * 真正的验证输出仍由请求租约持有，归还前其他批次不能覆盖。捕获只记录启动时实际发生的写入。
+     */
+    struct VerificationGraph {
+        WorkerCudaGraph graph; ///< 本卡固定流的验证前向，不包含预测或接受判断。
+        const Verification *slot{}; ///< 借用单位容量池中永久保留的首块存储，不持有请求租约，池在图销毁后清理。
+        Layers layers; ///< 固定的卷积历史与 VK 矩阵，全注意力层只保留页池绑定，捕获结束释放临时页。
+        std::vector<const void *> bindings; ///< 各层按 K/V 顺序记录线性状态或页池的设备地址。
+        std::vector<const void *> outputs; ///< 验证槽按输入、输出及快照顺序记录的设备地址。
+        std::string order; ///< 拥有逐层写入记录借用的层序，直到图失效。
+        std::optional<Qwen35CacheProgress> progress; ///< 仅捕获时提交且覆盖完整层序的更新可回放。
+        std::vector<std::vector<int>> written; ///< 捕获期间各快照实际写入的掩码，预热记录不计入。
+        uint32_t recurrentRows{}; ///< 捕获时逐行递推的实际行数，融合序列不计入。
+        uint64_t replays{}; ///< 当前页池实例已确认的真实回放数，不含捕获与预热。
+    };
+    std::unique_ptr<VerificationGraph> verificationGraph; ///< 仅同时启用 Graph 和预测时创建，先于槽池和模型销毁。
     uint32_t verificationSlots{}; ///< 当前加载已创建的验证槽数，空闲槽原地复用，卸载清零。
     std::optional<ForwardTail> tail;   ///< 一次只允许一个批次占用，确认完成后清空，故障时随实例隔离。
     ParallelConfig parallel{};          ///< 当前模型绑定的设备与进程组，用于校验局部拒绝权限和标记完成来源。
@@ -796,6 +823,11 @@ class DenseExecutor final : public IModelExecutor {
                     if (!pool || !add(*pool, storage.kvPool)) return std::nullopt;
                 }
                 continue;
+            }
+            // 捕获前已分配的临时快照来自计划内的验证槽，不能再按缺口重复预留。
+            if (verificationGraph) {
+                for (const auto &[window, matrix] : verificationGraph->slot->states.at(i))
+                    if (!add(window, storage.convolution) || !add(matrix, storage.recurrent)) return std::nullopt;
             }
             for (const auto &entry : active) {
                 const auto &request = *entry.second;
@@ -1337,6 +1369,30 @@ public:
                 if (first != next.world) return slotFailure(first);
             }
 
+            kvLayout = {int(p.options.pageSize), int(local.kv.count), int(config.headDim)};
+            recurrentLayout = {int(local.values.count), int(config.keyDim), int(config.valueDim)};
+            convLayout = {cache.channels, int(config.kernel), cache.projection};
+            auto allocateWork = [&] {
+                plannedWork->Allocate();
+                verificationWork = std::move(plannedWork);
+                verificationPool.emplace(info.capacity.slots);
+            };
+            uint64_t fixedStates = 0;
+            if (draftLimit && p.options.graph) {
+                // 固定输入和快照计入实测常驻量。其余槽仍由本卡按需分配。
+                allocateWork();
+                auto first = AcquireVerification(true);
+                if (!first) throw std::logic_error("missing verification graph slot");
+                PrepareVerification(*first, draftLimit, info, q->embed_dim);
+                fixedStates = CacheBytes(cache.convolution + cache.recurrent, draftLimit);
+                const uint64_t fixedScratch = verificationWork->bytes +
+                    CacheBytes(1 + draftLimit, (uint64_t(config.hidden) + info.vocabCount) * sizeof(uint16_t) +
+                                              2 * sizeof(float)) + (5 + minimum.pages) * sizeof(int32_t);
+                if (fixedScratch > scratch || fixedStates > stateBytes)
+                    throw std::logic_error("invalid verification graph reservation");
+                scratch -= fixedScratch;
+            }
+
             std::optional<CudaWarmupProbe> probe;
             if (p.options.recordWarmup) probe.emplace(p.parallel.device);
             q->AutoWarmupForPrefill(limit);
@@ -1350,7 +1406,7 @@ public:
                 const auto measured = probe->Finish();
                 try {
                     p.options.recordWarmup({measured.samples, measured.total, measured.minFree, info.weightBytes,
-                                            minimum.totalBytes, info.convolution.perSlot + info.recurrent.perSlot,
+                                            minimum.totalBytes, info.convolution.perSlot + info.recurrent.perSlot + fixedStates,
                                             stateBytes, scratch, info.vocabSize});
                 } catch (const WarmupCapacityError &failure) {
                     capacityError = failure.what();
@@ -1367,7 +1423,6 @@ public:
                 return ExecutorError{Code::WARMUP_CAPACITY, Scope::Worker, std::move(*capacityError)};
             }
 
-            kvLayout = {int(p.options.pageSize), int(local.kv.count), int(config.headDim)};
             indexTraceDir = TraceDirectory("WEAVEINFER_QWEN35_INDEX_TRACE_DIR", p.parallel);
             graphTraceDir = TraceDirectory("WEAVEINFER_QWEN35_GRAPH_TRACE_DIR", p.parallel);
             if (const auto *mode = std::getenv("WEAVEINFER_QWEN35_TEST_GRAPH_PEER"); mode && *mode) {
@@ -1389,9 +1444,7 @@ public:
                 });
                 tracePageRoom = true;
             }
-            recurrentLayout = {int(local.values.count), int(config.keyDim), int(config.valueDim)};
             recurrentTraceDir = TraceDirectory("WEAVEINFER_QWEN35_RECURRENT_TRACE_DIR", p.parallel);
-            convLayout = {cache.channels, int(config.kernel), cache.projection};
             convTraceDir = TraceDirectory("WEAVEINFER_QWEN35_CONV_TRACE_DIR", p.parallel);
             if (p.options.graph && (traceLayers || ForwardTrace() || !kvTraceDir.empty() ||
                 !convTraceDir.empty() || !recurrentTraceDir.empty()))
@@ -1399,8 +1452,14 @@ public:
             const auto sumDir = TraceDirectory("WEAVEINFER_QWEN35_DECODE_SUM_DIR", p.parallel);
             if (!sumDir.empty())
                 sums = std::make_unique<qwen35::DecodeSumTrace>(sumDir, p.parallel, config.hidden, info.layerPlanId.size());
-            info.capacity.pages = SizeStartupKV(*q, kvLayout, minimum, p, info, stateBytes,
-                                                !indexTraceDir.empty(), pageLimit, graphGroup, sums.get());
+            auto bindVerification = [&](bool capture) {
+                if (!draftLimit) return;
+                if (capture) CaptureVerification(*q, info);
+                else ReleaseVerificationGraph();
+            };
+            info.capacity.pages = SizeStartupKV(*q, kvLayout, minimum, p, info, stateBytes - fixedStates,
+                                                !indexTraceDir.empty(), pageLimit, graphGroup, sums.get(),
+                                                bindVerification);
             if (p.options.graph) {
                 if (graphGroup) ConfirmWorkerCollective(graphGroup);
                 lookup->Check();
@@ -1422,6 +1481,12 @@ public:
                         }
                     }
                     --info.capacity.pages;
+                }
+                if (draftLimit) {
+                    if (!verificationGraph || !verificationGraph->graph.Active())
+                        throw std::runtime_error("missing Qwen3.5 verification graph");
+                    info.enabled.emplace_back("mtp_graph_1_" + std::to_string(draftLimit + 1));
+                    std::fprintf(stderr, "QWEN35_VERIFY_GRAPH ready rank=%u width=%u\n", parallel.rank, draftLimit + 1);
                 }
                 info.enabled.emplace_back("decode_graph_1");
                 std::fprintf(stderr, "QWEN35_GRAPH ready gpu=%d rows=1 pages=%zu\n",
@@ -1478,11 +1543,7 @@ public:
                 exclusivePools = std::move(pools);
             }
             scoreWorkspace.emplace(scoreRows > 1 ? scoreRows : 0);
-            if (draftLimit) {
-                plannedWork->Allocate();
-                verificationWork = std::move(plannedWork);
-                verificationPool.emplace(info.capacity.slots);
-            }
+            if (draftLimit && !p.options.graph) allocateWork();
             stateSlots = std::make_unique<qwen35::DenseStateSlots>(info.capacity.slots);
             graphReady = p.options.graph;
             graphReplays = batchGraphReplays = fourGraphReplays = paddedGraphReplays = 0;
@@ -1500,6 +1561,7 @@ public:
             const auto status = loaded ? cudaDeviceSynchronize() : cudaSuccess;
             if (status == cudaSuccess && loaded && p.options.graph) {
                 try {
+                    ReleaseVerificationGraph();
                     loaded->ReleaseProcessGraph();
                 } catch (const std::exception &cleanup) {
                     loaded.release();
@@ -1971,8 +2033,10 @@ private:
      * 按本卡核准的最大验证宽度固定输入和隐状态。每层在首次用到第 n 个回退位置时才分配该对张量。
      * @param state 本次验证独占的槽。旧数据在本轮写入确认之前一律不可见。
      * @param count 本轮预测数 K，主模型输入包含上一轮真实采样，实际宽度为 K+1。
+     * @param info 本次加载的分片计划，预热时尚未发布。
+     * @param hidden 主模型隐藏维度。
      */
-    void PrepareVerification(Verification &state, uint32_t count) const {
+    void PrepareVerification(Verification &state, uint32_t count, const ModelInfo &info, int hidden) const {
         if (!count || count > draftLimit || draftLimit > Verification::maxDrafts)
             throw std::logic_error("invalid Qwen3.5 verification width");
 
@@ -1994,25 +2058,25 @@ private:
             state.addresses.push_back(data.cudaData);
         };
         bind(state.ids, DataType::FLOAT32, {1, int(draftLimit + 1)}, false);
-        bind(state.hidden, DataType::FLOAT16, {1, int(draftLimit + 1), model->embed_dim}, false);
-        bind(state.projection, DataType::FLOAT16, {1, int(draftLimit + 1), int(plan.vocabCount)}, false);
-        state.projection.Resize({1, int(count + 1), int(plan.vocabCount)});
+        bind(state.hidden, DataType::FLOAT16, {1, int(draftLimit + 1), hidden}, false);
+        bind(state.projection, DataType::FLOAT16, {1, int(draftLimit + 1), int(info.vocabCount)}, false);
+        state.projection.Resize({1, int(count + 1), int(info.vocabCount)});
         bind(state.positions, DataType::FLOAT32, {1, int(draftLimit + 1)}, false);
         state.positions.Resize({1, int(count + 1)});
         state.ids.Resize({1, int(count + 1)});
-        state.hidden.Resize({1, int(count + 1), model->embed_dim});
+        state.hidden.Resize({1, int(count + 1), hidden});
         bind(state.queries, DataType::INT32, {2}, false);
         bind(state.pageSizes, DataType::INT32, {2}, false);
         bind(state.pages, DataType::INT32, {kServicePositions / kvLayout.pageLen}, false);
         bind(state.tail, DataType::INT32, {1}, false);
 
-        const auto layers = plan.layerPlanId.size();
+        const auto layers = info.layerPlanId.size();
         if (state.states.empty()) {
             state.states.resize(layers);
             state.written.resize(layers);
         }
         for (size_t i = 0; i < layers; ++i) {
-            if (plan.layerPlanId[i] != 'L') continue;
+            if (info.layerPlanId[i] != 'L') continue;
             auto &pairs = state.states.at(i);
             if (pairs.empty()) pairs.resize(draftLimit);
             state.written.at(i).assign(count, 0);
@@ -2023,6 +2087,231 @@ private:
                      {1, recurrentLayout.heads, recurrentLayout.keyDim, recurrentLayout.valueDim}, true);
             }
         }
+    }
+
+    /**
+     * 获取本卡请求验证租约。每块存储始终占一个单位，槽零空闲时最先复用。
+     * @param graph 选定图时只可借用捕获地址，忙时保持原有租约不变。
+     * @return 可独占到本轮保留回调结束的存储，无法取得时为空。
+     */
+    std::shared_ptr<Verification> AcquireVerification(bool graph) {
+        auto lease = verificationPool->Acquire(1, [&](size_t) {
+            auto state = std::make_shared<Verification>();
+            state->slot = verificationSlots++;
+            return state;
+        });
+        if (graph && lease && lease->slot) return {};
+        return lease;
+    }
+
+    /** 图释放前本卡已确认静止，先销毁图和分页计划，再释放线性中转区。 */
+    void ReleaseVerificationGraph() {
+        if (!verificationGraph) return;
+        verificationGraph->graph.Invalidate();
+        ReleaseCudaAttentionGraphResources(verificationGraph.get());
+        verificationGraph.reset();
+    }
+
+    /**
+     * 将活跃状态转换成图内融合递推需要的 VK 物理布局。允许在图外更换请求地址。
+     * @param matrix 本卡独占的 FP16 矩阵，逻辑维度仍为 [1,H,K,V]。
+     */
+    void PrepareGraphMatrix(Data &matrix) const {
+        if (!recurrentLayout.Valid(matrix)) throw std::runtime_error("invalid verification matrix");
+        if (matrix.isLinearAttentionTransposed) return;
+        if (!FastllmLinearAttentionStateTransposeKVToVKFloat16(matrix))
+            throw std::runtime_error("cannot transpose verification matrix");
+        matrix.isLinearAttentionTransposed = true;
+    }
+
+    /**
+     * 找出图内所有缓存的真实设备首址。全注意力只绑定池，回放时按设备页表选择请求的页。
+     * @param spec 本卡验证图，逐层中转区按原始模型顺序持有。
+     * @return 已核对的固定地址。失效、重复及布局错误均须终止使用该图。
+     */
+    std::vector<const void *> VerificationBindings(const VerificationGraph &spec) const {
+        std::vector<const void *> result;
+        const auto &slot = *spec.slot;
+        size_t next = 0;
+        for (auto *tensor : {&slot.ids, &slot.hidden, &slot.projection, &slot.positions,
+                             &slot.queries, &slot.pageSizes, &slot.pages, &slot.tail})
+            if (tensor->cudaData != spec.outputs.at(next++))
+                throw std::runtime_error("moved verification graph input or output");
+        for (const auto &layer : slot.states) {
+            for (const auto &[window, matrix] : layer)
+                if (window.cudaData != spec.outputs.at(next++) || matrix.cudaData != spec.outputs.at(next++))
+                    throw std::runtime_error("moved verification graph snapshot");
+        }
+        std::unordered_set<const void *> used(spec.outputs.begin(), spec.outputs.end());
+        if (next != spec.outputs.size() || used.size() != spec.outputs.size() || used.count(nullptr))
+            throw std::runtime_error("invalid verification output addresses");
+        verificationWork->Check(used);
+        for (size_t i = 0; i < spec.order.size(); ++i) {
+            const auto &[key, value] = spec.layers.at(i);
+            const bool linear = spec.order[i] == 'L';
+            if (linear && (!convLayout.Valid(key) || !recurrentLayout.Valid(value) ||
+                           !value.isLinearAttentionTransposed))
+                throw std::runtime_error("invalid verification graph cache layout");
+            for (auto *data : {&key, &value}) {
+                const Data *owner = linear ? data : data->pagedKVCacheData;
+                if (!owner || !owner->cudaData || !used.insert(owner->cudaData).second)
+                    throw std::runtime_error("invalid verification graph cache binding");
+                result.push_back(owner->cudaData);
+            }
+        }
+        return result;
+    }
+
+    /**
+     * 捕获一条请求的 K+1 个位置，K 为本次加载的候选上限。预热和捕获都借用实际槽零。
+     * 临时提示只建立本卡图的活动状态和页池引用，不创建请求或采样。失败由加载清理流程隔离。
+     * @param q 已绑定本卡分片、词嵌入和集合通信的稠密模型。
+     * @param info 尚未发布的模型计划，记录与分片一致的层序和本卡词表大小。
+     */
+    void CaptureVerification(Qwen3_5Model &q, const ModelInfo &info) {
+        auto lease = AcquireVerification(true);
+        if (verificationGraph || !lease) throw std::logic_error("unavailable verification capture slot");
+        verificationGraph = std::make_unique<VerificationGraph>();
+        auto &spec = *verificationGraph;
+        auto &state = *lease;
+        const int width = int(draftLimit + 1);
+        const int start = 8;
+        spec.order = info.layerPlanId;
+        spec.layers.reserve(spec.order.size());
+        for (size_t i = 0; i < spec.order.size(); ++i) {
+            auto &pair = spec.layers.emplace_back(std::piecewise_construct,
+                std::forward_as_tuple(DataType::FLOAT16), std::forward_as_tuple(DataType::FLOAT16));
+            pair.first.SetKVCache();
+            pair.second.SetKVCache();
+        }
+        Data ignored(DataType::FLOAT32);
+        q.ForwardProcessTokens(std::vector<uint32_t>(start, 1), 0, spec.layers, ignored, true);
+        PrepareVerification(state, draftLimit, info, q.embed_dim);
+        spec.slot = &state;
+        spec.outputs = state.addresses;
+        state.pages.Resize({1});
+        state.pages.cpuIntDatas.clear();
+        for (size_t i = 0; i < spec.order.size(); ++i) {
+            auto &[key, value] = spec.layers[i];
+            if (spec.order[i] == 'L') {
+                PrepareGraphMatrix(value);
+                continue;
+            }
+            for (auto *cache : {&key, &value}) {
+                if (state.pages.cpuIntDatas.empty()) state.pages.cpuIntDatas = cache->pageIndex;
+                if (cache->pageIndex.size() != 1 || cache->pageIndex != state.pages.cpuIntDatas ||
+                    cache->lastPageLen != start || cache->pageLen < start + width)
+                    throw std::runtime_error("invalid verification graph seed pages");
+                cache->lastPageLen = start + width;
+                cache->Resize({kvLayout.heads, start + width, kvLayout.width});
+            }
+        }
+        state.queries.cpuIntDatas = {0, width};
+        state.pageSizes.cpuIntDatas = {0, 1};
+        state.tail.cpuIntDatas = {start + width};
+        spec.bindings = VerificationBindings(spec);
+
+        Data seed(DataType::FLOAT32, {1, 1}, std::vector<float>{1});
+        seed.ToDevice(DataDevice::CUDA, {parallel.device});
+        auto *token = static_cast<const float *>(seed.cudaData);
+        const std::vector<uint32_t> candidates(draftLimit, 1);
+        if (!FastllmCudaPreparePagedVerification(state.ids, state.positions, state.queries,
+                state.pageSizes, state.pages, state.tail, start, token, candidates))
+            throw std::runtime_error("invalid verification graph seed");
+        auto enqueue = [&] {
+            state.recurrentRows = 0;
+            state.hiddenWritten = false;
+            for (auto &flags : state.written) std::fill(flags.begin(), flags.end(), 0);
+            Qwen3_5Model::ProcessTrace trace;
+            trace.recordLayers = false;
+            trace.verification = &state;
+            trace.hidden = &state.hidden;
+            trace.work = &verificationWork->work;
+            trace.verificationGraphOwner = &spec;
+            trace.progress = &spec.progress.emplace(spec.order, width);
+            q.ForwardProcessTokens(candidates, start, spec.layers, state.projection, false, &trace, token);
+            if (!spec.progress->Complete() || !state.hiddenWritten || spec.bindings != VerificationBindings(spec))
+                throw std::runtime_error("incomplete verification graph capture");
+            for (size_t i = 0; i < spec.order.size(); ++i) {
+                if (spec.order[i] != 'L') continue;
+                for (size_t k = 0; k < draftLimit; ++k) {
+                    const auto &[window, matrix] = state.states.at(i).at(k);
+                    if (state.written.at(i).at(k) != 3 || !convLayout.Valid(window) ||
+                        !recurrentLayout.Valid(matrix) || !matrix.isLinearAttentionTransposed)
+                        throw std::runtime_error("incomplete verification graph snapshots");
+                }
+            }
+        };
+        spec.graph.Capture(cudaStreamPerThread, enqueue, [] {
+            RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "finish verification graph warmup");
+        });
+        spec.written = state.written;
+        spec.recurrentRows = state.recurrentRows;
+        for (size_t i = 0; i < spec.order.size(); ++i) {
+            if (spec.order[i] == 'L') continue;
+            ReleasePagedCacheReferences(spec.layers[i].first, true);
+            ReleasePagedCacheReferences(spec.layers[i].second, true);
+        }
+    }
+
+    /**
+     * 图外准备真实输入并提交一次验证。KV 直接写请求后缀，状态只在本卡的活动槽与中转区间复制。
+     * @param req 当前代次请求，已独占验证段所需各页。
+     * @param item 已选择本卡验证图规格的解码区间。
+     * @param state 等待保留结果的真实槽零，归还前禁止下一次写入。
+     * @param ids 图外预测的 K 个候选，真实首项取自本卡设备槽。
+     * @param updates 复用捕获时核实过的写入记录，流完成且布局有效后才能发布。
+     */
+    void ReplayVerification(Request &req, const BatchItem &item, Verification &state,
+                            const std::vector<uint32_t> &ids, Qwen35CacheProgress &updates) {
+        auto &spec = *verificationGraph;
+        spec.graph.RequireWritable(cudaStreamPerThread);
+        if (&state != spec.slot || state.slot || spec.order != plan.layerPlanId || state.addresses != spec.outputs ||
+            spec.bindings != VerificationBindings(spec) || !spec.progress || !spec.progress->Complete() ||
+            ids.size() != draftLimit || item.count != draftLimit + 1)
+            throw std::runtime_error("unavailable verification graph binding");
+        if (!FastllmCudaPreparePagedVerification(state.ids, state.positions, state.queries,
+                state.pageSizes, state.pages, state.tail, item.start, item.decodeToken, ids))
+            throw std::runtime_error("invalid verification graph input");
+
+        auto transfer = [](Data &to, const Data &from) {
+            if (!from.cudaData || !to.cudaData || from.cudaData == to.cudaData ||
+                to.dataType != from.dataType || to.dims != from.dims || to.GetBytes() != from.GetBytes())
+                throw std::runtime_error("invalid verification graph transfer");
+            RequireWorkerCuda(cudaMemcpyAsync(to.cudaData, from.cudaData, from.GetBytes(),
+                cudaMemcpyDeviceToDevice, cudaStreamPerThread), "copy verification graph state");
+        };
+        for (size_t i = 0; i < spec.order.size(); ++i) {
+            auto &[key, value] = req.cache->layers.at(i);
+            auto &[history, matrix] = spec.layers[i];
+            if (spec.order[i] == 'F') {
+                if (key.pagedKVCacheData != history.pagedKVCacheData ||
+                    value.pagedKVCacheData != matrix.pagedKVCacheData)
+                    throw std::runtime_error("verification graph KV pool changed");
+                continue;
+            }
+            PrepareGraphMatrix(value);
+            transfer(history, key);
+            transfer(matrix, value);
+        }
+
+        spec.graph.Launch(cudaStreamPerThread);
+        for (size_t i = 0; i < spec.order.size(); ++i) {
+            if (spec.order[i] != 'L') continue;
+            auto &[key, value] = req.cache->layers.at(i);
+            const auto &[history, matrix] = spec.layers[i];
+            transfer(key, history);
+            transfer(value, matrix);
+            for (auto &[window, snapshot] : state.states.at(i)) {
+                window.cacheUid = key.cacheUid;
+                snapshot.cacheUid = value.cacheUid;
+                snapshot.isLinearAttentionTransposed = true;
+            }
+        }
+        state.hiddenWritten = true;
+        state.written = spec.written;
+        state.recurrentRows = spec.recurrentRows;
+        updates = *spec.progress;
     }
 
     /**
@@ -2259,13 +2548,15 @@ private:
      * @param verification 预测验证时独占的本卡存储，普通前向为空。
      * @param batchWrites 等长批次内借用的本行逐层进度，由外层统一登记待确认区间。
      * @param ids 等长批次已生成的本行候选，随结果移交给回退回调。其他路径在本行内准备。
+     * @param replay 本行已经按协调器计划选定验证图，不可在提交后回退。
      * @return 已完成范围及新增页数，空表示交由原线程跟踪完成。提交后出错时隔离本卡。
      */
     std::optional<Result<ItemProgress>> RunItem(Request &req, const BatchItem &item, Data &scores,
                                                 uint32_t row, uint32_t rows, ForwardTail *pending,
                                                 const std::shared_ptr<Verification> &verification,
                                                 Qwen35CacheProgress *batchWrites = nullptr,
-                                                std::vector<uint32_t> ids = std::vector<uint32_t>()) {
+                                                std::vector<uint32_t> ids = std::vector<uint32_t>(),
+                                                bool replay = false) {
         const bool prefill = item.phase == Phase::Prefill;
         const uint32_t end = item.start + item.count;
         const bool sample = item.sampleStep.has_value();
@@ -2350,6 +2641,10 @@ private:
                 if (batchWrites) TraceVerificationStage("verify", item, rows / item.count);
                 trace.progress = &updates;
                 auto forward = [&] {
+                    if (replay) {
+                        ReplayVerification(req, item, *verification, ids, updates);
+                        return;
+                    }
                     model->ForwardProcessTokens(ids, item.start, req.cache->layers, logits, !sample, &trace,
                                                 item.decodeToken);
                 };
@@ -2449,6 +2744,16 @@ private:
                 if (verification) {
                     CheckVerification(req, *verification, item.draftCount);
                     TraceVerificationInput(req, item, *verification, ids);
+                    if (replay) {
+                        verificationGraph->graph.Confirm();
+                        ++verificationGraph->replays;
+                        if (std::getenv("WEAVEINFER_QWEN35_MTP_TRACE"))
+                            std::fprintf(stderr, "QWEN35_VERIFY_GRAPH replay rank=%u start=%u width=%u\n",
+                                         parallel.rank, item.start, item.count);
+                    } else if (verificationGraph && std::getenv("WEAVEINFER_QWEN35_MTP_TRACE")) {
+                        std::fprintf(stderr, "QWEN35_VERIFY_GRAPH eager rank=%u start=%u width=%u\n",
+                                     parallel.rank, item.start, item.count);
+                    }
                 } else TraceItem(req, item, ids);
                 if (!releaseTraceDir.empty() && !item.start)
                     TraceProgress(ItemPath(req, item, releaseTraceDir, "initial"), req, ids);
@@ -2776,13 +3081,18 @@ public:
             return ExecutorError{Code::UNSUPPORTED, Scope::Batch, "unexpected expert parallel input"};
         if (isolated || !model) return ExecutorError{Code::NOT_READY, Scope::Worker, "model unavailable"};
         const bool padded = input.graphRows == 4 && input.items.size() == 3 && paddingPage >= 0;
+        const bool verificationReplay = input.graphRows == 1 && input.items.size() == 1 &&
+            input.items.front().phase == Phase::Decode && draftLimit &&
+            input.items.front().draftCount == draftLimit && input.items.front().count == draftLimit + 1 &&
+            input.items.front().sampleStep && *input.items.front().sampleStep >= 2 &&
+            verificationGraph && verificationGraph->graph.Active();
         if (input.graphRows && (!graphReady || input.graphRows > plan.capacity.slots || input.release ||
                                 (input.graphRows != 1 && input.graphRows != 2 && input.graphRows != 4) ||
                                 (!padded && input.graphRows != input.items.size()) || input.allowInputRejection ||
-                                std::any_of(input.items.begin(), input.items.end(),
+                                (!verificationReplay && std::any_of(input.items.begin(), input.items.end(),
                                             [](const auto &item) {
                                                 return item.phase != Phase::Decode || item.draftCount || item.count != 1;
-                                            })))
+                                            }))))
             return ExecutorError{Code::UNSUPPORTED, Scope::Worker, "unavailable scheduled decode graph"};
         if (tail) return ExecutorError{Code::BUSY, Scope::Batch, "batch in flight"};
         if (input.release) {
@@ -2823,7 +3133,7 @@ public:
                 item.phase != (prefill ? Phase::Prefill : Phase::Decode) ||
                 item.draftCount > draftLimit || (prefill && item.draftCount) ||
                 (!prefill && item.count != 1 + item.draftCount) ||
-                (item.draftCount && (!req.draft || !item.prepareDraft || input.graphRows || !item.decodeId)) ||
+                (item.draftCount && (!req.draft || !item.prepareDraft || (input.graphRows && !verificationReplay) || !item.decodeId)) ||
                 (req.draft && !item.prepareDraft) ||
                 item.sampleStep.has_value() != (end >= length) || (item.sampleStep && *item.sampleStep != req.nextStep))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid step, range or context", item.key};
@@ -2868,14 +3178,10 @@ public:
                 const auto &item = input.items[i];
                 if (!item.draftCount) continue;
                 try {
-                    leases[i] = verificationPool->Acquire(1, [&](size_t) {
-                        auto state = std::make_shared<Verification>();
-                        state->slot = verificationSlots++;
-                        return state;
-                    });
+                    leases[i] = AcquireVerification(verificationReplay);
                     if (!leases[i])
                         return ExecutorError{Code::BUSY, Scope::Batch, "verification workspace still in use"};
-                    PrepareVerification(*leases[i], item.draftCount);
+                    PrepareVerification(*leases[i], item.draftCount, plan, model->embed_dim);
                 } catch (const std::exception &e) {
                     return Isolate(*requests[i], item, {Code::RESOURCE_UNKNOWN, Scope::Worker, e.what()});
                 }
@@ -2902,7 +3208,16 @@ public:
             std::all_of(input.items.begin(), input.items.end(), [&](const auto &item) {
                 return item.draftCount && item.count == input.items.front().count;
             });
-        if (input.graphRows) {
+        if (verificationReplay) {
+            auto result = RunItem(*requests.front(), input.items.front(), *scores, 0, uint32_t(rows.size()),
+                                  nullptr, leases.front(), nullptr, {}, true);
+            if (!result)
+                return Isolate(*requests.front(), input.items.front(),
+                               {Code::RESOURCE_UNKNOWN, Scope::Worker, "unexpected deferred verification graph"});
+            if (auto *error = std::get_if<ExecutorError>(&*result))
+                return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
+            report.items.emplace_back(input.items.front().key, std::move(*result));
+        } else if (input.graphRows) {
             if (auto error = RunGraphBatch(requests, input, *scores, report))
                 return BatchSubmission{std::nullopt, Completion<BatchReport>(*error)};
         } else if (equalVerification) {
@@ -3106,6 +3421,12 @@ public:
             try {
                 if (paddingPage >= 0 && !CheckOwnership(true))
                     throw std::runtime_error("invalid graph padding ownership");
+                if (verificationGraph) {
+                    const auto replays = verificationGraph->replays;
+                    ReleaseVerificationGraph();
+                    std::fprintf(stderr, "QWEN35_VERIFY_GRAPH unloaded rank=%u width=%u replays=%llu\n",
+                                 parallel.rank, draftLimit + 1, static_cast<unsigned long long>(replays));
+                }
                 model->ReleaseProcessGraph();
                 if (paddingPage >= 0) {
                     for (int i = 0; i < model->block_cnt; ++i) {

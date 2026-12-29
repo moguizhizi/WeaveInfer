@@ -4919,9 +4919,10 @@ namespace weaveinfer {
          * @param group 每个 KV 头对应的查询头数。
          * @param layer 从零开始的模型层号。
          * @param device 当前 Worker 所属设备。
+         * @param graphOwner 图预热及捕获时的计划所有者，普通验证为空。
          */
         static void Qwen35VerificationAttention(Qwen3_5Model::ProcessVerification &state, Data &q,
-                Data &key, Data &value, Data &output, int group, int layer, int device) {
+                Data &key, Data &value, Data &output, int group, int layer, int device, const void *graphOwner) {
             if (q.dims.size() != 3 || q.dims[1] <= 1 || q.dims[2] <= 0 || q.dataType != DataType::FLOAT16 ||
                 !q.cudaData || !output.cudaData || q.cudaData == output.cudaData || output.dataType != q.dataType ||
                 output.dataDevice != DataDevice::CUDA || output.expansionSize < q.Count(0) ||
@@ -4942,6 +4943,8 @@ namespace weaveinfer {
             call.inited = layer > 0;
             call.sync = false;
             call.hostPageTableCurrent = true;
+            call.enableCudaGraph = graphOwner != nullptr;
+            call.graphResourceOwner = graphOwner;
             call.q = &q;
             call.kCaches = &key;
             call.vCaches = &value;
@@ -5186,7 +5189,8 @@ namespace weaveinfer {
                     preparePagedAttentionQ(*q, kCaches.dataType);
                 if (verify) {
                     Qwen35VerificationAttention(*verify, qForAttention, kCaches, vCaches,
-                                                *attenOutput, group, layerIdx, runner.DeviceId());
+                                                *attenOutput, group, layerIdx, runner.DeviceId(),
+                                                trace->verificationGraphOwner);
                 } else {
                     Qwen3CudaGeneratePagedBatchParams(
                         runner, qForAttention, *batchPastKeys, batch,
@@ -10876,6 +10880,8 @@ namespace weaveinfer {
                         }
                     }
                     if (!fusedMultiTokenConvSilu) {
+                        if (verify && trace->verificationGraphOwner)
+                            throw std::runtime_error("verification graph requires fixed convolution storage");
                         Qwen3CudaCat(cudaRunner, pastKey, *qkvConvInputForConv, -1, convInputWithCache);
                         Qwen35CudaConv1DPerChannel(cudaRunner, convInputWithCache,
                                                    *requireLocal(weight[conv1dWeightName], conv1dWeightName),
@@ -12440,7 +12446,8 @@ namespace weaveinfer {
         if (verify) {
 #ifdef USE_CUDA
             // 捕获范围以外准备输入。首项始终由本卡采样槽提供，候选和页号通过内核参数传递。
-            if (!FastllmCudaPreparePagedVerification(ids, verify->positions, verify->queries,
+            if (!trace->verificationGraphOwner &&
+                !FastllmCudaPreparePagedVerification(ids, verify->positions, verify->queries,
                     verify->pageSizes, verify->pages, verify->tail, start, deviceToken, tokens))
                 throw std::runtime_error("invalid Qwen3.5 verification inputs");
 #else

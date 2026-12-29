@@ -231,6 +231,7 @@ namespace weaveinfer {
             std::function<void(int, const char *, const Data &)> heads;
             Data *hidden = nullptr; ///< 开启预测时借用本请求的 FP16 [1,T,H] 目标，保存归一化后的实际输入隐状态。
             ProcessVerification *verification = nullptr; ///< 只在一次 K+1 行的主模型验证中借用，普通前向为空。
+            const void *verificationGraphOwner = nullptr; ///< 仅图预热及捕获借用，输入已在图外就绪，分页计划由图实例负责释放。
             ProcessVerificationWork *work = nullptr; ///< 仅在当前验证前向借用，按流顺序覆盖，不延长至保留回调。
         };
 

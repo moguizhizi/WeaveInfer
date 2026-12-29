@@ -951,6 +951,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q11e](#tp-04q11e) | [稠密模型误报专家并行](../docs/tp/IMPLEMENTATION_PLAN.md#family-features) | 已补 C++ TP2 主机检查 | 待编译及运行 0/1 | 未验收 | 拒绝错误身份并核对整组卸载次数 |
 | [TP-04Q11f](#tp-04q11f) | [容量不足与缓存配置矛盾同时出现](../docs/tp/IMPLEMENTATION_PLAN.md#family-features) | 已补 C++ TP4 主机检查 | 待编译及运行 0/2 | 未验收 | 首卡容量不足时，已加载卡的主机或磁盘前缀能力冲突必须阻止降档重试 |
 | [TP-04Q11g](#tp-04q11g) | [兼容会话的设备采样能力](../docs/tp/IMPLEMENTATION_PLAN.md#compat-device-sampling) | Python 正式会话接模拟协调器 | 4 例后台通过 | 验收成功 | 两种模型完整报告、缺随机采样、非根卡缺设备采样。仅覆盖 Python 侧 |
+| [TP-04Q11h](#tp-04q11h) | [兼容入口单次生成与卸载的逐卡归还回执](../docs/tp/IMPLEMENTATION_PLAN.md#compat-release-evidence) | Python 正式入口接模拟进程 | 9/9 模拟通过 | 验收成功 | 仅覆盖 Qwen3 和 Qwen2 MoE 的回执判定，设备释放另验 |
+| [TP-04Q11i](#tp-04q11i) | [常驻兼容会话归还异常隔离](../docs/tp/IMPLEMENTATION_PLAN.md#compat-release-evidence) | Python 正式会话接模拟协调器 | 3/3 新增反例通过 | 验收成功 | 仅覆盖错误身份、占用字段类型和卸载成员变更时的隔离与回收 |
 | [TP-04Q12](#tp-04q12) | [10.2 必要能力缺失时的错误反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-extensions) | 已接文本入口、稠密与 MoE 采样准入及进程组提交前检查 | 待验证 | 未验收 | 核对不支持请求所需能力时明确返回错误，禁止静默忽略。未使用该能力的请求仍按原语义处理 |
 | [TP-04Q12a](#tp-04q12a) | [文本入口拒绝图文输入](../docs/tp/IMPLEMENTATION_PLAN.md#tp-model-features) | 已接 Python 请求准备和 HTTP 校验 | 7 例后台通过 | 验收成功 | 仅检查模板调用前的拒绝及纯文本对照 |
 | [TP-04Q12b](#tp-04q12b) | 随机采样能力不足的单请求拒绝 | 已接 C++ 生成准入 | 待编译及运行 | 未验收 | 主机检查有无随机采样能力时的准入、序号、取消和卸载 |
@@ -4975,6 +4977,14 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04q11g"></a>
 
 **TP-04Q11g｜兼容会话的设备采样能力**　2026-12-29 后台运行 [Python 模拟会话](../test/distributed/test_qwen3_session.py)。`20261229T103251Z_gpu_compat_v1_static_2aa84a3d` 新增 4 项通过，覆盖稠密、MoE 两个成功场景以及根卡缺随机采样、其他卡缺设备采样。C++ 加载回执和 GPU 运行分别按原条目验收。
+
+<a id="tp-04q11h"></a>
+
+**TP-04Q11h｜兼容单次入口逐卡回执**　2026-12-29 后台记录 `20261229T202950Z_qwen35_tp_generate_25109941` 的 40 例中，9 例核对兼容路径。Qwen3 和 Qwen2 MoE 均按设备 1、0 的顺序接受完整回执，拒绝错序、重复 PID、生成后非零占用、少卡、缺失卸载记录、数字冒充活动标记和布尔值冒充字节数。各卡由 Python 模拟，未加载模型。
+
+<a id="tp-04q11i"></a>
+
+**TP-04Q11i｜常驻兼容会话归还异常隔离**　2026-12-29 后台记录 `20261229T202949Z_iwLegacy_session_4ccfce7c` 的 17 例中，新增 3 例分别在就绪、生成、卸载时注入布尔设备号、布尔 Token 数和颠倒的成员顺序，均验证调用失败且进程组已回收。保留旧协议省略卸载名单和显存字节数为浮点零的兼容性。
 
 <a id="tp-04q12"></a>
 

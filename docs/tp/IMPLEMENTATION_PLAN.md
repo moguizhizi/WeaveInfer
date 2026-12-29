@@ -1853,6 +1853,16 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 
 [后台入口](../../test/distributed/launch_qwen35_process.sh)使用 Bash。用 `--model-features-only --fixtures-only` 运行 [Python 检查](../../test/distributed/run_model_features.py)，分别检查 20 个会话场景和 7 个文本入口场景。使用 `--model-features-only --build <已有产物目录>` 运行 [C++ 主机检查](../../test/distributed/qwen35_validation.cpp)，其中 20 例检查分片、能力帧、磁盘依赖、交集和回滚，2 例检查拒绝及继续准入。设备验收沿用 [C++ 多卡执行](../../test/distributed/qwen35_group_check.cpp)和 [Python 主机缓存回载](../../test/distributed/run_host_prefix.py)，分别核对前缀关闭和主机缓存启用时的真实应答。
 
+<a id="compat-release-evidence"></a>
+
+#### Qwen3 与 Qwen2 MoE 兼容入口的逐卡归还证据
+
+[C++ 协调器](../../tools/src/tp_generate.cpp)在生成结束和卸载后分别返回逐卡占用。每条记录对应启动列表中同一位置的 Worker，表示本次请求已解除占用。其他请求及仍由前缀缓存持有的资源可以继续使用，无需追加全组查询。
+
+- [Python 单次入口](../../tools/weaveinfer/qwen3_process_chat.py)按启动设备顺序核对 Rank、设备号和唯一 PID。生成与卸载两份记录须各自齐全，活动标记为假，Token 数、容量和显存字节数为零。兼容协议将字节数编码为双精度数，仅该字段兼容浮点零。任一证据异常都不能交付成功结果。
+- [Python 常驻客户端](../../tools/weaveinfer/qwen3_process_session.py)沿用相同的类型与占用检查。生成回执绑定就绪时的成员。旧协议卸载帧可省略成员列表，若返回则必须与就绪时一致。发现矛盾后关闭会话并回收模拟或原生子进程。
+- [单次入口回归](../../test/distributed/run_qwen35_tp_generate.py)用 Bash 后台选项 `--tp-generate-only --fixtures-only` 启动 [Python 模拟进程](../../test/distributed/qwen35_entry_fixture.py)。[常驻会话回归](../../test/distributed/test_qwen3_session.py)使用本地套接字检查错误回执及进程回收。验收范围见 [TP-04Q11h](../../project/TODO.md#tp-04q11h) 和 [TP-04Q11i](../../project/TODO.md#tp-04q11i)。C++ 执行与设备资源释放另行实测。
+
 <a id="compat-device-sampling"></a>
 
 #### Qwen3 与 Qwen2 MoE 普通 TP 的设备采样

@@ -291,7 +291,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 **当前阶段**　按[两阶段交付范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#delivery-scope)开发和验收公共进程框架、Qwen3.5 稠密与 MoE、Qwen3 和 Qwen2 MoE 现有兼容路径。[逐卡能力上报](#tp-04q11)、[指定停止条件](#tp-04aa3)和[重复惩罚](#tp-04ob7)已接入，仍待编译和实机验证。[单副本协调进程重建](#tp-04at3b)已接入。[Worker 组重建](#tp-04ar1)和[协调进程重建](#tp-04at2)已接逐卡检查，待编译和实机验证。
 
-**[M1、M2 编码范围与 M3 验证顺序](../docs/tp/IMPLEMENTATION_PLAN.md#m1-m2-handoff)**　当前模型已接入的配置待编译和实机验收。普通 TP 仍使用 [Rank 0 广播](#tp-04ob3)，[独立采样对照](#tp-04oc9)仅限固定负载。区分[页池布局限制](#tp-04l23d)、[随机 MTP 算法待定](#tp-04an8)与已写好但尚未运行的设备用例。
+**[M1、M2 编码范围与 M3 验证顺序](../docs/tp/IMPLEMENTATION_PLAN.md#m1-m2-handoff)**　当前支持组合已进入待编译阶段。先验证[普通 TP 归还与续算](#tp-04l21l4)、[四卡恢复重试](#tp-04w2e)和[专家卡余量](#tp-04c4e30)，再验[设备前缀](#tp-04c4e25)、[主机回载](#tp-04c4e28)和[磁盘回载](#tp-04c4e29)。普通 TP 仍使用 [Rank 0 广播](#tp-04ob3)，[独立采样对照](#tp-04oc9)仅限固定负载。区分[页池布局限制](#tp-04l23d)、[随机 MTP 算法待定](#tp-04an8)与已写好但尚未运行的设备用例。
 
 **后续阶段暂不开发**　其他模型、平台及其余存量能力迁移、[默认入口切换](#tp-04j)和[旧后端移除](#tp-04)保留原验收要求，不计入当前交付缺口。当前阶段结束或等待外部验证时，不自动启动后续阶段。本节是当前状态的唯一入口，任务依赖见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#rollout-inventory)。
 
@@ -455,8 +455,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4e18](#tp-04c4e18) | [专家组 HTTP 并发与独立取消](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-concurrency) | Python 已接真实本机 HTTP 服务和模拟进程 | 8/8 模拟通过 | 验收成功 | EP2、EP4 直接提交、SSE、限流、取消、逐卡负载及乱序收尾 |
 | [TP-04C4e19](#tp-04c4e19) | [专家组实际并发组批与状态归属](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-native) | 已接 C++ 逐卡记录，已补四组设备用例 | 待编译及 GPU 验证 | 未验收 | 同一常驻组并发生成，核对按卡绑定、组批、逐请求结果和回收 |
 | [TP-04C4e20](#tp-04c4e20) | [专家组按卡生成证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-native) | 已接独立请求与逐轮、逐卡校验 | 28/28 模拟通过 | 验收成功 | 核对归属、空闲卡、通信行数、采样步、释放、准确性逐级接受和证据缺失 |
-| [TP-04C4e21](#tp-04c4e21) | [专家组启动容量回执判读](../docs/tp/IMPLEMENTATION_PLAN.md#ep-startup-gate) | Python 逐卡检查限制来源、降档类型和重载 | 验收成功（20/20 模拟，含原执行器回归） |
-| [TP-04C4e22](#tp-04c4e22) | [专家通信前的容量确认](../docs/tp/IMPLEMENTATION_PLAN.md#ep-startup-gate) | C++ 执行器已接 NCCL 组内裁决和 EP2、EP4 检查 | 0/4 待编译和多卡验收 |
+| [TP-04C4e21](#tp-04c4e21) | [专家组启动容量回执判读](../docs/tp/IMPLEMENTATION_PLAN.md#ep-startup-gate) | Python 逐卡检查限制来源、降档类型和重载 | 20/20 模拟通过 | 验收成功 | 仅覆盖报告判定及原执行器模拟回归 |
+| [TP-04C4e22](#tp-04c4e22) | [专家通信前的容量确认](../docs/tp/IMPLEMENTATION_PLAN.md#ep-startup-gate) | C++ 执行器已接 NCCL 组内裁决和 EP2、EP4 检查 | 待编译及多卡验证 0/4 | 未验收 | 核对受限卡、失败类型、拒绝后清理与恢复预算后的重载 |
 | [TP-04C4e23](#tp-04c4e23) | [专家组设备前缀入口](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix) | Python 已接正式配置及逐卡校验 | 42/42 入口模拟通过 | 验收成功 | 仅入口和协议，含 EP 显式快照间隔，设备命中另验 |
 | [TP-04C4e24](#tp-04c4e24) | [归属卡前缀页预算](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix) | C++ 已接逐卡领取上限、共享页去重和回收 | 待编译及主机验证 | 未验收 | 双卡同一输入，一卡两请求共享，另一卡分块重算 |
 | [TP-04C4e25](#tp-04c4e25) | [专家组设备前缀冷暖对照](../docs/tp/IMPLEMENTATION_PLAN.md#expert-prefix) | 已接本卡快照、按边界组批和整组清空 | 待编译及 GPU 验证 | 未验收 | EP2、EP4 检查冷启动、首卡复用、清空后重算及输出 |

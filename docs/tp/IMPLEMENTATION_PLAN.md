@@ -2169,7 +2169,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 1. 首阶段只在没有在途、等待或待清理请求时响应组故障。[服务线程](../../tools/src/tp_service_io.h)保留原有连接、命令序号和取消关联，控制线程报告旧组不可用，安全回收后等待指定间隔，关停可打断等待。
 2. 每次尝试按原设备顺序重新创建整个通信组。按首轮成功的并发、Token 和分块配置加载模型。逐卡复核运行时、设备、权重分片、功能声明及页容量。新建执行器和缓存池，禁止恢复旧组缓存引用。
 3. 每次创建都消耗一次额度，包括握手、加载或能力检查失败。先回收本次所有进程，再判断能否重试。重建成功后累计次数不清零。新组就绪事件携带累计尝试序号和新组成员，初始启动记录保留原身份。次数耗尽或回收不确定时报告错误并停止。
-4. [C++ 控制专项](../../tools/src/tp_check.cpp)由 [Python 会话检查](../../test/distributed/run_session_io.py)核实重建、清理和次数，见 [TP-04AR2a](../../project/TODO.md#tp-04ar2a)。在途请求分类、真实权重重载和服务路由分别验收。
+4. [C++ 控制专项](../../tools/src/tp_check.cpp)由 [Python 重建检查](../../test/distributed/run_session_rebuild.py)通过 `--session-rebuild-only --build` 指向已有产物，单独核实 7 项重建、清理和次数用例，见 [TP-04AR2a](../../project/TODO.md#tp-04ar2a)。在途请求分类、真实权重重载和服务路由分别验收。
 
 <a id="worker-recovery-service"></a>
 
@@ -3561,7 +3561,8 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [C++ 公共解码](../../tools/src/tp_session_json.h)检查完整对象、UTF-8 文本和数值范围。合法 JSON 每个字符串外的冒号对应一个字段，逐层统计解析后保留的键数，识别重复键造成的覆盖。检查发生在[常驻消息分发](../../tools/src/tp_service_io.h)、[单次请求读取](../../tools/src/tp_generate.cpp)和[既有 MoE 通道](../../tools/src/moe_generate.cpp)交给业务逻辑之前。各模型保留自己的执行器和请求参数约束。
 - [Python 会话收发](../../tools/weaveinfer/tp_session_io.py)在登记前完成请求编码和长度检查。同步与并发响应及[单次报告](../../tools/weaveinfer/qwen3_process_chat.py)都在分发前拒绝重复键、非有限值和非法文本。[常驻会话](../../tools/weaveinfer/qwen3_process_session.py)和[专家会话](../../tools/weaveinfer/qwen_moe_process_session.py)制作本地请求副本时也核对序列化后的字段。长度头、取消标识和提交顺序不变。
-- [Python 检查](../../test/distributed/run_session_json.py)经 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--session-json-only`。添加 `--fixtures-only` 运行 29 项 Python 检查，或用 `--build` 指向已有 [C++ 检查器](../../tools/src/tp_check.cpp)运行 12 项主机检查。全模型双向联调独立验收。
+- 并发会话按唯一读者完成校验并交付应答的单调时刻判断通信期限。调用者因回调延迟而超过截止时间时，仍按原顺序消费已按时入队的 Token、负载、终帧和故障。队列为空且已到期，或帧交付时已到期，均报通信超时。中间帧不延长时限，C++ 请求自身的执行期限和取消规则不变。
+- [Python 检查](../../test/distributed/run_session_json.py)经 [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--session-json-only`。添加 `--fixtures-only` 运行 33 项 Python 检查（含 4 项回调与收包时限交错），或用 `--build` 指向已有 [C++ 检查器](../../tools/src/tp_check.cpp)运行 12 项主机检查。全模型双向联调独立验收。
 
 <a id="worker-frame-header"></a>
 

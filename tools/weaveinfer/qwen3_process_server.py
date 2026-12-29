@@ -718,12 +718,20 @@ class ChatHandler(BaseHTTPRequestHandler):
             self.end_headers()
             self._sse_data(chunk(dict(role="assistant", content="")))
 
+        def stopped():
+            # 原生超时可能先于 HTTP 定时线程完成。已按时成功收尾的请求仍须排空有效文本。
+            if not job.done.is_set() and not job.cancel.is_set() and time.monotonic() >= job.deadline:
+                service.cancel(job.id, 504, "request deadline exceeded", expected_job=job)
+            return job.cancel.is_set() or (job.done.is_set() and job.status in (499, 504))
+
         while True:
             if self._disconnected():
                 service.cancel(job.id, 499, "client disconnected", expected_job=job)
                 return
-            if time.monotonic() >= job.deadline and not job.done.is_set():
-                service.cancel(job.id, 504, "request deadline exceeded", expected_job=job)
+            if stopped():
+                if job.done.wait(0.05):
+                    break
+                continue
             try:
                 text = job.events.get(timeout=0.05)
             except queue.Empty:
@@ -739,9 +747,14 @@ class ChatHandler(BaseHTTPRequestHandler):
                         self.wfile.flush()
                         heartbeat = time.monotonic()
                     continue
+            # 取队列和写响应头均可能阻塞。取消后不再启动新流或发送尚未交付的增量。
+            if stopped():
+                continue
             if not started:
                 start()
                 started = True
+                if stopped():
+                    continue
             self._sse_data(chunk(dict(content=text)))
 
         if job.status != 200:

@@ -82,16 +82,31 @@ def main():
     conn.sendall(packet)
     if not inject:
         (root / "sent").touch()
+    diagnostic = mode in ("query", "split")
+    if diagnostic and not inject:
+        if receive(conn) != (EXECUTE, session, 4, struct.pack("<I", 5) + bytes(24)):
+            raise ValueError("expected one worker query")
+        snapshot = struct.pack("<I16sQQIIIQQQI", 5, bytes(16), 0, 0, 8, 0, 0, 2, 2, 128 + rank, 0)
+        message = frame(REPLY, session, 4, snapshot)
+        if mode == "split":
+            # 分别在帧头、正文中间停下，等主机收到批次后才允许补齐。
+            cut = 13 if rank else 51
+            conn.sendall(message[:cut])
+            (root / "partial_query").touch()
+            wait_for((root / "finish_query").exists)
+            message = message[cut:]
+        conn.sendall(message)
     try:
         following = receive(conn)
     except (EOFError, ConnectionResetError):
-        if mode == "ok":
+        if mode == "ok" or diagnostic:
             raise
         return
-    if mode != "ok" or following != (SHUTDOWN, session, 4, b""):
+    shutdown = 5 if diagnostic else 4
+    if (mode != "ok" and not diagnostic) or following != (SHUTDOWN, session, shutdown, b""):
         (root / "unexpected_dispatch").touch()
         raise ValueError("unexpected dispatch after failure")
-    conn.sendall(frame(BYE, session, 4))
+    conn.sendall(frame(BYE, session, shutdown))
 
 
 if __name__ == "__main__":

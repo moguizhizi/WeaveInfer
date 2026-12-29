@@ -12,7 +12,7 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 from test_control_exit_worker import workers
 
-CASES = tuple(f"{mode}_{rank}" for mode in ("ok", "exit", "short", "cuda", "nccl", "mixed", "stale")
+CASES = tuple(f"{mode}_{rank}" for mode in ("ok", "exit", "short", "cuda", "nccl", "mixed", "stale", "query", "split")
               for rank in (0, 1))
 # 正式协议的分类编号和首个原生码，-1 表示本用例预期不携带原生码。
 DEVICE_ERRORS = {"device_cuda": (13, 700), "device_cuda_cleanup": (16, 700),
@@ -55,6 +55,15 @@ def verify_reply(packet, rank, mode, directory):
     require(offset == len(data), "unclaimed suffix")
 
 
+def snapshot(sock, rank, directory):
+    """/** 单独记录已返回卡的资源快照，不能把它交付为另一张卡的批次数据。 */"""
+    kind, session, seq, payload = receive(sock)
+    (directory / "query.bin").write_bytes(payload)
+    require((kind, session, seq) == (46, 123, 4) and
+            struct.unpack("<I16sQQIIIQQQI", payload) == (5, bytes(16), 0, 0, 8, 0, 0, 2, 2, 128 + rank, 0),
+            "wrong diagnostic result")
+
+
 def fixture(directory, name, row):
     """/** 启动真实 Python 子进程，使用已有协议握手，只放行一张卡的完整回执。 */"""
     mode, target = name.split("_")
@@ -77,6 +86,15 @@ def fixture(directory, name, row):
         verify_reply(receive(sockets[1 - target]), 1 - target, "ok", directory)
         wait_for((directory / "blocked").exists)
         require(peers[target].poll() is None, "fault before gate")
+        diagnostic = mode in ("query", "split")
+        fast = sockets[1 - target]
+        if diagnostic:
+            fast.sendall(frame(45, 123, 4, struct.pack("<I", 5) + bytes(24)))
+            if mode == "query":
+                snapshot(fast, 1 - target, directory)
+            else:
+                wait_for((directory / "partial_query").exists)
+
         (directory / "release").mkdir()
         if mode in ("exit", "short"):
             with sockets[target].makefile("rb") as partial:
@@ -92,10 +110,14 @@ def fixture(directory, name, row):
             require(peers[target].wait(timeout=3) == 23, "unexpected exit")
         else:
             verify_reply(receive(sockets[target]), target, mode, directory)
+        if mode == "split":
+            (directory / "finish_query").mkdir()
+            snapshot(fast, 1 - target, directory)
+        shutdown = 5 if diagnostic else 4
         for rank, sock in enumerate(sockets):
-            if mode == "ok":
-                sock.sendall(frame(8, 123, 4))
-                require(receive(sock) == (9, 123, 4, b""), "missing Bye")
+            if mode == "ok" or diagnostic:
+                sock.sendall(frame(8, 123, shutdown))
+                require(receive(sock) == (9, 123, shutdown, b""), "missing Bye")
             elif mode in ("exit", "short") and rank == target:
                 continue
             else:

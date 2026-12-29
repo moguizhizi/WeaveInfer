@@ -143,7 +143,8 @@ void CompletionCheck(const std::string &name) {
 void Exercise(const fs::path &root, const std::string &name) {
     const auto mode = name.substr(0, name.find('_'));
     const uint32_t target = name.back() == '1' ? 1 : 0;
-    const bool healthy = mode == "ok";
+    const bool diagnostic = mode == "query" || mode == "split";
+    const bool healthy = mode == "ok" || diagnostic;
     ProcessGroupOptions options;
     options.workerPath = (root / "worker").string();
     options.devices = {0, 1};
@@ -173,10 +174,40 @@ void Exercise(const fs::path &root, const std::string &name) {
     Require(first.wait_for(0s) == std::future_status::timeout, "published incomplete reply");
 
     if (healthy) {
+        auto receipt = std::make_shared<WorkerReceipt>(wake);
+        std::future<ExecutorReply> query;
+        const size_t fast = 1 - target;
+        if (diagnostic) {
+            query = group.QueryWorkerAsync(fast, ExecutorCommand{ExecutorOp::QueryState}, receipt);
+            if (mode == "split") {
+                while (!fs::exists(root / "partial_query")) {
+                    Require(std::chrono::steady_clock::now() < deadline, "query blocked by slow peer");
+                    std::this_thread::sleep_for(2ms);
+                }
+            } else {
+                Require(query.wait_until(deadline) == std::future_status::ready, "late diagnostic");
+            }
+            Require(first.wait_for(0s) == std::future_status::timeout, "early group result");
+        }
+
         Require(fs::create_directory(root / "release"), "stale gate");
+        Require(first.wait_until(deadline) == std::future_status::ready, "query held batch");
         const auto rows = first.get();
         Require(rows.size() == 2 && rows[0].token == 5 && rows[1].token == 6 &&
                 rows[0].HasUsageFrom(2) && rows[1].HasUsageFrom(2), "wrong healthy results");
+        if (mode == "split") {
+            Require(query.wait_for(0s) == std::future_status::timeout, "published partial query");
+            Require(fs::create_directory(root / "finish_query"), "stale query gate");
+        }
+        if (diagnostic) {
+            std::unique_lock<std::mutex> lock(wake->mutex);
+            Require(wake->available.wait_until(lock, deadline, [&] { return receipt->Ready(lock); }),
+                    "no query notification");
+            lock.unlock();
+            const auto snapshot = query.get();
+            Require(snapshot.vocab == 8 && snapshot.usage.pages == 2 && snapshot.usage.slots == 2 &&
+                    snapshot.usage.bytes == 128 + fast, "wrong worker snapshot");
+        }
         group.Stop();
         Require(group.LastError().empty() && group.ForcedStops().empty(), "healthy shutdown failed");
     } else {

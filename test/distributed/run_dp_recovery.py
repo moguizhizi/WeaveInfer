@@ -24,7 +24,8 @@ INVALID = {
 }
 CASES = tuple(INVALID) + tuple(f"{kind}_{policy}" for policy in POLICIES
                                for kind in ("replace", "waiting", "cancel")) + (
-    "http_waiting", "http_cancel", "http_timeout", "http_both_exhausted", "http_busy", "http_completed",
+    "http_waiting", "http_booking", "booking_round_robin", "http_cancel", "http_timeout", "http_both_exhausted",
+    "http_busy", "http_completed",
     "http_partial", "http_standalone", "http_bad_device", "http_probe_timeout", "http_probe_close",
     "replace_tp2", "startup_failure", "startup_retry", "changed_model", "limit", "both_exhausted",
     "lost_cleanup", "stop_handshake", "stop_interval", "creation_error", "bad_capability", "timeout", "completed", "independent", "busy", "empty_pool")
@@ -96,16 +97,33 @@ def replace_case(model, template, row):
 
 
 def wait_case(model, template, kind, row):
-    """/** 正式 HTTP 已接收的请求停在分词之前，模拟所有副本同时进入重建。 */"""
+    """/** 在 HTTP 接收后、分词或副本预约时模拟所有副本进入重建，核对原身份与时限。 */"""
     folder = template.model
     with serving(folder, model, 4, timeout=1 if kind == "timeout" else 8) as (service, server), hold_startup(folder):
-        with service._tokenizer_lock:
-            job = service.submit(payload(), "queued")
-            original = job.internal_uuid, job.deadline
-            for rank in range(model.dp_size):
-                terminate(model, rank)
-            wait_for(lambda: all((folder / f"launch-{d}.json").exists() for d in range(model.dp_size)),
-                     "rebuild not started")
+        if kind == "booking":
+            reserve = model._reserve
+
+            def disconnect(*args, **kwargs):
+                # 已经分词，即将领取预约时所有组失联。只让第一次选卡碰到故障。
+                for rank in range(model.dp_size):
+                    terminate(model, rank)
+                wait_for(lambda: all(r.session.coordinator_fault() for r in model.replicas), "group not lost")
+                return reserve(*args, **kwargs)
+
+            with patch.object(model, "_reserve", disconnect):
+                job = service.submit(payload(), "queued")
+                original = job.internal_uuid, job.deadline
+                wait_for(lambda: all((folder / f"launch-{d}.json").exists() for d in range(model.dp_size)),
+                         "rebuild not started at reservation")
+            kind = "waiting"
+        else:
+            with service._tokenizer_lock:
+                job = service.submit(payload(), "queued")
+                original = job.internal_uuid, job.deadline
+                for rank in range(model.dp_size):
+                    terminate(model, rank)
+                wait_for(lambda: all((folder / f"launch-{d}.json").exists() for d in range(model.dp_size)),
+                         "rebuild not started")
         require(model.state == "recovering" and not job.done.is_set(), "entry prematurely ended")
         require(call(server, "health", method="GET")[0] == 503, "unready pool healthy")
         require(call(server, "new", payload())[0] == 503, "admission during full outage")
@@ -377,7 +395,7 @@ def fixture(directory, name, row):
                 require(model.generate(template.request)["token_ids"] == [1], "lost coordinator")
             elif kind in ("replace", "replace_tp2"):
                 replace_case(model, template, row)
-            elif kind in ("waiting", "cancel", "timeout", "both_exhausted"):
+            elif kind in ("waiting", "booking", "cancel", "timeout", "both_exhausted"):
                 wait_case(model, template, kind, row)
             elif name.startswith("startup"):
                 failure_case(model, template, name, row)

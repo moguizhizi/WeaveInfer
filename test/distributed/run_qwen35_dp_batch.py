@@ -6,6 +6,7 @@ import math
 import os
 import sys
 import threading
+import time
 from unittest.mock import patch
 
 from run_dp_isolation import terminate, wait_for
@@ -19,7 +20,8 @@ from weaveinfer.util import make_normal_llm_model
 
 PAIRS = ("load", "rr", "tp1", "cancel", "priority", "limit", "stream", "failure")
 CASES = tuple("resident_load_dp_pair_" + k for k in PAIRS) + tuple(
-    "resident_load_dp_" + k for k in ("relay", "auth", "invalid", "fallback", "invalid_priority"))
+    "resident_load_dp_" + k for k in ("relay", "auth", "invalid", "fallback", "invalid_priority",
+                                      "expiry", "sseexpiry"))
 
 MOE_CASES = tuple("resident_load_dp_pair_moe_" + k for k in PAIRS if k != "tp1")
 
@@ -115,6 +117,21 @@ def fault(service, server, kind, row):
                 row["failure"] = str(error)
             else:
                 raise AssertionError("relay failure ignored")
+    elif kind in ("expiry", "sseexpiry"):
+        # 只推迟取得选卡锁的时刻。仍由真实副本池核对时限并决定是否分配预约。
+        reserve = service.session._reserve
+        cursor = service.session._next_rank, service.session._next_id
+
+        def delayed(cancel, deadline, **identity):
+            time.sleep(max(0, deadline - time.monotonic()))
+            return reserve(cancel, deadline, **identity)
+
+        with patch.object(service, "request_timeout", 0.05), patch.object(service.session, "_reserve", delayed):
+            status, body = call(server, "probe", payload(stream=kind == "sseexpiry"))
+        row["failure"] = body
+        require(status == 504 and "deadline" in body["error"]["message"], "missing admission timeout")
+        require(cursor == (service.session._next_rank, service.session._next_id), "expired request took a turn")
+        require(not service._jobs and not service.session._reserved_uuids, "expired submission retained")
     elif kind in ("auth", "invalid_priority"):
         status, body = call(server, "probe", dict(payload(), priority=1))
         row["failure"] = body

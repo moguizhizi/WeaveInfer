@@ -120,6 +120,13 @@ def generate(build, directory, model, devices, mode, inputs, vocab):
         hardware = machine(session.ready["workers"], devices)
         for index, request in enumerate(inputs):
             report = session.generate(request)
+            if ep and directory.name == "candidate":
+                require(session.ready.get("round_device_sampling") == 1 and
+                        len(report["steps"]) == len(report["token_ids"]) > 0 and
+                        all(step.get("sampling_backend") == "gpu" and step.get("sample_step") == pos and
+                            step.get("input_source") == ("prompt" if pos == 1 else "device_slot")
+                            for pos, step in enumerate(report["steps"], 1)),
+                        "候选版 EP 未使用请求所属卡的设备采样和续算槽")
             if not ep and directory.name == "candidate" and vocab <= 250000:
                 require("gpu_sampling" in session.ready["model_features"]["common"] and
                         report["gpu_sampling_steps"] == len(report["token_ids"]),

@@ -1,4 +1,4 @@
-#include "distributed/executor_protocol.h"
+#include "distributed/moe_round_protocol.h"
 #include "distributed/process_group.h"
 #include "distributed/qwen3_shard_loader.h"
 #include "distributed/weight_validation.h"
@@ -77,10 +77,103 @@ void CheckLoad(const std::string &directory, const std::string &type, const std:
     }
 }
 /**
+ * 在主机上复用 EP 设备采样动作和应答编码。每次只注入一种错误。
+ * @param mode 检查首步、设备续算、诊断输入或指定的坏帧。
+ */
+void CheckDeviceRound(const std::string &mode) {
+    if (mode == "ep_gpu_load" || mode == "ep_gpu_vocab") {
+        std::vector<uint8_t> load(20);
+        protocol::Put32(load, protocol::kMoeRoundDeviceV1);
+        protocol::Put32(load, 151936);
+        const auto vocab = protocol::ConfirmMoeSampling(load, 20, 0);
+        if (vocab != 151936) throw std::logic_error("incorrect loaded vocabulary");
+        if (mode == "ep_gpu_load") return;
+        try {
+            protocol::ConfirmMoeSampling(load, 20, vocab - 1);
+        } catch (const std::runtime_error &) {
+            return;
+        }
+        throw std::logic_error("accepted mismatched EP vocabularies");
+    }
+
+    QwenMoeStep step;
+    step.action = QwenMoeAction::Begin;
+    step.uuid = ParseRequestUuid("1234567812344abc80121234567890ab");
+    step.capacity = 9;
+    step.tokenIds = {2, 3};
+    step.sampleStep = 1;
+    step.sampling = {0.8, 8, 0.75, 471, 1.2};
+    protocol::ValidateMoeStep(step, false);
+    std::vector<uint8_t> fields;
+    protocol::PutMoeSampling(fields, step);
+    auto received = step;
+    received.sampling = {};
+    received.sampleStep = 0;
+    size_t offset = 0;
+    protocol::ReadMoeSampling(fields, offset, received);
+    const auto &s = received.sampling;
+    if (offset != fields.size() || received.sampleStep != 1 || s.temperature != 0.8 || s.topK != 8 ||
+        s.topP != 0.75 || s.seed != 471 || s.repeatPenalty != 1.2)
+        throw std::logic_error("incomplete MoE sampling parameters");
+    if (mode == "ep_gpu_begin") return;
+
+    step.action = QwenMoeAction::Decode;
+    step.capacity = 0;
+    step.tokenIds.clear();
+    step.sampleStep = 2;
+    step.sampling = {};
+    if (mode == "ep_gpu_forced") {
+        step.forced = true;
+        step.trace = true;
+        step.tokenIds = {1};
+    }
+    protocol::ValidateMoeStep(step, true);
+    QwenMoeResult result;
+    result.vocab = 3;
+    result.token = 0;
+    if (step.trace) result.logits = {1.0f, 0.0f, -1.0f};
+    auto reply = protocol::EncodeMoeResult(step, result);
+    if (mode == "ep_gpu_slot" || mode == "ep_gpu_forced") {
+        auto row = protocol::DecodeMoeResult(step, reply);
+        if (row.token != result.token || row.vocab != result.vocab || row.logits != result.logits ||
+            reply.size() != 32 + result.logits.size() * 4)
+            throw std::logic_error("incorrect MoE device sample");
+        return;
+    }
+
+    try {
+        if (mode == "ep_gpu_host_input") {
+            step.tokenIds = {1};
+            protocol::ValidateMoeStep(step, true);
+        } else if (mode == "ep_gpu_truncated") {
+            fields.pop_back();
+            received.action = QwenMoeAction::Begin;
+            offset = 0;
+            protocol::ReadMoeSampling(fields, offset, received);
+        } else {
+            if (mode == "ep_gpu_late") ++step.sampleStep;
+            else if (mode == "ep_gpu_token") reply[12] = 3;
+            else if (mode == "ep_gpu_missing_trace") step.trace = true;
+            else if (mode == "ep_gpu_wrong_id") reply.back() ^= 1;
+            else throw std::logic_error("unknown MoE sample case");
+            protocol::DecodeMoeResult(step, reply);
+        }
+    } catch (const std::invalid_argument &) {
+        if (mode != "ep_gpu_host_input") throw;
+        return;
+    } catch (const std::runtime_error &) {
+        if (mode == "ep_gpu_host_input") throw;
+        return;
+    }
+    throw std::logic_error("accepted bad MoE sampling frame");
+}
+
+/**
  * 使用正式联合轮次的请求绑定检查，验证无标识旧帧、合法连续动作及跨请求误用。
  * @param mode 只执行一个独立主机用例，意外接受或拒绝均以非零状态退出。
  */
 void CheckRound(const std::string &mode) {
+    if (mode.rfind("ep_gpu_", 0) == 0) return CheckDeviceRound(mode);
     const auto a = ParseRequestUuid("1234567812344abc80121234567890ab");
     const auto b = ParseRequestUuid("1234567812344abc80121234567890ac");
     QwenMoeStep step;

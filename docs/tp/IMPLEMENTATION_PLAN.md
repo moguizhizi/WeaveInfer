@@ -2985,3 +2985,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 命令和会话入口](../../tools/weaveinfer/qwen3_process_chat.py)与 [C++ 生成会话](../../src/distributed/process_generation.cpp)沿用同一个比例值，普通 TP 的各卡独立计算上限。比如设置 0.75，24 GiB 和 80 GiB 的两张卡分别获得 18 GiB 和 60 GiB 的预算。
 - [C++ 预算管理器](../../src/distributed/worker_budget.h)对默认 90% 使用整数比例。自定义比例按协议实际传递的双精度值拆为整数有效位和二的幂。用 128 位中间结果精确相乘，下取整到字节。安全余量只扣一次，托管申请仍须满足[本卡实际余量](#worker-tp-reservation)。
 - [Python 多卡检查入口](../../test/distributed/run_qwen35_tp_utilization.py)使用 `--tp-utilization-only`，复用[入口检查](../../test/distributed/run_qwen35_entry.py)核对各卡预算和实际输出。模拟、[C++ 主机检查](../../test/distributed/executor_contract.cpp)及真实设备验证分开记录。
+
+<a id="mtp-workspace-charge"></a>
+
+### 7.158 MTP 验证工作区的启动预算与常驻核算
+
+- [执行接口](../../include/distributed/model_executor.h)与[稠密执行器](../../src/distributed/qwen35_executor.cpp)使用 C++ 在同一 Worker 内报告工作区字节。Graph 在预热之前分配验证前向张量及固定输入输出，Eager 在确定 KV 页数后分配验证前向张量。卷积及递归快照仍按各自状态池核算。
+- [本卡显存管理器](../../src/distributed/worker_budget.h)在预热与加载完成时分别按常驻下限与驱动增量的较大值计费。新分配量从工作区预留和待申请总量同步扣除。相同的常驻总量可重复确认，缩减、超额或溢出均拒绝。保持预热给出的 KV 上限和权重、缓存上限。
+- [Worker 加载流程](../../src/distributed/executor_worker.cpp)在提交托管余额前核对执行器的报告，用 C++ 记录预热时常驻、原预留、加载后常驻及剩余预留。首次托管申请到发布期间仍为未落实部分留足空间。
+- [C++ 主机检查](../../test/distributed/qwen35_index_check.cpp)覆盖 8 个预算边界。[Python 入口](../../test/distributed/run_mtp_memory.py)通过 `--mtp-memory-only` 分开检查 38 项模拟、10 项主机和 2 项设备场景。单卡按真实配置和已分配的验证槽独立复算，核对首次物理快照与启动额度。范围见 [TP-04AE5b4](../../project/TODO.md#tp-04ae5b4)、[TP-04AE5b5](../../project/TODO.md#tp-04ae5b5)、[TP-04AE5b6](../../project/TODO.md#tp-04ae5b6)。

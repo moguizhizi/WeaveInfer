@@ -1023,10 +1023,13 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE5a1](#tp-04ae5a1) | 启动页池与末页记录判定 | Python 合成日志及索引 | 16/16 通过 | 验收成功 | 只验收逐池下限、缺失或重复记录、K/V 及层间页序和末次 Decode 输入的判定 |
 | [TP-04AE5a2](#tp-04ae5a2) | 完整历史 KV 池下限计算 | 已接 C++ 计算和 13 项主机用例 | 待编译及验证 | 未验收 | 核对整页与尾页、单池不足、不可用页、字节容量和溢出 |
 | [TP-04AE5a3](#tp-04ae5a3) | 单卡最长请求实际占页 | 已接正式 Worker 和设备用例 | 待编译及 GPU 验证 | 未验收 | 核对启动逐池容量、首次快照和第 2048 个前向位置的真实页表 |
-| [TP-04AE5b](#tp-04ae5b) | [启动时的模型状态池容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 状态预算](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-state)、[常驻池](#tp-04ad2h)、[MTP 快照](#tp-04ad2f)及[普通 TP 核对](#tp-04ad3d)，组合预算待验证 | 待编译及 GPU 验证 | 未验收 | 核对执行器上报的单请求需求、候选并发上限和必要临时状态，分别验证卷积历史和递归状态池 |
+| [TP-04AE5b](#tp-04ae5b) | [启动时的模型状态池容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 状态预算](../docs/tp/IMPLEMENTATION_PLAN.md#worker-startup-state)、[常驻池](#tp-04ad2h)、[MTP 快照](#tp-04ad2f)、[普通 TP 核对](#tp-04ad3d)及[工作区转常驻](#tp-04ae5b5)，组合预算待验证 | 待编译及 GPU 验证 | 未验收 | 核对执行器上报的单请求需求、候选并发上限和必要临时状态，分别验证卷积历史和递归状态池 |
 | [TP-04AE5b1](#tp-04ae5b1) | 模型状态启动记录判定 | Python 合成日志 | 9/9 通过 | 验收成功 | 只核对槽数、单槽需求、池间隔离、临时量及剩余额度的判定 |
 | [TP-04AE5b2](#tp-04ae5b2) | 各池状态容量与预留计算 | 已接 C++ 预算及 11 项主机用例 | 待编译及验证 | 未验收 | 核对临时量只计一次、已建池抵扣、各池独立缺口、溢出与双重预算 |
 | [TP-04AE5b3](#tp-04ae5b3) | 稠密 TP1 实际状态需求 | 已接单槽与双槽设备核对 | 待编译及 GPU 验证 | 未验收 | 从配置推导各层 FP16 存储，对照 Worker 槽数、预留量、活动请求实际占用及收尾 |
+| [TP-04AE5b4](#tp-04ae5b4) | [MTP 工作区预留与常驻记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-workspace-charge) | Python 合成记录 | 8/8 通过 | 验收成功 | 仅覆盖两种分配时机、漏计、重复扣费、缺失、重复及错误卡号判读 |
+| [TP-04AE5b5](#tp-04ae5b5) | [工作区从待分配转为常驻的预算核算](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-workspace-charge) | 已接 C++ 启动计划 | 待编译和主机运行 0/8 | 未验收 | 核对绝对量重复确认、驱动增量偏小、刚好容纳、少一字节、缩减与越界 |
+| [TP-04AE5b6](#tp-04ae5b6) | [MTP 验证工作区逐项实测](../docs/tp/IMPLEMENTATION_PLAN.md#mtp-workspace-charge) | 已接单卡双槽 Eager 和 Graph | 待编译和 GPU 运行 0/2 | 未验收 | 按模型配置独立核算固定区、待申请量及首次查询余额 |
 | [TP-04AE5c](#tp-04ae5c) | [剩余显存分配给 KV 页池](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-cache-capacity) | 已接[稠密 TP1 整页规划](../docs/tp/IMPLEMENTATION_PLAN.md#worker-kv-budget)与[多卡 Eager 逐卡页数核对](#tp-04ad3d)，实机验证待做 | 待编译及 GPU 验证 | 未验收 | 按预算及实际空闲量取整，超过下限的整页仍用于 KV，不再乘 80% |
 | [TP-04AE5c1](#tp-04ae5c1) | 共享池扩容记录判定 | Python 合成日志与回执 | 17/17 通过 | 验收成功 | 仅验收整页取整、设备和页规格、校准顺序、回执与物理存储核对 |
 | [TP-04AE5c2](#tp-04ae5c2) | 预算余量及页数回执 | 已接 20 项 C++ 主机用例 | 待编译及验证 | 未验收 | 核对显存上下限、重复记账、整页边界、旧回执、损坏帧和多槽合计 |
@@ -5090,6 +5093,18 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04ae5b3"></a>
 
 **TP-04AE5b3｜稠密 TP1 实际状态需求**　分别用[单槽最长请求](#tp-04ae5a3)和[双槽七次取样](#tp-04ad2c)核对同一模型的单请求需求、启动预留、实际状态字节数和收尾。两种模式的 KV 最低保障保持不变，未分配的卷积和递归存储按槽数分别预留。
+
+<a id="tp-04ae5b4"></a>
+
+**TP-04AE5b4｜MTP 工作区预留与常驻记录判读**　后台运行[工作区记录检查](../test/distributed/run_mtp_memory.py)的 8 个新增场景，与 [30 个原有场景](#tp-04ad2d)一并通过。证据 `20261229T040143Z_mtp_memory_cccbc1c3`。仅确认模拟记录判定。
+
+<a id="tp-04ae5b5"></a>
+
+**TP-04AE5b5｜工作区从待分配转为常驻的预算核算**　[主机检查](../test/distributed/qwen35_index_check.cpp)用 10 字节工作区和 6 字节常驻部分对照两种分配时机。卡上剩余额度在规划、分配和发布阶段分别检查，失败不得改变已确认量。
+
+<a id="tp-04ae5b6"></a>
+
+**TP-04AE5b6｜MTP 验证工作区逐项实测**　复用[单卡 MTP 执行](#tp-04ad2f)，从模型配置推导双槽、每槽四个候选的验证工作区。将预热、发布和首次快照的读数逐项核对，不能用 KV 页池或线性快照代替验证前向工作区。
 
 <a id="tp-04ae5c"></a>
 

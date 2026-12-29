@@ -611,6 +611,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L5a3](#tp-04l5a3) | HTTP 入口并发与限流模拟 | 正式 Python HTTP 服务对接模拟执行端 | 20/20 通过 | 验收成功 | 仅核对 HTTP、会话和参数适配，不含真实 C++ 排队、GPU 或 DP 调度 |
 | [TP-04L5a4](#tp-04l5a4) | [非流式 HTTP 交付前取消与超时](../docs/tp/IMPLEMENTATION_PLAN.md#http-admission) | Python 旧队列与直接转发共用交付检查 | 4/4 通过 | 验收成功 | 本机回环和模拟生成，核对最终状态、名额释放及后续请求 |
 | [TP-04L5a5](#tp-04l5a5) | [流式 HTTP 取消或超时后停止发送缓存文本](../docs/tp/IMPLEMENTATION_PLAN.md#http-admission) | Python HTTP 发送前核对取消、时限及原生超时回执 | 6/6 通过 | 验收成功 | 仅限本机回环与模拟生成，区分开流前 JSON 错误与开流后 SSE 错误 |
+| [TP-04L5a6](#tp-04l5a6) | [按负载预约副本前的 HTTP 超时](../docs/tp/IMPLEMENTATION_PLAN.md#http-admission) | Python 服务返回 504，副本池未登记 | 2/2 回环通过 | 验收成功 | 普通与未开流请求均不占名额，不改变选卡顺序，可用相同外部 ID 重试 |
 | [TP-04L5b](#tp-04l5b) | [8.2.1 C++ 调度器统一管理副本排队](../docs/tp/QWEN35_PROCESS_MIGRATION.md#entry-queue-boundary) | 常驻组批已接[逐轮调度](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)、FCFS 与抢占重排 | 待验证 | 未验收 | 每个副本仅一条推理等待队列。运行名额已满时新请求可通过容量检查入队，抢占后由原副本重新排队 |
 | [TP-04L5b1](#tp-04l5b1) | [单卡生成等待队列主机协议](../docs/tp/IMPLEMENTATION_PLAN.md#generation-queue) | C++ 会话接入及 6 项主机用例已编写 | 待编译与主机运行 | 未验收 | 检查排队次序、等待与运行取消、非法输入隔离及管理命令边界，核对模拟 Worker 实收指令 |
 | [TP-04L6](#tp-04l6) | [8.2.2 等待请求默认按 FCFS 准入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#default-scheduling-policy) | 稠密单卡已接[逐轮调度](../docs/tp/IMPLEMENTATION_PLAN.md#generation-rounds)、FCFS 与抢占重排 | 待验证 | 未验收 | 同一副本使用默认配置，多个等待请求均满足条件且只剩一个名额时，核对先入队的请求先获准执行 |
@@ -1448,6 +1449,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AT5a](#tp-04at5a) | [普通 DP 重建配置拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#dp-recovery) | 已接并行配置校验 | 11/11 后台参数用例通过 | 验收成功 | 缺项、非法数值与不支持的并行模式 |
 | [TP-04AT6](#tp-04at6) | [19.3 确定未提交的请求保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 普通 DP 已接排队及登记前改派、等待、超时与取消 | [重建](#tp-04at3a)与[提交边界模拟](#tp-04at6a)通过 | 未验收 | 仅保留 Python 已接收且确定尚未提交的请求，优先选择健康副本 |
 | [TP-04AT6a](#tp-04at6a) | 单副本及普通 DP 生成帧提交边界 | Python 模拟会话与副本池 | 14/14 | 验收成功 | 核对改派、等待、取消与发送不明时不重放，仅模拟 |
+| [TP-04AT6b](#tp-04at6b) | [已接收请求在预约时遇到全部副本重建](../docs/tp/IMPLEMENTATION_PLAN.md#dp-presubmit) | Python 副本池在选卡时判断是否等待重建 | 2/2 模拟通过 | 验收成功 | 单副本及双副本轮转，在原期限内恢复后按原 UUID 仅发送一次 |
 | [TP-04AT7](#tp-04at7) | [19.3 已提交或提交情况不明的请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 普通 DP 已报中断且不重发，待原生分阶段验证 | [模拟通过](#tp-04s10a) | 未验收 | 原队列、Prefill、Decode 和发送中断时结果不明的请求明确报错，禁止自动重发 |
 | [TP-04AT8](#tp-04at8) | [19.3 已完成响应的保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已验证模拟服务终态只交付一次 | [模拟通过](#tp-04at3a) | 未验收 | 保留客户端已收到的最终结果，不重复响应或追加错误 |
 | [TP-04AT9](#tp-04at9) | [19.3 请求状态持久化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 评估协调进程退出后能否可靠恢复请求进度 |
@@ -3568,6 +3570,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04l5a5"></a>
 
 **TP-04L5a5｜流式交付时的取消与超时**　2026-12-29，[HTTP 回环用例](../test/distributed/run_http_admission.py)在处理器取出首段或第二段文本时，分别触发主动取消、入口超时和模拟原生超时。修复前 6 项均发出两段正文（`20261229T174514Z_http_admission_b0351ab9`）。修复后首段前返回 499 或 504，已开流时只保留首段并以错误事件结束。入口 30/30（`20261229T174533Z_http_admission_41f44fb7`）、取消 27/27、时限 30/30，后台退出码均为 0。仅验证 Python 服务与模拟协议，未执行原生或 GPU 验收。
+
+<a id="tp-04l5a6"></a>
+
+**TP-04L5a6｜按负载预约副本前的 HTTP 超时**　2026-12-29 [普通 DP 回环](../test/distributed/run_qwen35_dp_batch.py)让普通请求和流式请求在领取预约前到期。修复前均断连且未收到响应，修复后返回 504，副本轮转位置和请求编号未变，后续同名请求收到预期文本。后台运行 20261229T175645Z_qwen35_dp_batch_76503c2e 共 22/22 通过，另回归 HTTP 准入和请求时限各 30 项。使用模拟协调器，未运行 GPU。
 
 <a id="tp-04l5b"></a>
 
@@ -6977,6 +6983,10 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04at6a"></a>
 
 **TP-04AT6a｜提交边界模拟**　2026-12-29 的 `20261229T151631Z_dp_presubmit_11dcd8d0` 经[正式 Python 入口](../docs/tp/IMPLEMENTATION_PLAN.md#dp-presubmit)与模拟进程核对生成帧。覆盖执行位已取得、隔离事件尚在处理、单副本重建、流式改派、重复领取、取消和超时。已写入再报错的请求只收到一帧，无第二次生成。另回归协调器重建 47 项及 Worker 故障 37 项。未启动原生协调器或 GPU。
+
+<a id="tp-04at6b"></a>
+
+**TP-04AT6b｜预约时全部副本失联**　2026-12-29 [协调器重建模拟](../test/distributed/run_dp_recovery.py)在分词结束、即将领取预约时终止用例创建的单个或两个模拟协调器。修复前已接收的请求均提前结束。修复后原请求保留 UUID 和截止时间，重建期间新提交返回 503，首个健康副本只收到一次原请求。后台运行 20261229T175645Z_dp_recovery_d26e0510 共 49/49 通过，另回归提交边界 14/14。未执行原生编译或设备故障注入。
 
 <a id="tp-04at7"></a>
 

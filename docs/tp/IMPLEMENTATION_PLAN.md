@@ -934,6 +934,8 @@ C++ [显存管理器](../../src/distributed/worker_budget.h)由每个 Worker 单
 
 **名额。** 通过请求格式检查后即占一个名额，覆盖分词、等待、生成和收尾。达到上限后新推理请求收到 HTTP 503，健康检查和取消仍可进入。取消通知不会释放名额。输入准备失败、明确未提交或处理完最终应答才归还。迟到的旧通知无法影响重复使用同一外部 ID 的新请求。健康响应的 `inflight_requests` 和 `max_inflight_requests` 分别报告当前总数和配置上限。
 
+**普通 DP 的预约时限。** 按负载选卡时，[Python HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)在登记前向副本池申请预约。若此时已过请求截止时间，普通请求和未开流的 SSE 请求均返回 HTTP 504，不占用名额或推进选卡顺序。见[预约超时回环验证](../../project/TODO.md#tp-04l5a6)。
+
 **最终响应。** 原生生成成功后，Python 服务仍需将 Token 转成文本。旧队列、负载预约和直接转发入口都在登记最终结果前持锁复核取消和时限。若在此期间已受理取消，原非流式请求返回 499，超时返回 504。已有错误保留原响应。该检查只决定 HTTP 交付结果，保持 C++ 请求结束原因不变。见[交付前取消与超时](../../project/TODO.md#tp-04l5a4)。
 
 **流式交付。** Python HTTP 线程在取出增量、开启 SSE 和发送正文之间复核取消和时限。原生超时回执先到时也停止发送缓存文本。尚未开启 SSE 时，主动取消返回 HTTP 499，超时返回 504。已经开流时保留已发送内容，收尾后仅发送对应的错误事件，不发送成功结束标记。HTTP 写入期间不持有服务锁，已开始的网络写入无法撤回。按时成功结束的请求仍可发完队列中的有效文本。见[流式交付检查](../../project/TODO.md#tp-04l5a5)。
@@ -2082,8 +2084,9 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 <a id="dp-presubmit"></a>
 
-#### 取得执行位后、登记生成帧前的故障交接
+#### 预约副本到登记生成帧前的故障交接
 
+- 轮转和前缀路由在 HTTP 入口接收并分词后才选卡。[Python 副本池](../../tools/weaveinfer/process_dp.py)在预约时根据同一次状态检查决定选卡、等待重建或拒绝。全部副本重建时，新请求返回 503，已接收的请求仍可在原时限内等待，取消或超时后禁止再提交。见[预约时失联模拟](../../project/TODO.md#tp-04at6b)。
 - [Python 会话读者](../../tools/weaveinfer/tp_session_io.py)在同一把锁下登记生成请求、标记在途请求和关闭新生成入口。收到隔离事件后立即暂停登记，完成新组校验后才重新开放。[会话适配](../../tools/weaveinfer/qwen3_process_session.py)仅在确认未登记且未尝试写入时给出[允许改派的错误](../../tools/weaveinfer/worker_recovery.py)。开始写入后，即使没有收到 Token，也按原有在途故障规则处理。
 - [Python 副本池](../../tools/weaveinfer/process_dp.py)归还执行位，由同一调用者持原预约重新选择健康副本。保留 UUID、DP 编号、等待起点、截止时间和取消信号。所有副本正在重建时允许等待，取消、超时、重建失败或已交付流式内容后不再提交。一次预约只结算一次。C++ 协调器的在途恢复和 GPU 计算路径保持不变。
 - [提交边界回归](../../test/distributed/run_dp_presubmit.py)用 `--dp-presubmit-only --fixtures-only` 检查模拟协调器实收帧、客户端输出和预约结算。见 [TP-04AT6a](../../project/TODO.md#tp-04at6a)。原生故障注入仍按 [TP-04AT6](../../project/TODO.md#tp-04at6) 和 [TP-04AT7](../../project/TODO.md#tp-04at7) 验收。

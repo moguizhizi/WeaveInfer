@@ -929,6 +929,7 @@ void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &p
         if (reply.failedSample != failed || (failed && !reply.ValidFailedSample(cmd, backend.ranks)))
             throw std::runtime_error("unconfirmed sample failure");
         const bool rejected = !reply.rejectedInput.empty();
+        if (reply.missingState && !rejected) throw std::runtime_error("missing request state without rejection");
         if (rejected && (!standalone || backend.ranks != 1 || plans.size() < 2 ||
                          !reply.ValidInputRejection(cmd) || (reply.readyPages && i + 1 != plans.size())))
             throw std::runtime_error("unexpected generation input rejection");
@@ -938,7 +939,8 @@ void ProcessGeneration::CheckRoundProgress(const std::vector<ExecutorCommand> &p
             (cmd.step ? reply.token >= reply.vocab : reply.token != 0) ||
             reply.logits.size() != (cmd.trace ? reply.vocab : 0u))
             throw std::runtime_error("invalid generation batch progress");
-        CheckPrediction(cmd, reply, running.at(orders[i]).options);
+        // 被拒绝的行没有预测结果，已由 ValidInputRejection 排除候选、验证及下一步额度。
+        if (!rejected) CheckPrediction(cmd, reply, running.at(orders[i]).options);
     }
 }
 

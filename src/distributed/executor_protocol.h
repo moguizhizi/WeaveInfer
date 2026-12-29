@@ -687,7 +687,7 @@ inline std::vector<uint8_t> EncodeQueryError(const ExecutorCommand &cmd, Executo
  */
 inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const ExecutorReply &reply, size_t rank = 0) {
     if (!reply.ValidVerification(cmd)) throw std::invalid_argument("invalid local mtp result");
-    if (reply.failedSample || !reply.rejectedInput.empty())
+    if (reply.failedSample || reply.missingState || !reply.rejectedInput.empty())
         throw std::invalid_argument("unexpected single execution failure");
     const bool progressOnly = rank && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release;
     std::vector<uint8_t> out;
@@ -1275,6 +1275,8 @@ inline std::vector<ExecutorCommand> DecodePlans(const std::vector<uint8_t> &payl
 
 /** BRI1 固定表示单卡多请求批次中的请求级 INVALID_ARGUMENT，不能与成功行混用字段。 */
 inline constexpr uint32_t kRejectedInput = 0x31495242;
+/** BRS1 沿用单项拒绝布局，专指原占用可证实的请求级 INVALID_STATE，禁止按错误文本推断。 */
+inline constexpr uint32_t kMissingState = 0x31535242;
 
 /**
  * 仅编码已确认未写入的单项拒绝。原始计划作为身份与位置证据，不传虚假的采样结果。
@@ -1287,7 +1289,7 @@ inline std::vector<uint8_t> EncodeRejectedInput(const ExecutorCommand &cmd, cons
     if (rank || !reply.ValidInputRejection(cmd) || reply.usage.pages != (uint64_t(cmd.start) + 127) / 128)
         throw std::invalid_argument("invalid input rejection");
     std::vector<uint8_t> out;
-    Put32(out, kRejectedInput);
+    Put32(out, reply.missingState ? kMissingState : kRejectedInput);
     PutPlan(out, cmd);
     Put32(out, reply.vocab);
     Put64(out, reply.usage.pages);
@@ -1307,7 +1309,8 @@ inline std::vector<uint8_t> EncodeRejectedInput(const ExecutorCommand &cmd, cons
  */
 inline ExecutorReply DecodeRejectedInput(const ExecutorCommand &cmd, const std::vector<uint8_t> &frame) {
     BodyReader in(frame);
-    if (in.U32() != kRejectedInput) throw std::runtime_error("missing input rejection marker");
+    const auto tag = in.U32();
+    if (tag != kRejectedInput && tag != kMissingState) throw std::runtime_error("missing input rejection marker");
     const auto row = ReadPlan(in);
     if (!(row.key == cmd.key) || row.start != cmd.start || row.count != cmd.count || row.step != cmd.step ||
         row.phase != cmd.phase || row.trace != cmd.trace)
@@ -1318,6 +1321,7 @@ inline ExecutorReply DecodeRejectedInput(const ExecutorCommand &cmd, const std::
     reply.vocab = in.U32();
     reply.usage = {in.U64(), in.U64(), in.U64()};
     reply.rejectedInput = in.Text(4096);
+    reply.missingState = tag == kMissingState;
     ReadPageRoom(in, reply);
     in.Finish();
     // 本版普通协议沿用初始化帧的 128 Token 页长，拒绝项保留原尾页。
@@ -1451,7 +1455,8 @@ inline std::vector<ExecutorReply> DecodePlanReplies(const std::vector<ExecutorCo
     replies.reserve(plans.size());
     for (const auto &cmd : plans) {
         auto frame = in.ReplyFrame();
-        const bool rejected = Get32(frame, 0) == kRejectedInput;
+        const auto tag = Get32(frame, 0);
+        const bool rejected = tag == kRejectedInput || tag == kMissingState;
         if (rejected && (rank || !allowInputRejection)) throw std::runtime_error("unexpected batch input rejection");
         auto reply = rejected ? DecodeRejectedInput(cmd, frame) : DecodeReply(cmd, frame, rank);
         if (reply.readyPages && replies.size() + 1 != plans.size())

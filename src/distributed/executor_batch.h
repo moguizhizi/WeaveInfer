@@ -21,7 +21,7 @@ struct ActiveRequest {
     std::optional<ContinuationGuard> guard{}; ///< 只在本代有效，清理请求时一同销毁。
     SamplingParameters sampling{}; ///< 本卡初始化时复制，随本代归还销毁，批次换序不改变参数归属。
     std::optional<RequestSamplingStream> random{}; ///< 仅本卡正温度采样时按原种子和已接受步数重建。仅接收时为空。
-    bool outputInvalid{}; ///< 本代所在批次的采样失败。槽位仍独占，禁止续算和抢占重用，普通归还后移除。
+    bool outputInvalid{}; ///< 本代独占状态缺失或所在批次的采样失败。槽位仍独占，禁止续算和抢占重用，普通归还后移除。
     uint32_t nextDraftLimit{}; ///< 本卡上次确认的本代预测能力。缺失、未对齐或未启用时为零。
     uint32_t capacityTokens{}; ///< 初始化时确认的本代最大前向位置数。恢复前缀不重置，零表示缺少上限证据。
     RepeatHistory history{}; ///< 本代启用惩罚时独占，重入取已接受输出的末段，只在整批核对后追加。
@@ -484,7 +484,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             if (!submitted.allowInputRejection || submitted.graphRows || submitted.expertRows ||
                 items.size() < 2 || !error->inputRejected ||
                 (item.phase != Phase::Prefill && item.phase != Phase::Decode) ||
-                error->code != ExecutorCode::INVALID_ARGUMENT ||
+                (error->code != ExecutorCode::INVALID_ARGUMENT && error->code != ExecutorCode::INVALID_STATE) ||
                 error->scope != ErrorScope::Request || !error->key || !(*error->key == item.key) ||
                 !(report.items[i].first == item.key) || error->nativeCode || !error->usage ||
                 error->message.empty() || error->message.size() > 4096 || error->message.find('\0') != std::string::npos)
@@ -518,10 +518,15 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         const auto &item = items[i];
         const auto &req = *resolve(item);
         if (const auto *error = std::get_if<ExecutorError>(&report.items[i].second)) {
-            // 只有普通 Decode 恰好耗尽初始化时确认的容量，才能在本行尚未提交时独立收尾。
+            // 独占状态丢失须有上一步进度和原持有量，不能混同普通 Decode 容量耗尽。
             // 核验在等待分数和推进任何一行随机流之前完成，不能用执行器的错误文本替代证据。
+            const bool missing = error->code == ExecutorCode::INVALID_STATE;
+            if (missing && (!item.start || !item.count || item.draftCount || item.prepareDraft ||
+                            uint64_t(item.start) + item.count > req.capacityTokens ||
+                            req.begin.usage.pages != (uint64_t(item.start) + 127) / 128))
+                throw std::runtime_error("unconfirmed missing request state");
             if (item.phase == Phase::Decode &&
-                (!item.start || item.start >= 2048 || item.start != req.capacityTokens ||
+                (!item.start || item.start >= 2048 || (!missing && item.start != req.capacityTokens) ||
                  item.count != 1 || item.draftCount || item.prepareDraft || !item.sampleStep || *item.sampleStep < 2 ||
                  !req.sample || item.decodeId != req.sample ||
                  !item.decodeToken || req.begin.usage.pages != (uint64_t(item.start) + 127) / 128))
@@ -530,6 +535,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             if (usage.slots != 1 || error->usage->pages != usage.pages || error->usage->slots != usage.slots ||
                 error->usage->bytes != usage.bytes)
                 throw std::runtime_error("changed allocation on rejected input");
+            replies[i].missingState = missing;
             replies[i].rejectedInput = error->message;
             replies[i].computed = item.start;
             replies[i].vocab = vocab.total;
@@ -651,8 +657,11 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
         }
     }
     for (size_t i = 0; i < items.size(); ++i) {
-        if (!replies[i].rejectedInput.empty()) continue;
         auto &req = *targets[i];
+        if (!replies[i].rejectedInput.empty()) {
+            if (replies[i].missingState) req.outputInvalid = true;
+            continue;
+        }
         req.nextDraftLimit = replies[i].nextDraftLimit;
         req.computed = replies[i].computed;
         req.begin.usage = replies[i].usage;

@@ -540,6 +540,7 @@ class DenseExecutor final : public IModelExecutor {
         std::vector<int> inputs;   ///< 启用前缀时按实际计算顺序追加，采样尚未输入模型的 ID 不登记。
         uint32_t selectedPrefix{}; ///< 初始化时协商的快照长度。零表示未命中，非零且进度为零表示快照失效或本次领取已撤销。
         bool saved{};              ///< 本代是否已经成功发布过快照，用于按页间隔的首次保存。
+        bool missingState{};       ///< 预检发现已确认的线性状态缺失，本代从此仅能查询和归还。
         // 仅诊断时把本请求稳定的描述符映射为局部编号，随请求销毁，不导出主机或设备地址。
         std::map<const Data *, size_t> traceSlots;
         std::vector<const void *> residentAddresses; ///< 仅诊断时按线性层顺序记录本次新借用的保留地址，归还时核对，不导出。
@@ -622,6 +623,7 @@ class DenseExecutor final : public IModelExecutor {
     std::string convTraceDir;             ///< 仅诊断时提供的卷积记录目录，卸载后清空。
     RecurrentLayout recurrentLayout;      ///< 来自本卡模型配置，卸载后清空。
     std::string recurrentTraceDir;        ///< 加载时读取，空目录表示不采集递归矩阵。
+    uint32_t clearHistoryHandle{};       ///< 仅单卡索引验收时清除指定上下文的一层逻辑历史，命中或卸载后清零。
     std::optional<uint32_t> faultStart;   ///< 仅索引验收时指定故障段起点，默认关闭，卸载时清除。
     uint32_t failDescriptor{};            ///< 仅索引诊断指定一次失败的本卡上下文序号，命中或卸载后清零。
     uint32_t failRestoreState{};          ///< 仅逐卡诊断，在指定前缀首次领取卷积历史后拒绝递归分配，回滚或卸载后清零。
@@ -711,6 +713,21 @@ class DenseExecutor final : public IModelExecutor {
     }
 
     /**
+     * 检查已清除逻辑内容的线性状态仍持有原规格的独占 FP16 分配。
+     * @param part 已停止读写的卷积窗口或递归矩阵。
+     * @param elements 该层在本卡要求的物理元素数。
+     * @return 只有形状及页引用均为空、实际存储完整时为真。地址唯一性由调用者统一核对。
+     */
+    static bool ClearedStorage(const Data &part, uint64_t elements) {
+        return part.dims.empty() && part.strides.empty() && part.expansionDims.empty() &&
+               part.pageIndex.empty() && !part.isPagedKVCache && !part.pagedKVCacheData &&
+               !part.isLinearAttentionTransposed && !part.lastPageLen && part.isLinearAttention &&
+               part.dataType == DataType::FLOAT16 && part.dataDevice == DataDevice::CUDA &&
+               part.cudaData && !part.cpuData && !part.isFake && !part.cudaDataBorrowed &&
+               part.expansionSize == elements && part.expansionBytes == elements * sizeof(uint16_t);
+    }
+
+    /**
      * 核对空闲或刚借出的常驻槽。没有逻辑形状时只按本卡布局检查物理容量与独占性。
      * @param slot 本次加载中已完整核实过的状态槽。
      * @param seen 本轮检查中已登记的私有地址，跨所有槽和所有层排除重叠。
@@ -724,20 +741,15 @@ class DenseExecutor final : public IModelExecutor {
         for (size_t i = 0; i < slot.layers.size(); ++i) {
             const auto &[key, value] = slot.layers[i];
             for (auto *part : {&key, &value}) {
-                if (!part->dims.empty() || !part->strides.empty() || !part->expansionDims.empty() ||
-                    !part->pageIndex.empty() || part->isPagedKVCache || part->pagedKVCacheData ||
-                    part->isLinearAttentionTransposed || part->lastPageLen) return false;
                 if (plan.layerPlanId[i] != 'L') {
-                    if (part->cudaData) return false;
+                    if (part->cudaData || !part->dims.empty() || !part->strides.empty() ||
+                        !part->expansionDims.empty() || !part->pageIndex.empty() || part->isPagedKVCache ||
+                        part->pagedKVCacheData || part->isLinearAttentionTransposed || part->lastPageLen) return false;
                     continue;
                 }
 
                 const uint64_t elements = part == &key ? window : matrix;
-                if (!part->isLinearAttention || part->dataType != DataType::FLOAT16 ||
-                    part->dataDevice != DataDevice::CUDA || !part->cudaData || part->cpuData ||
-                    part->isFake || part->cudaDataBorrowed || part->expansionSize != elements ||
-                    part->expansionBytes != elements * sizeof(uint16_t) ||
-                    !seen.insert(part->cudaData).second) return false;
+                if (!ClearedStorage(*part, elements) || !seen.insert(part->cudaData).second) return false;
             }
         }
         return true;
@@ -810,11 +822,18 @@ class DenseExecutor final : public IModelExecutor {
                     if (!key.pageIndex.empty() || !value.pageIndex.empty() || key.cudaData || value.cudaData)
                         return false;
                 } else if (model->IsLinearAttentionLayer(int(i))) {
-                    if (!convLayout.Valid(key) || !recurrentLayout.Valid(value) || key.isFake || value.isFake ||
+                    // 预检已禁止该代续算。即使只缺一个逻辑窗口，也必须能独立核实两份设备分配。
+                    const bool window = convLayout.Valid(key) || (request.missingState &&
+                        ClearedStorage(key, uint64_t(convLayout.channels) * convLayout.window));
+                    const bool matrix = recurrentLayout.Valid(value) || (request.missingState &&
+                        ClearedStorage(value, uint64_t(recurrentLayout.heads) * recurrentLayout.keyDim * recurrentLayout.valueDim));
+                    if (!window || !matrix || key.isFake || value.isFake ||
                         key.cudaDataBorrowed || value.cudaDataBorrowed || key.cpuData || value.cpuData ||
                         !privateBuffers.insert(key.cudaData).second || !privateBuffers.insert(value.cudaData).second)
                         return false;
-                } else if (!key.isPagedKVCache || !value.isPagedKVCache ||
+                } else if ((request.missingState && (!kvLayout.Valid(key, int(end)) ||
+                                                    !kvLayout.Valid(value, int(end)))) ||
+                           !key.isPagedKVCache || !value.isPagedKVCache ||
                            key.pageIndex != request.pages || value.pageIndex != request.pages ||
                            key.pagedKVCacheData != model->GetPagedKVCacheManager(int(i), true) ||
                            value.pagedKVCacheData != model->GetPagedKVCacheManager(int(i), false)) {
@@ -1635,6 +1654,11 @@ public:
                 if (indexTraceDir.empty()) throw std::invalid_argument("descriptor probe requires index tracing");
                 failDescriptor = RankDiagnostic(fault, p.parallel, [](uint32_t n) { return n <= kMaxLocalRequests; });
             }
+            if (const auto *fault = std::getenv("WEAVEINFER_QWEN35_TEST_CLEAR_HISTORY")) {
+                if (indexTraceDir.empty() || p.parallel.world != 1 || info.layerPlanId.find('L') == std::string::npos)
+                    throw std::invalid_argument("history probe requires single rank index tracing");
+                clearHistoryHandle = RankDiagnostic(fault, p.parallel, [](uint32_t n) { return n && n <= kMaxLocalRequests; });
+            }
             // 故障注入只在显式索引诊断下启用，在全注意力之后的线性层中断写入。
             if (const auto *fault = std::getenv("WEAVEINFER_QWEN35_TEST_FAIL_AFTER_CONV")) {
                 const std::string_view text(fault);
@@ -1735,7 +1759,7 @@ public:
                 return reject(Code::INVALID_STATE, "invalid prefix rollback");
             const auto &old = *it->second;
             const auto end = old.position.Confirmed();
-            if (!old.params.restore || old.selectedPrefix != p.retryPrefix || p.retryPrefix % policy.page ||
+            if (old.missingState || !old.params.restore || old.selectedPrefix != p.retryPrefix || p.retryPrefix % policy.page ||
                 (end && end != p.retryPrefix) || old.saved || old.readOnly != old.pages.size())
                 return reject(Code::INVALID_STATE, "cannot roll back active prefix");
             const auto shorter = p.retryPrefix - policy.page;
@@ -3272,7 +3296,8 @@ private:
         auto result = Lookup(request);
         if (auto *error = std::get_if<ExecutorError>(&result)) return *error;
         auto *current = std::get<Request *>(result);
-        if (preempt && (current->position.Confirmed() != preempt->computed || current->nextStep - 1 != preempt->accepted))
+        if (preempt && (current->missingState || current->position.Confirmed() != preempt->computed ||
+                        current->nextStep - 1 != preempt->accepted))
             return ExecutorError{Code::INVALID_STATE, Scope::Request, "unconfirmed preemption progress", request};
 
         auto status = cudaDeviceSynchronize();
@@ -3365,6 +3390,28 @@ private:
         return info;
     }
 
+    /**
+     * 防止续算把已丢失的线性历史当作空上下文初始化。正常路径只检查本请求的描述符。
+     * @param req 当前提交的请求，身份及非零已确认位置均已核实。
+     * @return 所有线性层都有有效窗口和矩阵时为真，否则须在提交前另行核对整卡资源归属。
+     */
+    bool HasHistory(Request &req) {
+        if (!stateSlots || !stateSlots->Owns(req.cache, req.params.key, req.handle) ||
+            req.cache->layers.size() != plan.layerPlanId.size()) return false;
+        for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
+            if (plan.layerPlanId[i] != 'L') continue;
+            auto &[window, matrix] = req.cache->layers[i];
+            if (clearHistoryHandle && req.handle == clearHistoryHandle) {
+                // 仅验收使用。在已确认的轮次之间撤销有效形状，保留地址、分配和页表供正式路径核实。
+                if (!recurrentLayout.Valid(matrix)) throw std::logic_error("invalid history probe target");
+                qwen35::DenseStateSlots::Slot::Reset(matrix);
+                clearHistoryHandle = 0;
+            }
+            if (!convLayout.Valid(window) || !recurrentLayout.Valid(matrix)) return false;
+        }
+        return true;
+    }
+
 public:
     /**
      * 先完成整批资源与身份检查，再回放指定图或逐项前向，结果行按需要采样的请求紧凑排列。
@@ -3416,6 +3463,7 @@ public:
         std::vector<Request *> requests;
         std::vector<SampleRow> rows;
         std::vector<const char *> rejected;
+        bool checkPrivateStorage = false;
         uint32_t offset = 0;
         const ResidentKVLimit pool{plan.capacity.pages, uint32_t(kvLayout.pageLen)};
         const auto heldPages = Usage().pages;
@@ -3427,7 +3475,7 @@ public:
             const auto length = req.params.input->size();
             const bool prefill = req.position.Confirmed() < length;
             const uint64_t end = uint64_t(item.start) + item.count;
-            if ((req.selectedPrefix && !req.position.Confirmed()) ||
+            if (req.missingState || (req.selectedPrefix && !req.position.Confirmed()) ||
                 item.offset != offset || !item.count || !req.position.UsableAt(item.start) || item.context != req.handle ||
                 std::find(requests.begin(), requests.end(), &req) != requests.end() ||
                 !item.pageMap.empty() || item.count > UINT32_MAX - offset ||
@@ -3452,6 +3500,16 @@ public:
             if ((reason && !isolateInput) || (!reason && end > req.params.capacityTokens))
                 return ExecutorError{Code::INVALID_STATE, Scope::Request, "invalid step, range or context", item.key};
 
+            if (item.start && !HasHistory(req)) {
+                if (!isolateInput || reason || item.prepareDraft || item.draftCount) {
+                    isolated = true;
+                    return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unavailable linear history", item.key};
+                }
+                req.missingState = true;
+                checkPrivateStorage = true;
+                reason = "missing private linear history";
+            }
+
             // 批内原偏移覆盖所有计划，只有合法输入参与页池试算和分数行紧凑排列。
             requests.push_back(&req);
             rejected.push_back(reason);
@@ -3468,6 +3526,12 @@ public:
                 for (uint32_t n = 0; n <= item.draftCount; ++n)
                     rows.push_back({item.key, *item.sampleStep + n});
             }
+        }
+
+        // 异常路径才遍历整卡槽和页池。地址缺失、别名、容量错误或引用数不符均禁止部分执行。
+        if (checkPrivateStorage && (!stateSlots || stateSlots->Used() != active.size() || !CheckOwnership(true))) {
+            isolated = true;
+            return ExecutorError{Code::RESOURCE_UNKNOWN, Scope::Worker, "unconfirmed private history ownership"};
         }
 
         // 单行直接由模型输出，只有多行拼接占用启动预算中的临时区。
@@ -3530,7 +3594,8 @@ public:
             for (size_t i = 0; i < requests.size(); ++i) {
                 const auto &item = input.items[i];
                 if (rejected[i]) {
-                    ExecutorError error{Code::INVALID_ARGUMENT, Scope::Request, rejected[i], item.key};
+                    const auto code = requests[i]->missingState ? Code::INVALID_STATE : Code::INVALID_ARGUMENT;
+                    ExecutorError error{code, Scope::Request, rejected[i], item.key};
                     error.usage = ResourceUsage{requests[i]->pages.size(), 1, 0};
                     error.inputRejected = true;
                     report.items.emplace_back(item.key, std::move(error));
@@ -3797,6 +3862,7 @@ public:
         convTraceDir.clear();
         recurrentLayout = {};
         recurrentTraceDir.clear();
+        clearHistoryHandle = 0;
         faultStart.reset();
         failDescriptor = 0;
         evictSnapshot = 0;

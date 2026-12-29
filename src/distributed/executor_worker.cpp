@@ -445,7 +445,7 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
                                    "stale worker prefix retry", cmd.key});
         if (current->second.outputInvalid)
             throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request,
-                                   "cannot retry after sampling failure", cmd.key});
+                                   "cannot retry with invalid request state", cmd.key});
         if (!(current->second.begin.key == cmd.key))
             throw ExecutorFailure({ExecutorCode::GENERATION_MISMATCH, ErrorScope::Request,
                                    "stale worker prefix retry", cmd.key});

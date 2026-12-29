@@ -94,7 +94,7 @@ struct ExecutorError {
     std::optional<RequestKey> key{};          ///< 请求相关时指定原代次。
     std::optional<int> nativeCode{};          ///< 设备或通信错误码。
     std::optional<ResourceUsage> usage{};     ///< 已确认的占用，缺失不表示零。
-    bool inputRejected{};                     ///< 仅请求级输入预检可置位，证明本项未提交且独占状态未改写。
+    bool inputRejected{};                     ///< 仅请求级预检置位。INVALID_ARGUMENT 为输入错误，INVALID_STATE 为独占历史缺失，均未提交且持有量不变。
 };
 /** 无额外负载的成功结果。 */
 struct Done {};

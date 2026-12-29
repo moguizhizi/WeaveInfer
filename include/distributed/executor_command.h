@@ -301,7 +301,7 @@ struct ExecutorReply {
     std::optional<PrefillLimits> prefill{}; ///< 仅加载回执。单卡声明或整组交集，旧帧缺失时沿用普通文本规则。
     FeatureSet enabled{}; ///< 仅加载时有效。单卡为本次实际可用能力，整组汇总后为所有参与卡的交集。
     std::vector<FeatureSet> rankFeatures{}; ///< 仅协调器按 Rank 保存各卡加载报告，不随本卡二进制帧重复发送。
-    std::string rejectedInput{}; ///< 非空仅表示本项输入预检失败（请求级 INVALID_ARGUMENT）。不含采样及新进度。
+    std::string rejectedInput{}; ///< 非空表示本行在提交前被独立拒绝，保留错误说明，不含采样及新进度。
 
     std::optional<uint32_t> safePages{}; ///< 与空闲量同帧，已含立即可用页的安全回收后总量，旧帧为空。
     std::vector<uint32_t> rankSafePages{}; ///< 本副本逐卡安全总量。仅协调器汇总时填入，不能与其他卡相加。
@@ -313,6 +313,8 @@ struct ExecutorReply {
     std::optional<size_t> expertOwner{}; ///< 仅协调进程核实 EP 初始化后记录的本代归属卡，不写入线协议。
     std::vector<KVPoolReport> rankKVPools{}; ///< 仅加载时有效。单卡帧只有本卡，协调器按卡号汇总。旧帧为空。
 
+    bool missingState{}; ///< 仅拒绝行可置位，表示本代独占历史缺失，保留原占用直至收尾，禁止再提交该代。
+
     /**
      * 核实验证结果、生成数量和实际保留的主模型前缀相符。停止词由持有请求参数的控制器另行检查。
      * @param cmd 下发的原始验证范围。
@@ -320,6 +322,7 @@ struct ExecutorReply {
      * @return 普通行不含验证结果或验证行的长度、词表与占用均合法时为真。
      */
     bool ValidVerification(const ExecutorCommand &cmd, bool peer = false) const {
+        if (missingState) return false;
         if (nextDraftLimit && (cmd.op != ExecutorOp::ExecuteBatch || !cmd.step || cmd.release ||
                                failedSample || !rejectedInput.empty())) return false;
         if (!cmd.draftCount) return !verified;
@@ -347,7 +350,7 @@ struct ExecutorReply {
         return !nextDraftLimit && !verified && !cmd.draftCount && failedSample && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.trace &&
                cmd.count && uint64_t(cmd.start) + cmd.count == computed && computed <= 2048 &&
                vocab && vocab <= 250000 && usage.slots == 1 && usage.pages == (computed + 127) / 128 &&
-               HasUsageFrom(ranks) && !token && logits.empty() && rejectedInput.empty() &&
+               HasUsageFrom(ranks) && !token && logits.empty() && rejectedInput.empty() && !missingState &&
                !sharedPages && sharedWith.empty() && !readyPages && !safePages && rankReadyPages.empty() &&
                rankSafePages.empty() && weights.empty() && !memory && !kvPages && rankKVPages.empty() && rankKVPools.empty() &&
                !prefill && enabled.empty() && rankFeatures.empty();
@@ -366,6 +369,7 @@ struct ExecutorReply {
      */
     bool ValidInputRejection(const ExecutorCommand &cmd) const {
         const bool decode = cmd.phase == Phase::Decode && cmd.start && cmd.step >= 2 && cmd.count == 1;
+        if (missingState && (!cmd.start || usage.pages != (uint64_t(cmd.start) + 127) / 128)) return false;
         return !nextDraftLimit && !verified && !cmd.draftCount && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release &&
                (cmd.phase == Phase::Prefill || decode) && !cmd.trace && cmd.count &&
                uint64_t(cmd.start) + cmd.count <= 2048 && computed == cmd.start && vocab && vocab <= 250000 &&

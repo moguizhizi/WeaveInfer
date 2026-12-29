@@ -53,7 +53,7 @@ def fixture():
         for w in workers:
             previous = mode == "nccl_old" or (mode == "nccl_mixed" and w["rank"] == 1)
             w.update(gpu="Tesla V100-SXM2-32GB", nccl_version=22803 if previous else 22907)
-    cache = [EMPTY.copy() for _ in devices]
+    cache = [dict(EMPTY, device_bytes=0.0) for _ in devices]
     graph_enabled = args.get("--cuda-graph") == "1"
     graph = dict(enabled=graph_enabled, active=False, captures=0, replays=0, warmups=0, eager_decodes=0, workspace_bytes=0)
     custom_enabled = args.get('--custom-allreduce') == '1'
@@ -99,6 +99,10 @@ def fixture():
     def send(value):
         nonlocal saved_prompt
         if mode.startswith("compat_caps_") and value["event"] in ("ready", "shutdown"):
+            if mode == "compat_caps_changed" and value["event"] == "shutdown":
+                value["workers"] = workers[::-1]
+            if mode == "compat_caps_bool_device" and value["event"] == "ready":
+                value["workers"][1]["device"] = False
             names = ["text", "single_request", "host_logits"]
             if mode in ("compat_caps_moe", "compat_caps_gpu_moe"):
                 names.append("moe")
@@ -377,6 +381,8 @@ def fixture():
             result["id"] += 1
         if mode == "dirty_kv":
             result["cache_after_generate"] = [dict(EMPTY, active=True), EMPTY]
+        if mode == "compat_caps_bool_tokens":
+            result["cache_after_generate"][1]["tokens"] = False
         if mode == "float_id":
             result["token_ids"] = [1.0]
         if mode == "fatal":
@@ -459,6 +465,25 @@ class SessionTests(unittest.TestCase):
     def test_compat_lost_on_unload(self):
         session = self.compat_session("lost").start().wait_ready()
         with self.assertRaisesRegex(RuntimeError, "compatibility features changed"):
+            session.close()
+        self.assertTrue(session.process_group_reaped)
+
+    def test_compat_bool_device(self):
+        session = self.compat_session("bool_device").start()
+        with self.assertRaisesRegex(RuntimeError, "invalid session workers"):
+            session.wait_ready()
+        self.assertTrue(session.process_group_reaped)
+
+    def test_compat_bool_tokens(self):
+        with self.compat_session("bool_tokens") as session:
+            with self.assertRaisesRegex(RuntimeError, "per-worker release evidence"):
+                session.generate(self.request)
+            self.assertEqual(session.state, "failed")
+            self.assertTrue(session.process_group_reaped)
+
+    def test_compat_changed_at_unload(self):
+        session = self.compat_session("changed").start().wait_ready()
+        with self.assertRaisesRegex(RuntimeError, "worker changed during shutdown"):
             session.close()
         self.assertTrue(session.process_group_reaped)
 

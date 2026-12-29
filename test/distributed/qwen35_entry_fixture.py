@@ -1014,9 +1014,12 @@ def main():
     dense3 = Path(args["--model"]).name.startswith("mux_round_qwen3_")
     moe2 = Path(args["--model"]).name.startswith("mux_round_qwen2_moe_")
     target = "qwen2_moe" if moe2 else "qwen3" if dense3 else ("qwen3_5_moe" if moe else "qwen3_5")
+    model = Path(args["--model"])
+    compat = model.name.startswith(("compat_qwen3_", "compat_qwen2_moe_")) and "--request" in args
+    if compat:
+        target = None  # 单次兼容入口由加载器读取配置，不传显式组批执行器键。
     if args.get("--model-type") != target or len(devices) != len(set(devices)) or min(devices) < 0:
         raise ValueError("unexpected executor or devices")
-    model = Path(args["--model"])
     with ExitStack() as stack:
         children = [stack.enter_context(subprocess.Popen(
             [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE)) for _ in devices]
@@ -1216,6 +1219,26 @@ def main():
             report["cache_after_generate"] = [dict(active=False, tokens=0, capacity=0, device_bytes=0)
                                               for _ in devices]
             report["cache_after_unload"] = [dict(item) for item in report["cache_after_generate"]]
+            if compat:
+                report = {k: report[k] for k in ("status", "workers", "cache_after_generate", "cache_after_unload")}
+                report["backend"] = "qwen3_process_generate_cublas_nccl"
+                # 旧协调器将字节数序列化为浮点数，其余三个字段仍为布尔和整数。
+                for entry in report["cache_after_generate"] + report["cache_after_unload"]:
+                    entry["device_bytes"] = 0.0
+                if model.name == "compat_qwen3_order":
+                    workers.reverse()
+                if model.name == "compat_qwen2_moe_duplicate":
+                    workers[1]["pid"] = workers[0]["pid"]
+                if model.name == "compat_qwen3_dirty":
+                    report["cache_after_generate"][1]["device_bytes"] = 128
+                if model.name == "compat_qwen2_moe_short":
+                    report["cache_after_generate"].pop()
+                if model.name == "compat_qwen3_unload":
+                    del report["cache_after_unload"]
+                if model.name == "compat_qwen2_moe_flag":
+                    report["cache_after_unload"][1]["active"] = 0
+                if model.name == "compat_qwen3_bytes":
+                    report["cache_after_generate"][1]["device_bytes"] = False
             if model.name in ("graph_bad_release", "tp1_active"):
                 report["cache_after_unload"][0]["active"] = True
             if model.name in ("tp_missing_release", "tp1_missing_release"):

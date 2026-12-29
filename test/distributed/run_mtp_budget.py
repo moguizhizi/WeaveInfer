@@ -8,7 +8,7 @@ EXPECTED = dict(
     kv_cross="5 0 0", kv_withdraw="5 6 1", kv_unready="0 5 0", kv_protect="0 4 0",
     kv_disabled="0 5 1", kv_growth="1 4 0", kv_last_page="2 3 0",
     peer_none="0", peer_min="2", peer_zero="rejected",
-    single_user_stop="5", user_stop="5",
+    single_user_stop="5", user_stop="5", single_repeat_eos="5",
     single="5", single_stop="5", single_switch="5315", resume="5315", short="2", stop="5",
     not_ready="11111", trace="11111", random="11111", bad_limit="rejected",
     basic="/11/11/11/11/11/", share="/31/22/2/", switch="/51/33/11/51/4/", startup_fail="rejected",

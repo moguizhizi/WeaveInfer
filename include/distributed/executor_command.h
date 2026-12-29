@@ -172,6 +172,14 @@ struct ExecutorCommand {
     uint32_t draftCount{}; ///< 本次 Decode 计划验证的候选数 K，正数时 count 必须为 K+1。与加载上限及最终接受数独立。
     std::vector<uint32_t> expertRestorePages{}; ///< 组批时逐卡预留首块后可领取的零引用页上限。选卡后仅编码本卡额度。
     std::vector<bool> expertEligible{}; ///< 本次完整历史能常驻且首块可调度的候选卡，仅传给协调器通信线程，不写入 Worker 消息。
+
+    /**
+     * 判断初始化是否涉及前缀页占用变化。重试到零页时仅撤销旧引用，不再查询快照。
+     * @return 成功回执可携带本卡最新页容量时为真。拒绝回执不能发布余量。
+     */
+    bool CanReportRestoreRoom() const {
+        return op == ExecutorOp::BeginRequest && (restoreLimit || retryPrefix);
+    }
 };
 
 /**

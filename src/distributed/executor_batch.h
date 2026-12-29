@@ -86,7 +86,7 @@ inline ExecutorReply FinishBegin(ActiveRequests &active, const ModelInfo &model,
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
                                "unconfirmed prefix rollback", cmd.key});
     if ((info.safePages && (!info.readyPages || *info.safePages < *info.readyPages)) ||
-        (info.readyPages && (!cmd.restoreLimit || info.declinedPrefix ||
+        (info.readyPages && (!cmd.CanReportRestoreRoom() || info.declinedPrefix ||
          uint64_t(info.safePages.value_or(*info.readyPages)) + info.usage.pages > model.capacity.pages)))
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker,
                                "invalid post-restore KV capacity", cmd.key});

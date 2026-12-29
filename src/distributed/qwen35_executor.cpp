@@ -1868,7 +1868,8 @@ public:
         BeginInfo info{next->params.key, next->handle, next->position.Confirmed(),
                        {next->pages.size(), 1, 0}, false, kContextPool};
         if (!info.restoredTokens) info.declinedPrefix = next->selectedPrefix;
-        if (next->params.restore && !info.declinedPrefix) ReportPageRoom(info);
+        // 最后一页也失效时，缩短后的恢复计划为空，但本卡可能刚归还旧引用。
+        if ((next->params.restore || !newAllocation) && !info.declinedPrefix) ReportPageRoom(info);
         if (prefixes && !next->pages.empty()) {
             // CacheReady 已确认所有交集都从第零页开始。最长交集即可描述整段共享关系，
             // 长度相同时按活动表的 UUID 顺序取首个来源，不把本卡物理编号交给协调器。

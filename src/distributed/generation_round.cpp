@@ -353,6 +353,11 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
         if (recompute || !prefix || result.initialization.computed >= begin.restoreLimit)
             throw std::runtime_error("invalid restore retry");
         CheckRoundProgress(commands, orders, result.batch);
+        // 独立批次上报时仍可能持有上一候选的引用。缩至零页也不能复用撤销前的余量。
+        if (!result.batch.empty() &&
+            ((result.batch.back().readyPages && !result.initialization.readyPages) ||
+             (result.batch.back().safePages && !result.initialization.safePages)))
+            throw std::runtime_error("missing post-retry KV capacity");
         beforeRetry = ActivePages();
         for (size_t i = 0; i < commands.size(); ++i) {
             const auto &reply = result.batch[i];

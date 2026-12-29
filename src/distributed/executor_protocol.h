@@ -798,7 +798,7 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
         Put32(out, reply.sharedPages);
     }
     if (reply.readyPages) {
-        const bool restore = cmd.op == ExecutorOp::BeginRequest && cmd.restoreLimit && !reply.declinedPrefix;
+        const bool restore = cmd.CanReportRestoreRoom() && !reply.declinedPrefix;
         if (!restore && cmd.op != ExecutorOp::ExecuteBatch && cmd.op != ExecutorOp::EndRequest)
             throw std::invalid_argument("invalid available KV pages");
     }
@@ -958,8 +958,7 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
             reply.sharedWith.push_back(source);
         }
     }
-    if (cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::ExecuteBatch ||
-        (cmd.op == ExecutorOp::BeginRequest && cmd.restoreLimit))
+    if (cmd.op == ExecutorOp::EndRequest || cmd.op == ExecutorOp::ExecuteBatch || cmd.CanReportRestoreRoom())
         ReadPageRoom(in, reply);
     if (cmd.memoryStats) {
         if (cmd.op != ExecutorOp::QueryState || !(cmd.key == RequestKey{}) || in.U32() != kMemoryStats)

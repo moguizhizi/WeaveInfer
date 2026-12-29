@@ -15,7 +15,16 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 
 FIXTURES = ("io_queue", "io_stop", "io_error")
-HOST = (*FIXTURES, "io_concurrent")
+FRAMES = {
+    "frame_wire": "wire", "frame_partial": "partial",
+    "frame_startup_error": "startup", "frame_hello": "startup",
+    "frame_length": "process TP payload exceeds limit",
+    "frame_unload": "unexpected process TP unload payload",
+    **{f"frame_{tag}": "unknown process TP frame kind" for tag in ("zero", "unknown", "send", "release")},
+    **{f"frame_{tag}": "process TP protocol magic/version mismatch" for tag in ("magic", "version")},
+    **{f"frame_{tag}": "process TP session/sequence mismatch" for tag in ("session", "sequence", "hello_sequence")},
+}
+HOST = (*FIXTURES, "io_concurrent", *FRAMES)
 COMPLETED = dict(io_queue=2, io_stop=1, io_error=0, io_concurrent=32)
 
 
@@ -104,6 +113,11 @@ def probe(args, directory, row, *, peer=False):
     result = run_case(name, command, directory, 30, environment=dict(
         os.environ, WEAVEINFER_TEST_EXIT_DIR=str(directory), WEAVEINFER_TEST_EXIT_MODE=name))
     row["result"] = result
+    if name in FRAMES:
+        if (result.get("status") != "PASS" or result.get("backend") != "process/control-only"
+                or result.get("case") != name or result.get("frame") != FRAMES[name]):
+            raise AssertionError(f"missing worker frame evidence: {result}")
+        return
     if (result.get("status") != "PASS" or result.get("completed") != COMPLETED[name]
             or result.get("reaped") is not True or result.get("backend") != "process/control-only"):
         raise AssertionError(f"missing completion or cleanup evidence: {result}")

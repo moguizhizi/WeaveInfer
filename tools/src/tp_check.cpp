@@ -22,6 +22,7 @@
 #include <signal.h>
 #include <sstream>
 #include <stdexcept>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <thread>
@@ -566,6 +567,98 @@ struct SessionPair {
                 "session response truncated or reordered");
     }
 };
+
+/**
+ * 通过独立流式连接核对协调器和 Worker 复用的正式信封收发路径。
+ * @param name 每例只改变一个字段或一种收发边界，错误路径必须给出对应的协议错误。
+ * @param report 记录收发结果或拒绝原因。该检查不启动 GPU 进程。
+ */
+void CheckWorkerFrame(const std::string &name, json11::Json::object &report) {
+    using namespace weaveinfer::distributed::protocol;
+    SessionPair pair(SOCK_STREAM);
+    const auto limit = Clock::now() + std::chrono::seconds(2);
+    const auto fd = pair.fds[0];
+    constexpr uint64_t sessionId = 0x0807060504030201ULL;
+    constexpr uint64_t serial = 0x1817161514131211ULL;
+    // 小端版本 7 的 ExecutorReply。独立列出字节，避免编解码对称出错仍通过。
+    std::string frame("\x31\x50\x54\x46\x07\0\0\0\x2e\0\0\0\x02\0\0\0"
+                      "\x01\x02\x03\x04\x05\x06\x07\x08\x11\x12\x13\x14\x15\x16\x17\x18", 32);
+    Message message{Kind::ExecutorReply, sessionId, serial, {0x21, 0x22}};
+    if (name == "frame_wire") {
+        Send(fd, message, limit);
+        std::string bytes(34, ' ');
+        Require(recv(pair.fds[1], bytes.data(), bytes.size(), MSG_DONTWAIT) == 34 &&
+                bytes == frame + "!\"", "wrong little-endian wire frame");
+        report["frame"] = "wire";
+        return;
+    }
+    if (name == "frame_partial") {
+        pair.Put(frame.substr(0, 31));
+        Message output{};
+        Require(!TryReceive(fd, output), "short header accepted");
+        pair.Put(frame.substr(31) + "!");
+        Require(!TryReceive(fd, output), "short body accepted");
+        pair.Put("\"");
+        Require(TryReceive(fd, output), "full frame missing");
+        Validate(output, message.kind, sessionId, serial);
+        Require(output.payload == message.payload && !TryReceive(fd, output), "body lost or delivered twice");
+        report["frame"] = "partial";
+        return;
+    }
+    if (name == "frame_startup_error" || name == "frame_hello") {
+        const auto kind = name == "frame_hello" ? Kind::Hello : Kind::Error;
+        Send(fd, {kind, sessionId, 0, message.payload}, limit);
+        const auto got = Receive(pair.fds[1], limit);
+        Require(got.kind == kind && got.session == sessionId && got.sequence == 0 &&
+                got.payload == message.payload, "startup frame lost");
+        report["frame"] = "startup";
+        return;
+    }
+
+    std::string expected = "process TP session/sequence mismatch";
+    if (name == "frame_magic" || name == "frame_version") {
+        frame[name == "frame_magic" ? 0 : 4] ^= 1;
+        expected = "process TP protocol magic/version mismatch";
+    } else if (name == "frame_session") frame.replace(16, 8, 8, '\0');
+    else if (name == "frame_sequence") frame.replace(24, 8, 8, '\0');
+    else if (name == "frame_hello_sequence") frame[8] = char(Kind::Hello);
+    else if (name == "frame_length") {
+        frame[14] = 0x10; // 1 MiB + 2，不能等正文到达才拒绝。
+        expected = "process TP payload exceeds limit";
+    } else if (name == "frame_unload") {
+        frame[8] = char(Kind::ExecutorUnload);
+        expected = "unexpected process TP unload payload";
+    } else {
+        Require(name == "frame_zero" || name == "frame_unknown" || name == "frame_send" ||
+                name == "frame_release", "unknown frame case");
+        frame[8] = name == "frame_zero" ? 0 : 52;
+        expected = "unknown process TP frame kind";
+    }
+
+    if (name != "frame_send") pair.Put(frame);
+    try {
+        if (name == "frame_send") {
+            message.kind = static_cast<Kind>(52);
+            Send(fd, message, limit);
+        } else if (name == "frame_release") {
+            ReceiveDuringRelease(fd, message, [&] {
+                Require(Clock::now() < limit, "release reader waited for invalid body");
+                return false;
+            });
+        } else if (name == "frame_zero") Receive(fd, limit);
+        else TryReceive(fd, message);
+    } catch (const std::runtime_error &error) {
+        Require(error.what() == expected, "unexpected frame error: " + std::string(error.what()));
+        if (name == "frame_send") {
+            char byte;
+            Require(recv(pair.fds[1], &byte, 1, MSG_DONTWAIT) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK),
+                    "invalid sender left a partial frame");
+        }
+        report["frame"] = expected;
+        return;
+    }
+    throw std::logic_error("invalid control header accepted");
+}
 
 /**
  * 不发送任何客户端消息，由进程组故障直接唤醒正式服务读取路径，覆盖迟登记和重复登记。
@@ -2927,6 +3020,11 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
     if (caseName.rfind("session_", 0) == 0) {
         Require(options.controlOnly, "session checks require control-only");
         RunSessionCase(caseName, report);
+        return;
+    }
+    if (caseName.rfind("frame_", 0) == 0) {
+        Require(options.controlOnly, "frame checks require control-only");
+        CheckWorkerFrame(caseName, report);
         return;
     }
     if (caseName.rfind("io_", 0) == 0) {

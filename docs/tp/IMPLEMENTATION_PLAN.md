@@ -3157,3 +3157,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 主机微基准](../../test/distributed/admission_lookahead_bench.cpp)调用[正式队列](../../include/distributed/admission_queue.h)与[首块预算](../../include/distributed/generation_budget.h)。同一时刻到达 40 个请求，前 6 个和第 10 至 15 个为 1025 Token，其余为 4 Token。两池各有 8、80 页，每页 128 Token，首个合格池模拟归属回执。每轮可准入 8 个新请求，共 8200 个计算位置，本轮完成的申请下一轮全部归还。对照组两池均可用，受阻组前四轮由背景请求占满大池。每轮逻辑时间推进 1 毫秒，保持默认 5 秒等待保护。
 - [Python 判读和报告](../../test/distributed/run_lookahead_perf.py)按 FCFS 顺序独立推导每轮应试算和准入的请求。每种负载独立对照 0、8、16、32，受阻组首轮应分别放行 0、3、5、8 个短请求。第 5 轮恢复长请求。检查数按实际调用最低需求试算统计。真实主机执行预热 2 轮，独立采集 7 轮，每轮排空 256 次。仅计准入扫描和扣账，另存逐轮检查与准入顺序。用相同负载零搜索的排空耗时中位数除以当前中位数。报告提供 P95、CV、每秒准入数和按轮计的等待分布。
 - [Bash 后台入口](../../test/distributed/launch_qwen35_process.sh)使用 `--lookahead-perf-only`，`--fixtures-only` 只运行合成判读，`--build` 指向已有主机产物目录。CMake 目标 `weaveinfer_admission_lookahead_bench` 需单独构建。微基准未执行 GPU、模型或跨进程通信。模拟通过不产生性能结论，实际请求排队时长和模型吞吐需在同一硬件和模型上另测。
+
+<a id="growth-with-progress"></a>
+
+### 7.178 部分请求仍能推进时的增长诊断
+
+- [C++ 调度器](../../src/distributed/generation_round.cpp)在有运行请求可执行、另一个请求的下一次 Decode 超过原归属池时，复核确认进度与完整历史所需页数。只有普通 TP 的必需池上限或专家组任一合法归属都无法容纳下一位置时，才在该轮将超限请求单独标记为错误。另有可容纳历史的卡时暂不提前裁决。所有请求均无法推进时仍按归还、抢占试算和实际归属诊断的原顺序处理。
+- 本轮保持原槽和物理页占用，其他已选行照常提交。超限行不再提交，按原有归还确认交付已接受的 Token 与增长错误。保留既有取消、超时、EOS 和长度结束判定。
+- [C++ 主机用例](../../test/distributed/expert_group_check.cpp)通过正式连续生成入口模拟 Worker，检查双卡各自占用、输出顺序、结束原因和回收时机。[Python 用例清单](../../test/distributed/run_expert_capacity.py)通过后台入口 `--expert-capacity-only --build` 调用已有检查器。生产配置若保证完整上下文常驻，则可能无法用普通输入触发此边界。

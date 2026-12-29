@@ -494,23 +494,24 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
         return false;
     }
 
-    // 兼容协议只随计算结果返回词表。控制回执不得清除之前确认的词表大小。
-    if (backend.residentPageTokens && participants > 1 && cmd.op != ExecutorOp::LoadModel &&
+    const bool begin = cmd.op == ExecutorOp::BeginRequest;
+    const bool end = cmd.op == ExecutorOp::EndRequest;
+    if (backend.residentPageTokens && (participants > 1 || prefix) && cmd.op != ExecutorOp::LoadModel &&
         !reply->HasUsageFrom(participants))
         throw std::runtime_error("missing worker resource receipts");
-    if (!expertPrefixes.empty() && (batch || cmd.op == ExecutorOp::EndRequest ||
-                                    cmd.op == ExecutorOp::BeginRequest)) {
-        // 同步入口同一时刻仅持有一份上下文，不可能与另一活动请求共享领取页。
-        if (reply->sharedPages || !reply->sharedWith.empty() ||
-            (cmd.op != ExecutorOp::BeginRequest && reply->expertOwner != confirmed.expertOwner))
+    if (prefix && (batch || begin || end)) {
+        // 同步入口只有一个活动请求。恢复的缓存页全部计入本请求，不能借用其他请求的共享额度。
+        if (reply->sharedPages || !reply->sharedWith.empty())
+            throw std::runtime_error("unexpected shared pages for single request");
+        const ResidentKVLimit layout{0, backend.residentPageTokens};
+        if (!end && (reply->usage.slots != 1 || reply->usage.pages != layout.Required(reply->computed)))
+            throw std::runtime_error("invalid single request KV usage");
+        if (begin && (reply->computed % layout.pageTokens || reply->usage.pages > cmd.restorePages))
+            throw std::runtime_error("invalid single request prefix receipt");
+        if (!expertPrefixes.empty() && !begin && reply->expertOwner != confirmed.expertOwner)
             throw std::runtime_error("invalid single expert prefix owner");
-        if (cmd.op == ExecutorOp::BeginRequest &&
-            (reply->computed % backend.residentPageTokens ||
-             reply->usage.pages != ResidentLimit().Required(reply->computed) ||
-             (cmd.restoreLimit && (!reply->readyPages || !reply->expertOwner ||
-              reply->usage.pages > cmd.expertRestorePages.at(*reply->expertOwner)))))
-            throw std::runtime_error("invalid single expert prefix receipt");
     }
+    // 兼容协议只随计算结果返回词表。控制回执不得清除之前确认的词表大小。
     if (!reply->vocab && !batch) reply->vocab = confirmed.vocab;
     if (confirmed.vocab && confirmed.vocab != reply->vocab)
         throw std::runtime_error("changed worker vocabulary");
@@ -520,27 +521,30 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
             ((cmd.trace || (cmd.step && backend.sample)) && reply->logits.size() != reply->vocab))
             throw std::runtime_error("invalid generation progress or result");
         if (options) CheckPrediction(cmd, *reply, *options);
+        // 按本次实际提交的进度扣除占用。MTP 验证后未接受的位置不占页。
+        ObserveReadyPages(*reply, reply->usage.pages);
         if (!last->ForwardCompleted(cmd, reply->computed))
             throw std::runtime_error("obsolete generation response");
         TraceCounts("forward", *last, cmd);
-    } else if (cmd.op == ExecutorOp::BeginRequest) {
+    } else if (begin) {
         if (backend.expertWorld && (!reply->expertOwner || *reply->expertOwner >= backend.expertWorld ||
                                     !cmd.expertEligible.at(*reply->expertOwner)))
             throw std::runtime_error("missing expert request owner");
         if (reply->declinedPrefix || reply->computed > cmd.restoreLimit ||
             reply->computed >= cmd.prompt.size() || cmd.prompt.size() - reply->computed < prefill.tailMinimum)
             throw std::runtime_error("invalid restored prefix");
+        if (!expertPrefixes.empty() && cmd.restoreLimit &&
+            (!reply->readyPages || reply->usage.pages > cmd.expertRestorePages.at(*reply->expertOwner)))
+            throw std::runtime_error("invalid single expert prefix receipt");
+        if (reply->readyPages || (safePages && reply->computed))
+            ObserveReadyPages(*reply, reply->usage.pages);
         if (reply->computed) last->Restored(cmd.key, reply->computed);
     } else if (reply->computed || reply->usage.slots || reply->usage.pages || reply->usage.bytes) {
         throw std::runtime_error("unreleased generation resources");
+    } else if (end) {
+        ObserveReadyPages(*reply, 0);
     }
 
-    if (batch || cmd.op == ExecutorOp::EndRequest) {
-        const auto occupied = batch && !expertPrefixes.empty() ? ResidentLimit().Required(reply->computed) : 0;
-        ObserveReadyPages(*reply, occupied);
-    }
-    if (cmd.op == ExecutorOp::BeginRequest && (reply->readyPages || (safePages && reply->computed)))
-        ObserveReadyPages(*reply, reply->usage.pages);
     confirmed = std::move(*reply);
     uncertain = false;
     return true;

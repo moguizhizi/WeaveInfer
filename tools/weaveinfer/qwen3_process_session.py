@@ -123,19 +123,26 @@ def _check_cleanup(result, expected_uuid):
 def _valid_stopped_progress(result, request, vocab_size):
     """/**
      * 校验原生执行端已交付的有效前缀，禁止在终止回执中附带新的生成结果。
+     * 组故障只能中断尚可继续的生成。已经进入收尾的请求保留原裁决，包括同一步的取消和超时。
      * @param result 已核对序号与 UUID 的终止应答。
      * @param request 原始生成参数，供核对步数上限和停止 Token。
      * @param vocab_size 启动时读取的文本词表大小，已交付的每步均须使用有效全局 ID。
      * @return 仅允许已准入请求保留合法的逐步记录。
      */"""
     steps = result.get("steps")
+    if not isinstance(steps, list):
+        return False
+    interrupted = result.get("error") == worker_recovery.INTERRUPTED
+    limit = request.get("max_new_tokens", 32)
+    if interrupted and (type(limit) is not int or len(steps) >= limit):
+        return False
+
     return (result.get("status") == "FAIL" and type(result.get("admitted")) is bool
             and "token_ids" not in result and "kv_rejection" not in result and "cache_after_generate" not in result
-            and isinstance(steps, list) and (result["admitted"] or not steps)
-            and (not steps or len(steps) <= request.get("max_new_tokens", 32))
+            and (result["admitted"] or not steps) and (not steps or len(steps) <= limit)
             and all(isinstance(step, dict) and type(step.get("token_id")) is int
                     and 0 <= step["token_id"] < vocab_size for step in steps)
-            and not any(token_finish(request, step["token_id"]) for step in steps[:-1]))
+            and not any(token_finish(request, step["token_id"]) for step in (steps if interrupted else steps[:-1])))
 
 
 def _check_generation_rejection(result, request, vocab_size):

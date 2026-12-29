@@ -123,7 +123,7 @@ def _check_cleanup(result, expected_uuid):
 def _valid_stopped_progress(result, request):
     """/**
      * 校验原生执行端已交付的有效前缀，禁止在终止回执中附带新的生成结果。
-     * @param result 已核对序号与 UUID 的取消或到期应答。
+     * @param result 已核对序号与 UUID 的终止应答。
      * @param request 原始生成参数，供核对步数上限和停止 Token。
      * @return 仅允许已准入请求保留合法的逐步记录。
      */"""
@@ -131,10 +131,26 @@ def _valid_stopped_progress(result, request):
     return (result.get("status") == "FAIL" and type(result.get("admitted")) is bool
             and "token_ids" not in result and "kv_rejection" not in result and "cache_after_generate" not in result
             and isinstance(steps, list) and (result["admitted"] or not steps)
-            and len(steps) <= request.get("max_new_tokens", 32)
+            and (not steps or len(steps) <= request.get("max_new_tokens", 32))
             and all(isinstance(step, dict) and type(step.get("token_id")) is int
                     and 0 <= step["token_id"] <= 4294967295 for step in steps)
             and not any(token_finish(request, step["token_id"]) for step in steps[:-1]))
+
+
+def _check_generation_rejection(result, request):
+    """/**
+     * 区分入队前拒绝与执行中失败，只有符合原提交的请求级错误才允许复用会话。
+     * @param result 连续批处理的可复用失败回执，容量拒绝、取消和超时已由专门规则核验。
+     * @param request 本次提交的原始参数。入队前可能因参数非法被拒绝，此时没有计算步骤。
+     */"""
+    if ("kv_rejection" in result or result.get("cancelled") is True or result.get("finish_reason") == "timeout"):
+        return
+    before_queue = result.get("admitted") is False and "request" not in result and "finish_reason" not in result
+    error = result.get("error")
+    if (not isinstance(error, str) or not error.strip() or result.get("cancelled") is not False
+            or not _valid_stopped_progress(result, request)
+            or (not before_queue and (result.get("finish_reason") != "error" or result.get("request") != request))):
+        raise RuntimeError("invalid generation rejection")
 
 
 def _check_kv_growth(result, request, capacity):
@@ -978,6 +994,8 @@ class Qwen3ProcessSession:
                 if result.get("reusable") is not True:
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 if result.get("status") == "FAIL":
+                    if self.ready.get("continuous_batching"):
+                        _check_generation_rejection(result, request)
                     self._empty(result.get("cache_after_error"))
                 elif result.get("status") == "PASS":
                     self._empty(result.get("cache_after_generate"))

@@ -24,7 +24,8 @@ from . import worker_recovery
 from .qwen3_process_chat import (BACKEND, SESSION_EXECUTORS, BATCH_EXECUTORS, QWEN3_BATCH_BACKEND,
                                  QWEN2_MOE_BATCH_BACKEND, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
                                  check_qwen35_process, gpu_memory_utilization, model_output_spec, qwen35_backend,
-                                 check_compat_features, check_generation_stop, token_finish,
+                                 check_compat_features, check_workers, check_empty_cache,
+                                 check_generation_stop, token_finish,
                                  check_model_features, graph_arguments, mtp_arguments, schedule_arguments)
 
 EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
@@ -534,11 +535,7 @@ class Qwen3ProcessSession:
             self._idle.notify_all()
 
     def _empty(self, cache):
-        if cache != [EMPTY for _ in self.devices]:
-            raise RuntimeError("session returned nonempty or invalid KV state")
-        if self.ready.get("continuous_batching") and any(
-                type(entry[key]) is not type(value) for entry in cache for key, value in EMPTY.items()):
-            raise RuntimeError("session returned nonempty or invalid KV state")
+        check_empty_cache(cache, len(self.devices), legacy=not self._uses_executor)
 
     def _check_features(self, report, *, reset):
         """/** 核对逐卡能力和有序交集。旧版协调器仅允许在未启用主机缓存时省略能力报告。 */"""
@@ -796,12 +793,8 @@ class Qwen3ProcessSession:
                                          utilization=self.utilization, online=self.online,
                                          chunked_prefill_size=self.chunked_prefill_size,
                                          max_batch=self.max_batch, max_batched_tokens=self.max_batched_tokens)
-                elif (len(workers) != len(self.devices) or
-                    any(w.get("rank") != rank or w.get("device") != device or
-                        type(w.get("pid")) is not int or w["pid"] <= 0
-                        for rank, (w, device) in enumerate(zip(workers, self.devices))) or
-                    len({w["pid"] for w in workers}) != len(workers)):
-                    raise RuntimeError("invalid session workers")
+                else:
+                    check_workers(workers, self.devices)
                 environment = self.environment if self.environment is not None else os.environ
                 v100 = any("V100" in str(w.get("gpu", "")) for w in workers)
                 if v100 and environment.get("WEAVEINFER_V100_NCCL_CHECK") == "1":
@@ -989,10 +982,10 @@ class Qwen3ProcessSession:
                 if self._uses_executor and result.get("uuid") != message["uuid"]:
                     raise RuntimeError("executor response UUID mismatch")
                 if (result.get("event") != "result" or result.get("backend") != self.backend or
-                        (self._restart_limit is None and result.get("workers") != self._workers) or
-                        (self._uses_executor and (self.cuda_graph or len(self.devices) > 1) and (
-                            result.get("execution") != ("decode_cuda_graph" if self.cuda_graph else "eager") or any(
-                                type(w[k]) is not int for w in result["workers"] for k in ("rank", "device", "pid"))))):
+                        (self._restart_limit is None and (result.get("workers") != self._workers or any(
+                            type(w[k]) is not int for w in result["workers"] for k in ("rank", "device", "pid")))) or
+                        (self._uses_executor and (self.cuda_graph or len(self.devices) > 1) and
+                            result.get("execution") != ("decode_cuda_graph" if self.cuda_graph else "eager"))):
                     raise RuntimeError(f"session failed: {result.get('error', 'invalid response')}")
                 _check_kv_rejection(result, request, capacity)
                 if "request_cleanup" in result:
@@ -1158,6 +1151,9 @@ class Qwen3ProcessSession:
                         raise RuntimeError("Qwen3.5 startup attempts changed during session")
                     if self.shutdown["workers"] != self._workers:
                         raise RuntimeError("Qwen3.5 worker changed during shutdown")
+                elif "workers" in self.shutdown and not worker_recovery.same(self.shutdown["workers"], self._workers):
+                    # 旧版兼容应答可省略名单。若提供，归还证据只能来自原工作进程。
+                    raise RuntimeError("session worker changed during shutdown")
                 self._empty(self.shutdown.get("cache_after_unload"))
                 self._check_graph(self.shutdown, reset=True)
                 if wait_case(self._process, min(30, self.timeout)) != 0:

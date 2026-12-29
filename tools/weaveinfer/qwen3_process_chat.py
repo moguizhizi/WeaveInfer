@@ -163,6 +163,41 @@ def model_output_spec(model):
     return family, model_type, vocab_size
 
 
+def check_workers(workers, devices, *, coordinator_pid=None):
+    """/**
+     * 按本次启动的设备顺序核实逐卡回执归属。单次生成读报告时进程已经退出。
+     * @param workers 协调器按 Rank 排列的工作进程信息，PID 必须逐卡唯一。
+     * @param devices 本地启动参数中的逻辑设备编号，允许非升序排列。
+     * @param coordinator_pid 统一执行器已核实的协调进程 PID，兼容协议未提供时省略。
+     */"""
+    if not isinstance(workers, list) or not devices or len(workers) != len(devices):
+        if coordinator_pid is not None:
+            raise RuntimeError("expected one Qwen3.5 worker per device")
+        raise RuntimeError("invalid session workers")
+    seen = {coordinator_pid, os.getpid()} if coordinator_pid is not None else set()
+    for rank, (worker, device) in enumerate(zip(workers, devices)):
+        if (not isinstance(worker, dict) or any(type(worker.get(k)) is not int for k in ("rank", "device", "pid"))
+                or worker["rank"] != rank or worker["device"] != device
+                or not 0 < worker["pid"] <= 2147483647 or worker["pid"] in seen):
+            raise RuntimeError("invalid Qwen3.5 worker identity" if coordinator_pid is not None else "invalid session workers")
+        seen.add(worker["pid"])
+
+
+def check_empty_cache(cache, world, *, legacy=False):
+    """/**
+     * 校验本请求的逐卡归还证据。布尔值、数字零及缺失字段不可互换。
+     * @param cache 按 Worker 顺序返回的本次请求占用，不涉及其他请求或可共享的前缀。
+     * @param world 启动时指定的参与卡数，不采用回执自报的长度。
+     * @param legacy 旧协议用 double 编码 device_bytes，仅这一项兼容浮点零。
+     */"""
+    empty = dict(active=False, tokens=0, capacity=0, device_bytes=0)
+    byte_types = (int, float) if legacy else (int,)
+    if cache != [empty] * world or any(
+            type(row["active"]) is not bool or type(row["tokens"]) is not int or
+            type(row["capacity"]) is not int or type(row["device_bytes"]) not in byte_types for row in cache):
+        raise RuntimeError("invalid per-worker release evidence: nonempty or invalid KV state")
+
+
 def check_compat_features(report, model_type, world, *, graph, prefix):
     """/**
      * 单次和常驻普通 TP 共用的兼容加载校验。旧版本允许整段缺省，显式空值一律拒绝。
@@ -416,16 +451,9 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
         raise RuntimeError("invalid Qwen3.5 coordinator identity")
 
     workers = report.get("workers")
-    if not isinstance(workers, list) or len(workers) != len(devices):
-        raise RuntimeError("expected one Qwen3.5 worker per device")
-    seen = {pid, os.getpid()}
+    check_workers(workers, devices, coordinator_pid=pid)
     totals = []
-    for rank, (worker, device) in enumerate(zip(workers, devices)):
-        if (not isinstance(worker, dict) or any(type(worker.get(key)) is not int for key in ("rank", "device", "pid"))
-                or worker["rank"] != rank or worker["device"] != device
-                or not 0 < worker["pid"] <= 2147483647 or worker["pid"] in seen):
-            raise RuntimeError("invalid Qwen3.5 worker identity")
-        seen.add(worker["pid"])
+    for worker in workers:
         if len(devices) > 1:
             total = worker.get("device_total_bytes")
             if (not isinstance(total, str) or not 1 <= len(total) <= 20 or not total.isascii()
@@ -659,8 +687,8 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
     command += schedule_arguments(family, max_batch, max_batched_tokens)
     command += graph_arguments(family, cuda_graph, cuda_graph_padding)
     command += mtp_arguments(family, mtp)
+    selected = list(map(int, devices.split(",")))
     if family in QWEN35_EXECUTORS:
-        selected = list(map(int, devices.split(",")))
         expected = qwen35_backend(selected, cuda_graph=cuda_graph, family=family)
         command += ["--model-type", QWEN35_EXECUTORS[family]]
         if utilization != DEFAULT_GPU_MEMORY_UTILIZATION:
@@ -676,22 +704,18 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
         check_qwen35_process(report, selected, process.pid, live=False, family=family, cuda_graph=cuda_graph,
                             cuda_graph_padding=cuda_graph_padding, mtp=mtp,
                             utilization=utilization, max_batch=max_batch, max_batched_tokens=max_batched_tokens)
-        # 单卡 Eager 也必须确认请求已归还和模型已卸载。进程退出不能代替这两份证据。
-        empty = dict(active=False, tokens=0, capacity=0, device_bytes=0)
-        for key in ("cache_after_generate", "cache_after_unload"):
-            states = report.get(key)
-            if states != [empty] * len(selected) or any(
-                    type(row[k]) is not type(v) for row in states for k, v in empty.items()):
-                raise RuntimeError("invalid Qwen3.5 per-worker release evidence")
     else:
-        check_compat_features(report, model_type, len(devices.split(",")), graph=cuda_graph, prefix=False)
+        check_workers(report.get("workers"), selected)
+        check_compat_features(report, model_type, len(selected), graph=cuda_graph, prefix=False)
+    # 兼容入口与统一执行器都要独立核实两次归还，不能用卸载成功覆盖生成结束时的占用。
+    for key in ("cache_after_generate", "cache_after_unload"):
+        check_empty_cache(report.get(key), len(selected), legacy=family not in QWEN35_EXECUTORS)
     if family not in QWEN35_EXECUTORS and cuda_graph:
         from .tp_graph import validate_graph
         if report.get("execution") != "decode_cuda_graph":
             raise RuntimeError("CUDA Graph execution mode mismatch")
-        world = len(devices.split(","))
-        validate_graph(report.get("graph"), world, True)
-        validate_graph(report.get("graph_after_unload"), world, True)
+        validate_graph(report.get("graph"), len(selected), True)
+        validate_graph(report.get("graph_after_unload"), len(selected), True)
     if report.get("request") != request or report.get("shutdown_complete") is not True:
         raise RuntimeError("generation request mismatch or incomplete shutdown")
     check_generation_stop(request, report, vocab_size=vocab_size, require_steps=family in QWEN35_EXECUTORS)

@@ -398,14 +398,23 @@ def check_qwen35_process(report, devices, coordinator_pid, *, live, utilization=
                 raise RuntimeError("missing or inconsistent Qwen3.5 Decode Graph capability") from error
             raise
         check_mtp_report(report, mtp)
-        if family == QWEN35_MOE_BACKEND:
-            features = set(report["model_features"]["common"])
-            if any(("expert_parallel" in rank) != (expert_routing is not None)
-                   for rank in report["model_features"]["ranks"]):
-                raise RuntimeError("inconsistent Qwen3.5 expert capabilities")
-            if (features.intersection({"prefix_cache", "host_prefix", "disk_prefix", "mtp"}) or
-                    (slots > 1 and "preempt_release" not in features)):
-                raise RuntimeError("invalid Qwen3.5 MoE capability report")
+        moe = family == QWEN35_MOE_BACKEND
+        tiers = None
+        for rank, names in enumerate(report["model_features"]["ranks"]):
+            if ("expert_parallel" in names) != (moe and expert_routing is not None):
+                raise RuntimeError(f"inconsistent Qwen3.5 expert capabilities at rank {rank}")
+
+            # 单卡误报的功能会从交集中消失。与加载配置绑定的能力必须逐卡核对。
+            prefix = "prefix_cache" in names
+            host = "host_prefix" in names
+            disk = "disk_prefix" in names
+            missing_release = slots > 1 and "preempt_release" not in names
+            if moe and (prefix or host or disk or missing_release):
+                raise RuntimeError(f"invalid Qwen3.5 MoE capability report at rank {rank}")
+            if (missing_release or (host and not prefix) or (disk and not host) or
+                    (tiers is not None and (prefix, host, disk) != tiers)):
+                raise RuntimeError(f"invalid model features at rank {rank}")
+            tiers = (prefix, host, disk)
 
 
 def validate_request(request, vocab, *, coordinator_length_check=False):

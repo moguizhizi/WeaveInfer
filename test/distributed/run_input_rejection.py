@@ -12,7 +12,7 @@ HOST = ("middle", "tail", "all", "unproven", "scope", "generation", "written", "
 FIXTURES = ("valid", "last", "limit", "tag", "uuid", "epoch", "phase", "start", "count", "step", "trace",
             "vocab", "pages", "slots", "size", "empty", "long", "nul", "short", "suffix", "early", "ready",
             "tp", "window")
-DEVICE = ("device",)
+DEVICE = ("device", "dense_early", "dense_missing")
 HEADER = struct.Struct("<4s16sQIIIQIIQQQI")
 PLAN = (b"BRI1", bytes([2]) + bytes(15), 7, 0, 128, 2, 1, 0)
 READY = struct.Struct("<4sI")

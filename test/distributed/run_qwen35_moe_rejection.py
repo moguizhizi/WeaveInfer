@@ -10,7 +10,8 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 from run_qwen35_moe_forward import forward, weights
 
-DEVICE = ("moe_middle", "moe_head", "moe_tail", "moe_all", "moe_prior", "moe_chunk")
+DEVICE = ("moe_middle", "moe_head", "moe_tail", "moe_all", "moe_prior", "moe_chunk",
+          "moe_early", "moe_missing")
 BAD = ("extra_sample", "lost_page", "advance", "missing", "swapped", "duplicate", "stale",
        "bad_step", "token", "corrupt", "shutdown", "bad_vocab", "nonfinite")
 SCORES = struct.Struct("<16f")
@@ -71,7 +72,7 @@ def audit(directory, name, lines, expected, row):
     row.update(rejected=sorted(rejected(name)), requests={})
     for owner, line in zip((2, 1, 3), lines):
         if owner in rejected(name):
-            prior = int(name == "moe_prior")
+            prior = int(name in ("moe_prior", "moe_missing"))
             if line != f"REJECT {owner} {prior} {prior}":
                 raise ValueError("changed state at rejection")
             continue
@@ -92,7 +93,7 @@ def fixture(directory, case, row):
     lines = []
     for owner in (2, 1, 3):
         if owner not in expected:
-            prior = int(name == "moe_prior")
+            prior = int(name in ("moe_prior", "moe_missing"))
             lines.append(f"REJECT {owner} {prior + (case == 'advance')} {prior - (case == 'lost_page')}")
             continue
         first, second = expected[owner]["token_ids"]

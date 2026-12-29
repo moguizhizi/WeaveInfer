@@ -238,12 +238,14 @@ void Round(const std::string &mode) {
  * 正式单卡批次越界后，检查有效请求仍可 Decode，拒绝项保留原页且单独归还。
  * @param worker 已构建的独立 GPU 工作进程路径。
  * @param directory 本机稠密模型或本次生成的独立 MoE 测试模型。
- * @param mode 两个模型均检查普通 Decode 容量耗尽。MoE 另覆盖不同位置和 Prefill 分块限制。
+ * @param mode 两种模型均检查 Prefill 采样边界和普通 Decode 容量，MoE 另覆盖不同位置及分块限制。
  */
 void Device(const std::string &worker, const std::string &directory, const std::string &mode) {
     const bool decode = mode == "decode_dense" || mode == "decode_moe";
     const bool moe = mode == "decode_moe" || mode.rfind("moe_", 0) == 0;
-    const bool prior = mode == "moe_prior";
+    const bool early = mode == "dense_early" || mode == "moe_early";
+    const bool missing = mode == "dense_missing" || mode == "moe_missing";
+    const bool prior = mode == "moe_prior" || missing;
     const bool chunk = mode == "moe_chunk";
     const auto reject = [&](uint32_t id) {
         return mode == "moe_all" || id == (mode == "moe_head" ? 1u : mode == "moe_tail" ? 3u : 2u);
@@ -285,8 +287,13 @@ void Device(const std::string &worker, const std::string &directory, const std::
             Check(partial.computed == 1 && partial.usage.pages == 1, "missing initial page");
             step.start = 1;
         }
-        step.count = (!decode && reject(id) ? 3u : 2u) - step.start;
+        step.count = 2 - step.start;
         step.step = 1;
+        if (!decode && reject(id)) {
+            if (early) step.count = 1;
+            else if (missing) step.step = 0;
+            else step.count = 3 - step.start;
+        }
         if (decode) {
             const auto first = group.ExecuteModel(step);
             Check(first.computed == 2 && first.usage.pages == 1 && first.token < vocab, "invalid first sample");
@@ -308,7 +315,8 @@ void Device(const std::string &worker, const std::string &directory, const std::
               query.usage.slots == 1 && reply.vocab == vocab, "wrong post-batch state");
         const bool failed = reject(uint32_t(i + 1));
         if (failed) {
-            const auto *reason = decode ? "decode exceeds request capacity" : "invalid prefill input range";
+            const auto *reason = decode ? "decode exceeds request capacity" :
+                                 early || missing ? "invalid prefill sampling boundary" : "invalid prefill input range";
             Check(reply.rejectedInput == reason && reply.ValidInputRejection(cmd) &&
                   reply.usage.pages == (cmd.start + 127) / 128, "missing input rejection");
             if (moe || decode)
@@ -345,6 +353,8 @@ int main(int argc, char **argv) {
         Check(argc == 2 || argc == 4, "expected case [worker model]");
         const std::string mode = argv[1];
         if (argc == 4 && (mode == "device" || mode == "decode_dense" || mode == "decode_moe" ||
+                          mode == "dense_early" || mode == "dense_missing" ||
+                          mode == "moe_early" || mode == "moe_missing" ||
                           mode == "moe_middle" || mode == "moe_head" || mode == "moe_tail" ||
                           mode == "moe_all" || mode == "moe_prior" || mode == "moe_chunk"))
             Device(argv[2], argv[3], mode);

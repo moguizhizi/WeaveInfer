@@ -330,7 +330,7 @@ std::optional<ExecutorReply> ProcessGeneration::BeginRound(
  */
 bool ProcessGeneration::CanRebuildHistory(const Waiting &item) const {
     const auto counts = item.request.Counts();
-    const auto limit = ResidentLimit();
+    const auto limit = InputLimit();
     return item.request.CanRecompute() && counts.computed && counts.generated == item.result.tokenIds.size() &&
            limit.Required(item.prompt.size() + counts.generated) <= limit.pages;
 }
@@ -430,6 +430,7 @@ void ProcessGeneration::DiagnoseKVBlockage() {
         throw std::runtime_error("no viable generation under confirmed KV capacity");
     }
     for (auto *item : exceeded) {
+        item->result.growthOwner = item->expertOwner;
         item->error = "next generation step exceeds resident KV capacity";
         item->request.Finish(FinishReason::ERROR);
     }
@@ -539,12 +540,18 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
         if (attempt || slotsBlocked || waiting.empty() || running.size() == budget.maxBatch) return selected;
         const auto now = AdmissionTicket::Clock::now();
         bool attempted = false;
-        auto remaining = [&] { return room.Available(); };
-        auto minimum = [&](uint64_t order) {
-            if (events.budget) events.budget(BudgetPoint::Candidate, waiting.at(order).sequence, room.Available());
-            const auto &item = waiting.at(order);
+        auto history = [&](uint64_t order) {
             // 抢占后的输入边界在 Admit 时才更新，此时按已接受的历史试算。
-            return room.Minimum(uint32_t(item.prompt.size() + item.result.tokenIds.size()));
+            const auto &item = waiting.at(order);
+            return uint32_t(item.prompt.size() + item.result.tokenIds.size());
+        };
+        auto remaining = [&](uint64_t order) {
+            // 不能用一张卡的静态上限和另一张卡的空闲页拼出一个可执行的首块。
+            return room.Available(backend.expertWorld ? ResidentLimit().Required(history(order)) : 0);
+        };
+        auto minimum = [&](uint64_t order) {
+            if (events.budget) events.budget(BudgetPoint::Candidate, waiting.at(order).sequence, remaining(order));
+            return room.Minimum(history(order));
         };
         queue.Scan(now, remaining, minimum, [&](uint64_t order, AdmissionRoom available) {
             attempted = true;
@@ -567,7 +574,8 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
             auto begin = PlanGenerationBegin(request, item.prompt, item.result.tokenIds, capacity,
                                              item.options.Sampling());
             if (backend.expertWorld)
-                begin.expertEligible = room.Eligible(room.Minimum(request.PrefillEnd()).pages);
+                begin.expertEligible = room.Eligible(room.Minimum(request.PrefillEnd()).pages,
+                                                     ResidentLimit().Required(request.PrefillEnd()));
             if (mtpLimit || (events.wait && backend.windowAsync)) {
                 auto &guard = begin.guard.emplace();
                 guard.eos = item.options.eosTokenIds;
@@ -1265,9 +1273,9 @@ void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEven
         old.confirmed.vocab != confirmed.vocab ||
         old.ResidentLimit().pageTokens != ResidentLimit().pageTokens || !ResidentLimit().pages)
         throw std::logic_error("invalid generation handoff");
-    // 该执行路径每卡需要相同的整段历史。共同上限未降低时，旧的通过结论仍然成立。
-    const auto limit = ResidentLimit();
-    const bool shrunk = limit.pages < old.ResidentLimit().pages;
+    // EP 重建可能只缩小最大卡的容量。按新组可容纳的完整输入复查，准入时重新筛选归属卡。
+    const auto limit = InputLimit();
+    const bool shrunk = limit.pages < old.InputLimit().pages;
 
     // 完整移动排队、年龄、时限和保护索引。没有队列重建、重新编号或延长期限。
     old.interrupted = false;
@@ -1297,7 +1305,8 @@ void ProcessGeneration::RecoverFrom(ProcessGeneration &old, const GenerationEven
         auto &item = current->second;
         if (shrunk) {
             const auto required = limit.Required(item.prompt.size());
-            if (pools.FirstExceeded([required](size_t) { return required; })) {
+            if (backend.expertWorld ? required > limit.pages :
+                pools.FirstExceeded([required](size_t) { return required; }).has_value()) {
                 item.result.kvRejection = std::make_shared<KVCapacityExceeded>(
                     uint32_t(item.prompt.size()), required, limit);
                 FinishWaiting(current->first, FinishReason::ERROR, &events);

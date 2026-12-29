@@ -474,6 +474,9 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
             throw std::runtime_error("obsolete generation response");
         TraceCounts("forward", *last, cmd);
     } else if (cmd.op == ExecutorOp::BeginRequest) {
+        if (backend.expertWorld && (!reply->expertOwner || *reply->expertOwner >= backend.expertWorld ||
+                                    !cmd.expertEligible.at(*reply->expertOwner)))
+            throw std::runtime_error("missing expert request owner");
         if (reply->declinedPrefix || reply->computed > cmd.restoreLimit ||
             reply->computed >= cmd.prompt.size() || cmd.prompt.size() - reply->computed < prefill.tailMinimum)
             throw std::runtime_error("invalid restored prefix");
@@ -624,15 +627,16 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
     if (!loaded) throw std::logic_error("no loaded model");
     if (uncertain && !(receiving && enqueue)) throw std::logic_error("unconfirmed worker transaction");
     RequestLifecycle request(RequestUuid(uuid), backend.ranks, prompt.size());
-    if (const auto limit = ResidentLimit(); limit.pages) {
+    if (const auto limit = InputLimit(); limit.pages) {
         // 分层缓存只改变完整页来源。当前执行器仍要在一次 Prefill 结束时持有全部输入页。
         const auto required = limit.Required(prompt.size());
-        const auto exceeded = pools.FirstExceeded([required](size_t) { return required; });
+        const bool exceeded = backend.expertWorld ? required > limit.pages :
+            pools.FirstExceeded([required](size_t) { return required; }).has_value();
         if (TraceGenerationProgress()) {
             const auto id = RequestIdText(request.Key().uuid);
             std::fprintf(stderr, "WEAVEINFER_KV_RESIDENCY %s %zu %u %u %llu %llu %d\n", id.data(), prompt.size(),
                          options.maxNewTokens, limit.pageTokens, static_cast<unsigned long long>(required),
-                         static_cast<unsigned long long>(limit.pages), int(bool(exceeded)));
+                         static_cast<unsigned long long>(limit.pages), int(exceeded));
         }
         if (exceeded) {
             request.Finish(FinishReason::ERROR);
@@ -771,6 +775,7 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
     if (backend.sample) random.emplace(options.seed);
     auto check = [&] { if (cancelled && cancelled()) throw GenerationCancelled(); };
     GenerationResult result;
+    std::optional<size_t> owner;
     std::exception_ptr error;
     auto &request = last.emplace(std::move(prepared));
     const auto key = request.Key();
@@ -784,6 +789,11 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
         const auto capacity = uint32_t(prompt.size()) + options.maxNewTokens - 1;
         if (!backend.fusedPrefill) {
             auto begin = PlanGenerationBegin(request, prompt, result.tokenIds, capacity, options.Sampling());
+            if (backend.expertWorld) {
+                const auto room = NewBudget();
+                begin.expertEligible = room.Eligible(room.Minimum(request.PrefillEnd()).pages,
+                                                     ResidentLimit().Required(request.PrefillEnd()));
+            }
             if (mtpLimit) begin.guard.emplace().eos = options.eosTokenIds;
             if (prefix) {
                 begin.restorePages = uint32_t((prompt.size() - prefill.tailMinimum) / backend.residentPageTokens);
@@ -801,12 +811,15 @@ GenerationResult ProcessGeneration::Execute(RequestLifecycle prepared, const std
             Run(begin);
             result.restoredTokens = confirmed.computed;
             allocate();
+            if (backend.expertWorld) owner = confirmed.expertOwner;
         }
 
         while (request.Status() == RequestLifecycle::State::Running) {
             // 当前事务已确认。只允许控制线程在下一轮提交前修改等待队列。
             if (collect) collect();
             auto compute = Plan(prompt, capacity, trace);
+            if (owner && ResidentLimit().Required(uint64_t(compute.start) + compute.count) > ResidentCapacity(*owner))
+                throw std::runtime_error("next generation step exceeds resident KV capacity");
             if (mtpLimit && compute.phase == Phase::Decode && !trace && confirmed.nextDraftLimit) {
                 auto room = NewBudget();
                 room.Hold(compute.start);

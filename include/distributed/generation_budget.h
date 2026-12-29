@@ -140,6 +140,7 @@ class GenerationBudget {
 
     /** TP=1 专家组各卡在一次组批内独立维护页预算，控制线程逐轮从已确认的占用重建。 */
     struct ExpertPool {
+        uint64_t capacity;    ///< 加载回执确认的本卡最小池容量。初次准入和重算独立核对完整输入。
         uint64_t remaining;   ///< 扣除运行项及本轮实际计划的物理余量，不含其他卡。
         uint64_t growth{};    ///< 已核算的下一次最小增长，仅限制新请求预占。
         uint64_t scheduled{}; ///< 仅本轮可撤回的新增页数，不能撤回已提交或原有占用。
@@ -189,18 +190,20 @@ public:
             if (shared || ready || afterReclaim || expertPages.size() < 2 || !pool.pages ||
                 *std::min_element(expertPages.begin(), expertPages.end()) != pool.pages)
                 throw std::logic_error("invalid expert pool capacities");
-            for (auto pages : expertPages) experts.push_back({pages});
+            for (auto pages : expertPages) experts.push_back({pages, pages});
         }
     }
 
     /**
      * 在请求尚未绑定时筛选可容纳首块的卡，选卡仍由持有归属表的通信线程执行。
      * @param minimum 首个合法 Prefill 块需要的完整页数。
+     * @param history 全部输入及已接受历史的驻留页数，仅核对静态上限，不预扣未来分块。
      * @return 按物理 Rank 排列的可选标记，普通 TP 返回空数组。
      */
-    std::vector<bool> Eligible(uint64_t minimum) const {
+    std::vector<bool> Eligible(uint64_t minimum, uint64_t history = 0) const {
         std::vector<bool> mask;
-        for (const auto &local : experts) mask.push_back(local.Available() >= minimum);
+        for (const auto &local : experts)
+            mask.push_back(local.capacity >= history && local.Available() >= minimum);
         return mask;
     }
 
@@ -277,8 +280,12 @@ public:
         restored = 0;
     }
 
-    /** 返回准入可用量。运行请求仍可使用逻辑预留，普通候选和等待保护均不能重复占用。 */
-    AdmissionRoom Available() const {
+    /**
+     * 计算扣除增长预留后可供新请求使用的额度。
+     * @param history EP 候选的完整输入页数，零表示仅查看本轮总体预算。
+     * @return EP 只在静态可容纳该输入的归属卡之间取最大余量，普通 TP 仍使用共同上限。
+     */
+    AdmissionRoom Available(uint64_t history = 0) const {
         if (overlap) throw std::logic_error("unaccounted shared pages");
         auto room = Spendable();
         if (experts.empty()) {
@@ -286,7 +293,8 @@ public:
         } else {
             // 仅供等待队列试算能否放入一个候选。真正分配前按选中卡再次限幅。
             room.pages = 0;
-            for (const auto &local : experts) room.pages = std::max(room.pages, local.Available());
+            for (const auto &local : experts)
+                if (local.capacity >= history) room.pages = std::max(room.pages, local.Available());
         }
         return room;
     }

@@ -24,6 +24,7 @@ struct GenerationResult {
     uint64_t cleanupGeneration{}; ///< 非零表示该代进入收尾后组失效，原原因保留，清理另报。
     std::shared_ptr<const KVCapacityExceeded> kvRejection; ///< 仅排队复查超限时保留本次裁决快照，随结果移交。
     uint64_t rejectedGeneration{}; ///< 非零表示曾准入但无输出的请求在重建后被拒绝，记录被终止的等待代次。
+    std::optional<size_t> growthOwner{}; ///< 仅 EP 生成增长超限时保留本代逻辑 Rank，供归还后核实页池上限。
 };
 
 /** 服务控制线程在一轮内借用的回调。按连接序号定位原消息，不持有或修改调度器的请求记录。 */
@@ -258,7 +259,7 @@ public:
     /** 返回加载时确认的静态上限，不能用于计算本轮实际空闲容量。 */
     ResidentKVLimit ResidentLimit() const { return pools.Common(); }
 
-    /** 获取指定参与卡启动时确认的单池容量。只用于负载比例，不合并不同卡或不同层的页数。 */
+    /** 获取指定参与卡启动时确认的单池容量，不合并不同卡或不同层的页数。 */
     uint64_t ResidentCapacity(size_t rank) const {
         return pools.Capacity(rank);
     }
@@ -368,6 +369,14 @@ private:
     void Isolate(const RequestKey &key);
     /** 在允许更新空闲量的回执边界核对所有卡的本次证据。 */
     void ObserveReadyPages(const ExecutorReply &reply, uint64_t restored = 0);
+    /** 入队前和重建后复查的静态上限。普通 TP 取交集，EP 允许任一可独立容纳完整历史的卡。 */
+    ResidentKVLimit InputLimit() const {
+        auto limit = ResidentLimit();
+        const auto &pages = pools.Capacities();
+        if (backend.expertWorld && !pages.empty()) limit.pages = *std::max_element(pages.begin(), pages.end());
+        return limit;
+    }
+
     /** 加载时各卡已核对模型状态容量与所请求的名额一致。两者独立计量，运行请求逐一登记。 */
     GenerationBudget NewBudget() const {
         static const std::vector<uint64_t> noExperts;

@@ -164,7 +164,7 @@ public:
     /**
      * 执行本轮唯一一次等待保护与有限搜索。命中保护的请求不计入普通搜索额度。
      * @param now 取自单调时钟的本轮准入时刻。
-     * @param remaining 返回扣除已规划用量和运行中请求增长后的当前可用量。
+     * @param remaining 按候选序号返回可选归属卡扣除已规划用量和运行请求增长后的余量。
      * @param minimum 根据请求计算首个合法块的最低需求，不含本轮之后的输出。
      * @param admit 在给定余量内扣账并移除本请求。允许等待期间移除其他排队项，返回 false 停止接纳。
      * @param cutoff 本轮开始时的末尾登记序号。交接期间新到的请求留到下一轮。
@@ -178,7 +178,7 @@ public:
         AdmissionRoom held{};
         if (protectedOrder) {
             const auto need = minimum(protectedOrder);
-            const auto room = remaining();
+            const auto room = remaining(protectedOrder);
             if (!room.Fits(need)) held = need;
             else if (!admit(protectedOrder, room) || protectedOrder) return;
         }
@@ -192,7 +192,7 @@ public:
                 continue;
             }
             if (blocked) --left;
-            auto room = remaining();
+            auto room = remaining(order);
             room.Withhold(held);
             if (!room.slots || !room.tokens) break;
             if (!room.Fits(minimum(order))) {

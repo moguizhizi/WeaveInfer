@@ -1065,7 +1065,7 @@ void CheckWake(const std::string &mode, json11::Json::object &report) {
         queue.RefreshProtection(Clock::now());
         Require(queue.ProtectionDeadline() == Clock::time_point::max(), "repeated expired wait");
         AdmissionRoom room{2, 2, 4, 2};
-        queue.Scan(Clock::now(), [&] { return room; },
+        queue.Scan(Clock::now(), [&](uint64_t) { return room; },
                    [](uint64_t id) { return AdmissionRoom{1, 1, id == 1 ? 8u : 2u, 1}; },
                    [](uint64_t, AdmissionRoom) -> bool { throw std::runtime_error("spent protected budget"); });
         queue.Remove(first, Clock::now());
@@ -2581,7 +2581,7 @@ void CheckAdmission(const std::string &mode, json11::Json::object &report) {
         AdmissionRoom room{slots, slots, pages, slots};
         const auto now = epoch + Millis(ms);
         inspected.clear();
-        queue.Scan(now, [&] { return room; }, [&](uint64_t id) {
+        queue.Scan(now, [&](uint64_t) { return room; }, [&](uint64_t id) {
             inspected.push_back(id);
             return needs.at(id);
         }, [&](uint64_t id, AdmissionRoom available) {

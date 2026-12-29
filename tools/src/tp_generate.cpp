@@ -516,6 +516,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
                 {"execution", report.at("execution")}, {"request", frame["request"]}, {"trace_logits", trace},
                 {"steps", std::move(outputs[id].steps)}, {"reusable", true}, {"admitted", generated.admitted}};
             if (generated.kvRejection) response["kv_rejection"] = KVRejectionEvidence(*generated.kvRejection);
+            if (generated.growthOwner) response["kv_growth_rank"] = static_cast<long long>(*generated.growthOwner);
             if (generated.rejectedGeneration) {
                 response["worker_recovery"] = Json::object{{"worker_epoch", report.at("worker_epoch")},
                     {"generation", std::to_string(generated.rejectedGeneration)}, {"kind", "capacity"}};

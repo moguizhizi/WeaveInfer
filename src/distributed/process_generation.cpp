@@ -215,33 +215,44 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     load.gpuMemoryUtilization = utilization;
     // 当前独立初始化路径最多服务 2048 个位置。旧协议仍在首批提交完整提示词。
     if (!backend.fusedPrefill) load.prefillLimit = std::min(chunkSize, 2048u);
+    // 加载本身失败时由进程组处理部分成功和未知结果，协调器不能对同一次加载重复发卸载。
     Run(load);
-    features = std::move(confirmed.enabled);
-    // 兼容组在整组加载确认后一次性确定采样位置，运行期间禁止按单卡或单步回退。
-    if (backend.fusedPrefill && std::find(features.begin(), features.end(), "gpu_sampling") != features.end())
-        backend.sample = nullptr;
-    rankFeatures = std::move(confirmed.rankFeatures);
-    if (mtp) mtpLimit = ReplicaMtpLimit(mtp, rankFeatures, backend.ranks);
-    prefill = confirmed.prefill.value_or(PrefillLimits{});
-    const auto required = prefill.StartupMinimum(prefix ? backend.residentPageTokens : 0);
-    if (!backend.fusedPrefill && (required > load.prefillLimit ||
-        required + budget.maxBatch - 1 > budget.maxBatchedTokens)) {
-        Run({ExecutorOp::UnloadModel});
-        throw PrefillBudgetError(required);
+
+    try {
+        features = std::move(confirmed.enabled);
+        // 兼容组在整组加载确认后一次性确定采样位置，运行期间禁止按单卡或单步回退。
+        if (backend.fusedPrefill && std::find(features.begin(), features.end(), "gpu_sampling") != features.end())
+            backend.sample = nullptr;
+        rankFeatures = std::move(confirmed.rankFeatures);
+        if (mtp) mtpLimit = ReplicaMtpLimit(mtp, rankFeatures, backend.ranks);
+        prefill = confirmed.prefill.value_or(PrefillLimits{});
+        const auto required = prefill.StartupMinimum(prefix ? backend.residentPageTokens : 0);
+        if (!backend.fusedPrefill && (required > load.prefillLimit ||
+            required + budget.maxBatch - 1 > budget.maxBatchedTokens))
+            throw PrefillBudgetError(required);
+
+        if (backend.expertWorld) {
+            const auto &pages = confirmed.rankKVPages;
+            if (backend.expertWorld < 2 || backend.ranks != 1 || !backend.residentPageTokens ||
+                pages.size() != backend.expertWorld || rankFeatures.size() != pages.size() || !confirmed.kvPages)
+                throw std::runtime_error("incomplete expert capacity");
+            if (prefix) expertPrefixes.resize(backend.expertWorld);
+        }
+        // EP 请求仅有一个归属上下文，但加载快照按物理参与卡保存，供选卡和后续单卡核算。
+        if (backend.residentPageTokens && (confirmed.kvPages || Participants() > 1))
+            pools = ResidentKVPools(Participants(), {confirmed.kvPages, backend.residentPageTokens},
+                                    std::move(confirmed.rankKVPages), std::move(confirmed.rankKVPools));
+        if ((mtp || budget.maxBatch > 1) && ResidentLimit().pages < budget.maxBatch)
+            throw std::runtime_error("unconfirmed batch KV capacity");
+    } catch (const std::exception &failure) {
+        // 构造失败后调用方拿不到会话。只有整组卸载得到确认，才允许按原预算异常重试。
+        try {
+            Run({ExecutorOp::UnloadModel});
+        } catch (const std::exception &cleanup) {
+            throw std::runtime_error(std::string(failure.what()) + "; unload unconfirmed: " + cleanup.what());
+        }
+        throw;
     }
-    if (backend.expertWorld) {
-        const auto &pages = confirmed.rankKVPages;
-        if (backend.expertWorld < 2 || backend.ranks != 1 || !backend.residentPageTokens ||
-            pages.size() != backend.expertWorld || rankFeatures.size() != pages.size() || !confirmed.kvPages)
-            throw std::runtime_error("incomplete expert capacity");
-        if (prefix) expertPrefixes.resize(backend.expertWorld);
-    }
-    // EP 请求仅有一个归属上下文，但加载快照按物理参与卡保存，供选卡和后续单卡核算。
-    if (backend.residentPageTokens && (confirmed.kvPages || Participants() > 1))
-        pools = ResidentKVPools(Participants(), {confirmed.kvPages, backend.residentPageTokens},
-                                std::move(confirmed.rankKVPages), std::move(confirmed.rankKVPools));
-    if ((mtp || budget.maxBatch > 1) && ResidentLimit().pages < budget.maxBatch)
-        throw std::runtime_error("unconfirmed batch KV capacity");
 }
 
 void ReleasePreemptedAllocation(ProcessGroup &group, RequestLifecycle &request) {

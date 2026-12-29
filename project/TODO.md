@@ -615,7 +615,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L16](#tp-04l16) | [8.5.2 KV 页分配策略 · Prefill 逐轮分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-allocation) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 核对仅按本轮实际分块补页，保留已有有效页，不提前占齐整个输入所需页 |
 | [TP-04L16a](#tp-04l16a) | [8.5.2 Decode 按需补页](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-allocation) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 核对尾页余量足够时不取新页，跨页时只补足缺口 |
 | [TP-04L16b](#tp-04l16b) | [运行中请求的 KV 增长预留量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-growth-reservation) | 已接单卡独占页预算及下一步跨页预留，共享页另计 | 待验证 | 未验收 | 按下一次计算的实际缺口逐池预留，核对跨页、重算、解除和转为实际占用时不重复扣减 |
-| [TP-04L16c](#tp-04l16c) | [分配失败后调度器恢复资源额度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-admission) | 已接前缀恢复部分分配回滚，其他分配故障待接 | 待验证 | 未验收 | 区分撤销计划和归还资源，按卡确认实际归还后只恢复一次，未知资源保持隔离 |
+| [TP-04L16c](#tp-04l16c) | [分配失败后调度器恢复资源额度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-resource-admission) | 已接前缀恢复回滚及[首次私有申请零占用](#tp-04s4k)，混合成功待接 | 待验证 | 未验收 | 区分撤销计划和归还资源，按卡确认实际归还后只恢复一次，未知资源保持隔离 |
 | [TP-04L17a](#tp-04l17a) | [8.5.3 KV 页立即可用容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-capacity) | 已接批末及归还时逐卡反馈本卡最小空闲量 | 待编译及 GPU 验证 | 未验收 | 逐池核对仅计入可直接分配的空闲页 |
 | [TP-04L17b](#tp-04l17b) | [8.5.3 KV 页回收后可用容量](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-capacity) | 已接[逐池统计和跨卡回执](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-safe)，待设备验证 | 待编译及 GPU 验证 | 未验收 | 核对空闲页与可安全回收的缓存页合计，排除受保护的页和重复引用 |
 | [TP-04L17b1](#tp-04l17b1) | 本卡页池计数证据判定 | 已接 Python 合成证据 | 26/26 通过 | 验收成功 | 核对 12 组计数和 14 组负例，仅限报告判定 |
@@ -864,7 +864,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S3e](#tp-04s3e) | [找不到提交记录的 HTTP 404 响应](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cancel-interface-details) | 精确失配禁止退回同名请求 | [入口回归](#tp-04s3f)通过，待联调 | 未验收 | 查无匹配记录时返回 404，不影响复用外部 ID 的新请求 |
 | [TP-04S3f](#tp-04s3f) | [HTTP 取消定位与回执](../docs/tp/IMPLEMENTATION_PLAN.md#http-cancellation) | Python 回环 HTTP 与模拟执行端 | 27/27 后台通过 | 验收成功 | 验证排队、生成、断连、历史淘汰、外部 ID 复用、并发重复和目标失配，不代表设备验收 |
 | [TP-04S3g](#tp-04s3g) | 旧版 HTTP 与 SSE 兼容回归 | 正式 HTTP 入口与模拟常驻会话 | 30/30 后台通过 | 验收成功 | 覆盖既有聊天、取消、断连、错误和超时用例，结束后取消按新约定返回 200 |
-| [TP-04S4](#tp-04s4) | [请求级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已接取消、时限、输入检查、首次预检拒绝和槽位暂缓，独占资源失败等范围待补 | 待编译及验证 | 未验收 | 核对取消、断连、请求超时、非法参数和独占资源分配失败只影响目标请求 |
+| [TP-04S4](#tp-04s4) | [请求级故障隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已接取消、时限、输入检查、槽位暂缓和[初次私有分配失败](#tp-04s4j)，混合回执待补 | 待编译及验证 | 未验收 | 核对取消、断连、请求超时、非法参数和独占资源分配失败只影响目标请求 |
 | [TP-04S4a](#tp-04s4a) | 首次初始化拒绝的合成回执 | 已补独立 Python 证据 | 16/16 通过 | 验收成功 | 仅覆盖逐卡合成判断 |
 | [TP-04S4b](#tp-04s4b) | 首次初始化拒绝的主机协议 | 已补 C++ 正式协议专项 | 待编译运行 | 未验收 | 核对缺卡、错代、成功与拒绝混合及异常字段 |
 | [TP-04S4c](#tp-04s4c) | 首次初始化拒绝的主机调度 | 已接同步、异步拒绝和取消交错 | 待编译运行 | 未验收 | 核对相邻请求、实际提交和归还身份 |
@@ -873,6 +873,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S4f](#tp-04s4f) | 首次请求暂缓后重新准入 | 已接 C++ 调度及主机协议检查 | 未编译 | 未验收 | 核对实际归还、等待顺序、取消、无持有者异常 |
 | [TP-04S4g](#tp-04s4g) | TP1 单槽续算与复用 | 已补进程设备检查 | 待单卡 | 未验收 | 原请求续算后再接纳被暂缓请求 |
 | [TP-04S4h](#tp-04s4h) | TP2 单槽续算与复用 | 已补进程设备检查 | 待双卡 | 未验收 | 核对两卡拒绝原因、原进程及实际采样 |
+| [TP-04S4i](#tp-04s4i) | [独占分配失败的零占用证据](../docs/tp/IMPLEMENTATION_PLAN.md#begin-allocation) | Python 逐卡合成记录 | 17/17 通过 | 验收成功 | 只核对证据判读，覆盖单卡、TP4、EP 指定归属卡及不可信回执 |
+| [TP-04S4j](#tp-04s4j) | [首次独占分配失败的主机协议](../docs/tp/IMPLEMENTATION_PLAN.md#begin-allocation) | C++ 已接立即完成与拒绝帧校验 | 待编译与主机运行 0/17 | 未验收 | 逐卡核对分配失败身份、占用、未提交、全组一致性和故障隔离 |
+| [TP-04S4k](#tp-04s4k) | [零占用拒绝后的请求调度](../docs/tp/IMPLEMENTATION_PLAN.md#begin-allocation) | C++ 同步与异步调度检查已接 | 待编译与主机运行 0/5 | 未验收 | A、C 正常采样归还，B 失败或已取消，无重复释放和 Token 扣费 |
+| [TP-04S4l](#tp-04s4l) | [稠密模型私有描述符失败后复用](../docs/tp/IMPLEMENTATION_PLAN.md#begin-allocation) | 已接诊断和独立 GPU 进程入口 | 待编译与 GPU 验证 0/2 | 未验收 | TP1、TP2 在 A 未归还时让 C 复用 B 撤销的槽，核对 A 的真实采样和进度 |
+| [TP-04S4m](#tp-04s4m) | [MoE 本卡登记失败时撤回槽位](../docs/tp/IMPLEMENTATION_PLAN.md#begin-allocation) | C++ 已接本卡请求索引及槽位回滚 | 待编译与 GPU 验证 | 未验收 | 核对从领取槽到登记完成期间的失败、归属卡旧请求不变和立即复用 |
 | [TP-04S5](#tp-04s5) | [在途批次中取消单个请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已接稠密普通 TP 整批身份核对、迟到输出丢弃和逐卡实际占用诊断 | 待编译及 TP2、TP4 验证 | 未验收 | 在途取消一行，各卡完成本轮，其他两行与独立生成逐请求对照 |
 | [TP-04S5a](#tp-04s5a) | 取消行和同批输出的证据判定 | Python 合成记录 | 32/32 通过 | 验收成功 | 覆盖漏卡、代次和占页错误、提前交付、迟到输出与同伴采样错配 |
 | [TP-04S5b](#tp-04s5b) | 多卡回执期间取消的主机控制流 | 已写 C++ 调度和逐卡协议用例 | 待编译及运行 | 未验收 | 首、中、末行取消，缺卡或末卡占页错误时拒绝整批 |
@@ -912,7 +917,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S18](#tp-04s18) | [模型特有资源的分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#model-resource-allocation) | 已接[本卡专用状态槽](../docs/tp/IMPLEMENTATION_PLAN.md#dense-state-slots) | 待验证 | 未验收 | 稠密执行器按本卡容量领取成对状态，逐层核对两类字节。待验证单卡延迟时其他卡推进无关计算 |
 | [TP-04S18a](#tp-04s18a) | 状态槽报告判定 | Python | 34/34，含 14 个新增反例 | 验收成功 | 仅核对模拟记录中的归属、进度、容量及重复归还后复用 |
 | [TP-04S18b](#tp-04s18b) | TP1、TP2、TP4 本卡双槽交替 | 已接正式进程检查 | 待编译运行 | 未验收 | 逐卡确认共享前缀、独占状态复用及旧回执重放后两条请求继续生成 |
-| [TP-04S19](#tp-04s19) | [模型特有资源分配失败时的回滚](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-resource-allocation) | 已接[稠密前缀状态回滚](../docs/tp/IMPLEMENTATION_PLAN.md#tp-restore-rollback)，普通前向另验 | 待验证 | 未验收 | 部分分配失败时只回滚本次新增的分配并反馈结果。无法确认安全时隔离相关资源，保护其他请求及既有分配 |
+| [TP-04S19](#tp-04s19) | [模型特有资源分配失败时的回滚](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-model-resource-allocation) | 已接[前缀回滚](../docs/tp/IMPLEMENTATION_PLAN.md#tp-restore-rollback)及初次[稠密](#tp-04s4l)、[MoE](#tp-04s4m) 私有登记撤销，普通前向另验 | 待验证 | 未验收 | 部分分配失败时只回滚本次新增的分配并反馈结果。无法确认安全时隔离相关资源，保护其他请求及既有分配 |
 | [TP-04S19a](#tp-04s19a) | TP2 恢复分配失败模拟报告 | Python | 6/6 新用例 | 验收成功 | 仅覆盖三种逐卡回滚记录及三种错误证据 |
 | [TP-04S19b](#tp-04s19b) | TP2 显存前缀恢复分配故障 | 已接诊断与正式入口 | 待编译运行 | 未验收 | 逐卡检查失败时的资源归还和后续生成 |
 | [TP-04S19c](#tp-04s19c) | CPU 前缀回载前的私有状态分配故障 | 已接[五项 TP2 设备场景](../docs/tp/IMPLEMENTATION_PLAN.md#host-restore-rollback) | 待编译运行 | 未验收 | 回载未发起，撤销目标页并保护既有请求 |
@@ -4472,6 +4477,26 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04s4h"></a>
 
 **TP-04S4h｜双卡槽位复用**　[同一设备入口](../test/distributed/run_begin_rejection.py)核对 TP2 两张卡的一致拒绝、原进程身份、旧请求进度和新旧请求实际采样，最后确认资源归还和工作进程退出。
+
+<a id="tp-04s4i"></a>
+
+**TP-04S4i｜独占分配失败的零占用证据**　后台 `20261229T050556Z_begin_allocation_32c992f5` 使用[独立模拟入口](../test/distributed/run_begin_allocation.py)。3 个有效组和 14 种否定证据，未执行主机或设备程序。
+
+<a id="tp-04s4j"></a>
+
+**TP-04S4j｜首次独占分配失败的主机协议**　[C++ 检查器](../test/distributed/begin_rejection_check.cpp)以真实完成句柄和二进制错误帧核对 17 种场景。明确检查缺少占用、仍有页或槽或字节、原生错误、错代、重算身份不符、异步完成、部分成功等均不可作为普通拒绝。
+
+<a id="tp-04s4k"></a>
+
+**TP-04S4k｜零占用拒绝后的请求调度**　沿用[同一主机入口](../test/distributed/run_begin_allocation.py)的 5 个 `drive_` 用例。直接生成、同步组批、异步组批、先取消和同次错误裁决分别核对结果、预算和释放顺序。
+
+<a id="tp-04s4l"></a>
+
+**TP-04S4l｜稠密模型私有描述符失败后复用**　设备模式在开启索引诊断时逐卡设定第 2 次领取后模拟主机分配异常。核对原进程、首请求进度、两个采样结果和新请求的槽位领取与归还。证据不能外推到设备写入后或混合成功的请求。
+
+<a id="tp-04s4m"></a>
+
+**TP-04S4m｜MoE 本卡登记失败时撤回槽位**　[MoE 执行器](../src/distributed/qwen35_moe_executor.cpp)在登记未发布时只删除本次插入的映射，释放实际取得的句柄。归还不明时隔离。须单独验证执行器注入与 EP 归属卡路径。
 
 <a id="tp-04s5"></a>
 

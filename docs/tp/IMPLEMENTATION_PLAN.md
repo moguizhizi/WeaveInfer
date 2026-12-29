@@ -2142,7 +2142,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 ### 7.58 首次初始化预检拒绝
 
-- [C++ Worker](../../src/distributed/executor_worker.cpp)只在第一代、尚未调用模型初始化时处理重复 UUID、活动代次冲突或非法输入。沿用原指令的[拒绝帧](../../src/distributed/executor_failure.h)，只证明本次没有新分配。同名的已有请求保留原有资源。一般容量不足、前缀回退、重算、模型内失败均不得套用此证明。首次预检明确没有空槽的处理见[第 7.62 节](#initial-slots)。
+- [C++ Worker](../../src/distributed/executor_worker.cpp)只在第一代、尚未调用模型初始化时处理重复 UUID、活动代次冲突或非法输入。沿用原指令的[拒绝帧](../../src/distributed/executor_failure.h)，只证明本次没有新分配。同名的已有请求保留原有资源。一般容量不足、前缀回退、重算及不明的模型内失败均不得套用此证明。[首次私有分配失败](#begin-allocation)须单独提供零占用证据。首次预检明确没有空槽的处理见[第 7.62 节](#initial-slots)。
 - [C++ 协调器](../../src/distributed/process_group.cpp)用已有初始化回执核对所有参与卡的身份、代次、范围和错误码，不追加查询或同步。收齐一致证据后，[同步生成](../../src/distributed/process_generation.cpp)或[连续批处理](../../src/distributed/generation_round.cpp)解除本次分配待确认标记，不发归还或扣除计算预算。已裁决的结束原因保持不变，同次裁决错误优先。成功与拒绝混杂、超时或来源不可信时隔离。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--begin-rejection-only`。[Python](../../test/distributed/run_begin_rejection.py) 的 `--fixtures-only` 只核对合成证据。`--build` 指向已有产物，运行 [C++ 主机协议和调度检查](../../test/distributed/begin_rejection_check.cpp)。追加 `--model` 与 `--architecture` 进入真实进程专项，使用可见设备 0 和 1。单卡检查未注册类型的终止与隔离。TP1 和 TP2 各用重复身份与越界 Token 检查旧请求仍可 Decode，并核对两个采样位置与对应词表的贪心结果。
 
@@ -3055,3 +3055,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 权重回执校验](../../src/distributed/weight_validation.cpp)按 MoE 层计划核对覆盖范围。两池分别受每槽 16 页的上限约束。预热不足时仍检查其他卡的回执，缺卡时不发全组卸载。
 - [C++ 常驻调度器](../../src/distributed/process_generation.cpp)按物理卡保存整组加载结果。当前每卡至少保障 2048 个位置，首次静态检查沿用共同保障值。[组批预算](../../include/distributed/process_generation.h)按卡核算。[续算判断](../../src/distributed/generation_round.cpp)直接向[原容量快照](../../include/distributed/generation_budget.h)指定归属卡，只比较该卡的各个池和实际占用。普通 TP 仍核对所有参与卡。
 - [Python 逐卡模拟](../../test/distributed/run_qwen35_moe_ep_report.py)只判读模拟帧。[C++ 加载检查器](../../test/distributed/qwen35_moe_report_check.cpp)、[调度及组内生成](../../test/distributed/expert_group_check.cpp)和[设备扩池检查](../../test/distributed/qwen35_moe_executor_check.cpp)分别验证正式路径。详情见 [TP-04L23m](../../project/TODO.md#tp-04l23m) 至 [TP-04L23q](../../project/TODO.md#tp-04l23q)。
+
+<a id="begin-allocation"></a>
+
+### 7.166 首次请求的私有分配失败与零占用证据
+
+- [公共 C++ Worker](../../src/distributed/executor_worker.cpp)在首次输入缓冲区登记前遇到主机分配失败，或[立即完成句柄](../../src/distributed/executor_pending.h)返回同一身份的请求级分配失败时，仅在确认没有新增占用后发送拒绝帧。原生错误、输入行拒绝、前缀重协商、重算或延迟完成仍走故障处理。
+- [稠密执行器](../../src/distributed/qwen35_executor.cpp)在登记主机缓存和设备访问前撤回描述符租约，复核活动槽与实际页归属。[MoE 执行器](../../src/distributed/qwen35_moe_executor.cpp)独立撤销本次请求登记和本卡句柄。两者均为 C++，保留模型专有回收路径。不能完成回滚或核对时不发布零占用。
+- [拒绝对象](../../include/distributed/executor_command.h)和[二进制回执](../../src/distributed/executor_failure.h)沿用现有可选占用字段。只有资源不足的拒绝必须携带显式零页、零槽、零字节。全体参与卡一致确认后，[调度器](../../src/distributed/generation_round.cpp)只取消本次申请，不重发回收、不增加可用量，正常推进其他请求。成功与拒绝混合、回执缺失或占用不明时沿用故障隔离。
+- [Python 入口](../../test/distributed/run_begin_allocation.py)选择 `--begin-allocation-only`。合成判读、[C++ 协议和调度检查](../../test/distributed/begin_rejection_check.cpp)、真实 Worker 设备检查分开记录。设备模式同时设置索引诊断目录和 `WEAVEINFER_QWEN35_TEST_DESCRIPTOR`，按 Rank 指定一次失败的上下文序号，零禁用。见 [TP-04S4i](../../project/TODO.md#tp-04s4i) 至 [TP-04S4m](../../project/TODO.md#tp-04s4m)。

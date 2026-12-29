@@ -3173,8 +3173,8 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 ### 7.160 普通多卡批次等待期间的单卡只读查询
 
 - [C++ 进程组](../../src/distributed/process_group.cpp)在普通 TP 批次等待其余卡回执时，由同一通信线程监听队首的[单卡查询](../../include/distributed/process_group.h)。仅目标连接的本轮回执通过校验后才能发出，其他卡不补发空指令。没有诊断请求时不额外发送查询。
-- 组批次保留原指令号，查询单独分配序号、接收位置和截止时间。同一时刻最多穿插一个查询。查询先到便发布独立凭据。批次先到则先交付整批，由原线程继续收齐查询，禁止重发或把半帧当作新消息头。协议故障沿用组隔离，查询未命中仅通知查询方。
-- 不跨越排队中的写操作。归还窗口见[下一节](#release-target-query)。单卡、提前续算、重试查询和专家并行仍沿用原收发路径。定向查询不参与正常推理的准入和资源归还。
+- 组批次保留原指令号，查询单独分配序号、接收位置和截止时间。同一时刻最多穿插一个查询。查询先到便发布独立凭据。批次先到则先交付整批，由原线程继续收齐查询，禁止重复首发或把半帧当作新消息头。协议故障沿用组隔离，查询未命中仅通知查询方。
+- 不跨越排队中的写操作。归还窗口见[下一节](#release-target-query)。普通批次和归还支持[有界查询重试](#target-query-retry)。单卡、提前续算和专家并行仍沿用原收发路径。定向查询不参与正常推理的准入和资源归还。
 - [C++ 主机检查](../../test/distributed/batch_peer_check.cpp)与 [Python 对端](../../test/distributed/batch_peer_worker.py)按两张卡的身份交替设置放行条件。[Python 入口](../../test/distributed/run_batch_peer.py)通过 `--batch-peer-only` 组织 18 项模拟、32 项主机检查。新增范围见 [TP-04L3f2](../../project/TODO.md#tp-04l3f2) 和 [TP-04L3f3](../../project/TODO.md#tp-04l3f3)。
 
 <a id="release-target-query"></a>
@@ -3184,6 +3184,16 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 通信线程](../../src/distributed/process_group.cpp)在整组普通归还和抢占归还期间复用[定向查询](#batch-target-query)。目标卡必须已确认最终归还。如果同时下发一批独立计算，还要确认该卡的计算回执。单独的在途通知不能开放查询。定向查询不会恢复调度额度。
 - [C++ 控制协议](../../src/distributed/control_replay.h)沿用原指令和重试规则。归还与独立批次并行时，先预留本次补发区间及批次序号，查询取更大的序号，慢卡仍可在原区间内补发。单独归还沿用实际发送顺序。已知重复尾帧仅在序号、会话和原始回执均一致时消费。
 - [C++ 主机检查](../../test/distributed/batch_peer_check.cpp)调用正式进程组接口。[Python 入口](../../test/distributed/run_query_release.py)通过 `--query-release-only` 组织 14 项模拟和 14 项主机检查。对调快慢卡，检查普通归还、抢占、独立计算、预留补发号、实际补发尾帧、查询未命中与错误序号。见 [TP-04L3f4](../../project/TODO.md#tp-04l3f4) 和 [TP-04L3f5](../../project/TODO.md#tp-04l3f5)。
+
+<a id="target-query-retry"></a>
+
+#### 多卡等待期间的定向查询重试
+
+[进程组通信线程](../../src/distributed/process_group.cpp)使用 C++ 管理每个只读查询的首发序号、已发送序号、半帧和截止时刻。显式设置 `queryRetry` 后，普通 TP 批次、普通归还、抢占归还及归还与独立批次交错期间，已经答复全部本卡操作的目标连接可处理队首查询。仍在处理本卡操作的连接不接受穿插。查询不跨越写操作或已启动的心跳。
+
+- [监听器](../../src/distributed/control_replay.h)提前唤醒原收包循环，只对目标卡补发同一查询。查询与原事务各自计时，原事务无需等待查询完成。已启动的查询独占本卡读端，不能同时向这张卡发起新的批次。
+- 原事务先结束时，通信线程将已读帧头或正文移交给原查询，沿用剩余次数和时限。首个有效回执完成查询，迟到副本须与其一致。查询不能确认资源归还，也不会重发任何计算。
+- [双卡对端](../../test/distributed/batch_peer_worker.py)和[协议模拟](../../test/distributed/run_query_release.py)采用 Python，交换快慢卡分别核对 5 种重试情况。[C++ 主机检查](../../test/distributed/batch_peer_check.cpp)另行调用正式通信线程。通过后台入口 `--query-release-only` 分别组织 24 项模拟和 24 项原生检查，验收范围见 [TP-04Q8a](../../project/TODO.md#tp-04q8a)、[TP-04Q8b](../../project/TODO.md#tp-04q8b)。
 
 <a id="release-stream"></a>
 

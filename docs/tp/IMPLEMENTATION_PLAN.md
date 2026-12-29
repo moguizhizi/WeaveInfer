@@ -2309,6 +2309,14 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [C++ 协调器](../../src/distributed/process_group.cpp)按连接和原始计划核对错误，包括[提前批次](../../src/distributed/executor_window.h)和交错归还。收到可信的终止错误时，异步调用方可读取结构字段。若进程退出先于完整应答，只记录可核验的诊断。格式不可信、半帧或进程退出均按故障隔离，禁止用失败帧确认归还、采样或自动重发。此处仅处理终止路径，单请求可恢复错误需独立证明其余结果有效。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--executor-failure-only`。追加 `--fixtures-only` 用 [Python](../../test/distributed/run_executor_failure.py) 独立构造与检查 17 个合法输入和 8 个异常输入。提供已构建的 [C++ 主机检查器](../../test/distributed/executor_failure_check.cpp) 后，同一组报文经正式编解码、混合批次关联和本地错误解包，核对逐字节回编码和准确拒绝原因。真实进程故障验证单列。
 
+<a id="executor-request-identity"></a>
+
+#### 请求键与批次预检错误
+
+- [C++ 公共接口](../../include/distributed/model_executor.h)区分同一分配重复初始化、同一 UUID 代次不符、其他请求占用。适用于 [Worker](../../src/distributed/executor_worker.cpp)、[Qwen3.5 稠密](../../src/distributed/qwen35_executor.cpp)、[Qwen3.5 MoE](../../src/distributed/qwen35_moe_executor.cpp)、[兼容批次](../../src/distributed/compat_batch_executor.cpp)及 [Qwen3 单请求](../../src/distributed/qwen3_executor.cpp)。旧回执可重放归还，不能据此再次初始化已经归还的代次。只读未命中使用操作范围，按原查询键返回。
+- [C++ 批次预检](../../src/distributed/executor_batch.h)先检查每行请求键，再核实进度、采样步和 Decode 输入。未知请求返回 REQUEST_NOT_FOUND，代次冲突返回 GENERATION_MISMATCH，位置或此前输出不符返回 INVALID_STATE。不发布部分采样槽映射。错误附带原计划的请求键，不能借用新代次的占用或把缺失占用记为零。预检失败不构成可以单卡跳行、自动重发或释放资源的凭据。
+- [主机检查](../../project/TODO.md#tp-04b12c)覆盖尾行拒绝和跨进程关联。[MoE 设备检查](../../project/TODO.md#tp-04b12d)在真实抢占和重入之间注入迟到指令，Python 沿用单卡与专家组的输出判读。
+
 <a id="begin-rejection"></a>
 
 ### 7.58 首次初始化预检拒绝

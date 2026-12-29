@@ -927,6 +927,15 @@ int main(int argc, char **argv) {
         uint32_t aheadCount = 0, revoked = 0;
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
         const bool traceAhead = diagnostics && std::string(diagnostics) == "1";
+        const bool pressureTarget = traceAhead && ReplyPressureRank(size_t(world)) == size_t(rank);
+        const auto traceReply = [&](const char *stage, uint64_t seq) {
+            if (!traceAhead) return;
+            if (world == 1)
+                std::fprintf(stderr, "WEAVEINFER_REPLY %s %llu\n", stage, static_cast<unsigned long long>(seq));
+            else if (pressureTarget)
+                std::fprintf(stderr, "WEAVEINFER_TP_REPLY %d %s %llu\n", int(rank), stage,
+                             static_cast<unsigned long long>(seq));
+        };
         const auto lateTarget = traceAhead ? std::getenv("WEAVEINFER_TEST_LATE_REPLY_UUID") : nullptr;
         // 归还可与独立批次同时在途。若归还失败，保留首发指令身份供终止路径编码。
         auto advanceRelease = [&] {
@@ -1305,11 +1314,10 @@ int main(int argc, char **argv) {
                 continue;
             }
             if (allowAhead) {
-                const bool probe = world == 1 && queued && Get32(queued->payload, 8) > 1 && TestReplyPressure();
+                const bool probe = pressureTarget && queued && Get32(queued->payload, 8) > 1;
                 const bool blocked = previous.Start(kWorkerFd, {response, session, sequence, std::move(payload)},
                                                     deadline, probe);
-                if (probe && blocked)
-                    std::fprintf(stderr, "WEAVEINFER_REPLY saturated %llu\n", static_cast<unsigned long long>(sequence));
+                if (probe && blocked) traceReply("saturated", sequence);
                 if (previous.Pending() && !queued) {
                     Message next{};
                     if (previous.ReceiveOrDrain(next)) {
@@ -1318,15 +1326,13 @@ int main(int argc, char **argv) {
                         queued = std::move(next);
                     }
                 }
-                if (traceAhead && previous.Pending())
-                    std::fprintf(stderr, "WEAVEINFER_REPLY pending %llu\n", static_cast<unsigned long long>(sequence));
+                if (previous.Pending()) traceReply("pending", sequence);
                 continue;
             }
             if (previous.Pending()) {
                 if (!ahead) throw std::logic_error("lost reply dependency");
                 previous.Drain();
-                if (traceAhead) std::fprintf(stderr, "WEAVEINFER_REPLY drain %llu\n",
-                                             static_cast<unsigned long long>(sequence - 1));
+                traceReply("drain", sequence - 1);
             }
             if (lateTarget && ahead && aheadCount > 1)
                 HoldCompletedReply(lateTarget, message, Get32(payload, 8), revoked, deadline);

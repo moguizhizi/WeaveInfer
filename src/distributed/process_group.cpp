@@ -641,6 +641,7 @@ using HeartbeatMonitor = std::function<Deadline(std::vector<pollfd> &, bool, Dea
  * @param query 普通批次及整组归还可在本卡操作均确认后接收队首只读查询。传入零事件时选择描述符，非零时处理就绪事件。
  * @param heartbeat 普通批次额外监听已空闲卡的心跳。监听前更新描述符和唤醒时间，返回后只收就绪帧。
  * @param resume 批次先完成时交回同一次心跳的读取进度。已确认的卡不再监听。
+ * @param probe 仅多卡窗口的受压连接在首次可读后短暂停读，不影响其他卡或进程退出检测。
  * @return 按 Worker 顺序排列的完整回复，任一失败由调用方隔离进程组。
  */
 std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline,
@@ -650,7 +651,8 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
                                   uint32_t limit = kMaxPayload, bool shutdown = false,
                                   const std::function<bool(size_t)> &waiting = nullptr,
                                   const QueryMonitor &query = nullptr,
-                                  const HeartbeatMonitor &heartbeat = nullptr, HeartbeatProbe *resume = nullptr) {
+                                  const HeartbeatMonitor &heartbeat = nullptr, HeartbeatProbe *resume = nullptr,
+                                  WindowReadProbe *probe = nullptr) {
     const size_t size = context.workers.size();
     auto pending = resume ? std::move(resume->readers) : std::vector<PendingFrame>(size);
     auto messages = resume ? std::move(resume->replies) : std::vector<Message>(size);
@@ -706,7 +708,12 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
         if (query) fds.back().fd = query(fds, 0, deadline);
         const auto now = Clock::now();
         if (now >= deadline) throw std::runtime_error("process TP control timeout");
-        const auto until = attempts ? attempts->next : wake;
+        auto until = attempts ? attempts->next : wake;
+        if (probe && probe->rank < size && now < probe->resume) {
+            // 仍计入 remaining，下一轮由 waiting 恢复监听。只缩短本次 poll，不改变原始超时。
+            fds[probe->rank].fd = -1;
+            until = std::min(until, probe->resume);
+        }
         const auto ms = std::chrono::ceil<std::chrono::milliseconds>(until - now).count();
         auto ready = poll(fds.data(), fds.size(), int(std::clamp<int64_t>(ms, 0, INT_MAX)));
         if (ready < 0 && errno == EINTR) continue;
@@ -725,6 +732,10 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
         for (size_t i = 0; i < size; ++i) {
             const auto &worker = context.workers[i];
             bool exited = HasExited(worker, fds[size + i].revents);
+            if (probe && probe->rank == i && !exited && fds[i].revents == POLLIN && probe->resume == Deadline{}) {
+                probe->resume = std::min(deadline, Clock::now() + std::chrono::milliseconds(200));
+                continue;
+            }
             if (fds[i].revents) {
                 bool complete = false;
                 try {
@@ -777,11 +788,11 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
 
 void ReceiveWindowGroup(WaitContext &context, const Deadline &deadline,
                         const std::function<bool(size_t)> &waiting,
-                        const std::function<void(size_t, Message &)> &observe) {
+                        const std::function<void(size_t, Message &)> &observe, WindowReadProbe *probe) {
     ReceiveGroup(context, deadline, {}, nullptr, [&](size_t rank, Message &message) {
         observe(rank, message);
         return false; // 下轮监听前由窗口按两份指令共同确定仍在途的连接。
-    }, kMaxPayload, false, waiting);
+    }, kMaxPayload, false, waiting, nullptr, nullptr, nullptr, probe);
 }
 
 bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> &finish) {
@@ -1136,6 +1147,20 @@ bool TestReplyPressure() {
         return trace && probe && std::strcmp(trace, "1") == 0 && std::strcmp(probe, "1") == 0;
     }();
     return enabled;
+}
+
+/**
+ * 仅允许显式进度诊断和写端受阻测试共同指定一条连接。普通会话不延迟任何读写。
+ * @param world 本次会话固定的 Worker 数，单卡保留原压力测试入口。
+ * @return 有效组内编号，未启用时返回 world。非法编号拒绝执行测试。
+ */
+size_t ReplyPressureRank(size_t world) {
+    if (!TestReplyPressure()) return world;
+    const auto *target = std::getenv("WEAVEINFER_TEST_REPLY_RANK");
+    if (!target) return world == 1 ? 0 : world;
+    for (size_t i = 0; i < world; ++i)
+        if (std::to_string(i) == target) return i;
+    throw std::invalid_argument("invalid reply pressure rank");
 }
 
 /**

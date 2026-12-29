@@ -92,7 +92,7 @@ inline uint64_t HelloDeviceMemory(const std::vector<uint8_t> &payload) {
 }
 
 /**
- * TP1 Worker 的单帧发送缓冲。只保留上一轮已编码的主机结果，不持有设备槽或请求对象。
+ * 普通 TP Worker 的单帧发送缓冲。只保留上一轮已编码的主机结果，不持有设备槽或请求对象。
  * 工作线程独占，归还资源、发送下一轮应答或更换会话前必须写完。失败后禁止重放。
  */
 class PendingReply {
@@ -121,6 +121,8 @@ public:
 
 /** 仅在进度跟踪与独立故障注入同时启用时，对多请求续算制造写端压力。 */
 bool TestReplyPressure();
+/** 返回本次测试唯一受压的组内卡号。未指定多卡目标或未开启诊断时返回 world。 */
+size_t ReplyPressureRank(size_t world);
 /** 诊断模式下短暂延迟读端，保持原事务时限和校验不变。 */
 void HoldReplyReader(int fd, Deadline deadline);
 

@@ -3107,3 +3107,12 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - C++ [调度器](../../src/distributed/generation_round.cpp)在单独初始化和随批次初始化共用的分配确认处调用[重入校验](../../src/distributed/process_generation.cpp)。核对原请求的新代次、已接受步数、输入边界和最短尾段。沿用初始化回执，无额外全组查询。显式开启 `WEAVEINFER_GENERATION_PROGRESS_TRACE=1` 时记录恢复上限、页预算、实际位置与剩余量。
 - C++ [主机与设备检查入口](../../test/distributed/prefix_budget_check.cpp)复用正式会话、调度、归还和交付流程。主机通过逐卡协议回执验证四个恢复起点。设备通过稠密 [Qwen3.5 执行器](../../src/distributed/qwen35_executor.cpp)及原有 CUDA 计算路径验证两卡均为 16 页时的无备份与主机写穿，以及第二张卡有 17 页时的局部回载。
 - Bash [后台入口](../../test/distributed/launch_qwen35_process.sh)增加 `--tier-reentry-only`。Python [报告端](../../test/distributed/run_tier_reentry.py)独立核对每代提交、前向、采样、归还与回载凭据。`--fixtures-only` 只验证判定器。主机使用 `--build` 指向已编译产物，双卡另需 `--model` 和 `--architecture`。磁盘层与更长历史的验证另计。
+
+<a id="prefix-reentry-failure"></a>
+
+### 7.172 重入和前缀缩短重试的本地错误传播
+
+- C++ [公共 Worker](../../src/distributed/executor_worker.cpp)在提交初始化和检查延迟完成时共用[前缀协商记录](../../src/distributed/prefix_participation.h)。重入时槽位不足、重试时旧代上下文不匹配，或主机申请失败时，若本卡尚欠一次求交，以模型加载时预留的全零数组参加原有 NCCL 操作。其他卡得到空交集，错误沿原链路上报。
+- 已提交求交后禁止补发。设备错误码、资源状态未知和进程组故障仍走原隔离路径。只有首次申请且占用证据符合约定时才能返回可恢复的拒绝。单卡和无前缀的请求不增加集合通信。
+- [C++ 主机检查](../../test/distributed/begin_rejection_check.cpp)通过公共完成句柄核对调用次数与错误类型。[Python 入口](../../test/distributed/run_prefix_participation.py)沿用 `--prefix-participation-only`，16 项模拟、24 项主机和 2 项原有设备检查分开运行。设备检查仅覆盖首次拒绝，多卡重入故障仍需实机验证。
+- 回载与抢占的先后顺序沿用[调度器](../../src/distributed/generation_round.cpp)的事务边界。等待初始化回执期间可接收事件，不能重入组批。确认实际恢复量后刷新各卡额度，再按最新占用评估后续请求。

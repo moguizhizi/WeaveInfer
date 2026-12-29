@@ -59,6 +59,32 @@ AdmissionTicket::Clock::time_point ProcessGeneration::RefreshDeadlines(const Gen
 }
 
 /**
+ * 逐卡核实归还进度，只消费本次凭据已收到的事件。
+ * @param events 由控制线程执行的资源通知。
+ * @param receipt 归还事务的首项或收尾凭据。
+ * @param request 尚未向调用方交付终态的原请求。
+ */
+void ProcessGeneration::CollectReleases(const GenerationEvents &events, const WorkerReceipt &receipt,
+                                         RequestLifecycle &request) {
+    // 事务完成和单卡进度可能同时到达。先取走进度，即使末卡失败也要保留其他卡的归还事实。
+    for (const auto &ack : receipt.TakeReleases()) {
+        if (ack.stage == RankRelease::Stage::Draining) {
+            if (ack.vocab || ack.rank >= backend.ranks ||
+                request.ResourceAt(ack.rank) != RequestLifecycle::Resource::InUse)
+                throw std::runtime_error("invalid independent release progress");
+            request.Draining(ack.key, ack.rank);
+            if (events.rankDraining) events.rankDraining(ack.key, ack.rank);
+            continue;
+        }
+        if (ack.stage != RankRelease::Stage::Released || ack.vocab != confirmed.vocab ||
+            ack.rank >= backend.ranks || backend.ranks == 1)
+            throw std::runtime_error("invalid independent release receipt");
+        request.PartialRelease(ack.key, ack.rank);
+        if (events.rankReleased) events.rankReleased(ack.key, ack.rank);
+    }
+}
+
+/**
  * 在控制线程等待已提交的事务。交接排队、取消和到期事件，禁止重入本轮选择或复用在途资源。
  * @param events 持有本副本的交接区和服务事件处理入口。
  * @param window 已提交续算时，按预排位置异步转发控制线程确认的撤销。
@@ -87,24 +113,7 @@ void ProcessGeneration::Await(const GenerationEvents &events, const WorkerReceip
             throw;
         }
         receiving = false;
-        if (reclaiming) {
-            // 事务完成和单卡进度可能同时到达。先取走进度，即使末卡失败也要保留其他卡的归还事实。
-            for (const auto &ack : receipt.TakeReleases()) {
-                if (ack.stage == RankRelease::Stage::Draining) {
-                    if (ack.vocab || ack.rank >= backend.ranks ||
-                        reclaiming->ResourceAt(ack.rank) != RequestLifecycle::Resource::InUse)
-                        throw std::runtime_error("invalid independent release progress");
-                    reclaiming->Draining(ack.key, ack.rank);
-                    if (events.rankDraining) events.rankDraining(ack.key, ack.rank);
-                    continue;
-                }
-                if (ack.stage != RankRelease::Stage::Released || ack.vocab != confirmed.vocab ||
-                    ack.rank >= backend.ranks || backend.ranks == 1)
-                    throw std::runtime_error("invalid independent release receipt");
-                reclaiming->PartialRelease(ack.key, ack.rank);
-                if (events.rankReleased) events.rankReleased(ack.key, ack.rank);
-            }
-        }
+        if (reclaiming) CollectReleases(events, receipt, *reclaiming);
         if (backend.ranks > 1) {
             // 先到的卡只报告本卡事实。取消、续算撤销及全组失败都不能把它转为公共计算结果。
             for (const auto &progress : receipt.TakeBatches()) {
@@ -643,31 +652,34 @@ std::vector<uint64_t> ProcessGeneration::SelectRound(const GenerationEvents &eve
 }
 
 /**
- * 归还一项已结束的分配，并允许其他活动请求独立执行一轮。
- * 不依赖待归还资源，不接纳新项，不在该批次上叠加提前续算。只有实际下发才消耗本轮预算。
- * @param order 即将归还的原始入队号。
- * @param end 本代最终归还指令。
- * @param events 控制线程的交接和输出回调。
- * @param released 完整确认后、交付原请求前置真，后续的计算故障不得再上报为该请求回收失败。
- * @return 已交给双帧事务时返回真。条件不足时保留普通归还路径，提交后任何错误均不得重发。
+ * 在一个归还事务内按已核实的进度和实际占用组织一批独立计算。
+ * @param order 始终排除的归还请求原序号。
+ * @param events 控制线程的取消、时限及预算回调。
+ * @param slot 追加时须由通信线程开放，首批为空。
+ * @param orders 成功时返回本批实际提交的运行项。
+ * @param plans 成功时返回与实际发送一致的计划。
+ * @return 无合法计划或通信线程已封口时返回假，临时预算不生效。
  */
-bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand &end,
-                                          const GenerationEvents &events, bool &released) {
-    if (!backend.releaseBatchAsync || !events.wait || running.size() < 2 ||
+bool ProcessGeneration::PlanDuringRelease(uint64_t order, const GenerationEvents &events,
+                                           BatchWindow *slot, std::vector<uint64_t> &orders,
+                                           std::vector<ExecutorCommand> &plans) {
+    if (running.size() < 2 ||
         (!waiting.empty() && running.size() < budget.maxBatch)) return false;
     auto room = NewBudget();
     for (auto &entry : running) {
         auto &item = entry.second;
         const auto counts = item.request.Counts();
-        if (!item.request.AllInUse() || item.request.HasPendingStep()) return false;
+        // 归还方可能已经有部分卡完成，仍按原进度占用整组预算，不能借用其额度。
+        if ((entry.first != order || !slot) && !item.request.AllInUse()) return false;
+        if (item.request.HasPendingStep()) return false;
         if (!Stopped(item, events) &&
             (counts.computed != counts.planned || item.residentTokens != counts.computed)) return false;
         // 取消、超时或交付失败时，已执行但被丢弃的输入仍然占页。未执行的撤销行不占新页。
         room.Hold(item.residentTokens);
     }
 
-    std::vector<uint64_t> orders;
-    std::vector<ExecutorCommand> plans;
+    orders.clear();
+    plans.clear();
     std::vector<AdmissionRoom> snapshots;
     // 独立续算可以和本次归还交错；需要尾页的行留到确认后，其他候选仍可入选。
     const auto retiring = running.at(order).residentTokens;
@@ -695,6 +707,8 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
         if (Stopped(running.at(candidate), events)) return false;
 
     const auto charges = ExpandPredictions(plans, orders, room, events);
+    // 封口和交接用同一把锁裁决，未受理时不得推进生命周期、游标或发布扣账事件。
+    if (slot && !slot->Offer(plans)) return false;
     nextRound.clear();
     bool rotated = false;
     for (size_t i = 0; i < orders.size(); ++i) {
@@ -709,7 +723,25 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
     for (const auto &[id, free] : charges) events.budget(BudgetPoint::Prediction, id, free);
     if (events.budget) events.budget(BudgetPoint::Submit, 0, room.Available());
 
-    auto window = std::make_shared<ReleaseBatchWindow>(events.wake);
+    return true;
+}
+
+/**
+ * 归还一项已结束的分配，允许其他活动请求在上一批核实后继续独立执行。
+ * 不依赖待归还资源，不接纳新项，不在该批次上叠加提前续算。只有实际下发才消耗本轮预算。
+ * @param order 即将归还的原始入队号。
+ * @param end 本代最终归还指令。
+ * @param events 控制线程的交接和输出回调。
+ * @param released 完整确认后、交付原请求前置真，后续的计算故障不得再上报为该请求回收失败。
+ * @return 已交给双帧事务时返回真。条件不足时保留普通归还路径，提交后任何错误均不得重发。
+ */
+bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand &end,
+                                          const GenerationEvents &events, bool &released) {
+    if (!backend.releaseBatchAsync || !events.wait) return false;
+    std::vector<uint64_t> orders;
+    std::vector<ExecutorCommand> plans;
+    if (!PlanDuringRelease(order, events, nullptr, orders, plans)) return false;
+    auto window = std::make_shared<ReleaseBatchWindow>(events.wake, true);
     auto pending = backend.releaseBatchAsync(end, plans, window);
     auto deliver = [&] {
         ConfirmControl(end, window->released);
@@ -721,15 +753,33 @@ bool ProcessGeneration::ReleaseAndAdvance(uint64_t order, const ExecutorCommand 
     Await(events, *window->first, nullptr, &running.at(order).request);
     const auto first = window->published;
     if (first == ReleaseBatchWindow::First::Release) deliver();
-    else if (first == ReleaseBatchWindow::First::Batch) advance();
+    else if (first == ReleaseBatchWindow::First::Batch) {
+        advance();
+        std::shared_ptr<ReleaseBatchWindow::Step> previous;
+        while (auto slot = window->Next()) {
+            if (slot == previous) break;
+            if (!PlanDuringRelease(order, events, slot.get(), orders, plans)) {
+                slot->Decline();
+                break;
+            }
+            Await(events, *slot->first);
+            CollectReleases(events, *window->done, running.at(order).request);
+            if (slot->releaseFirst) deliver();
+            Await(events, *slot->done);
+            if (slot->replies.empty()) break; // 故障唤醒，原事务会交付具体原因。
+            AcceptRound(events, plans, orders, slot->replies, false, false);
+            if (released) break;
+            previous = std::move(slot);
+        }
+    }
     Await(events, *window->done, nullptr, released ? nullptr : &running.at(order).request);
     pending.get();
     if (first == ReleaseBatchWindow::First::None || window->batchLast.size() != backend.ranks)
         throw std::runtime_error("incomplete release batch");
-    if (released) advance();
-    else deliver();
+    if (first == ReleaseBatchWindow::First::Release) advance();
+    else if (!released) deliver();
 
-    // 终态交付期间不能启动新一轮，直到两组证据均已核实并完成最后的逐卡核算。
+    // 各卡归还可能发生在不同批次之间。只使用本卡最终归还和最后一次计算中更晚的证据。
     readyPages = window->LatestReadyPages(backend.ranks);
     safePages = window->LatestSafePages(backend.ranks, rankSafePages);
     return true;

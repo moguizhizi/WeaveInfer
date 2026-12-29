@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <sys/eventfd.h>
 #include <unistd.h>
+#include <utility>
 
 namespace weaveinfer::distributed {
 
@@ -50,6 +51,14 @@ public:
         offered = std::move(plans);
         Signal();
         return true;
+    }
+
+    /** 本轮无法追加计划时通知通信线程结束监听。已提交的计划仍由原事务核实。 */
+    void Decline() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (sealed || !offered.empty()) return;
+        sealed = true;
+        Signal();
     }
 
     /** 按原续算行号撤销。每一行只发送一次，重复检查不产生额外唤醒。 */

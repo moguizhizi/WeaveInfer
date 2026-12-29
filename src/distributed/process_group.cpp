@@ -575,7 +575,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
     for (const auto &w : context.workers) fds.push_back({w.fd, POLLIN, 0});
     // 关闭时先读尽各连接已缓冲的尾帧和 Bye。提前断连仍会报错，不能用进程退出替代回执。
     for (const auto &w : context.workers) fds.push_back({shutdown ? -1 : w.pidfd, POLLIN, 0});
-    if (query && (context.cancelFd >= 0 || waiting || shutdown ||
+    if (query && (context.cancelFd >= 0 || (waiting && !attempts) || shutdown ||
                   (attempts && (!attempts->release || attempts->target)) || (paired && !attempts)))
         throw std::logic_error("unexpected worker query window");
     fds.push_back({context.cancelFd, POLLIN, 0});
@@ -589,7 +589,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
     if (attempts) attempts->SendPending(context, deadline, fds);
     while (remaining) {
         if (waiting) {
-            // 首轮先到的卡暂时停读。续算计划被接受后重新监听，不能等其余卡首轮全部到齐。
+            // 首轮先到的卡暂时停读。续算计划被接受后重新监听，归还期间仍需持续接收未决回执。
             remaining = 0;
             for (size_t i = 0; i < size; ++i) {
                 const bool active = waiting(i);
@@ -711,7 +711,7 @@ bool ReceiveDuringRelease(int fd, Message &message, const std::function<bool()> 
  */
 void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, ControlRetryPolicy policy,
                           const ExecutorCommand &end, const std::vector<ExecutorCommand> &plans,
-                          ReleaseBatchWindow &window, DecodeGraphs graphs, const QueryMonitor &monitor) {
+                          ReleaseBatchWindow &window, DecodeGraphs graphs, const QueryMonitor &monitor, uint32_t mtpLimit) {
     const auto size = watch.workers.size();
     if (!size || !watch.session || watch.cancelFd >= 0 || !policy.Valid(timeoutMs) ||
         sequence > UINT64_MAX - policy.retries - 2 || end.op != ExecutorOp::EndRequest ||
@@ -724,7 +724,7 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
 
     const auto body = EncodeCommand(end);
     DecodeCommand(body);
-    const Message batch{Kind::ExecutorCommand, watch.session, sequence + policy.retries + 2,
+    Message batch{Kind::ExecutorCommand, watch.session, sequence + policy.retries + 2,
                         EncodeScheduledPlans(plans, graphs)};
     // 预留本次归还的所有补发号及独立批次号。已交付两帧的卡可以先接收更大的查询号，
     // 其余卡仍只在预留区间内重试。结束时不能用批次号覆盖已经使用的查询号。
@@ -738,10 +738,53 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
         window.first->PublishRelease({end.key, rank, 0, RankRelease::Stage::Draining});
     };
     const auto deadline = attempts.next + std::chrono::milliseconds(timeoutMs);
-    RankBatchReplies<ExecutorReply> arrivals(plans, size);
+    std::vector<ExecutorCommand> additional;
+    std::optional<RankBatchReplies<ExecutorReply>> arrivals(std::in_place, plans, size);
+    std::shared_ptr<ReleaseBatchWindow::Step> offered, active;
+    bool queryPending = false;
     std::vector<Message> releases(size), results(size);
     size_t released = 0, computed = 0;
     window.batchLast.resize(size);
+
+    // 归还先完成时也必须原子取走已经受理的计划。封口后到达的计划保留给普通调度。
+    auto takeNext = [&] {
+        auto slot = std::move(offered);
+        uint32_t changes = 0;
+        auto next = slot->Take(changes);
+        if (changes) throw std::runtime_error("unexpected release continuation mask");
+        if (next.empty()) return;
+        ValidatePlans(next);
+        CheckMtpPlans(next, mtpLimit);
+        if (computed != size || sequence == UINT64_MAX ||
+            std::any_of(next.begin(), next.end(), [&](const auto &cmd) {
+                return cmd.key.uuid == end.key.uuid || cmd.trace || cmd.release;
+            })) throw std::runtime_error("invalid release continuation");
+
+        active = std::move(slot);
+        additional = std::move(next);
+        batch = {Kind::ExecutorCommand, watch.session, ++sequence, EncodeScheduledPlans(additional, graphs)};
+        watch.sequence = sequence;
+        computed = 0;
+        results.assign(size, Message{});
+        arrivals.emplace(additional, size);
+        for (const auto &worker : watch.workers) Send(worker.fd, batch, deadline, &watch);
+    };
+
+    // 同一监听位只交接一种事件。已有诊断正在收帧时保留其读者，不重开该连接。
+    auto listen = [&](const std::vector<pollfd> &fds, short events, Deadline endTime) {
+        if (offered) {
+            if (!events) return offered->SignalFd();
+            takeNext();
+            return -1;
+        }
+        if (!monitor) return -1;
+        const int fd = monitor(fds, events, endTime);
+        if (!events) {
+            queryPending = fd >= 0 && std::any_of(watch.workers.begin(), watch.workers.end(),
+                                                  [&](const auto &worker) { return fd == worker.fd; });
+        }
+        return fd;
+    };
 
     ReceiveGroup(watch, deadline, {}, &attempts, [&](size_t rank, Message &message) {
         auto &release = releases[rank];
@@ -749,15 +792,26 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
         const bool sent = attempts.frozen[rank] != 0;
         if (message.sequence == batch.sequence) {
             if (!sent || result.sequence) throw std::runtime_error("unexpected independent batch reply");
-            ValidateExecution(message, watch.session, batch.sequence, uint32_t(watch.workers[rank].rank), plans);
-            const auto &signal = window.published == ReleaseBatchWindow::First::None ? window.first : window.done;
-            arrivals.Observe(rank, message, signal.get());
+            const auto &commands = active ? additional : plans;
+            ValidateExecution(message, watch.session, batch.sequence, uint32_t(watch.workers[rank].rank), commands);
+            const auto &signal = active ? (active->releaseFirst ? active->done : active->first) :
+                (window.published == ReleaseBatchWindow::First::None ? window.first : window.done);
+            arrivals->Observe(rank, message, signal.get());
             result = std::move(message);
             window.batchLast[rank] = release.sequence != 0;
             if (++computed == size) {
-                window.batch = DecodeGroupPlanReplies(plans, results, size, false, &arrivals);
+                auto rows = DecodeGroupPlanReplies(commands, results, size, false, &*arrivals);
                 CheckWorkerExits(watch);
-                window.Publish(ReleaseBatchWindow::First::Batch);
+                if (released < size && !queryPending) offered = window.OpenNext();
+                if (active) {
+                    active->replies = std::move(rows);
+                    window.latest = active;
+                    active->first->Publish();
+                    active->done->Publish();
+                } else {
+                    window.batch = std::move(rows);
+                    window.Publish(ReleaseBatchWindow::First::Batch);
+                }
             }
         } else if (message.kind == Kind::ReleasePending) {
             attempts.Progress(rank, message, watch.session);
@@ -769,6 +823,11 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
                 window.released = DecodeGroupControlReply(end, releases, size);
                 CheckWorkerExits(watch);
                 window.Publish(ReleaseBatchWindow::First::Release);
+                if (offered) takeNext();
+                if (active && computed < size) {
+                    active->releaseFirst = true;
+                    active->first->Publish();
+                }
             } else {
                 // 独立批次可能已经完成，不能再向控制线程已取走的首个凭据投递。
                 const auto &signal = window.published == ReleaseBatchWindow::First::None ? window.first : window.done;
@@ -780,8 +839,10 @@ void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, 
             attempts.frozen[rank] = attempts.sent.size();
             Send(watch.workers[rank].fd, batch, deadline, &watch);
         }
-        return release.sequence && result.sequence;
-    }, kMaxPayload, false, nullptr, monitor);
+        return false; // 监听范围由本卡归还与最新一批的应答共同决定。
+    }, kMaxPayload, false, [&](size_t rank) {
+        return !releases[rank].sequence || !results[rank].sequence;
+    }, listen);
 }
 
 std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence, int timeoutMs,
@@ -2454,11 +2515,13 @@ std::future<void> ProcessGroup::ExecuteReleaseBatchAsync(
         try {
             protocol::ExchangeReleaseBatch(impl->WatchWorkers(), impl->sequence, impl->options.operationTimeoutMs,
                                            impl->options.releaseRetry, end, plans, *window, impl->graphs,
-                                           impl->Queries());
+                                           impl->Queries(), impl->mtpLimit);
         } catch (const ExecutorFailure &error) {
+            window->Interrupt();
             impl->Fail(error.what());
             throw;
         } catch (const std::exception &error) {
+            window->Interrupt();
             if (impl->state != ProcessGroupState::Failed) impl->Fail(error.what());
             throw std::runtime_error(impl->error);
         }

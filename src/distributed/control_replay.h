@@ -187,10 +187,22 @@ std::vector<Message> ExchangeRetryControl(WaitContext watch, uint64_t &sequence,
                                           std::optional<size_t> target, WorkerReceipt *progress = nullptr,
                                           const QueryMonitor &monitor = nullptr);
 
-/** 同一通信线程按本卡进度下发一批独立计算，两个事务分别汇总，不把补发应用于计算。 */
+/**
+ * 通信线程在本卡确认归还或报告在途后下发独立计划。各批分别汇总，不补发计算。
+ * @param watch 借用本组各卡连接与退出句柄。
+ * @param sequence 全组最新预留或使用的序号，包含追加批次。
+ * @param timeoutMs 归还和独立计算的总时限，毫秒，追加后不延长。
+ * @param policy 仅适用于原归还指令的重试规则。
+ * @param end 正在收尾的唯一请求。
+ * @param plans 独立于该请求的首批计算。
+ * @param window 每一批均在整组校验后发布，通信故障需唤醒等待中的追加计划。
+ * @param graphs 本组共同支持的回放规格。
+ * @param monitor 可选的定向查询监听入口。
+ * @param mtpLimit 已确认的预测数上限，追加批次仍受该限制。
+ */
 void ExchangeReleaseBatch(WaitContext watch, uint64_t &sequence, int timeoutMs, ControlRetryPolicy policy,
                           const ExecutorCommand &end, const std::vector<ExecutorCommand> &plans,
                           ReleaseBatchWindow &window, DecodeGraphs graphs = DecodeGraphs(),
-                          const QueryMonitor &monitor = nullptr);
+                          const QueryMonitor &monitor = nullptr, uint32_t mtpLimit = 0);
 
 } // namespace weaveinfer::distributed::protocol

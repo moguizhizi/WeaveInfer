@@ -155,7 +155,7 @@ struct GenerationBackend {
     /** 多卡常驻路径借用独立请求和可选的从零重算首块。入队时复制两条指令，完成通知覆盖两次组内通信。 */
     std::function<std::future<RestoreBatchReply>(const ExecutorCommand &, const std::vector<ExecutorCommand> &,
                                                  std::shared_ptr<WorkerReceipt>)> restoreBatchAsync;
-    /** 普通归还与独立续算各发布一次整组结果。仅支持逐卡进度的常驻后端设置。 */
+    /** 普通归还与每一批独立续算分别发布整组结果。仅支持逐卡进度的常驻后端设置。 */
     std::function<std::future<void>(const ExecutorCommand &, const std::vector<ExecutorCommand> &,
                                     std::shared_ptr<ReleaseBatchWindow>)> releaseBatchAsync;
     size_t expertWorld{}; ///< 参与专家交换的物理卡数，零表示普通 TP 或单卡。
@@ -393,6 +393,8 @@ private:
     void PreemptOne(uint64_t order, const GenerationEvents &events);
     /** 在每个下发和结果交付边界统一裁决取消、时限和生成结束事件。 */
     static bool Stopped(Waiting &item, const GenerationEvents &events, bool eos = false, bool length = false);
+    /** 交接已确认的非末卡归还。多个独立批次共用一份归还记录，整组交付前必须排空。 */
+    void CollectReleases(const GenerationEvents &events, const WorkerReceipt &receipt, RequestLifecycle &request);
     /** 在途时交接服务消息、时限和等待保护，事务结果由提交方核实。 */
     void Await(const GenerationEvents &events, const WorkerReceipt &receipt, BatchWindow *window = nullptr,
                RequestLifecycle *reclaiming = nullptr);
@@ -425,7 +427,10 @@ private:
                                             GenerationBudget &room, const AdmissionRoom &available);
     /** 按请求归还已结束的分配。返回是否已在本次收尾中执行一批独立续算。 */
     bool FinishRound(const GenerationEvents &events, bool allowBatch = false);
-    /** 只在调度轮边界尝试一次独立续算，归还方的页和槽位全程按仍在使用计入预算。 */
+    /** 按最近已核实的进度重做本轮预算，追加时交接失败不得修改已提交范围。 */
+    bool PlanDuringRelease(uint64_t order, const GenerationEvents &events, BatchWindow *slot,
+                           std::vector<uint64_t> &orders, std::vector<ExecutorCommand> &plans);
+    /** 归还方的页和槽位全程计入预算。只在前批已核实且通信线程开放交接时追加。 */
     bool ReleaseAndAdvance(uint64_t order, const ExecutorCommand &end, const GenerationEvents &events,
                            bool &released);
     /** 统一记录普通生成和连续批处理的已确认进度。 */

@@ -37,6 +37,7 @@
 #include <sys/wait.h>
 #include <thread>
 #include <type_traits>
+#include <utility>
 #include <unistd.h>
 
 extern char **environ;
@@ -428,6 +429,24 @@ struct PendingFrame {
     std::vector<uint8_t> header = std::vector<uint8_t>(32); ///< 定长控制头，解析后清空。
     size_t received{}; ///< 当前段累计已读字节数，切换到消息体时归零。
 
+    /**
+     * 由原通信线程收齐定向查询的只读回执。批次先完成时沿用此前保留的偏移。
+     * @param fd 已核对的同一连接。
+     * @param result 保留已收到的正文和信封，完成后交付原查询。
+     * @param deadline 本次查询发出时确定的时限。
+     * @param watch 仅监听组内退出，禁止递归读写其他事务。
+     */
+    void Finish(int fd, Message &result, Deadline deadline, const WaitContext &watch) {
+        if (!header.empty()) {
+            Transfer(fd, header.data() + received, header.size() - received, false, deadline, &watch);
+            result = ParseHeader(header);
+            received = 0;
+            header.clear();
+        }
+        if (received < result.payload.size())
+            Transfer(fd, result.payload.data() + received, result.payload.size() - received, false, deadline, &watch);
+    }
+
     /** 已消费帧头或进入正文时必须用本对象续读，不可重新从帧头开始。 */
     bool Started() const { return received != 0 || header.empty(); }
 
@@ -538,6 +557,7 @@ struct ControlAttempts {
  * @param limit 握手只接收身份和错误帧，其他事务默认沿用协议上限。
  * @param shutdown 仅关闭时允许已发送完整回执的进程先退出，退出码由回收阶段核验。
  * @param waiting 提前续算窗口在每次监听前复核各连接是否仍需读取，已读半帧仍由原读者持有。
+ * @param query 普通批次可在独立监听位接收队首只读查询。传入零事件时选择描述符，非零时处理就绪事件。
  * @return 按 Worker 顺序排列的完整回复，任一失败由调用方隔离进程组。
  */
 std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline,
@@ -545,7 +565,8 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
                                   ControlAttempts *attempts = nullptr,
                                   const std::function<bool(size_t, Message&)> &paired = nullptr,
                                   uint32_t limit = kMaxPayload, bool shutdown = false,
-                                  const std::function<bool(size_t)> &waiting = nullptr) {
+                                  const std::function<bool(size_t)> &waiting = nullptr,
+                                  const std::function<int(const std::vector<pollfd> &, short)> &query = nullptr) {
     const size_t size = context.workers.size();
     std::vector<PendingFrame> pending(size);
     std::vector<Message> messages(size);
@@ -554,6 +575,8 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
     for (const auto &w : context.workers) fds.push_back({w.fd, POLLIN, 0});
     // 关闭时先读尽各连接已缓冲的尾帧和 Bye。提前断连仍会报错，不能用进程退出替代回执。
     for (const auto &w : context.workers) fds.push_back({shutdown ? -1 : w.pidfd, POLLIN, 0});
+    if (query && (context.cancelFd >= 0 || attempts || paired || shutdown))
+        throw std::logic_error("unexpected worker query window");
     fds.push_back({context.cancelFd, POLLIN, 0});
 
     size_t remaining = size;
@@ -574,6 +597,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
             }
             if (!remaining) break;
         }
+        if (query) fds.back().fd = query(fds, 0);
         const auto now = Clock::now();
         if (now >= deadline) throw std::runtime_error("process TP control timeout");
         const auto until = attempts ? attempts->next : deadline;
@@ -582,7 +606,9 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
         if (ready < 0 && errno == EINTR) continue;
         if (ready < 0) throw std::runtime_error(std::string("process TP poll: ") + strerror(errno));
         if (Clock::now() >= deadline) throw std::runtime_error("process TP control timeout");
-        if (fds.back().revents) {
+        if (query && fds.back().revents) {
+            query(fds, fds.back().revents);
+        } else if (fds.back().revents) {
             if (fds.back().revents & (POLLERR | POLLHUP | POLLNVAL))
                 throw std::runtime_error("process TP cancellation channel failed");
             context.onCancel();
@@ -978,7 +1004,24 @@ struct ProcessGroup::Impl {
     // Start/Stop 持有 lifecycle，通信线程不获取它。交接锁不跨越通信、回收或 future 等待。
     std::mutex lifecycle;                    ///< 保护创建、加入线程及跨会话复用。
     mutable std::mutex mailbox;              ///< 仅保护待办队列、停止标志和对外快照。
-    using Queue = std::deque<std::function<void(bool)>>;
+    /** 通信线程独占的单卡只读查询。提交时复制目标及消息体，提前发送后随原任务保留半帧。 */
+    struct WorkerQuery {
+        size_t rank{};                  ///< 当前副本的连接下标，初始化以后不变。
+        std::vector<uint8_t> payload;   ///< 原查询编码，只有实际下发时才分配指令号。
+        uint64_t sequence{};            ///< 首次发送时登记，非零时禁止通过普通路径再发送。
+        Deadline deadline{};            ///< 发送时固定，无论批次先后均不得重置。
+        PendingFrame reader;            ///< 已收的帧头和当前段位置，直到完整回执或组隔离。
+        Message response{};             ///< 当前连接的唯一查询应答，不作为批次回执。
+        bool complete{};                ///< 收齐一帧时置位，仍须核对会话、序号和查询目标。
+    };
+
+    /** 信箱交给本副本通信线程的一次工作，停止时仍通过原凭据结束等候。 */
+    struct Task {
+        std::function<void(bool)> run;       ///< 仅调用一次，传假通知未执行或已失去连接。
+        std::shared_ptr<WorkerQuery> query;  ///< 只有单卡查询才附带，完成前由任务和结果处理函数共同持有。
+    };
+    using Queue = std::deque<Task>;
+    Task activeQuery;                         ///< 已出队的提前查询，批次先完成时在下一次出队前续读。
     Queue pending;                            ///< 按提交顺序出队，false 仅通知未发送任务终止。
     bool closing = true;                     ///< 启动成功后清除，关闭或故障时停止收件。
     ProcessGroupState visibleState = ProcessGroupState::Stopped; ///< 已公布的生命周期状态。
@@ -1029,15 +1072,18 @@ struct ProcessGroup::Impl {
      * @param run 只有通信线程出队后才可读写本组连接。异步接口按值保存输入。
      * @param receipt 服务路径可附带本次事务的通知凭据，先完成 future 再唤醒调度器。
      * @param initial 双帧窗口在未发送或首帧异常时也要唤醒首轮等待者。
+     * @param query 只读目标及消息体，非空时可在普通批次等待其他卡时提前收发。
      * @return 未发送的事务在停止或故障时也会收到异常，不能跨会话重放。
      */
     template<class Run>
     auto Submit(Run run, std::shared_ptr<WorkerReceipt> receipt = nullptr,
-                std::shared_ptr<WorkerReceipt> initial = nullptr) {
+                std::shared_ptr<WorkerReceipt> initial = nullptr, std::shared_ptr<WorkerQuery> query = nullptr) {
         if (owner == this) throw std::logic_error("recursive process TP communication");
         using Result = std::invoke_result_t<Run &>;
         auto task = std::make_shared<std::packaged_task<Result(bool)>>(
-            [run = std::move(run)](bool send) mutable -> Result {
+            [run = std::move(run), query](bool send) mutable -> Result {
+                if (!send && query && query->sequence)
+                    throw std::runtime_error("process TP group failed during worker query");
                 if (!send) throw std::runtime_error("process TP group closed before dispatch");
                 return run();
             });
@@ -1048,11 +1094,11 @@ struct ProcessGroup::Impl {
                 throw std::runtime_error("process TP group not ready: " + visibleError);
             // 空队列转为非空时只通知一次。读端取任务也要经过同一把锁。
             if (pending.empty()) Wake();
-            pending.emplace_back([task, receipt = std::move(receipt), initial = std::move(initial)](bool send) {
+            pending.push_back({[task, receipt = std::move(receipt), initial = std::move(initial)](bool send) {
                 (*task)(send);
                 if (initial) initial->Publish();
                 if (receipt) receipt->Publish();
-            });
+            }, std::move(query)});
         }
         return reply;
     }
@@ -1206,7 +1252,8 @@ struct ProcessGroup::Impl {
         auto abandoned = CloseQueue(false);
         if (!ReapAll(true)) error += "; worker reap timeout";
         Publish();
-        for (auto &task : abandoned) task(false);
+        if (activeQuery.run) std::exchange(activeQuery, Task{}).run(false);
+        for (auto &task : abandoned) task.run(false);
     }
 
     /**
@@ -1224,6 +1271,78 @@ struct ProcessGroup::Impl {
         return context;
     }
 
+    /** 清除当前会话的信箱唤醒计数。只有通信线程读取，队列内容仍由交接锁保护。 */
+    void DrainWake() {
+        uint64_t count;
+        ssize_t n;
+        do {
+            n = read(wakeFd, &count, sizeof(count));
+        } while (n < 0 && errno == EINTR);
+        if (n != sizeof(count)) throw std::runtime_error("invalid process TP wake event");
+    }
+
+    /**
+     * 只在队首查询的目标已交付本轮回执时借用该连接，不越过其他控制操作。
+     * 批次和查询各用自己的指令号及截止时间，任一半帧仅由原读者继续读取。
+     * @param fds 前段为原批次的逐卡监听位，负值代表该卡已完成校验。
+     * @param events 零表示选择监听目标，非零表示上次指定的描述符已就绪。
+     * @param batchDeadline 提前发送不得延长原批次的操作时限。
+     * @param inspect 信箱为空时只监听唤醒事件，避免逐段收包时反复获取交接锁。
+     * @return 下次应监听的描述符，负值表示本次不监听。通信故障交给原批次隔离。
+     */
+    int MonitorQuery(const std::vector<pollfd> &fds, short events, Deadline batchDeadline, bool &inspect) {
+        if (events) {
+            if (!activeQuery.run) {
+                DrainWake();
+                inspect = true;
+                return -1;
+            }
+            auto &q = *activeQuery.query;
+            auto &child = children[q.rank];
+            try {
+                if (Clock::now() >= q.deadline) throw std::runtime_error("worker query timeout");
+                if (!q.reader.Read(child.fd, q.response)) return -1;
+                if (child.tail.Consume(q.response)) {
+                    q.reader = PendingFrame{};
+                    return -1;
+                }
+            } catch (const std::exception &err) {
+                CheckWorkerExits(WatchWorkers());
+                throw std::runtime_error("query rank " + std::to_string(q.rank) + ": " + err.what());
+            }
+
+            q.complete = true;
+            std::exchange(activeQuery, Task{}).run(true);
+            if (state != ProcessGroupState::Ready) throw std::runtime_error(error);
+            return -1;
+        }
+
+        if (activeQuery.run) return children[activeQuery.query->rank].fd;
+        if (!inspect) return wakeFd;
+        {
+            std::lock_guard<std::mutex> lock(mailbox);
+            if (closing) return -1;
+            if (pending.empty()) {
+                inspect = false;
+                return wakeFd;
+            }
+            const auto &candidate = pending.front().query;
+            if (!candidate || candidate->rank >= children.size() || fds[candidate->rank].fd >= 0) return -1;
+            activeQuery = std::move(pending.front());
+            pending.pop_front();
+        }
+
+        auto &q = *activeQuery.query;
+        if (sequence == UINT64_MAX) throw std::overflow_error("worker query sequence exhausted");
+        q.sequence = ++sequence;
+        q.deadline = Clock::now() + std::chrono::milliseconds(options.operationTimeoutMs);
+        auto watch = WatchWorkers();
+        const auto fd = children[q.rank].fd;
+        Send(fd, {Kind::ExecutorCommand, session, q.sequence, q.payload},
+             std::min(batchDeadline, q.deadline), &watch);
+        return fd;
+    }
+
     /**
      * 向整组发送相同命令，按就绪顺序读取，按 rank 返回结果。
      *
@@ -1236,18 +1355,21 @@ struct ProcessGroup::Impl {
      * @param cancelled 由会话过滤过期 ID，命中本请求才转发给全组。
      * @param forwarded 本次是否已转发取消，仅可取消 Begin 提供。
      * @param onValidated 多卡应答通过信封校验后在通信线程内同步调用，回调自行校验消息体。
+     * @param allowQuery 仅普通多卡执行批次允许已回复的连接处理队首的单卡只读查询。
      * @return 按 rank 排列的响应；失败包含 rank 信息并抛异常。
      */
     std::vector<Message> Exchange(Kind kind, Kind reply, const std::vector<uint8_t> &payload,
                                   Deadline deadline, int cancelFd = -1,
                                   const std::function<bool()> &cancelled = nullptr, bool *forwarded = nullptr,
-                                  const std::function<void(size_t, const Message &)> &onValidated = nullptr) {
+                                  const std::function<void(size_t, const Message &)> &onValidated = nullptr,
+                                  bool allowQuery = false) {
         if (owner != this) throw std::logic_error("process TP control connection used outside I/O thread");
-        ++sequence;
+        if (sequence == UINT64_MAX) throw std::overflow_error("process TP sequence exhausted");
+        const auto originalSequence = ++sequence;
         auto context = WatchWorkers();
         // Shutdown 的 Bye 后退出是预期行为，由 Stop 验证回复并回收。
         const auto *watch = kind == Kind::Shutdown ? nullptr : &context;
-        const auto outbound = WireCommand({kind, session, sequence, payload});
+        const auto outbound = WireCommand({kind, session, originalSequence, payload});
         for (auto &child : children) {
             try {
                 Send(child.fd, outbound, deadline, watch);
@@ -1267,13 +1389,13 @@ struct ProcessGroup::Impl {
                 context.cancelFd = -1;
                 *forwarded = true;
                 for (const auto &child : children)
-                    Send(child.fd, {Kind::CancelReload, session, sequence, {}}, deadline, &context);
+                    Send(child.fd, {Kind::CancelReload, session, originalSequence, {}}, deadline, &context);
             };
         }
         std::optional<Kind> received;
         auto validate = [&](uint32_t rank, const Message &message) {
             if (message.kind == Kind::ReloadCancelled && forwarded && *forwarded) {
-                Validate(message, Kind::ReloadCancelled, session, sequence);
+                Validate(message, Kind::ReloadCancelled, session, originalSequence);
                 if (!message.payload.empty()) throw std::runtime_error("invalid reload cancellation payload");
             } else if (reply == Kind::ExecutorReply && message.kind == Kind::ExecutorRejected) {
                 const auto original = DecodeCommand(payload);
@@ -1281,21 +1403,27 @@ struct ProcessGroup::Impl {
                                      !original.retryPrefix;
                 if (!initial && original.op != ExecutorOp::LoadModel && original.op != ExecutorOp::UnloadModel)
                     throw std::runtime_error("unexpected executor rejection");
-                Validate(message, Kind::ExecutorRejected, session, sequence);
+                Validate(message, Kind::ExecutorRejected, session, originalSequence);
             } else if (reply == Kind::ExecutorReply) {
-                ValidateExecution(message, session, sequence, rank, payload);
+                ValidateExecution(message, session, originalSequence, rank, payload);
             } else {
-                Validate(message, reply, session, sequence);
+                Validate(message, reply, session, originalSequence);
             }
             if (received && message.kind != *received)
                 throw std::runtime_error("inconsistent process TP replies");
             received = message.kind;
         };
-        if (children.size() > 1)
+        if (children.size() > 1) {
+            bool inspect = true;
+            std::function<int(const std::vector<pollfd> &, short)> query;
+            if (allowQuery && !options.queryRetry.retries) {
+                query = [&](const auto &fds, short events) { return MonitorQuery(fds, events, deadline, inspect); };
+            }
             return ReceiveGroup(context, deadline, [&](size_t i, const Message &message) {
                 validate(uint32_t(context.workers[i].rank), message);
                 if (onValidated) onValidated(i, message);
-            }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown);
+            }, nullptr, nullptr, kMaxPayload, kind == Kind::Shutdown, nullptr, query);
+        }
 
         // 单连接仍须先核对重试尾帧。
         std::vector<Message> results;
@@ -1636,12 +1764,16 @@ struct ProcessGroup::Impl {
 
         auto heartbeat = Clock::now() + std::chrono::milliseconds(options.heartbeatIntervalMs);
         while (state == ProcessGroupState::Ready) {
+            if (activeQuery.run) {
+                std::exchange(activeQuery, Task{}).run(true);
+                continue;
+            }
             std::function<void(bool)> task;
             {
                 std::lock_guard<std::mutex> lock(mailbox);
                 if (closing) return;
                 if (!pending.empty() && Clock::now() < heartbeat) {
-                    task = std::move(pending.front());
+                    task = std::move(pending.front().run);
                     pending.pop_front();
                 }
             }
@@ -1657,14 +1789,7 @@ struct ProcessGroup::Impl {
                 if (errno == EINTR) continue;
                 throw std::runtime_error(std::string("process TP poll: ") + strerror(errno));
             }
-            if (handles.front().revents) {
-                uint64_t count;
-                ssize_t n;
-                do {
-                    n = read(wakeFd, &count, sizeof(count));
-                } while (n < 0 && errno == EINTR);
-                if (n != sizeof(count)) throw std::runtime_error("invalid process TP wake event");
-            }
+            if (handles.front().revents) DrainWake();
 
             {
                 std::lock_guard<std::mutex> lock(mailbox);
@@ -2203,26 +2328,38 @@ ExecutorReply ProcessGroup::QueryWorker(size_t rank, const ExecutorCommand &quer
 std::future<ExecutorReply> ProcessGroup::QueryWorkerAsync(
         size_t rank, ExecutorCommand query, std::shared_ptr<WorkerReceipt> receipt) {
     if (query.op != ExecutorOp::QueryState) throw std::invalid_argument("expected read-only worker query");
-    auto payload = protocol::EncodeCommand(query);
-    return impl->Submit([this, rank, query = std::move(query), payload = std::move(payload)]() -> ExecutorReply {
+    auto ticket = std::make_shared<Impl::WorkerQuery>();
+    ticket->rank = rank;
+    ticket->payload = protocol::EncodeCommand(query);
+    return impl->Submit([this, rank, query = std::move(query), ticket]() -> ExecutorReply {
         if (impl->state != ProcessGroupState::Ready || impl->options.controlOnly || rank >= impl->children.size())
             throw std::invalid_argument("invalid query worker or group state");
         auto &child = impl->children[rank];
         try {
             if (impl->options.queryRetry.retries) {
                 auto replies = protocol::ExchangeRetryControl(impl->WatchWorkers(), impl->sequence,
-                    impl->options.operationTimeoutMs, impl->options.queryRetry, payload, rank);
+                    impl->options.operationTimeoutMs, impl->options.queryRetry, ticket->payload, rank);
                 return protocol::DecodeReply(query, replies.front().payload, rank);
             }
-            const auto deadline = Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs);
-            // 全组指令序号单调递增。未查询的连接下次收到更大的序号，不需要补发空帧。
-            const auto sequence = ++impl->sequence;
+            if (!ticket->sequence) {
+                if (impl->sequence == UINT64_MAX) throw std::overflow_error("worker query sequence exhausted");
+                ticket->sequence = ++impl->sequence;
+                ticket->deadline = Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs);
+                auto watch = impl->WatchWorkers();
+                Send(child.fd, {Kind::ExecutorCommand, impl->session, ticket->sequence, ticket->payload},
+                     ticket->deadline, &watch);
+            }
+
             auto watch = impl->WatchWorkers();
-            Send(child.fd, {Kind::ExecutorCommand, impl->session, sequence, payload}, deadline, &watch);
-            auto reply = Receive(child.fd, deadline, &watch);
-            ValidateExecution(reply, impl->session, sequence, uint32_t(rank), query);
+            watch.sequence = ticket->sequence;
+            if (!ticket->complete) {
+                ticket->reader.Finish(child.fd, ticket->response, ticket->deadline, watch);
+                if (child.tail.Consume(ticket->response))
+                    ticket->response = Receive(child.fd, ticket->deadline, &watch);
+            }
+            ValidateExecution(ticket->response, impl->session, ticket->sequence, uint32_t(rank), query);
             CheckWorkerExits(watch);
-            return protocol::DecodeReply(query, reply.payload, rank);
+            return protocol::DecodeReply(query, ticket->response.payload, rank);
         } catch (const RequestQueryError &) {
             throw;
         } catch (const ExecutorFailure &error) {
@@ -2232,7 +2369,7 @@ std::future<ExecutorReply> ProcessGroup::QueryWorkerAsync(
             impl->Fail("query rank " + std::to_string(rank) + ": " + error.what());
             throw std::runtime_error(impl->error);
         }
-    }, std::move(receipt));
+    }, std::move(receipt), nullptr, ticket);
 }
 
 /**
@@ -2278,7 +2415,7 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
             protocol::RankBatchReplies<ExecutorReply> arrivals(plans, impl->children.size());
             const auto messages = impl->Exchange(Kind::ExecutorCommand, Kind::ExecutorReply, payload,
                 Clock::now() + std::chrono::milliseconds(impl->options.operationTimeoutMs), -1, {}, nullptr,
-                [&](size_t rank, const Message &message) { arrivals.Observe(rank, message, progress.get()); });
+                [&](size_t rank, const Message &message) { arrivals.Observe(rank, message, progress.get()); }, true);
             auto replies = protocol::DecodeGroupPlanReplies(plans, messages, impl->children.size(), true, &arrivals);
             if (replies.front().failedSample) throw BatchSamplingFailure(std::move(replies));
             return replies;
@@ -2289,7 +2426,7 @@ std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteModelBatchAsync(
             impl->Fail(error.what());
             throw;
         } catch (const std::exception &error) {
-            impl->Fail(error.what());
+            if (impl->state != ProcessGroupState::Failed) impl->Fail(error.what());
             throw std::runtime_error(impl->error);
         }
     }, std::move(receipt));
@@ -2826,7 +2963,7 @@ void ProcessGroup::StopForRebuild() { StopSession(true); }
 void ProcessGroup::StopSession(bool rebuilding) {
     if (Impl::owner == impl.get()) throw std::logic_error("cannot stop the group on its communication thread");
     std::lock_guard<std::mutex> lifecycleLock(impl->lifecycle);
-    for (auto &task : impl->CloseQueue(true)) task(false);
+    for (auto &task : impl->CloseQueue(true)) task.run(false);
     if (impl->io.joinable()) impl->io.join();
     if (impl->wakeFd >= 0) {
         close(impl->wakeFd);

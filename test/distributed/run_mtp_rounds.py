@@ -82,6 +82,8 @@ def inspect(log, world, limits, outputs, contexts, vocab, row):
     bindings = {}
     retained = row["retained"] = []
     competing = set()
+    handles = {key: handle for handle, key in contexts.items()}
+    staged = row["equal_verifications"] = []
     parallel = False
     for events, batch in zip(rounds, plans, strict=True):
         ids = [entry[1] for entry in events if entry[0] == "planned"]
@@ -94,9 +96,10 @@ def inspect(log, world, limits, outputs, contexts, vocab, row):
         decode = [cmd[3] for cmd in batch if cmd[1] == "decode"]
         occupied = [set() for _ in range(world)]
         parallel |= sum(width > 1 for width in decode) == 3
+        if len(batch) == len(decode) > 1 and len(set(decode)) == 1 and decode[0] > 1:
+            staged.append([(handles[key], step, width) for key, _, _, width, step, _ in batch])
         if len(batch) == len(decode) == 3 and max(decode) > 1 and "score_batch" not in row:
             # 从调度提交记录独立重建首个三请求验证批次，给投影专项核对最终矩阵的行偏移。
-            handles = {key: handle for handle, key in contexts.items()}
             row["score_batch"] = [dict(context=handles[key], start=start, step=step, width=width)
                                   for key, _, start, width, step, _ in batch]
         if len(decode) == 3 and 1 in decode and sum(decode) == limits[1]:

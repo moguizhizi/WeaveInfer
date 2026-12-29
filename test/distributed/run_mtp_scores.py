@@ -21,6 +21,81 @@ FIXTURES = {"one": "", "two": "", "four": "", "mixed": "", "trailing": "length",
             "nonfinite": "nonfinite", "missing_input": "projection", "wrong_cast": "WARNING"}
 
 
+STAGES = {"staged_tp1": "", "staged_tp4": "", "staged_mixed": "", "staged_late": "order",
+          "staged_dup": "order", "staged_absent": "order", "staged_extra": "order",
+          "staged_swapped": "order", "staged_generation": "order", "staged_step": "order",
+          "staged_context": "order", "staged_width": "order", "staged_size": "order",
+          "staged_rank": "rank", "staged_no_triple": "triple"}
+
+
+def verify_stages(log, row):
+    """/**
+     * 核对等长多请求按提交顺序先全部预测再开始验证，各卡分别检查。
+     * @param log 本次会话原始日志，允许跨卡交错。
+     * @param row 由调度记录还原的等长批次及预算，保留每张卡实际执行顺序。
+     */"""
+    batches = row["equal_verifications"]
+    if row["budget"] == 15:
+        require(any(len(batch) == 3 for batch in batches), "missing equal triple")
+    expected = [(stage, ctx, 1, step, width, len(batch))
+                for batch in batches for stage in ("predict", "verify") for ctx, step, width in batch]
+    by_rank = row["verification_stages"] = [[] for _ in range(row["world"])]
+    for line in log.splitlines():
+        if not line.startswith("QWEN35_VERIFY_STAGE "):
+            continue
+        _, rank, stage, *data = line.split()
+        rank = int(rank)
+        require(0 <= rank < len(by_rank), "unknown stage rank")
+        by_rank[rank].append((stage, *map(int, data)))
+    for rank, actual in enumerate(by_rank):
+        require(actual == expected, f"verification stage order rank {rank}")
+
+
+def stage_fixture(directory, name, row):
+    """/** 两批请求发生换序和退出，第二张卡的日志允许先到。仅篡改最后一张卡。 */"""
+    world = {"staged_tp1": 1, "staged_tp4": 4}.get(name, 2)
+    mixed = name in ("staged_mixed", "staged_extra")
+    batches = [[(3, 2, 5), (1, 4, 5), (2, 8, 5)], [(2, 9, 2), (1, 6, 2)]]
+    row.update(world=world, budget=5 if mixed else 15, equal_verifications=[] if mixed else batches)
+    events = [["predict", 3, 1, 2, 5, 3], ["predict", 1, 1, 4, 5, 3], ["predict", 2, 1, 8, 5, 3],
+              ["verify", 3, 1, 2, 5, 3], ["verify", 1, 1, 4, 5, 3], ["verify", 2, 1, 8, 5, 3],
+              ["predict", 2, 1, 9, 2, 2], ["predict", 1, 1, 6, 2, 2],
+              ["verify", 2, 1, 9, 2, 2], ["verify", 1, 1, 6, 2, 2]]
+    if name == "staged_no_triple":
+        row["equal_verifications"] = batches[1:]
+    lines = []
+    for i, event in enumerate(events):
+        for rank in reversed(range(world)):
+            if mixed and not (name == "staged_extra" and rank == world - 1 and i == 0):
+                continue
+            values = list(event)
+            if rank == world - 1:
+                if name == "staged_absent" and i == 9:
+                    continue
+                if name == "staged_late" and i in (2, 3):
+                    values = events[5 - i]
+                if name == "staged_swapped" and i in (8, 9):
+                    values = events[17 - i]
+                if i == 6:
+                    for pos, field in enumerate(("context", "generation", "step", "width", "size"), 1):
+                        if name == "staged_" + field:
+                            values[pos] += 1
+                    if name == "staged_rank":
+                        rank = world
+            lines.append(f"QWEN35_VERIFY_STAGE {rank} " + " ".join(map(str, values)))
+            if name == "staged_dup" and i == 4 and rank == world - 1:
+                lines.append(lines[-1])
+    log = "\n".join(lines)
+    (directory / "stages.log").write_text(log)
+    try:
+        verify_stages(log, row)
+    except ValueError as error:
+        require(STAGES[name] and STAGES[name] in str(error), str(error))
+        row["expected_error"] = str(error)
+    else:
+        require(not STAGES[name], "missed staged verification fault")
+
+
 def verify(directory, world, vocab, contexts, row):
     """/**
      * 按实际提交顺序定位每个请求的分数。普通 Decode 占一行，验证请求占 K+1 行。
@@ -83,6 +158,8 @@ def verify(directory, world, vocab, contexts, row):
 
 def fixture(directory, name, row):
     """/** 使用不等宽词表和独立采样槽，模拟跨请求覆盖、夹入普通行及记录失效。 */"""
+    if name in STAGES:
+        return stage_fixture(directory, name, row)
     world = {"one": 1, "four": 4}.get(name, 2)
     widths = [2, 1 if name == "mixed" else 3, 2]
     contexts = {i: str(i) for i in (1, 2, 3)}
@@ -142,9 +219,11 @@ def probe(args, directory, row, *, peer=False):
 def device(directory, vocab, tokenizer, row):
     """/** 独立核对令牌生成与分片转换，不将数值对照追加到生成三级验收。 */"""
     contexts = rounds.device(directory, vocab, tokenizer, row)
+    verify_stages((directory / "session" / "native.stderr.log").read_text(), row)
     verify(directory, row["world"], vocab, contexts, row)
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("MTP 验证分数转换与批次行排列", FIXTURES, (), DEVICE, fixture, device,
+    raise SystemExit(run_suite("MTP 等长预测顺序、验证分数转换与批次行排列", {**FIXTURES, **STAGES},
+                               (), DEVICE, fixture, device,
                                probe=probe, device_backend="process/TP1,TP2,TP4"))

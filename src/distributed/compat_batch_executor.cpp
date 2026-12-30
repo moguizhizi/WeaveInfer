@@ -2,6 +2,7 @@
 #include "distributed/qwen3_limits.h"
 #include "distributed/startup_schedule.h"
 #include "executor_result.h"
+#include "worker_collective.h"
 #include "release_history.h"
 #include "startup_cache.h"
 #include "worker_memory.h"
@@ -15,7 +16,6 @@ namespace {
 using Code = ExecutorCode;
 using Scope = ErrorScope;
 constexpr uint32_t pageSize = 128;
-constexpr uint32_t positions = kQwen3MaxContextTokens;
 
 /** 普通 TP 一次资源代次的本地执行进度。抢占恢复以新上下文重算已接受的历史。 */
 struct Request {
@@ -29,6 +29,7 @@ struct Request {
 
 /** 本卡常驻权重和页池。公共采样器以共享引用借用分数矩阵，消费完毕后才能覆盖或卸载。 */
 struct Runtime {
+    const uint32_t positions; ///< 每请求逻辑容量，在共享池扩容前由部署配置确定。
     CudaMemoryDriver driver;              ///< 检查当前设备，分配与释放常驻分数区。
     Qwen3DeviceWeights weights;           ///< 本卡权重分片，晚于层执行器清理。
     std::unique_ptr<Qwen3LayerExecutor> layer; ///< 同一实例共用物理池、工作区及模型算子。
@@ -41,7 +42,7 @@ struct Runtime {
     bool isolated{};                      ///< 设备访问或回收结果不可信时置位，由进程组故障路径销毁。
 
     Runtime(const LoadParams &p, const Qwen3ShardLoader &loader)
-        : driver(p.parallel.device),
+        : positions(p.options.contextLimit), driver(p.parallel.device),
           weights(loader, cudaStreamPerThread, UINT64_MAX, p.options.modelStorageLimit, pageSize, positions),
           chunk(p.options.prefillLimit ? p.options.prefillLimit : positions) {}
 
@@ -76,10 +77,14 @@ struct Runtime {
         if (info.weightBytes > p.options.modelStorageLimit)
             throw std::invalid_argument("invalid TP weight budget");
         const auto room = p.options.modelStorageLimit - info.weightBytes;
-        if (weights.Offloaded() || base.totalBytes > room || width > INT32_MAX / positions)
-            throw std::invalid_argument("invalid TP resident weight or KV budget");
-        if (info.residentScratch > room - base.totalBytes)
-            throw WarmupCapacityError("insufficient TP sampling rows", true);
+        if (weights.Offloaded()) throw std::invalid_argument("invalid TP resident weight budget");
+        const bool history = base.totalBytes > room || width > INT32_MAX / (base.pages * pageSize);
+        const bool scratch = history || info.residentScratch >= room - base.totalBytes;
+        // 归约仅用于进入首轮联合预热前的容量裁决，避免有卡已经退出而其他卡仍提交集合通信。
+        const auto local = !scratch ? 2u : (history || slots == 1) ? 0u : 1u;
+        const auto status = p.parallel.world > 1 ? WorkerWarmupMin(comm, local) : local;
+        if (!status) throw WarmupCapacityError("insufficient TP context capacity", false, true);
+        if (status == 1) throw WarmupCapacityError("insufficient TP sampling rows", true);
 
         auto create = [&](uint64_t pages) {
             const auto bytes = CacheBytes(pages, base.totalBytes / base.pages);
@@ -117,7 +122,8 @@ struct Runtime {
         p.options.recordWarmup(sample);
         const auto available = p.options.kvBudget(info.weightBytes, 0, storage.kvPool);
         if (available < storage.kvPool) throw WarmupCapacityError("insufficient TP KV capacity");
-        const auto maximum = std::min<uint64_t>(base.pages * slots, INT32_MAX / width / pageSize);
+        auto maximum = std::min<uint64_t>(base.pages * slots, INT32_MAX / width / pageSize);
+        if (p.options.cacheTokens) maximum = std::min<uint64_t>(maximum, ContextPages(p.options.cacheTokens));
         const auto pages = std::min(maximum, available / (base.totalBytes / base.pages));
         if (pages > base.pages) {
             layer->Clear();
@@ -272,11 +278,12 @@ public:
     /** 核对本卡分片和启动约束，只有实际预热与容量核算通过后才发布常驻实例。 */
     Result<ModelInfo> LoadModel(const LoadParams &p) override {
         const auto &plan = loader->Plan();
+        const auto positions = p.options.contextLimit;
         if (runtime || !comm || p.modelDir != directory || p.modelType != modelType ||
             p.parallel.world != uint32_t(plan.worldSize) ||
             p.parallel.rank != uint32_t(plan.rank) || (plan.modelContext && plan.modelContext < positions) ||
             !plan.vocabSize || plan.vocabSize > 250000 || !plan.vocabCount || !plan.forwardUnsupportedReason.empty() ||
-            p.limits.pages != positions / pageSize || !p.limits.slots || p.limits.slots > kMaxLocalRequests ||
+            !positions || positions > kMaxProcessPositions || p.limits.pages != ContextPages(positions) || !p.limits.slots || p.limits.slots > kMaxLocalRequests ||
             p.limits.bytes || p.options.precision != "float16" || p.options.pageSize != pageSize ||
             GetPageLen() != int(pageSize) || p.options.prefillLimit > positions || p.options.graph ||
             p.options.prefixCache || p.options.mtp || !p.options.recordWarmup || !p.options.kvBudget)
@@ -293,7 +300,8 @@ public:
             } catch (const WarmupCapacityError &e) {
                 // 仅已同步并完成显存核对的容量错误可以重试。清理异常必须升级为加载失败。
                 next->Clear();
-                return ExecutorError{e.slotsOnly ? Code::SLOT_CAPACITY : Code::WARMUP_CAPACITY, Scope::Worker, e.what()};
+                return ExecutorError{e.contextOnly ? Code::CONTEXT_CAPACITY :
+                                     e.slotsOnly ? Code::SLOT_CAPACITY : Code::WARMUP_CAPACITY, Scope::Worker, e.what()};
             }
             auto response = next->info;
             runtime = std::move(next);
@@ -313,7 +321,7 @@ public:
         if (p.positionBegin || p.restore || p.retryPrefix || p.cancelled)
             return reject(Code::UNSUPPORTED, "unsupported TP restore mode");
         if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
-            p.input->size() > p.capacityTokens || p.capacityTokens > positions || p.accepted >= p.input->size() ||
+            p.input->size() > p.capacityTokens || p.capacityTokens > r.positions || p.accepted >= p.input->size() ||
             (p.accepted && p.key.generation == 1) ||
             std::any_of(p.input->begin(), p.input->end(), [&](uint32_t id) { return id >= r.info.vocabSize; }))
             return reject(Code::INVALID_ARGUMENT, "invalid TP request");

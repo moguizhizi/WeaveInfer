@@ -42,6 +42,8 @@ public:
         key.generation = U64();
         return key;
     }
+    /** 尚未解码的负载字节数。读取变长 Token 向量前核对边界。 */
+    size_t Remaining() const { return data.size() - offset; }
     bool Empty() const { return offset == data.size(); }
     /** 可选扩展前先确认剩余空间足以读取四字节标记，短尾部交给 Finish 拒绝。 */
     bool HasTag() const { return data.size() - offset >= 4; }
@@ -92,7 +94,7 @@ inline bool ValidPlanFields(const ExecutorCommand &cmd, bool multi) {
  * @return 可在本代执行的静态范围。当前进度、已接受步数与设备槽另由 Worker 校验。
  */
 inline bool ValidPlanRange(const ExecutorCommand &cmd) {
-    if (!cmd.count || uint64_t(cmd.start) + cmd.count > 2048) return false;
+    if (!cmd.count || uint64_t(cmd.start) + cmd.count > kMaxProcessPositions) return false;
     if (cmd.phase == Phase::Prefill) return !cmd.draftCount;
     return cmd.phase == Phase::Decode && cmd.start && cmd.step >= 2 &&
            uint64_t(cmd.draftCount) + 1 == cmd.count;
@@ -117,7 +119,7 @@ inline ExecutorCommand ReadPlan(BodyReader &in) {
     cmd.count = in.U32();
     cmd.step = in.U64();
     auto trace = in.U32();
-    if (cmd.phase > Phase::Decode || !cmd.count || uint64_t(cmd.start) + cmd.count > 2048 ||
+    if (cmd.phase > Phase::Decode || !cmd.count || uint64_t(cmd.start) + cmd.count > kMaxProcessPositions ||
         trace > 1 || (trace && !cmd.step)) throw std::runtime_error("invalid executor plan");
     cmd.trace = trace != 0;
     if (!cmd.key.generation || cmd.key.uuid == RequestId{}) throw std::runtime_error("missing batch identity");
@@ -129,6 +131,7 @@ inline constexpr uint32_t kReleaseAllocation = 0x314c4552; // REL1
 /** 加载时在请求槽位数后携带自定义显存比例，默认配置不追加此扩展。 */
 inline constexpr uint32_t kGpuMemoryUtilization = 0x31554d47; // GMU1
 /** 单请求 Prefill 块长扩展位于可选显存比例之后，不能跟随计算指令。 */
+inline constexpr uint32_t kContextLimits = 0x31585443; // CTX1，加载时同时约定单请求和本卡池容量。
 inline constexpr uint32_t kPrefillLimit = 0x31574650; // PFW1
 /** 仅在显式开启 MTP 时追加，位于可选分块上限之后、前缀配置之前。 */
 inline constexpr uint32_t kMtpLimit = 0x3150544d; // MTP1
@@ -236,7 +239,7 @@ inline FeatureSet ReadCompatFeatures(const std::vector<uint8_t> &data, bool grap
 
 /** 将抢占进度同时用于指令和应答，禁止将空批次或普通计算应答解释为归还确认。 */
 inline void PutReleasePoint(std::vector<uint8_t> &out, const ReleasePoint &point) {
-    if (point.computed > 2048 || point.accepted > 2048)
+    if (point.computed > kMaxProcessPositions || point.accepted > kMaxProcessPositions)
         throw std::invalid_argument("invalid allocation release progress");
     Put32(out, kReleaseAllocation);
     Put32(out, point.computed);
@@ -247,7 +250,7 @@ inline void PutReleasePoint(std::vector<uint8_t> &out, const ReleasePoint &point
 inline ReleasePoint ReadReleasePoint(BodyReader &in) {
     if (in.U32() != kReleaseAllocation) throw std::runtime_error("missing allocation release marker");
     const ReleasePoint point{in.U32(), in.U64()};
-    if (point.computed > 2048 || point.accepted > 2048)
+    if (point.computed > kMaxProcessPositions || point.accepted > kMaxProcessPositions)
         throw std::runtime_error("invalid allocation release progress");
     return point;
 }
@@ -331,7 +334,7 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
         throw std::invalid_argument("mtp limit requires model load");
     if (cmd.prefix && (cmd.op != ExecutorOp::LoadModel || !cmd.prefix->Valid(128)))
         throw std::invalid_argument("invalid prefix cache options");
-    if (cmd.retryPrefix && (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix >= 2048 ||
+    if (cmd.retryPrefix && (cmd.op != ExecutorOp::BeginRequest || cmd.retryPrefix >= kMaxProcessPositions ||
         cmd.key.uuid == RequestId{} || !cmd.key.generation || cmd.requestSlots != 1 || cmd.phase != Phase::Prefill ||
         !cmd.modelType.empty() || !cmd.modelDir.empty() ||
         cmd.retryPrefix % 128 || cmd.restoreLimit != cmd.retryPrefix - 128 || cmd.capacity || !cmd.prompt.empty() ||
@@ -344,7 +347,12 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
         throw std::invalid_argument("invalid request sampling parameters");
     if (cmd.guard && cmd.op != ExecutorOp::BeginRequest)
         throw std::invalid_argument("unexpected continuation guard");
-    if (cmd.prefillLimit && (cmd.op != ExecutorOp::LoadModel || cmd.prefillLimit > 2048))
+    const bool customContext = cmd.contextLimit != kLegacyContext || cmd.cacheTokens;
+    if (customContext && (cmd.op != ExecutorOp::LoadModel || !cmd.contextLimit ||
+        cmd.contextLimit > kMaxProcessPositions || cmd.prefillLimit > cmd.contextLimit ||
+        cmd.cacheTokens > INT32_MAX || (cmd.cacheTokens && cmd.cacheTokens < cmd.contextLimit)))
+        throw std::invalid_argument("invalid load context limits");
+    if (cmd.prefillLimit && (cmd.op != ExecutorOp::LoadModel || cmd.prefillLimit > cmd.contextLimit))
         throw std::invalid_argument("invalid load Prefill limit");
     if (customMemory && (cmd.op != ExecutorOp::LoadModel || !ValidGpuMemoryUtilization(cmd.gpuMemoryUtilization)))
         throw std::invalid_argument("invalid GPU memory utilization command");
@@ -371,11 +379,16 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
             }
             if (!cmd.requestSlots || cmd.requestSlots > kMaxLocalRequests)
                 throw std::invalid_argument("invalid request slots");
-            if (cmd.requestSlots > 1 || customMemory || cmd.prefillLimit || cmd.mtp || cmd.prefix) {
-                if (out.size() + 4 + (customMemory ? 12 : 0) + (cmd.prefillLimit ? 8 : 0) +
+            if (cmd.requestSlots > 1 || customContext || customMemory || cmd.prefillLimit || cmd.mtp || cmd.prefix) {
+                if (out.size() + 4 + (customContext ? 12 : 0) + (customMemory ? 12 : 0) + (cmd.prefillLimit ? 8 : 0) +
                     (cmd.mtp ? 8 : 0) + (cmd.prefix ? 12 : 0) > kMaxPayload)
                     throw std::invalid_argument("oversized load command");
                 Put32(out, cmd.requestSlots);
+            }
+            if (customContext) {
+                Put32(out, kContextLimits);
+                Put32(out, cmd.contextLimit);
+                Put32(out, cmd.cacheTokens);
             }
             if (customMemory) {
                 uint64_t bits;
@@ -407,7 +420,7 @@ inline std::vector<uint8_t> EncodeCommand(const ExecutorCommand &cmd) {
                 break;
             }
             Put32(out, cmd.capacity);
-            if (cmd.prompt.empty() || cmd.prompt.size() > cmd.capacity || cmd.capacity > 2048 ||
+            if (cmd.prompt.empty() || cmd.prompt.size() > kMaxInlinePromptTokens || cmd.prompt.size() > cmd.capacity || cmd.capacity > kMaxProcessPositions ||
                 cmd.step >= cmd.prompt.size() || (cmd.step && cmd.key.generation <= 1))
                 throw std::invalid_argument("invalid prompt or accepted output count");
             Put32(out, uint32_t(cmd.prompt.size()));
@@ -496,7 +509,15 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                     throw std::runtime_error("invalid request slots");
                 while (!in.Empty()) {
                     const auto tag = in.U32();
-                    if (tag == kPrefixOptions) {
+                    if (tag == kContextLimits && cmd.contextLimit == kLegacyContext && !cmd.cacheTokens &&
+                        !cmd.prefillLimit && !cmd.mtp && cmd.gpuMemoryUtilization == kDefaultGpuMemoryUtilization) {
+                        cmd.contextLimit = in.U32();
+                        cmd.cacheTokens = in.U32();
+                        if (!cmd.contextLimit || cmd.contextLimit > kMaxProcessPositions ||
+                            (!cmd.cacheTokens && cmd.contextLimit == kLegacyContext) ||
+                            cmd.cacheTokens > INT32_MAX || (cmd.cacheTokens && cmd.cacheTokens < cmd.contextLimit))
+                            throw std::runtime_error("invalid load context limits");
+                    } else if (tag == kPrefixOptions) {
                         cmd.prefix = PrefixOptions{in.U32(), in.U32()};
                         if (!cmd.prefix->Valid(128)) throw std::runtime_error("invalid prefix cache interval");
                         break; // 加载帧最后一段。Finish 拒绝重复及乱序。
@@ -509,7 +530,7 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                             throw std::runtime_error("invalid GPU memory utilization");
                     } else if (tag == kPrefillLimit && !cmd.prefillLimit && !cmd.mtp) {
                         cmd.prefillLimit = in.U32();
-                        if (!cmd.prefillLimit || cmd.prefillLimit > 2048)
+                        if (!cmd.prefillLimit || cmd.prefillLimit > cmd.contextLimit)
                             throw std::runtime_error("invalid load Prefill limit");
                     } else if (tag == kMtpLimit && !cmd.mtp) {
                         cmd.mtp = in.U32();
@@ -527,14 +548,17 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
                 cmd.capacity = 0;
                 cmd.retryPrefix = in.U32();
                 cmd.restorePages = in.U32();
-                if (!cmd.retryPrefix || cmd.retryPrefix >= 2048 || cmd.retryPrefix % 128 ||
+                if (!cmd.retryPrefix || cmd.retryPrefix >= kMaxProcessPositions || cmd.retryPrefix % 128 ||
                     cmd.restorePages >= cmd.retryPrefix / 128)
                     throw std::runtime_error("invalid prefix retry");
                 cmd.restoreLimit = cmd.retryPrefix - 128;
                 break;
             }
             auto n = in.U32();
-            if (!n || n > cmd.capacity || cmd.capacity > 2048) throw std::runtime_error("invalid prompt length");
+            if (!n || n > in.Remaining() / 4 || n > kMaxInlinePromptTokens ||
+                n > cmd.capacity || cmd.capacity > kMaxProcessPositions)
+                throw std::runtime_error("invalid prompt length");
+            cmd.prompt.reserve(n);
             while (n--) cmd.prompt.push_back(in.U32());
             if (!in.Empty()) {
                 cmd.step = in.U64();
@@ -613,6 +637,7 @@ inline ExecutorCommand DecodeCommand(const std::vector<uint8_t> &data) {
 // WMC1 与正常应答首字段的操作码互斥。外层仍核对本次会话和指令序号。
 inline constexpr uint32_t kWarmupCapacity = 0x31434d57;
 inline constexpr uint32_t kBatchCapacity = 0x32434d57; ///< WMC2 多槽预热容量不足，回显实际槽数。
+inline constexpr uint32_t kContextCapacity = 0x33434d57; ///< WMC3 基础 KV 容量不足，必须核对本轮上下文。
 inline constexpr uint32_t kSlotCapacity = 0x32534d57;  ///< WMS2 固定状态容量不足，不缩小预热块。
 
 /**
@@ -620,16 +645,22 @@ inline constexpr uint32_t kSlotCapacity = 0x32534d57;  ///< WMS2 固定状态容
  * @param cmd 同一 Worker 实际执行的加载指令。
  * @param reason 非空原始原因，最多 4096 字节。
  * @param slotsOnly 多槽固定占用超限时置真，禁止通过解析错误文本区分。
+ * @param contextOnly 单请求历史不足时反馈上下文，不能通过减少分块补救。
  * @return 仅供加载失败使用的帧，不含权重回执或可用资源。
  */
 inline std::vector<uint8_t> EncodeWarmupCapacity(const ExecutorCommand &cmd, const std::string &reason,
-                                                  bool slotsOnly = false) {
+                                                  bool slotsOnly = false, bool contextOnly = false) {
     if (cmd.op != ExecutorOp::LoadModel || !cmd.requestSlots || cmd.requestSlots > kMaxLocalRequests ||
-        (slotsOnly && cmd.requestSlots == 1) || !cmd.prefillLimit ||
-        cmd.prefillLimit > 2048 || reason.empty() || reason.size() > 4096 || reason.find('\0') != std::string::npos)
+        (slotsOnly && (cmd.requestSlots == 1 || contextOnly)) || !cmd.prefillLimit ||
+        cmd.prefillLimit > cmd.contextLimit || reason.empty() || reason.size() > 4096 || reason.find('\0') != std::string::npos)
         throw std::invalid_argument("invalid warmup capacity report");
     std::vector<uint8_t> out;
-    Put32(out, cmd.requestSlots == 1 ? kWarmupCapacity : (slotsOnly ? kSlotCapacity : kBatchCapacity));
+    if (contextOnly) {
+        Put32(out, kContextCapacity);
+        Put32(out, cmd.contextLimit);
+    } else {
+        Put32(out, cmd.requestSlots == 1 ? kWarmupCapacity : (slotsOnly ? kSlotCapacity : kBatchCapacity));
+    }
     if (cmd.requestSlots > 1) Put32(out, cmd.requestSlots);
     Put32(out, cmd.prefillLimit);
     Put32(out, uint32_t(reason.size()));
@@ -645,16 +676,18 @@ inline std::vector<uint8_t> EncodeWarmupCapacity(const ExecutorCommand &cmd, con
 inline void CheckWarmupCapacity(const ExecutorCommand &cmd, const std::vector<uint8_t> &data) {
     BodyReader in(data);
     const auto tag = in.U32();
-    const bool multi = tag == kBatchCapacity || tag == kSlotCapacity;
-    if (!multi && tag != kWarmupCapacity) return;
+    const bool context = tag == kContextCapacity;
+    const bool multi = context ? cmd.requestSlots > 1 : tag == kBatchCapacity || tag == kSlotCapacity;
+    if (!multi && !context && tag != kWarmupCapacity) return;
+    if (context && in.U32() != cmd.contextLimit) throw std::runtime_error("wrong warmup context");
     if (cmd.op != ExecutorOp::LoadModel || !cmd.prefillLimit || !cmd.requestSlots ||
         cmd.requestSlots > kMaxLocalRequests || multi != (cmd.requestSlots > 1) ||
-        (multi && in.U32() != cmd.requestSlots) || cmd.prefillLimit > 2048 ||
-        in.U32() != cmd.prefillLimit || data.size() > 4096 + (multi ? 16 : 12))
+        (multi && in.U32() != cmd.requestSlots) || cmd.prefillLimit > cmd.contextLimit ||
+        in.U32() != cmd.prefillLimit || data.size() > 4096 + (multi ? 16 : 12) + (context ? 4 : 0))
         throw std::runtime_error("unexpected warmup capacity report");
     const auto reason = in.Text();
     in.Finish();
-    throw WarmupCapacityError(reason, tag == kSlotCapacity);
+    throw WarmupCapacityError(reason, tag == kSlotCapacity, context);
 }
 
 // QER1 与正常词表大小互斥。错误应答只回显原查询身份，不携带进度、采样或占用字段。
@@ -726,7 +759,7 @@ inline std::vector<uint8_t> EncodeReply(const ExecutorCommand &cmd, const Execut
             Put64(out, slice.columnEnd);
         }
         if (reply.kvPages) {
-            if (reply.kvPages < 16 || reply.kvPages > INT32_MAX / 128 || out.size() > kMaxPayload - 12)
+            if (reply.kvPages > INT32_MAX / 128 || out.size() > kMaxPayload - 12)
                 throw std::invalid_argument("invalid loaded KV capacity");
             Put32(out, kKVCapacity);
             Put64(out, reply.kvPages);
@@ -859,8 +892,8 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
     if (!reply.vocab || reply.vocab > 250000 || count != (cmd.trace && !progressOnly ? reply.vocab : 0u) ||
         (cmd.op != ExecutorOp::ExecuteBatch && reply.token) ||
         (cmd.op == ExecutorOp::QueryState && !aggregate && reply.usage.slots != 1) ||
-        reply.computed > 2048 || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) ||
-        reply.usage.pages > (aggregate ? reply.usage.slots * 16 : 1 + 2047 / pageTokens) ||
+        reply.computed > kMaxProcessPositions || reply.usage.slots > (aggregate ? kMaxLocalRequests : 1u) ||
+        reply.usage.pages > (aggregate ? reply.usage.slots * ContextPages(kMaxProcessPositions) : 1 + (kMaxProcessPositions - 1) / pageTokens) ||
         invalidAppend || (executing && (reply.usage.slots != (compatPageTokens ? 0u : 1u) ||
             (!progressOnly && (cmd.step ? reply.token >= reply.vocab : reply.token != 0)))) ||
         (cmd.release && (cmd.op != ExecutorOp::ExecuteBatch || reply.token || count)) ||
@@ -888,7 +921,8 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         if (!in.Empty() && !in.NextIs(kModelFeatures)) {
             if (in.U32() != kKVCapacity) throw std::runtime_error("unknown load reply extension");
             reply.kvPages = in.U64();
-            if (reply.kvPages < 16 || reply.kvPages > INT32_MAX / 128)
+            if (reply.kvPages < ContextPages(cmd.contextLimit) || reply.kvPages > INT32_MAX / 128 ||
+                (cmd.cacheTokens && reply.kvPages > ContextPages(cmd.cacheTokens)))
                 throw std::runtime_error("invalid loaded KV capacity");
             if (in.HasTag() && (in.NextIs(kKVLayerPages) || in.NextIs(kKVSizedLayers))) {
                 const bool sized = in.U32() == kKVSizedLayers;
@@ -952,7 +986,7 @@ inline ExecutorReply DecodeReply(const ExecutorCommand &cmd, const std::vector<u
         }
         if (tag != kSharedPages && tag != kSharedSource) throw std::runtime_error("missing shared page receipt");
         reply.sharedPages = in.U32();
-        if (reply.sharedPages > 16 || (!cmd.restoreLimit && !reply.sharedPages) ||
+        if (reply.sharedPages > ContextPages(kMaxProcessPositions) || (!cmd.restoreLimit && !reply.sharedPages) ||
             (cmd.restoreLimit && (reply.sharedPages > reply.usage.pages ||
                                   reply.usage.pages - reply.sharedPages > cmd.restorePages)))
             throw std::runtime_error("invalid shared page receipt");

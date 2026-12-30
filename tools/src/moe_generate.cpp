@@ -3,6 +3,7 @@
 #include "distributed/batch_invariant.h"
 #include "tp_graph_report.h"
 #include "tp_session_json.h"
+#include "tp_context.h"
 #include <algorithm>
 #include <arpa/inet.h>
 #include <sys/socket.h>
@@ -266,9 +267,10 @@ int main(int argc, char **argv) {
     ProcessGroup group;
     try {
         std::map<std::string, std::string> args;
-        const std::set<std::string> allowed{"--model", "--worker", "--devices", "--session-fd", "--cuda-graph", "--prefix-cache", "--timeout-ms", "--batch-invariant", "--page-size", "--tokens"};
+        const std::set<std::string> allowed{"--model", "--worker", "--devices", "--session-fd", "--cuda-graph", "--prefix-cache", "--timeout-ms", "--batch-invariant", "--page-size", "--tokens", "--max-context-length"};
         for (int i = 1; i < argc; i += 2) {
-            if (i + 1 >= argc || !allowed.count(argv[i]) || !args.emplace(argv[i], argv[i+1]).second) throw std::runtime_error("invalid MoE argument");
+            const std::string key = std::string(argv[i]) == "--max_context_length" ? "--max-context-length" : argv[i];
+            if (i + 1 >= argc || !allowed.count(key) || !args.emplace(key, argv[i+1]).second) throw std::runtime_error("invalid MoE argument");
         }
         auto parse = [&](const std::string &key) {
             const auto &s = args.at(key);
@@ -287,6 +289,8 @@ int main(int argc, char **argv) {
         }
         options.pageSize = ParsePagedSize(args, "--page-size");
         options.cacheTokens = ParsePagedSize(args, "--tokens");
+        options.legacyContext = ResolveContextLimit(ReadModelContext(args.at("--model")),
+                                                    ParsePagedSize(args, "--max-context-length"), options.cacheTokens);
 
         const int timeout = parse("--timeout-ms");
         if (timeout <= 0) throw std::runtime_error("invalid MoE timeout");

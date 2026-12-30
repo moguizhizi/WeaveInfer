@@ -256,7 +256,7 @@ ProcessGeneration::PredictionCharges ProcessGeneration::ExpandPredictions(
     for (size_t i = 0; i < plans.size(); ++i) {
         auto &cmd = plans[i];
         const auto &item = running.at(orders.at(i));
-        if (cmd.phase != Phase::Decode || cmd.trace || !item.nextDraftLimit || item.options.temperature != 0)
+        if (cmd.phase != Phase::Decode || cmd.trace || !item.nextDraftLimit)
             continue;
         if (!cmd.step || cmd.count != 1 || cmd.draftCount)
             throw std::logic_error("invalid basic decode for mtp");
@@ -1461,7 +1461,7 @@ AdmissionTicket::Clock::time_point ProcessGeneration::PollRecovery(const Generat
 }
 
 bool ProcessGeneration::MatchesExecution(const ProcessGeneration &old) const {
-    return loaded && old.loaded && backend.ranks == old.backend.ranks &&
+    return loaded && old.loaded && contextLimit == old.contextLimit && backend.ranks == old.backend.ranks &&
            backend.expertWorld == old.backend.expertWorld && confirmed.vocab == old.confirmed.vocab &&
            features == old.features && rankFeatures == old.rankFeatures && mtpLimit == old.mtpLimit &&
            prefill.minimum == old.prefill.minimum && prefill.alignment == old.prefill.alignment &&

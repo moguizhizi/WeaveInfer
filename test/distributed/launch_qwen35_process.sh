@@ -241,6 +241,10 @@ elif [[ ${1:-} == --mtp-cache-only ]]; then
     shift
     name=mtp_cache
     runner=run_mtp_cache.py
+elif [[ ${1:-} == --mtp-random-only ]]; then
+    shift
+    name=mtp_random
+    runner=run_mtp_random.py
 elif [[ ${1:-} == --mtp-process-only ]]; then
     shift
     name=mtp_process

@@ -77,6 +77,8 @@ class RoundTransport(Qwen3ProcessSession):
                        '--timeout-ms', str(max(1, int(self.timeout * 1000)))]
             if self.page_size > 0:
                 command += ['--page-size', str(self.page_size)]
+            if self.max_context_length > 0:
+                command += ['--max-context-length', str(self.max_context_length)]
             if self.cache_tokens > 0:
                 command += ['--tokens', str(self.cache_tokens)]
             if self.batch_invariant:
@@ -113,6 +115,8 @@ class RoundTransport(Qwen3ProcessSession):
                 raise RuntimeError('missing Attention DP/EP paged KV state')
             for state in states:
                 validate_paged_state(state)
+                if self.max_context_length > 0 and state['context_limit'] != self.max_context_length:
+                    raise RuntimeError('Attention DP/EP context mismatch')
                 cache = state['prefix_cache']
                 page = self.page_size if self.page_size > 0 else 128
                 tokens = self.cache_tokens if self.cache_tokens > 0 else state['context_limit']
@@ -171,7 +175,7 @@ class QwenMoeProcessSession:
     def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False,
                  cuda_graph=False, prefix_cache=False, routing='load', queue_size=8,
                  request_log=True, environment=None, trace_token_positions=None, batch_invariant=False,
-                 page_size=-1, cache_tokens=-1):
+                 page_size=-1, cache_tokens=-1, max_context_length=-1):
         if trace_token_positions is not None:
             if (not trace or not isinstance(trace_token_positions, (list, tuple)) or
                     not trace_token_positions or any(type(x) is not int or x < 1 for x in trace_token_positions) or
@@ -184,7 +188,8 @@ class QwenMoeProcessSession:
             raise ValueError('queue_size must be positive')
         self._transport = RoundTransport(binary, worker, model, devices, output, timeout=timeout,
             cuda_graph=cuda_graph, prefix_cache=prefix_cache, request_log=request_log, environment=environment,
-            batch_invariant=batch_invariant, page_size=page_size, cache_tokens=cache_tokens)
+            batch_invariant=batch_invariant, page_size=page_size, cache_tokens=cache_tokens,
+            max_context_length=max_context_length)
         self.batch_invariant = batch_invariant
         self.concurrency = len(self._transport.devices)
         if self.concurrency not in (1, 2, 4):

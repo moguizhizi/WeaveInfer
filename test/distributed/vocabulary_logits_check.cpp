@@ -46,8 +46,9 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
             int device, uint32_t rank, uint32_t world, ncclComm_t comm) {
     Check(cudaSetDevice(device));
     VocabularyLogits op(vocab, device, rank, world, comm);
-    const bool broadcast = mode.rfind("broadcast_", 0) == 0;
-    const bool recordGroup = broadcast || mode == "independent_resume";
+    const bool mtp = mode == "mtp";
+    const bool broadcast = mtp || mode.rfind("broadcast_", 0) == 0;
+    const bool recordGroup = (!mtp && broadcast) || mode == "independent_resume";
     // 只在检查器中显式比较独立采样路径，正式 Worker 仍选未经验证时的默认路径。
     const bool cpu = mode == "broadcast_failure_cpu";
     const SamplingGroup group({device, rank, world}, comm, !broadcast, cpu);
@@ -61,7 +62,7 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
     if (fs::file_size(path) != bytes || !input.read(reinterpret_cast<char *>(host.data()), bytes))
         throw std::runtime_error("bad local logits shape");
 
-    const auto plan = group.Samples() ? PlanSampling(vocab) : SamplingWorkspace{vocab};
+    const auto plan = group.Samples() ? PlanSampling(vocab, mtp ? 2 : 0) : SamplingWorkspace{vocab};
     void *local = nullptr, *gather = nullptr, *scratch = nullptr, *result = nullptr;
     Check(cudaMalloc(&local, bytes));
     if (op.Bytes()) Check(cudaMalloc(&gather, op.Bytes()));
@@ -96,6 +97,18 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
             // 各卡同一请求使用不同槽号。先以非法 ID 覆盖，漏写结果不能沿用上一行。
             Check(cudaMemsetAsync(result, 0xff, world * sizeof(float), cudaStreamPerThread));
             const auto *source = first + size_t(row) * stride;
+            MtpSamplingRow verification{};
+            if (mtp) {
+                // 用上一行提议，当前行验证。两槽轮换，强制覆盖不同分布支持集。
+                const auto *proposal = op.Gather(row ? source - stride : source, stride, gather, op.Bytes());
+                const double draw = group.Samples() ? (row == 4 ? 0.75 : 0.25) : 0.0;
+                const auto candidate = SampleDraftToken(group, proposal, static_cast<float *>(result) + rank,
+                                                        params, draw, plan, scratch, {}, row % 2);
+                constexpr uint32_t expected[] = {0, 0, 16, 8, 8};
+                if (candidate != expected[row]) throw std::runtime_error("wrong proposal");
+                if (group.Samples()) verification = {plan.Draft(scratch, row % 2), candidate, row == 1 ? 0.4 : 0.9};
+                Check(cudaMemsetAsync(result, 0xff, world * sizeof(float), cudaStreamPerThread));
+            }
             const auto *scores = op.Gather(source, stride, gather, op.Bytes());
             if ((world == 1) != (scores == source)) throw std::runtime_error("unexpected logits alias");
 
@@ -106,7 +119,7 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
             if (failure && group.NeedsDraw(params)) stream.emplace(params.seed);
             LogitsView single{std::move(buffer), vocab, 0, vocab, {SampleRow{key, step}}};
             std::vector<float> trace;
-            const auto uniform = stream ? stream->Draw(step) : (greedy || recordGroup ? 0.0 : 0.78);
+            const auto uniform = stream ? stream->Draw(step) : (greedy || recordGroup || !group.Samples() ? 0.0 : 0.78);
             RepeatHistory history;
             // 固定历史使每行都走排序键还原分数的正式路径，原始行仍要逐位不变。
             if (mode == "penalty" || (overflow && !row)) history.Push(vocab - 1);
@@ -115,7 +128,7 @@ void Verify(const fs::path &dir, uint32_t vocab, uint32_t rows, uint32_t pad, co
             bool rejected = false;
             try {
                 id = SampleDeviceRow(group, single, static_cast<float *>(result) + rank, params,
-                                     uniform, plan, workspace ? scratch : nullptr, &trace, history);
+                                     uniform, plan, workspace ? scratch : nullptr, &trace, history, verification);
             } catch (const NonfiniteLogits &) {
                 // 只把正式采样器的专用异常写为无效 ID，其他 CUDA 或通信错误仍由检查器上抛。
                 if (!failure || row || (world > 1 && !group.Broadcasts())) throw;
@@ -156,7 +169,7 @@ int Run(int argc, char **argv) {
     if (vocab < world || vocab > 250000 || rows < 1 || rows > 16 || pad < 0 || pad > 256 ||
         (mode != "greedy" && mode != "top_p" && mode != "penalty" && mode != "short_stride" &&
          !(mode == "short_workspace" && world > 1) && !(groupMode && world > 1) &&
-         !(FailureMode(mode) && rows == 2)))
+         !(mode == "mtp" && vocab == 17 && rows == 5) && !(FailureMode(mode) && rows == 2)))
         throw std::invalid_argument("invalid vocabulary test input");
 
     std::vector<int> devices;

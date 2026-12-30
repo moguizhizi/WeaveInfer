@@ -8,6 +8,20 @@
 
 Qwen3.5-4B 单卡是首个模型验证目标。按[第 20.2 节](QWEN35_PROCESS_MIGRATION.md#model-integration)，先让现有 Qwen3 通过统一接口执行，验证公共框架能够服务不同模型。其后依次完善请求与资源生命周期、协调进程三个核心线程、通信连接独占与大锁移除、连续批处理和多请求状态隔离，再扩展多卡与高级功能。按依赖连续开发，可以合并送测，逐项验收。旧线程路径在切换前保留作独立对照。
 
+### 进程上下文实施更新（EP-14）
+
+[单请求有效上下文](QWEN35_PROCESS_MIGRATION.md#process-context-limit)覆盖普通 TP 与 Attention DP/EP。
+下文早期任务中的 2048 位置、16 页和固定页池描述保留为当时的对照规格。当前按加载时确定的上限计算页数，分块大小独立配置。
+
+| 模块 | 语言与职责 |
+| --- | --- |
+| 服务、命令行和恢复入口 | Python 透传上下文与页池参数，校验启动及恢复回执，按实际限制提供拒绝提示 |
+| 协调器与消息协议 | C++ 读取模型上限、选择预热候选、传递并复核容量，在准入前独立检查输入驻留和生成位置 |
+| GPU Worker 与模型执行器 | C++ 按加载上限规划 KV、前缀候选、图页表和预测缓存。复用已有 CUDA C++ 算子与集合通信，保持线程后端的配置语义 |
+| 验证 | Python 模拟入口与回执。C++ 主机用例核对加载帧、容量反馈、四轮分块与 Decode。M3 分别编译、实机验证普通 TP、Attention DP/EP，再复测长前缀回载 |
+
+当前交付和待验收范围见 [EP-14](../../project/TODO.md#ep-14) 与 [KV-19G17](../../project/TODO.md#kv-19g17)。
+
 <a id="rollout-inventory"></a>
 
 ## 一、十阶段依赖与交付
@@ -58,10 +72,10 @@ flowchart TD
 
 1. **构建与主机回归。** 分开核对[主机目标](../../project/TODO.md#tp-04a1)和 [CUDA 目标](../../project/TODO.md#tp-04a2)。从控制契约开始，验证命令与应答归属、超时、取消、跨代回执及资源回滚。用主机模拟回执验证[普通 TP 交错归还](#tp-resident-room)、[四卡缩短恢复](#tp-retry-batch)和[专家卡余量](#expert-prefix-room)，确认过期证据不能增加可用页。
 2. **单卡基线。** 从[首轮 Qwen3.5-4B](#first-round-tasks)的短、长、短三次生成开始。再用常驻入口检查并发混排、跨页续算、抢占恢复、前缀复用和回收。分别验证稠密及 MoE 的单卡路径。Qwen3 与 Qwen2 MoE 的旧入口和显式常驻组批分开回归。
-3. **多卡与高级功能。** 稠密 TP2、TP4 核对权重分片、逐卡缓存、集合通信和采样结果。按支持组合分别对照 Eager 与 Decode Graph、普通生成与贪心 MTP。[MoE 专家组](#tp-moe-ep-generation)检查 TP=1 的 EP2、EP4，使用 Eager，关闭 Graph 与 MTP。先验[启动容量与失败重载](#ep-startup-gate)，再对照关闭前缀缓存和开启[归属卡前缀复用](#expert-prefix)的结果，最后分开验证[EP2 主机回载与 EP4 磁盘回载](#expert-prefix-tiers)。
+3. **多卡与高级功能。** 稠密 TP2、TP4 核对权重分片、逐卡缓存、集合通信和采样结果。按支持组合分别对照 Eager 与 Decode Graph、普通生成与贪心 MTP。[随机 MTP](#mtp-random-review)接入后单独验证目标分布、停止和回退。[MoE 专家组](#tp-moe-ep-generation)检查 TP=1 的 EP2、EP4，使用 Eager，关闭 Graph 与 MTP。先验[启动容量与失败重载](#ep-startup-gate)，再对照关闭前缀缓存和开启[归属卡前缀复用](#expert-prefix)的结果，最后分开验证[EP2 主机回载与 EP4 磁盘回载](#expert-prefix-tiers)。
 4. **故障与性能。** 注入慢卡、断连和进程退出，分别复验 [Worker 组](../../project/TODO.md#tp-04ar1)与[协调进程](../../project/TODO.md#tp-04at3b)重建、请求终态和资源隔离。正确性通过后，采集[调度重叠时间线](#continuation-timeline)并执行[固定负载三路采样对照](#sampling-comparison)。[普通 TP](QWEN35_PROCESS_MIGRATION.md#tp-sampling)在一致性验证前保持 Rank 0 采样并广播。
 
-**保留的限制。** 当前常驻执行器采用 FP16、每页 128 个位置、容量 2048 个位置。[非整数页映射与独立增长的异构页池](#kv-pool-geometry)、[同组在线扩缩容](../../project/TODO.md#tp-04l23e)没有对应的设备执行路径。[随机 MTP](../../project/TODO.md#tp-04an8)仍须确定接受和补采样算法。任何离线结果均不解除这些限制，也不触发默认入口切换。
+**保留的限制。** 当前常驻执行器采用 FP16，每页 128 个位置，按[加载时确定的上下文上限](QWEN35_PROCESS_MIGRATION.md#process-context-limit)规划容量。[非整数页映射与独立增长的异构页池](#kv-pool-geometry)、[同组在线扩缩容](../../project/TODO.md#tp-04l23e)没有对应的设备执行路径。[随机 MTP](../../project/TODO.md#tp-04an8)已接入 M2，待编译和设备分布验证。任何离线结果均不解除这些限制，也不触发默认入口切换。
 
 <a id="first-round-tasks"></a>
 
@@ -1307,7 +1321,7 @@ Qwen3.5 稠密 TP1、FP16、Eager 的显式进程入口支持零温度贪心和�
 | 模块与语言 | 职责与约束 |
 | --- | --- |
 | [聊天入口](../../tools/weaveinfer/qwen3_process_chat.py)、[模型适配](../../tools/weaveinfer/process_tp.py)和 [HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)，Python | 接收有限非负温度、Top-K、Top-P 和种子。拒绝布尔值冒充数值。单次和常驻请求均由 [C++ 协调器](../../src/distributed/process_generation.cpp)校验并下发固定参数 |
-| [Worker](../../src/distributed/executor_worker.cpp)和[请求表](../../src/distributed/executor_batch.h)，C++ | 正温度请求独占一条主机 MT19937-64 流。验证本批采样行和步号后取高 53 位，按步传给设备。中间 Prefill、暂缓以及执行前撤销的行不取数。重入按原种子和已接受输出数重建。执行后失效的结果沿用丢弃和归还规则 |
+| [Worker](../../src/distributed/executor_worker.cpp)和[请求表](../../src/distributed/executor_batch.h)，C++ | 正温度请求独占一条主机 MT19937-64 输出流。[随机 MTP](#mtp-random-review)另用两条独立序列生成候选和判断接受。验证本批采样行和步号后取高 53 位，按步传给设备。中间 Prefill、暂缓以及执行前撤销的行不取数。重入按原种子和已接受输出数重建。执行后失效的结果沿用丢弃和归还规则 |
 | [公共采样器](../../src/distributed/executor_sampling.cu)，CUDA C++ | 有效输入为完整 FP32 分数行。零温度直接归约。正温度用 CUB 按分数降序、同分 ID 升序排列，正负零并列。先做 Top-K，再减去最大分数、按温度计算 FP64 权重，保留首次达到 Top-P 的前缀。按保留总权重抽样，写入原请求独占的设备槽。非有限分数导致本批失败 |
 | [模型预热](../../src/distributed/qwen35_executor.cpp)和[显存预算](../../src/distributed/worker_budget.h)，C++ | 模型报告有效词表长度，公共采样器查询本卡 CUB 临时区。加载时为任意温度请求预留一行排序空间，所有行依次复用。按两段分别对齐至 256 字节的 64 位键数组加临时区计费。排序后输入键空间改存 FP64 权重。另计每槽 4 字节结果和多槽分数矩阵，后者由模型执行器使用。预算不足不发布实例，卸载时归还托管分配 |
 
@@ -1477,7 +1491,7 @@ A 在生成第一个 Token 后被抢占，B 留在运行集合中。A 重新准�
 
 **加载成功后协调器拒绝配置时的清理。** 加载指令本身失败时，进程组负责回滚或隔离，协调器不重复发送卸载。收到成功回执后，[C++ 协调器](../../src/distributed/process_generation.cpp)还要核对 MTP 能力、Prefill 启动预算、专家组信息和逐卡 KV 容量。任一项失败都在构造退出前发送一次卸载，按物理参与卡数核对归还。卸载确认后保留原异常类型，允许[启动调度](../../include/distributed/startup_schedule.h)处理可重试的预算不足。卸载失败或回执不全时同时报告两处错误，停止参数重试。
 
-[C++ 主机检查器](../../test/distributed/mtp_budget_check.cpp)借用现有的模拟传输接口驱动正式会话构造。[Python 入口](../../test/distributed/run_mtp_budget.py)通过 `--mtp-budget-only` 分别组织原有 27 个预算用例与 [7 个加载清理用例](../../project/TODO.md#tp-04ae4g)，核对错误类型、原因及卸载次数。主机验证不覆盖设备实际释放情况。
+[C++ 主机检查器](../../test/distributed/mtp_budget_check.cpp)借用现有的模拟传输接口驱动正式会话构造。[Python 入口](../../test/distributed/run_mtp_budget.py)通过 `--mtp-budget-only` 分别组织 29 个预算用例与 [7 个加载清理用例](../../project/TODO.md#tp-04ae4g)，核对错误类型、原因及卸载次数。主机验证不覆盖设备实际释放情况。
 
 <a id="tp-group-control"></a>
 
@@ -2786,7 +2800,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 ### 7.100 多 Token 预测批次计划与输入映射
 
 - [C++ 批次协议](../../src/distributed/executor_protocol.h)保留 ExecuteBatch 原有行顺序、请求代次及位置。含预测时追加 MVR1，逐行给出候选数 K。预填充和普通解码行填零，整批没有预测时省略扩展。验证行的主模型位置数须为 K+1，步号对应首个待提交输出。禁止误用普通解码图或提前提交未知起点的续算。
-- [C++ 进程组](../../src/distributed/process_group.cpp)在下发前核实本次加载的共同上限。[Worker](../../src/distributed/executor_worker.cpp)重新核对本卡能力，[批次输入](../../src/distributed/executor_batch.h)按 UUID、代次和位置找到本地上一步结果槽，按验证位置累加偏移。随机候选接受规则尚待确认，当前计划只允许贪心验证。执行器未声明预测能力时不会收到验证行。
+- [C++ 进程组](../../src/distributed/process_group.cpp)在下发前核实本次加载的共同上限。[Worker](../../src/distributed/executor_worker.cpp)重新核对本卡能力，[批次输入](../../src/distributed/executor_batch.h)按 UUID、代次和位置找到本地上一步结果槽，按验证位置累加偏移。贪心和[随机验证](#mtp-random-review)共用计划格式和缓存提交边界。执行器未声明预测能力时不会收到验证行。
 - [C++ 主机检查器](../../test/distributed/mtp_plan_check.cpp)通过[Python 启动器](../../test/distributed/run_mtp_plan.py)的 --mtp-plan-only 运行，核对混排、换序、普通帧兼容及非法计划拒绝。见 [TP-04AM4a](../../project/TODO.md#tp-04am4a)。此项验证计划传递到执行器的输入边界，候选生成、批量验证及结果回传单列。
 
 <a id="mtp-greedy-output"></a>
@@ -2800,15 +2814,33 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 <a id="mtp-random-review"></a>
 
-#### 随机 MTP 的分布要求与候选方案（待确认）
+#### 随机 MTP 的拒绝采样与补采样
 
-**当前行为。** [C++ 调度器 generation_round.cpp:258](../../src/distributed/generation_round.cpp#L258) 跳过正温度请求的候选验证，[Worker executor_batch.h:377](../../src/distributed/executor_batch.h#L377-L386) 也限制验证模式。这些请求继续走普通 Decode。[TP-04AN8](../../project/TODO.md#tp-04an8) 已确认输出须保持主模型的目标采样分布。
+**接入范围。** 2026-12-30 用户确认 [TP-04AN8](../../project/TODO.md#tp-04an8) 纳入 M2。沿用 MTP 的显式开关和候选上限。正温度请求可在 Qwen3.5 稠密单卡、普通 TP 及 MoE 单卡上参与预测。Attention DP/EP 的限制不变。
 
 **静态反例。** 设词表只有 A、B，温度为 1，Top-K 为 2，Top-P 为 1，无重复惩罚。主模型在首个验证位置给 A、B 的概率分别为 0.6 和 0.4，候选固定为 A。线程后端的 [Typical Acceptance 参数 qwen3_5.cpp:134](../../src/models/qwen3_5.cpp#L134-L135) 使[接受阈值 fastllm-cuda.cu:13858](../../src/devices/cuda/fastllm-cuda.cu#L13858-L13869)至多为 0.09。A 每次都通过检查，[提交逻辑 qwen3_5.cpp:14913](../../src/models/qwen3_5.cpp#L14913-L14941)直接输出 A，概率变成 1。只调整拒绝后的补采样无法纠正这个偏差。
 
-**候选方案。** 沿用[贪心候选 executor_sampling.cu:274](../../src/distributed/executor_sampling.cu#L274-L276)，主模型一次计算 K+1 行分数。按有效前缀、原采样参数和请求内生成步逐行采样，直接输出抽到的 Token。与候选相同才继续，首次不同即结束本轮，该位置不再重抽。全部匹配时再采样最后一行。每一步都检查停止条件，丢弃的后缀不推进随机序列或已提交缓存。这样每个实际输出位置之前的候选都与真实历史一致，可以沿用普通 Decode 的条件分布。
+**公共采样规则。** 贪心请求继续严格匹配。对随机请求，令 `p` 为按普通 Decode 的采样参数和有效历史处理后的主模型分布，`q` 为同一前缀下实际生成候选的分布。随机候选按 `q` 抽取。若候选由贪心选择，`q` 在该候选处为 1，其余为 0。
 
-**拟验证范围。** 固定分数和随机种子，对照普通 Decode 检查首位拒绝、中途拒绝、全接受、提前停止及回退后的生成步和缓存。再用多组种子对照各位置的条件频率，单独测量吞吐和延迟。算法与统计判据待确认，尚无设备验证结果。
+1. 依次验证候选 `x`，以 `min(1, p(x) / q(x))` 的概率接受。合法候选满足 `q(x) > 0`。
+2. 首次拒绝时，对词表中每个 Token 计算 `max(p - q, 0)`，归一化后抽取一个替代 Token。本轮在此结束，按[缓存回退规则](QWEN35_PROCESS_MIGRATION.md#mtp-cache-rollback)撤销无效后缀。两分布相同时全部接受，无需归一化零残差。
+3. 全部接受且未停止时，从主模型第 K+1 行采样。逐个检查停止条件，丢弃的后缀不得推进已提交的生成步或缓存。
+
+**公共执行路径**
+
+| 模块 | 实现与边界 |
+| --- | --- |
+| C++ 协调器 | [连续调度 generation_round.cpp:251](../../src/distributed/generation_round.cpp#L251)和[同步生成 process_generation.cpp:939](../../src/distributed/process_generation.cpp#L939)按每个请求的预测就绪额度、生成长度、页和 Token 余量确定 K。仅验证行消耗新增的主模型预算 |
+| C++ Worker | [executor_worker.cpp:269](../../src/distributed/executor_worker.cpp#L269)按请求代次、结果槽和生成步绑定候选回调。[executor_batch.h:19](../../src/distributed/executor_batch.h#L19)用同一请求种子的步内序号 0、1、2 分别产生主模型或补采样、候选和接受用的随机数。预测在副本上预读，按实际输出步推进，抢占后从已接受长度重建 |
+| C++ 模型执行器 | [稠密 qwen35_executor.cpp:2814](../../src/distributed/qwen35_executor.cpp#L2814)与 [MoE qwen35_moe_executor.cpp:164](../../src/distributed/qwen35_moe_executor.cpp#L164)各自执行预测网络，按顺序将分数交给公共采样器。预测使用此前输出与当前候选前缀，验证使用此前输出与本轮已接受前缀 |
+| CUDA C++ 公共采样与 NCCL | [executor_sampling.cu:172](../../src/distributed/executor_sampling.cu#L172)在重复惩罚、温度、Top-K、Top-P 处理后按全局 ID 保留实际候选概率，执行接受判断及补采样。普通 TP 由 Rank 0 选择并广播候选和最终 ID，各卡按相同的连续前缀更新本卡状态 |
+| C++ 回执与缓存 | [executor_batch.h:634](../../src/distributed/executor_batch.h#L634)核对验证序列与设备候选一致。[executor_batch.h:506](../../src/distributed/executor_batch.h#L506)沿用逐位置提交规则。发生拒绝时该候选的残差为零，补采样 ID 必然不同。回退完成后才发布进度 |
+
+[预热阶段 executor_worker.cpp:735](../../src/distributed/executor_worker.cpp#L735)仅在采样卡按请求槽数乘以模型实际候选上限预留 FP64 词表行，每行字节数向上对齐到 256。行由当前请求独占，验证时原地写入残差。容量不足以保留候选分布时，先重新核算基础采样空间。启用普通抽样回放诊断或没有分布空间时，采样卡将随机请求的下一轮预测额度置零。普通 TP 按各卡回执最小值执行，原采样参数保持不变。候选已参与计算后若出现无效概率或设备故障，按失败处理，禁止重发该步。
+
+**检查入口。** Bash 后台入口的 `--mtp-plan-only` 和 `--mtp-budget-only` 覆盖随机流恢复、两种调度入口及未就绪回退。`--logits-only` 由 C++ 检查器在单卡、TP2、TP4 上验证相同分布、按概率比接受、支持集不相交和残差补采样。[Python 正式进程用例 run_mtp_random.py:21](../../test/distributed/run_mtp_random.py#L21)通过 `--mtp-random-only` 检查全词表、截断加重复惩罚和剩余长度不足三个场景。稠密模型指定 `--world 1`、`2` 或 `4`，MoE 指定 `--world 1`。模拟报告检查单独使用 `--fixtures-only`。
+
+**验证范围。** 用固定分布核对相同分布、支持集不相交、首位拒绝、中途拒绝、全接受、提前停止及回退后的生成步和缓存。确认正式入口实际执行了随机 MTP，再用多组种子对照普通 Decode 的条件频率。分布一致不要求两条路径在同一种子下逐 Token 相同。统计判据待验收前确定，吞吐和延迟单独测量。
 
 <a id="mtp-scheduler-budget"></a>
 
@@ -2816,7 +2848,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [C++ Worker](../../src/distributed/executor_batch.h)在提交本代前缀及采样进度时，同时记录模型已对齐的下一轮候选上限。它须对本轮所有可能保留的位置都成立。每张卡独立检查本卡额度。[批次回执](../../src/distributed/executor_protocol.h)只在额度为正时附加 MRD1，协调器取所有参与卡的最小值，缺失按零处理。普通解码后也重新评估，不继承抢占前的值。
 - [C++ 协调端](../../src/distributed/generation_round.cpp)先安排基本解码、预填充和首块，再按执行顺序分配余量。[预算账本](../../include/distributed/generation_budget.h)只追加 K 个验证位置，优先使用尾页及已空闲页，并更新本请求的下一步增长预留。已开始验证的未匹配后缀仍计入本轮计算。提交前取消才撤回完整计划。启动下限沿用最大并发数减一加最小合法预填充长度。
-- [同步生成入口](../../src/distributed/process_generation.cpp)复用同一账本和结果校验。逐请求上限同时受用户配置、执行器能力、回执、长度和剩余资源限制。当前预测验证只支持贪心，完整分数诊断和随机采样沿用普通解码。验证结果确认前不提前提交后继批次。多卡恢复与首块并行且恢复页数还未确认时，保留恢复额度。
+- [同步生成入口](../../src/distributed/process_generation.cpp)复用同一账本和结果校验。逐请求上限同时受用户配置、执行器能力、回执、长度和剩余资源限制。预测验证支持贪心与[随机采样](#mtp-random-review)，完整分数诊断沿用普通解码。验证结果确认前不提前提交后继批次。多卡恢复与首块并行且恢复页数还未确认时，保留恢复额度。
 - [C++ 预算检查器](../../test/distributed/mtp_budget_check.cpp)和 [Python 运行器](../../test/distributed/run_mtp_budget.py)通过 --mtp-budget-only 检查主机侧预算、主模型计数、连续生成和真实协议帧的多卡合并。模拟回执只用于驱动公共调度，不代表设备预测资源已可用。见 [TP-04AP1a](../../project/TODO.md#tp-04ap1a)。
 
 <a id="mtp-dense-weights"></a>
@@ -2832,7 +2864,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 ### 7.104 Qwen3.5 稠密单卡预测、验证和混合缓存回退
 
 - [C++ 稠密执行器](../../src/distributed/qwen35_executor.cpp)在 FP16 单卡 Eager 路径按加载选项启用一层预测网络。线性注意力 K 头宽度须为 128，卷积窗口为 4。序列算子最多支持 6 个位置，本执行器最多预测 5 个候选，实际数量还受用户上限和本轮调度预算约束。按并发上限和候选上限同时预留临时窗口、递归矩阵、独立预测 KV、隐状态和分数空间。关闭时不创建预测历史。多卡执行见第 7.106 节，图执行独立验收。
-- [同版 C++ 模型](../../src/models/qwen3_5.cpp)在 Prefill 中将归一化隐状态与后继 Token 配对，分块边界仅使用已知提示词。待采样的位置保存末行隐状态，下一步直接读取本卡结果槽中的 X。后续候选依次依赖前一次预测的 ID 和隐状态。预测层暂时追加的后缀只用于本条预测链。普通 Decode 也按位置维护预测历史。未配置停止条件、随机采样或恢复的前缀缺少预测历史时使用普通解码。
+- [同版 C++ 模型](../../src/models/qwen3_5.cpp)在 Prefill 中将归一化隐状态与后继 Token 配对，分块边界仅使用已知提示词。待采样的位置保存末行隐状态，下一步直接读取本卡结果槽中的 X。后续候选依次依赖前一次预测的 ID 和隐状态。预测层暂时追加的后缀只用于本条预测链。普通 Decode 也按位置维护预测历史。缺少停止条件、恢复的前缀缺少预测历史或无法保存本轮随机候选分布时使用普通解码。
 - 主模型一次前向验证同一请求的 X 和 K 个候选。[CUDA C++ 算子](../../src/devices/cuda/fastllm-cuda.cu)为每个可回退位置写入 FP16 卷积历史和递归矩阵。[Worker 完成流程](../../src/distributed/executor_batch.h)按本批紧凑分数行采样，确认输出后由[进程缓存位置](../../src/distributed/qwen35_cache_state.h)提交有效前缀。若保留 M 行，部分接受时恢复下标 M−1 的两份快照，只释放整页无效的独占 KV。全部接受时直接使用完整主模型状态。预测层根据保留的真实隐状态重建对应后缀。最后一个新输出留到下一轮，页容量在所有保留操作结束后读取。
 - [Python 对照检查](../../test/distributed/run_mtp_process.py)通过 --mtp-process-only 分开检查模拟证据和正式生成。设备检查使用相同提示词、分块和缓存策略，核对真实候选、采样槽、页数、主模型及预测位置和逐级 Token 比对。--mtp-output-only 另行检查 C++ 主机提交、回退失败与回执。各层设备张量一致性和性能另行验证，见 [TP-04AO7](../../project/TODO.md#tp-04ao7)。
 
@@ -2846,11 +2878,11 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 <a id="mtp-tp-eager"></a>
 
-### 7.106 稠密 TP 的贪心预测和验证
+### 7.106 稠密 TP 的预测和验证
 
 - [公共 C++ Worker](../../src/distributed/executor_worker.cpp)在启用预测时向执行器绑定本地候选选择回调。每卡在结果区尾部预留一个 FP32 临时槽并计入启动预算。预测与最终采样按执行顺序独占词表汇总区。临时槽与所有请求的上轮输出分开，回调返回时已确认该步广播，下一次预测可复用。
 - [Qwen3.5 稠密 C++ 模型](../../src/models/qwen3_5.cpp)在各卡读取分片 Embedding，按本地头执行预测注意力。Attention 输出和 MLP Down 的局部乘积均沿用主模型的 FP16 规约，各自只加一次残差。按本地头数为每个活动预测上下文预留独立 KV，首次写入直接分配完整部署长度，避免扩容时旧分配和新分配同时存在。
-- [公共 CUDA C++ 采样](../../src/distributed/executor_sampling.cu)按全局词表 ID 执行贪心选择。预测层与主模型每次选择均由 Rank 0 计算并经 NCCL 广播。各卡独立比较相同候选与同一主模型输出，逐个判断停止条件。仅根卡返回有效输出，各卡确认接受数、实际保留位置和资源占用，协调器核对后才能推进。
+- [公共 CUDA C++ 采样](../../src/distributed/executor_sampling.cu)按全局词表 ID 执行贪心选择或[随机拒绝采样](#mtp-random-review)。预测层与主模型每次选择均由 Rank 0 计算并经 NCCL 广播。各卡独立比较相同候选与同一主模型输出，逐个判断停止条件。仅根卡返回有效输出，各卡确认接受数、实际保留位置和资源占用，协调器核对后才能推进。
 - [稠密 C++ 执行器](../../src/distributed/qwen35_executor.cpp)仅在显式启用诊断时回读各卡验证结束后的设备槽。[Python 对照工具](../../test/distributed/run_mtp_tp.py)通过 --mtp-tp-only 在相同的 TP2 或 TP4 组上对照两次 Eager 生成，核查实际候选、末次输出、各卡页数、预测 KV 长度和三级生成结果。关闭 EOS 以保持固定长度，停止词、逐层张量和图回放独立验收。见 [TP-04AQ3a](../../project/TODO.md#tp-04aq3a)、[TP-04AQ3b](../../project/TODO.md#tp-04aq3b)。
 
 <a id="mtp-graph-fallback"></a>

@@ -84,7 +84,7 @@ def generate(args, directory, model, request, label="generate"):
     path = directory / (label + ".request.json")
     path.write_text(json.dumps(request, allow_nan=False))
     return run_binary([str(args.generate.resolve()), "--worker", str(args.worker.resolve()), "--model", str(model),
-        "--request", str(path), "--devices", ",".join(map(str, args.devices)), "--trace-logits", "1"], directory, label)
+        "--max-context-length", "2048", "--request", str(path), "--devices", ",".join(map(str, args.devices)), "--trace-logits", "1"], directory, label)
 
 
 def cases():

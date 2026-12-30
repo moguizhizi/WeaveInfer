@@ -1,6 +1,7 @@
 #pragma once
 
 #include "distributed/kv_page_demand.h"
+#include "distributed/context_limit.h"
 #include "distributed/prefill_limits.h"
 #include "distributed/weight_loading.h"
 
@@ -87,7 +88,8 @@ enum class ExecutorCode {
     RESTORE_FAILED, INVALID_STATE, COMPUTE_FAILED, COLLECTIVE_FAILED, RELEASE_FAILED,
     RESOURCE_UNKNOWN, INTERNAL_ERROR,
     WARMUP_CAPACITY, ///< 预热已经同步，显存读数可信但装不下当前组合。仅用于加载期间的资源核算。
-    SLOT_CAPACITY    ///< 权重、基础页池与单槽可用，额外状态槽或合并采样行无法同时驻留。
+    SLOT_CAPACITY,   ///< 权重、基础页池与单槽可用，额外状态槽或合并采样行无法同时驻留。
+    CONTEXT_CAPACITY, ///< 单请求完整历史超出本卡预算。仅自动上下文允许缩短后重新加载。
 };
 
 /**
@@ -168,6 +170,7 @@ struct WarmupMemory {
     uint64_t batchScratch{}; ///< 单请求预热没有覆盖的批次临时工作区上限，按字节额外预留。
     uint32_t vocab{};        ///< 本卡提交给公共采样器的有效词表列数，用于规划逐行复用的空间。
     uint64_t residentScratch{}; ///< 预热前已分配且保留到卸载的工作区字节，独立于待分配量和缓存池。
+    uint32_t draftLimit{}; ///< 本执行器实际支持的每请求候选上限，用于公共采样器预留分布行。
 };
 
 /** 加载时固定的运行参数。 */
@@ -190,9 +193,11 @@ struct RuntimeOptions {
     std::function<void(uint8_t *, size_t)> intersectPrefixes{};
     bool graphPadding{true}; ///< 进程组是否允许预留图补齐资源。关闭后只捕获精确规格，不另占 KV 页。
     uint32_t mtp{}; ///< 本次加载要求的每请求候选上限。零关闭，非零须确认执行器支持，不代表实际验证数。
-    /// 本卡 Worker 在启用贪心预测时提供。借用设备端连续 FP32 分数和有效列数，同步返回全局候选 ID。
+    /// 启用 MTP 时提供的默认贪心回调。随机请求逐批覆盖。借用设备端连续 FP32 分数和有效列数，同步返回全局候选 ID。
     /// 只在加载成功后的前向中使用，不跨进程传递，不写请求的真实结果槽，卸载时解除绑定。
     std::function<uint32_t(const float *, uint32_t)> selectDraft{};
+    uint32_t contextLimit{kLegacyContext}; ///< 本次加载确认的单请求位置上限，所有参与卡相同。
+    uint32_t cacheTokens{}; ///< 本卡 KV 池 Token 预算，零允许按预热余量扩容。
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */
@@ -280,7 +285,9 @@ struct BatchItem {
     const float *decodeToken{};           ///< 可选本卡只读 FP32[1] 整数 ID。Worker 保留至前向完成，不跨进程传递。
     std::optional<uint32_t> decodeId{};   ///< 本卡槽内的已接受 ID，来自上次采样或重入历史。前向仍读设备槽。
     uint32_t draftCount{}; ///< 本卡须生成并验证的候选数。正数时 offset 和 count 按主模型验证位置计，仅首个位置来自结果槽。
-    bool prepareDraft{}; ///< Worker 在有停止条件和贪心采样的代次中允许维护预测历史，包含尚无采样的 Prefill 段。
+    bool prepareDraft{}; ///< Worker 在有停止条件的代次中允许维护预测历史，包含尚无采样的 Prefill 段。
+    /// 仅本轮随机预测使用。按候选次序借用本卡 FP32 词表分片，返回组内一致的 ID，不跨进程传递。
+    std::function<uint32_t(const float *, uint32_t)> sampleDraft{};
 
     /**
      * 在本卡提交前检查 Prefill 分块和采样位置，避免无效行写入缓存或占用分数行。

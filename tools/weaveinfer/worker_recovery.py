@@ -110,9 +110,13 @@ def check_transition(current, frame, recovering):
     capacity = frame.get("kv_capacity")
     resized = isinstance(capacity, dict) and "rank_pages" in capacity
     if resized:
+        from .qwen3_limits import LEGACY_CONTEXT, MAX_CONTEXT_TOKENS
+        context = current.get("context_limit", LEGACY_CONTEXT)
+        if type(context) is not int or not 0 < context <= MAX_CONTEXT_TOKENS:
+            raise RuntimeError("invalid current context limit")
         pages = capacity["rank_pages"]
         if (not isinstance(pages, list) or not pages or len(pages) != len(current["workers"]) or
-                any(type(n) is not int or not 16 <= n <= (2**31 - 1) // 128 for n in pages) or
+                any(type(n) is not int or not (context + 127) // 128 <= n <= (2**31 - 1) // 128 for n in pages) or
                 type(capacity.get("max_available_pages")) is not int or min(pages) != capacity["max_available_pages"]):
             raise RuntimeError("invalid rebuilt KV capacity")
 

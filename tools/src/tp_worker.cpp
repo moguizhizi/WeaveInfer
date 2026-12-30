@@ -131,6 +131,7 @@ struct DeviceRuntime {
     bool controlOnly;       ///< 纯控制进程不绑定设备，不能加载权重。
     bool cudaGraph;         ///< 是否为本卡解码启用图回放。
     bool customAllReduce;   ///< 进程组初始化时选择归约后端。
+    uint32_t legacyContext{}; ///< 兼容接口按进程下发的逻辑上下文。
     bool prefixCache;       ///< 允许跨请求复用完整前缀页。
     bool batchInvariant = false; ///< 仅用于现有 MoE 专用模式。
     bool reportCompatFeatures = false; ///< 启动时由兼容生成入口确定，仅向该连接返回兼容能力段。
@@ -327,10 +328,11 @@ struct DeviceRuntime {
                                            Get64(payload, 0), Get64(payload, 8)}, directory, std::move(loader));
             LoadParams params{directory, "qwen3", {device, uint32_t(rank), uint32_t(world)}, {},
                               {"float16", uint32_t(weaveinfer::GetPageLen()), cudaGraph, prefixCache}, {"text"}};
+            params.options.contextLimit = legacyContext;
             dense = std::make_unique<Qwen3Compat>(registry, params);
         } else {
             weights = std::make_unique<Qwen3DeviceWeights>(*loader, stream, Get64(payload, 0), Get64(payload, 8),
-                                                            weaveinfer::GetPageLen(), weaveinfer::GetMaxTokens());
+                                                            weaveinfer::GetPageLen(), weaveinfer::GetMaxTokens(), legacyContext);
         }
 
         std::vector<uint8_t> result;
@@ -476,7 +478,7 @@ struct DeviceRuntime {
             uint32_t count = Get32(payload, offset), begin = Get32(payload, offset + 4);
             offset += 8;
             uint64_t elements = uint64_t(count) * hidden;
-            if (count > 2048 || begin > 1048576 || elements > (payload.size() - offset) / 4) {
+            if (count > weaveinfer::distributed::kMaxProcessPositions || begin > 1048576 || elements > (payload.size() - offset) / 4) {
                 throw std::runtime_error("invalid MoE rank input");
             }
             capacity = std::max(capacity, count);
@@ -552,7 +554,7 @@ struct DeviceRuntime {
             step.positionBegin = Get32(payload, offset + 8);
             const uint32_t count = Get32(payload, offset + 12);
             offset += 16;
-            if (uint32_t(step.action) > 5 || count > 2048 || offset > payload.size() ||
+            if (uint32_t(step.action) > 5 || count > weaveinfer::distributed::kMaxProcessPositions || offset > payload.size() ||
                 count > (payload.size() - offset)/4 || (graph && step.action == QwenMoeAction::Begin)) {
                 throw std::runtime_error("invalid joint MoE rank payload");
             }
@@ -1008,7 +1010,7 @@ int main(int argc, char **argv) {
             throw std::runtime_error("CUDA required for rebuild device check");
 #endif
         }
-        if (args.size() != 10 + args.count("--page-size") + args.count("--tokens") + args.count("--batch-invariant") +
+        if (args.size() != 10 + args.count("--max-context-length") + args.count("--page-size") + args.count("--tokens") + args.count("--batch-invariant") +
                            args.count("--report-device-memory") + args.count("--report-compat-features") +
                            args.count("--cuda-graph-padding") + args.count("--check-device-low") +
                            args.count("--check-device-high") +
@@ -1077,6 +1079,7 @@ int main(int argc, char **argv) {
         }
         runtime.cudaGraph = args.at("--cuda-graph") != 0;
         runtime.customAllReduce = args.at("--custom-allreduce") != 0;
+        if (args.count("--max-context-length")) runtime.legacyContext = args.at("--max-context-length");
         runtime.prefixCache = args.at("--prefix-cache") != 0;
         runtime.reportCompatFeatures = args.count("--report-compat-features") != 0;
         runtime.batchInvariant = args.count("--batch-invariant") && args.at("--batch-invariant") != 0;
@@ -1259,7 +1262,6 @@ int main(int argc, char **argv) {
                         runtime.customAllReduce || runtime.prefixCache ||
                         runtime.batchInvariant ||
                         std::getenv("WEAVEINFER_WORKER_WEIGHT_OFFLOAD") ||
-                        (args.count("--tokens") && args.at("--tokens") != 2048) ||
                         (args.count("--page-size") && args.at("--page-size") != 128))
                         throw std::runtime_error("unsupported executor worker configuration");
                     if (!executor)

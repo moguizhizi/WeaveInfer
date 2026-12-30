@@ -1,6 +1,7 @@
 #include "qwen35_paged_kv.h"
 
 #include <algorithm>
+#include <unordered_set>
 #include <cuda_runtime_api.h>
 #include <stdexcept>
 
@@ -31,10 +32,13 @@ bool KVLayout::Valid(const Data &cache, int end) const {
 
     if (!ValidPool(*pool)) return false;
 
-    // 单个请求最多持有 16 页。物理页号可超出该范围，但同一张活动页表不能重复引用。
+    // 短页表避免额外分配，长页表避免按历史长度做平方次比较。
+    std::unordered_set<int> seen;
+    const bool large = cache.pageIndex.size() > 16;
+    if (large) seen.reserve(cache.pageIndex.size());
     for (auto it = cache.pageIndex.begin(); it != cache.pageIndex.end(); ++it) {
-        if (*it < 0 || *it >= pool->maxPages || std::find(cache.pageIndex.begin(), it, *it) != it)
-            return false;
+        if (*it < 0 || *it >= pool->maxPages) return false;
+        if (large ? !seen.insert(*it).second : std::find(cache.pageIndex.begin(), it, *it) != it) return false;
     }
     return true;
 }

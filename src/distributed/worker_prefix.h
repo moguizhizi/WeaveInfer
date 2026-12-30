@@ -192,12 +192,13 @@ public:
      * @param maximum 调度允许恢复的最大位置，单位 Token。
      * @param fits 按本次可领额度筛选，不修改未选中的条目。
      * @param valid 对整份模型状态进行只读布局检查。
+     * @param count 动态规格传入本次协商的逻辑页数。
      * @return 借用条目，下一次修改索引前有效。校验失败时继续尝试更短位置。
      */
     template<size_t Pages, class Fits, class Valid>
     PrefixPositions<Entry, Pages> Candidates(const std::vector<uint32_t> &input, size_t maximum,
-                                              Fits fits, Valid valid) {
-        PrefixPositions<Entry, Pages> available;
+                                              Fits fits, Valid valid, size_t count = Pages) {
+        PrefixPositions<Entry, Pages> available(count);
         for (auto it = records.begin(); it != records.end();) {
             const auto size = it->tokens.size();
             if (size <= maximum && size < input.size() &&

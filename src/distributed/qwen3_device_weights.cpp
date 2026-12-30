@@ -25,13 +25,14 @@ void CheckCuda(cudaError_t result) {
 } // namespace
 
 Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStream_t stream,
-        uint64_t maxTensorBytes, uint64_t maxDeviceBytes, int pageLen, int cacheTokens) : stream(stream) {
+        uint64_t maxTensorBytes, uint64_t maxDeviceBytes, int pageLen, int cacheTokens, uint32_t context) : stream(stream) {
     if (!stream || !maxTensorBytes || !maxDeviceBytes) {
         throw std::invalid_argument("invalid Qwen3 device loading limits/stream");
     }
     CheckCuda(cudaGetDevice(&device));
     const auto &plan = loader.Plan();
     this->plan = plan;
+    contextLimit = ResolveContextLimit(plan.modelContext, context, cacheTokens > 0 ? uint32_t(cacheTokens) : 0);
     if (plan.tensors.empty() || plan.tensors.size() > std::numeric_limits<uint32_t>::max()) {
         throw std::runtime_error("invalid Qwen3 tensor count");
     }
@@ -70,7 +71,6 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
         if (cfg["mode"].string_value() == "paged") {
             if (plan.worldSize != 1 || plan.model == ShardModel::DenseQwen3)
                 throw std::invalid_argument("--enable-paged-experts requires a single-GPU MoE model");
-            if (plan.modelContext) contextLimit = std::min<uint64_t>(contextLimit, plan.modelContext);
             int requested = cfg["context"].int_value();
             if (requested > 0) contextLimit = std::min(contextLimit, uint32_t(requested));
             int tokens = cfg["tokens"].int_value();
@@ -87,7 +87,6 @@ Qwen3DeviceWeights::Qwen3DeviceWeights(const Qwen3ShardLoader &loader, cudaStrea
     }
 
     if (!paging && plan.model == ShardModel::Qwen2Moe) {
-        if (plan.modelContext) contextLimit = std::min<uint64_t>(contextLimit, plan.modelContext);
         poolBytes = configurePool(cacheTokens);
     }
 

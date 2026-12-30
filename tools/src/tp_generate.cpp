@@ -6,6 +6,7 @@
 #include "tp_graph_report.h"
 #include "tp_generation_queue.h"
 #include "tp_session_json.h"
+#include "tp_context.h"
 
 #include <algorithm>
 #include <charconv>
@@ -722,6 +723,7 @@ int main(int argc, char **argv) {
         for (int i = 1; i < argc; i += 2) {
             std::string key = argv[i];
             if (key == "--max_batch") key = "--max-batch";
+            if (key == "--max_context_length") key = "--max-context-length";
             if (key == "--max_batched_tokens") key = "--max-batched-tokens";
             if (i + 1 == argc || (key != "--worker" && key != "--model" && key != "--model-type" && key != "--request" &&
                 key != "--attention-dp" && key != "--ep" && key != "--dp-routing" &&
@@ -734,7 +736,7 @@ int main(int argc, char **argv) {
                 key != "--worker-restart-limit" && key != "--worker-restart-interval-ms" &&
                 key != "--release-retry-limit" && key != "--release-retry-interval-ms" &&
                 key != "--scheduling-policy" && key != "--admission-lookahead" && key != "--waiting-protection-ms" &&
-                key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
+                key != "--max-context-length" && key != "--page-size" && key != "--tokens" && key != "--max-tensor-bytes") ||
                 !args.emplace(key, argv[i+1]).second) {
                 throw std::runtime_error("invalid/duplicate generation argument");
             }
@@ -873,6 +875,15 @@ int main(int argc, char **argv) {
         }
         options.pageSize = ParsePagedSize(args, "--page-size");
         options.cacheTokens = ParsePagedSize(args, "--tokens");
+        const auto requestedContext = ParsePagedSize(args, "--max-context-length");
+        const auto modelContext = ReadModelContext(model);
+        auto context = ResolveContextLimit(modelContext, requestedContext, options.cacheTokens);
+        if (!args.count("--model-type")) {
+            options.legacyContext = context;
+            if (!options.cacheTokens) options.cacheTokens = context;
+        }
+        report["model_context_limit"] = int(modelContext);
+        report["context_limit"] = int(context);
         report["execution"] = options.cudaGraph ? "decode_cuda_graph" : "eager";
         options.workerPath = fs::absolute(args.at("--worker")).string();
         options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
@@ -924,8 +935,8 @@ int main(int argc, char **argv) {
                 throw std::invalid_argument("Qwen3.5 MoE requires single GPU or Eager EP without MTP");
             if ((!dense3 && !moe2 && !moe && args.at("--model-type") != "qwen3_5") || !args.count("--devices") ||
                 options.customAllReduce || maxTensorBytes ||
-                (options.pageSize && options.pageSize != 128) || (options.cacheTokens && options.cacheTokens != 2048))
-                throw std::invalid_argument("expected a supported FP16 executor with explicit devices, page size 128 and capacity 2048");
+                (options.pageSize && options.pageSize != 128))
+                throw std::invalid_argument("expected a supported FP16 executor with explicit devices, page size 128");
             const char *path = dense3 ? "qwen3_batch_process_tp" : moe2 ? "qwen2_moe_batch_process_tp" :
                                options.expertParallel ? "qwen35_moe_process_ep" :
                                (moe ? "qwen35_moe_process_tp" : "qwen35_process_tp");
@@ -933,7 +944,7 @@ int main(int argc, char **argv) {
                                 std::to_string(options.devices.size()) +
                                 (options.cudaGraph ? "_decode_graph" : "_eager");
             if (options.cudaGraph) report["cuda_graph_padding"] = options.graphPadding;
-            report["chunked_prefill_size"] = int(chunk ? chunk : 2048);
+            report["chunked_prefill_size"] = int(chunk ? chunk : kDefaultProcessChunk);
             if (options.prefixCache) {
                 prefix = interval;
                 report["prefix_cache"] = Json::object{{"snapshot_tokens", int(interval.tokens)},
@@ -1000,11 +1011,12 @@ int main(int argc, char **argv) {
                 {"mode", scheduleMode == ScheduleMode::Online ? "online" : "offline"},
                 {"device_total_bytes", std::to_string(initial.minimumBytes)},
                 {"max_batch", int(candidate.maxBatch)}, {"max_batched_tokens", int(candidate.maxBatchedTokens)}};
-            const auto maximum = chunk ? std::min(chunk, 2048u) : 2048u;
+            const auto maximum = chunk ? chunk : kDefaultProcessChunk;
             Json::array attempts;
             auto load = [&](ScheduleCandidate plan, uint32_t chunkLimit) {
                 Json::object attempt{{"max_batch", int(plan.maxBatch)}, {"max_batched_tokens", int(plan.maxBatchedTokens)},
-                                     {"prefill_limit", int(chunkLimit)}, {"worker_pid", hardware.front().pid}};
+                                     {"context_limit", int(context)}, {"prefill_limit", int(chunkLimit)},
+                                     {"worker_pid", hardware.front().pid}};
                 if (hardware.size() > 1) {
                     Json::array pids;
                     for (const auto &worker : hardware) pids.push_back(worker.pid);
@@ -1012,7 +1024,7 @@ int main(int argc, char **argv) {
                 }
                 try {
                     resident = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
-                                                                   chunkLimit, utilization, plan, admission, prefix, mtp);
+                                                                   chunkLimit, utilization, plan, admission, prefix, mtp, context, options.cacheTokens);
                 } catch (const PrefillBudgetError &error) {
                     attempt["status"] = "prefill_budget";
                     // 可重试的下限一定不超过部署长度，失败报告也保留超出上限的原值。
@@ -1022,7 +1034,7 @@ int main(int argc, char **argv) {
                     report["startup_attempts"] = attempts;
                     throw;
                 } catch (const WarmupCapacityError &error) {
-                    attempt["status"] = error.slotsOnly ? "slot_capacity" : "capacity";
+                    attempt["status"] = error.contextOnly ? "context_capacity" : (error.slotsOnly ? "slot_capacity" : "capacity");
                     attempt["reason"] = error.what();
                     attempts.push_back(attempt);
                     report["startup_attempts"] = attempts;
@@ -1044,7 +1056,19 @@ int main(int argc, char **argv) {
                         throw std::runtime_error("changed GPU during warmup retry at rank " + std::to_string(rank));
                 }
             };
-            accepted = SelectSingleSchedule(candidate, batch, tokens, maximum, load, restart, session ? kMaxLocalRequests : 1);
+            // 先沿用现有单轮预算和并发调整顺序。仅自动上下文可在容量不足时缩小，重新从原始候选预热。
+            for (;;) {
+                try {
+                    accepted = SelectSingleSchedule(candidate, batch, tokens, std::min(maximum, context),
+                                                    load, restart, session ? kMaxLocalRequests : 1);
+                    break;
+                } catch (const WarmupCapacityError &error) {
+                    if (requestedContext || error.slotsOnly || context <= kProcessPageTokens) throw;
+                    context = std::max(kProcessPageTokens, context / 2);
+                    report["context_limit"] = int(context);
+                    restart();
+                }
+            }
 
             if (mtp) {
                 report["mtp"] = static_cast<long long>(mtp);
@@ -1063,7 +1087,9 @@ int main(int argc, char **argv) {
             report["coordinator_pid"] = static_cast<int>(getpid());
         } else {
             compatibility = std::make_unique<Qwen3GenerationAdapter>(group, maxTensorBytes);
-            resident = std::make_unique<ProcessGeneration>(compatibility->Bind(), model, "qwen3");
+            resident = std::make_unique<ProcessGeneration>(compatibility->Bind(), model, "qwen3",
+                context, kDefaultGpuMemoryUtilization, ScheduleCandidate{1, context},
+                AdmissionPolicy{}, std::nullopt, 0, context, options.cacheTokens);
         }
 
         {
@@ -1109,14 +1135,14 @@ int main(int argc, char **argv) {
                             throw std::runtime_error("worker configuration changed at rank " + std::to_string(i));
                     }
                     replacement = std::make_unique<ProcessGeneration>(group, model, args.at("--model-type"),
-                        acceptedChunk, utilization, accepted, admission, prefix, mtp);
+                        acceptedChunk, utilization, accepted, admission, prefix, mtp, context, options.cacheTokens);
                     replacement->RequireIdle();
                     // 在重建重试范围内完成检查。发布就绪或移交旧队列后才发现不兼容已无法安全重试。
                     if (!replacement->MatchesExecution(*resident))
                         throw std::runtime_error("replacement worker capabilities changed");
                     // 新组可用页数受启动时显存余量影响。逐卡核实最低保障，随后由新会话复查原队列。
                     for (size_t i = 0; i < next.size(); ++i)
-                        if (replacement->ResidentCapacity(i) < replacement->ResidentLimit().Required(2048))
+                        if (replacement->ResidentCapacity(i) < replacement->ResidentLimit().Required(context))
                             throw std::runtime_error("insufficient replacement KV capacity at rank " + std::to_string(i));
                 };
                 const auto stops = RecoveryStops(socket, handoff, report);

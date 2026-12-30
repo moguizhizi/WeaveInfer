@@ -19,6 +19,8 @@ constexpr int kWorkerFd = 3;
 constexpr uint32_t kVersion = 7;
 constexpr size_t kHeaderBytes = 32; ///< 四个 32 位字段及两个 64 位标识，按小端逐字段编码。
 constexpr uint32_t kMaxPayload = 1024 * 1024;
+// 初始化单帧预留请求标识、恢复参数、采样和控制头。变长停止词列表仍按实际大小独立检查。
+constexpr uint32_t kMaxInlinePromptTokens = (kMaxPayload - 256) / sizeof(uint32_t);
 /** 控制帧类型。取消帧复用所属 Begin 的会话和序号，不单独推进命令序列。 */
 enum class Kind : uint32_t {
     Hello = 1, CreateId, UniqueId, Initialize, Ready,

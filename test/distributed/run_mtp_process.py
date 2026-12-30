@@ -228,7 +228,7 @@ def probe(args, directory, row, *, peer=False, cases=DEVICE, progress=False, wor
     return request, vocab, decoder
 
 
-def generate(args, directory, row, request, label, world, prefix, *, graph=False, progress=False):
+def generate(args, directory, row, request, label, world, prefix, *, graph=False, progress=False, model_type="qwen3_5"):
     """/**
      * 以独立的输入文件和日志启动一次正式进程，停止校准和两侧验收之间不共享设备上下文。
      * @param args 已有产物及本地模型目录。
@@ -240,6 +240,7 @@ def generate(args, directory, row, request, label, world, prefix, *, graph=False
      * @param prefix 前缀缓存开关。
      * @param graph 预测侧是否同时启用普通图。
      * @param progress 是否记录每层实际缓存。
+     * @param model_type 正式进程的模型注册名，默认使用稠密执行器。
      */"""
     devices = ",".join(map(str, range(world)))
     model, build = args.model.resolve(), args.build.resolve()
@@ -249,7 +250,7 @@ def generate(args, directory, row, request, label, world, prefix, *, graph=False
     path = directory / label
     path.mkdir(mode=0o700)
     command = [str(build / "weaveinfer_tp_generate"), "--worker", str(build / "weaveinfer_tp_worker"),
-               "--model", str(model), "--model-type", "qwen3_5", "--devices", devices, "--request", str(prompt),
+               "--model", str(model), "--model-type", model_type, "--devices", devices, "--request", str(prompt),
                "--page-size", "128", "--tokens", "2048", "--chunked-prefill-size", "128",
                "--prefix-cache", str(prefix), "--cuda-graph", str(int(graph and label == "mtp"))]
     if label == "mtp":
@@ -257,6 +258,10 @@ def generate(args, directory, row, request, label, world, prefix, *, graph=False
     clean = {k: v for k, v in os.environ.items() if not k.startswith("WEAVEINFER_QWEN35_") and k != "WEAVEINFER_TP"}
     settings = dict(WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(path), WEAVEINFER_QWEN35_MTP_TRACE="1",
                     WEAVEINFER_SKIP_WARMUP="0", WEAVEINFER_PREFIX_CACHE="0", WEAVEINFER_CUDA_GRAPH="0")
+    if request.get("temperature", 0) > 0:
+        # 普通分数回放无法还原拒绝后的补采样，随机验证改用候选和缓存保留记录。
+        clean.pop("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR", None)
+        settings.pop("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR")
     if world > 1 or graph:
         settings["WEAVEINFER_QWEN35_GRAPH_TRACE_DIR"] = str(path)
     if row.get("force_rows"):

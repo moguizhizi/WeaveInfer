@@ -11,7 +11,7 @@ import shlex
 import sys
 import uuid
 
-from .qwen3_limits import MAX_CONTEXT_TOKENS, MAX_PROMPT_TOKENS
+from .qwen3_limits import DEFAULT_PREFILL_CHUNK, LEGACY_CONTEXT, MAX_CONTEXT_TOKENS, MAX_PROMPT_TOKENS
 from .tp_process_utils import isolated_process, wait_case
 from .tp_session_io import decode_session_object, generation_wire_request, matches_generation_request, token_finish
 
@@ -277,12 +277,18 @@ def check_startup_attempts(report, chunk, tokens, batch=-1):
     """/**
      * 核对加载回执和降档顺序，调度决策只由 C++ 协调器执行。
      * @param report 协调器的完整加载应答，含已校验的初值和最终 Worker 身份。
-     * @param chunk 用户设置的分块上限，-1 使用部署长度。
+     * @param chunk 用户设置的分块上限，-1 使用独立的默认块长。
      * @param tokens 显式每轮上限，-1 允许因容量不足缩小实际预热块。
      * @param batch 显式并发数，-1 允许根据本卡容量缩小并发。
      */"""
     attempts = report["startup_attempts"]
-    limit = 2048 if chunk == -1 else chunk
+    limit = DEFAULT_PREFILL_CHUNK if chunk == -1 else chunk
+    final_context = report.get("context_limit", LEGACY_CONTEXT)
+    native = report.get("model_context_limit", 0)
+    if (type(native) is not int or not 0 <= native <= 2147483647 or type(final_context) is not int
+            or not 0 < final_context <= min(native or MAX_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)):
+        raise RuntimeError("invalid process context limit")
+    previous = None
     if (not isinstance(attempts, list) or not attempts or type(report.get("chunked_prefill_size")) is not int
             or report["chunked_prefill_size"] != limit):
         raise RuntimeError("invalid Qwen3.5 startup attempts or Prefill setting")
@@ -296,6 +302,17 @@ def check_startup_attempts(report, chunk, tokens, batch=-1):
                 not 0 < attempt[field] <= 2147483647
                 for field in ("max_batch", "max_batched_tokens", "prefill_limit", "worker_pid"))):
             raise RuntimeError("invalid Qwen3.5 startup attempt fields")
+        context = attempt.get("context_limit", LEGACY_CONTEXT)
+        if (type(context) is not int or not final_context <= context <= min(native or MAX_CONTEXT_TOKENS, MAX_CONTEXT_TOKENS)
+                or (i + 1 == len(attempts) and context != final_context)):
+            raise RuntimeError("invalid startup context")
+        if previous is not None and context != previous:
+            if (attempts[i - 1]["status"] not in ("capacity", "context_capacity") or previous <= 128 or context != max(128, previous // 2)):
+                raise RuntimeError("invalid startup context adjustment")
+            expected_slots = min(16 if continuous else 1, initial["max_batch"])
+            expected_budget = initial["max_batched_tokens"]
+            minimum = 1
+        previous = context
         budget, size = attempt["max_batched_tokens"], attempt["prefill_limit"]
         slots = attempt["max_batch"]
         if len(report["workers"]) > 1:
@@ -307,7 +324,7 @@ def check_startup_attempts(report, chunk, tokens, batch=-1):
                     or (i == len(attempts) - 1 and pids != [w["pid"] for w in report["workers"]])):
                 raise RuntimeError("invalid Qwen3.5 startup worker group")
         if (slots != expected_slots or budget != expected_budget or slots > budget or
-                size != min(limit, 2048, budget) or (batch != -1 and batch != slots)):
+                size != min(limit, context, budget) or (batch != -1 and batch != slots)):
             raise RuntimeError("invalid Qwen3.5 startup adjustment")
         status = attempt.get("status")
         floor = slots - 1 + minimum
@@ -318,13 +335,18 @@ def check_startup_attempts(report, chunk, tokens, batch=-1):
                 raise RuntimeError("invalid Qwen3.5 startup worker or final result")
             continue
 
-        if (status not in ("capacity", "slot_capacity", "prefill_budget") or
+        if (status not in ("capacity", "slot_capacity", "context_capacity", "prefill_budget") or
                 not isinstance(attempt.get("reason"), str) or not attempt["reason"]):
             raise RuntimeError("invalid Qwen3.5 startup retry reason")
+        if (status in ("capacity", "context_capacity") and isinstance(attempts[i + 1], dict)
+                and attempts[i + 1].get("context_limit", LEGACY_CONTEXT) != context):
+            continue
+        if status == "context_capacity":
+            raise RuntimeError("missing startup context adjustment")
         if status == "prefill_budget":
             # 加载后才知道副本的最小分块。下限必须严格提高，且确实使上一组参数不可行。
             required = attempt.get("minimum_prefill_tokens")
-            if (type(required) is not int or not minimum < required <= min(limit, 2048)
+            if (type(required) is not int or not minimum < required <= min(limit, context)
                     or slots - 1 + required <= budget):
                 raise RuntimeError("invalid Qwen3.5 startup minimum change")
             minimum = required
@@ -366,7 +388,7 @@ def check_model_features(info, world, *, graph=False, padding=True, slots=16):
             if name.startswith("mtp_graph_"):
                 shape = re.fullmatch(r"mtp_graph_([1-9]|1[0-6])_([1-9][0-9]{0,3})", name)
                 if (not graph or "mtp" not in names or not shape or int(shape[1]) > slots or
-                        not 2 <= int(shape[2]) <= 2048):
+                        not 2 <= int(shape[2]) <= MAX_CONTEXT_TOKENS):
                     raise RuntimeError(f"invalid MTP Graph capability at rank {rank}")
             if not name.startswith("decode_graph_"):
                 continue
@@ -555,7 +577,7 @@ def validate_request(request, vocab, *, coordinator_length_check=False):
         raise ValueError(f"Prompt contains {len(ids)} tokens including chat template; supported range is 1..{MAX_PROMPT_TOKENS}")
     if request["max_new_tokens"] < 1 or (not coordinator_length_check and
                                          len(ids) + request["max_new_tokens"] - 1 > MAX_CONTEXT_TOKENS):
-        raise ValueError("max_new_tokens must be positive and prompt + max_new_tokens - 1 <= 2048")
+        raise ValueError(f"max_new_tokens must be positive and prompt + max_new_tokens - 1 <= {MAX_CONTEXT_TOKENS}")
     stops = request.get("stop_token_ids", [])
     if not isinstance(stops, list):
         raise ValueError("stop_token_ids must be a list")
@@ -626,6 +648,12 @@ def prepare_request(model, tokenizer, prompt, *, raw=False, thinking=False, max_
             raise ValueError("stop_token_ids must be a list")
         request["stop_token_ids"] = list(stop_token_ids)
     validate_request(request, config["vocab_size"], coordinator_length_check=coordinator_length_check)
+    if not coordinator_length_check:
+        native = config.get("max_position_embeddings", LEGACY_CONTEXT)
+        if type(native) is not int or native <= 0:
+            raise ValueError("invalid max_position_embeddings")
+        if len(ids) + max_new_tokens - 1 > native:
+            raise ValueError(f"prompt + max_new_tokens - 1 exceeds model context {native}")
     return request
 
 
@@ -676,7 +704,7 @@ def parse_report(text):
 
 def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
                utilization=DEFAULT_GPU_MEMORY_UTILIZATION, max_batch=-1, max_batched_tokens=-1,
-               cuda_graph=False, cuda_graph_padding=True, mtp=0):
+               cuda_graph=False, cuda_graph_padding=True, mtp=0, max_context_length=-1):
     """运行同一个正式生成程序；文件记录输出，超时/中断终止整个进程组。"""
     request = generation_wire_request(request)
     (output / "request.json").write_text(json.dumps(request, ensure_ascii=False, allow_nan=False))
@@ -685,6 +713,10 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
     family, model_type, vocab_size = model_output_spec(model)
     expected = family
     utilization = gpu_memory_utilization(family, utilization)
+    if type(max_context_length) is not int or (max_context_length != -1 and not 1 <= max_context_length <= MAX_CONTEXT_TOKENS):
+        raise ValueError("invalid max_context_length")
+    if max_context_length > 0:
+        command += ["--max-context-length", str(max_context_length)]
     command += schedule_arguments(family, max_batch, max_batched_tokens)
     command += graph_arguments(family, cuda_graph, cuda_graph_padding)
     command += mtp_arguments(family, mtp)
@@ -701,6 +733,8 @@ def run_native(binary, worker, model, request, devices, output, timeout=1800, *,
     report = parse_report((output / "native.stdout.log").read_text())
     if code != 0 or report.get("status") != "PASS" or report.get("backend") != expected:
         raise RuntimeError(f"generation exit={code}: {report.get('error', 'invalid backend/status')}; logs: {output}")
+    if max_context_length > 0 and report.get("context_limit") != max_context_length:
+        raise RuntimeError("coordinator did not confirm the requested context limit")
     if family in QWEN35_EXECUTORS:
         check_qwen35_process(report, selected, process.pid, live=False, family=family, cuda_graph=cuda_graph,
                             cuda_graph_padding=cuda_graph_padding, mtp=mtp,
@@ -730,7 +764,7 @@ def run_interactive(args, tokenizer, output):
     with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
                              utilization=args.gpu_memory_utilization, max_batch=args.max_batch,
                              max_batched_tokens=args.max_batched_tokens, cuda_graph=args.cuda_graph,
-                             cuda_graph_padding=args.cuda_graph_padding, mtp=args.mtp) as session:
+                             cuda_graph_padding=args.cuda_graph_padding, mtp=args.mtp, max_context_length=args.max_context_length) as session:
         print("模型已加载。每行一个独立请求，Ctrl-D 退出；不自动保留对话历史。", file=sys.stderr)
         for line in sys.stdin:
             prompt = line.rstrip("\r\n")
@@ -782,6 +816,7 @@ def main():
     parser.add_argument("--cuda-graph", action="store_true", help="显式启用普通 Decode 图，Qwen3.5 稠密模型按 TP 组共同规格执行")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
+    parser.add_argument("--max_context_length", "--max-context-length", type=int, default=-1)
     parser.add_argument("--max_batched_tokens", "--max-batched-tokens", type=int, default=-1)
     parser.add_argument("--max-new-tokens", type=int, default=32)
     parser.add_argument("--temperature", type=float, default=0.0)
@@ -820,7 +855,7 @@ def main():
         report = run_native(args.binary.resolve(), args.worker.resolve(), args.model.resolve(), request, args.devices, output,
                             utilization=args.gpu_memory_utilization, max_batch=args.max_batch,
                             max_batched_tokens=args.max_batched_tokens, cuda_graph=args.cuda_graph,
-                            cuda_graph_padding=args.cuda_graph_padding, mtp=args.mtp)
+                            cuda_graph_padding=args.cuda_graph_padding, mtp=args.mtp, max_context_length=args.max_context_length)
         ids = report["token_ids"]
         text = tokenizer.decode(visible_tokens(request, report), skip_special_tokens=True,
                                 clean_up_tokenization_spaces=False)

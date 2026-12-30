@@ -46,8 +46,8 @@ def error_body(message):
         evidence = message.report["kv_rejection"]
         maximum = evidence["max_supported_input_tokens"]
         hint = f"输入长度超过当前推理副本的 KV Cache 容量上限，请将输入缩短至 {maximum} 个 Token 以内。"
-        if maximum > MAX_CONTEXT_TOKENS:
-            hint += f"当前入口的上下文另限 {MAX_CONTEXT_TOKENS} 个 Token，请同时为生成留出空间。"
+        if maximum > message.context_limit:
+            hint += f"当前入口的上下文另限 {message.context_limit} 个 Token，请同时为生成留出空间。"
         return dict(error=dict(code="kv_cache_capacity_exceeded", retryable=False, message=hint, **evidence))
     return dict(error=dict(message=str(message), type="request_error"))
 
@@ -94,7 +94,7 @@ def validate_payload(payload, model_name):
     if (not dialogue or dialogue[-1]["role"] != "user" or
             any(message["role"] != ("user" if i % 2 == 0 else "assistant") for i, message in enumerate(dialogue))):
         raise HTTPError(400, "messages must alternate user/assistant and end with user")
-    for key, default, minimum, maximum in (("max_tokens", 32, 1, 2048), ("top_k", 0, 0, 4294967295),
+    for key, default, minimum, maximum in (("max_tokens", 32, 1, MAX_CONTEXT_TOKENS), ("top_k", 0, 0, 4294967295),
                                             ("seed", 0, 0, 4294967295)):
         value = payload.get(key, default)
         if type(value) is not int or not minimum <= value <= maximum:
@@ -995,6 +995,7 @@ def _supervised_model(args, output):
     options.dp_restart_limit, options.dp_restart_interval_ms = args.dp_restart_limit, args.dp_restart_interval_ms
     options.cuda_graph, options.cuda_graph_padding, options.mtp = args.cuda_graph, args.cuda_graph_padding, args.mtp
     options.max_batch, options.max_batched_tokens = args.max_batch, args.max_batched_tokens
+    options.max_context_length = args.max_context_length
     vars(options).update(process_admission.options(args))
     return ProcessDPModel(options, _single_devices=devices)
 
@@ -1012,6 +1013,7 @@ def main():
     parser.add_argument("--tp-compat-batch", action="store_true", help="稠密 Qwen3 或 Qwen2 MoE 普通进程 TP 常驻组批")
     parser.add_argument("--devices", help="逻辑设备列表，Qwen3.5 稠密模型需显式指定")
     parser.add_argument("--gpu-memory-utilization", type=float, default=DEFAULT_GPU_MEMORY_UTILIZATION)
+    parser.add_argument("--max_context_length", "--max-context-length", type=int, default=-1)
     parser.add_argument("--max_batch", "--max-batch", type=int, default=-1)
     parser.add_argument("--max_batched_tokens", "--max-batched-tokens", type=int, default=-1)
     process_admission.add_arguments(parser)
@@ -1053,7 +1055,8 @@ def main():
         with Qwen3ProcessSession(args.binary, args.worker, args.model, args.devices, output / "session",
                                 timeout=args.session_timeout, utilization=args.gpu_memory_utilization, cuda_graph=args.cuda_graph,
                                 online=True, max_batch=args.max_batch, mtp=args.mtp, cuda_graph_padding=args.cuda_graph_padding,
-                                max_batched_tokens=args.max_batched_tokens, **compat_batch_options(compat),
+                                max_context_length=args.max_context_length, max_batched_tokens=args.max_batched_tokens,
+                                **compat_batch_options(compat),
                                 **process_admission.options(args)) as session:
             return serve_model(session, tokenizer, args.model.resolve(), args.model_name, output,
                                host=args.host, port=args.port, queue_size=args.queue_size,

@@ -11,10 +11,13 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 from run_qwen35_entry import run_entry
 from run_qwen35_limits import audit as audit_progress
+from weaveinfer.qwen3_process_chat import check_startup_attempts, validate_request
 
 HOST = ("old", "one", "full", "slots", "combined", "wide", "wrong_op", "wrong_batch", "oversized",
         "zero", "too_many", "marker", "truncated", "repeat", "reversed", "repeat_memory")
 FIXTURES = {
+    "context_long": 8192, "context_tail": 2049, "context_short": 127, "context_retry": 4096,
+    "context_invalid": 8193, "context_wrong_chunk": 8192, "context_bad_retry": 4096,
     "one_token": 1, "full_context": 2048, "below_page": 127, "page": 128, "above_page": 129,
     "shortened": 2048, "ignored_budget": 2, "bad_context": 2048, "bad_page": 2048, "missing": 2048,
     "duplicate": 2048, "after_planning": 2048, "truncated": 2048, "no_budget": 2048, "no_memory": 2048,
@@ -45,6 +48,34 @@ def check_warmup(log, length, row, *, previous=()):
 def fixture(directory, name, row):
     """/** 单独改变形状、记录完整性或顺序，验证先预热后确定页数的检查。 */"""
     length = FIXTURES[name]
+    if name.startswith("context_"):
+        # 复用正式服务的加载回执校验，覆盖上下文、分块与本轮预算分别成为约束的情况。
+        budget = 512 if name == "context_tail" else 2048
+        attempt = dict(context_limit=length, prefill_limit=min(budget, length), max_batch=1,
+                       max_batched_tokens=budget, worker_pid=31, status="ready")
+        report = dict(model_context_limit=8192, context_limit=length, chunked_prefill_size=2048,
+                      startup_candidate=dict(max_batch=1, max_batched_tokens=budget),
+                      workers=[dict(pid=31)], startup_attempts=[attempt])
+        if name in ("context_retry", "context_bad_retry"):
+            reason = "context_capacity" if name == "context_retry" else "slot_capacity"
+            report["startup_attempts"].insert(0, dict(attempt, context_limit=8192, worker_pid=30,
+                                                       status=reason, reason="insufficient capacity"))
+        if name == "context_wrong_chunk":
+            attempt["prefill_limit"] = 8192
+        row["result"] = report
+        valid = name not in ("context_invalid", "context_bad_retry", "context_wrong_chunk")
+        try:
+            check_startup_attempts(report, -1, budget)
+        except RuntimeError as error:
+            if valid:
+                raise
+            row["rejected"] = str(error)
+        else:
+            if not valid:
+                raise AssertionError("accepted invalid context receipt")
+            validate_request(dict(token_ids=[1] * length, max_new_tokens=1, temperature=0.0,
+                                  top_k=0, top_p=1.0, seed=0, eos_token_ids=[]), 13)
+        return
     actual = {"shortened": 1920, "ignored_budget": 2048}.get(name, length)
     context = 1920 if name == "bad_context" else 2048
     page = 64 if name == "bad_page" else 128
@@ -89,7 +120,7 @@ def probe(args, directory, row, *, peer=False):
         return
 
     tokens, chunk, length = DEVICE[name]
-    extra = ["--max_batched_tokens", str(tokens), "--chunked_prefill_size", str(chunk)]
+    extra = ["--max-context-length", "2048", "--max_batched_tokens", str(tokens), "--chunked_prefill_size", str(chunk)]
     with patch.dict(os.environ, WEAVEINFER_GENERATION_PROGRESS_TRACE="1"):
         with (directory / "stdout.log").open("w") as out, (directory / "stderr.log").open("w") as err:
             with redirect_stdout(out), redirect_stderr(err):

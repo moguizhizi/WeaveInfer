@@ -5,6 +5,7 @@ from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 
 EXPECTED = dict(
+    random_ready="5", single_random="5",
     kv_cross="5 0 0", kv_withdraw="5 6 1", kv_unready="0 5 0", kv_protect="0 4 0",
     kv_disabled="0 5 1", kv_growth="1 4 0", kv_last_page="2 3 0",
     peer_none="0", peer_min="2", peer_zero="rejected",

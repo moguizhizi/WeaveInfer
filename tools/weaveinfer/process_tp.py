@@ -20,6 +20,7 @@ from .qwen3_process_chat import (DEFAULT_GPU_MEMORY_UTILIZATION, MOE_TYPES, QWEN
                                  model_backend, mtp_arguments, prepare_request, qwen35_backend, schedule_arguments, text_config,
                                  validate_request, visible_tokens)
 from . import hicache, process_admission
+from .qwen3_limits import MAX_CONTEXT_TOKENS
 from .qwen3_process_session import BACKEND, GenerationCancelled, Qwen3ProcessSession
 
 
@@ -153,6 +154,8 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
         if (allow_pd or family not in (QWEN35_BACKEND, QWEN35_MOE_BACKEND) or
                 (is_attention_ep(args) and family != QWEN35_MOE_BACKEND)):
             raise ValueError("disk prefixes require Qwen3.5 dense TP or MoE with TP=1")
+    if not allow_pd:
+        allowed.add('max_context_length')
     allowed.update(hicache.OPTIONS)
     if getattr(args, "prefix_cache_snapshot_interval_pages", -1) != -1:
         path = Path(getattr(args, 'path', '') or getattr(args, 'model', '') or '').expanduser()
@@ -206,8 +209,8 @@ def validate_options(args, *, allow_dp=False, allow_pd=False):
         raise ValueError('batch-invariant currently requires Attention DP/EP')
     if not sys.platform.startswith('linux'):
         raise ValueError('process TP currently requires Linux + NVIDIA CUDA')
-    if hasattr(args, 'max_new_tokens') and (type(args.max_new_tokens) is not int or not 1 <= args.max_new_tokens <= 2048):
-        raise ValueError('max-new-tokens must be in 1..2048')
+    if hasattr(args, 'max_new_tokens') and (type(args.max_new_tokens) is not int or not 1 <= args.max_new_tokens <= MAX_CONTEXT_TOKENS):
+        raise ValueError(f'max-new-tokens must be in 1..{MAX_CONTEXT_TOKENS}')
     if getattr(args, 'prompt', None) is not None and (not isinstance(args.prompt, str) or not args.prompt.strip()):
         raise ValueError('prompt must be nonempty text')
     timeout = getattr(args, 'tp_timeout', 180)
@@ -323,6 +326,8 @@ class ProcessTPModel:
         self._closing = False
         session_class = Qwen3ProcessSession
         session_options = dict(page_size=getattr(args, 'page_size', -1), cache_tokens=getattr(args, 'tokens', -1))
+        if getattr(args, 'max_context_length', -1) != -1:
+            session_options['max_context_length'] = args.max_context_length
         if self._uses_executor:
             from . import worker_recovery
             session_options.update(compat_batch_options(compat))

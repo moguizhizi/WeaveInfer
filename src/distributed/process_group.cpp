@@ -782,7 +782,7 @@ std::vector<Message> ReceiveGroup(WaitContext &context, const Deadline &deadline
                 } catch (const GroupControlError &) {
                     throw;
                 } catch (const WarmupCapacityError &error) {
-                    throw WarmupCapacityError("rank " + std::to_string(worker.rank) + ": " + error.what(), error.slotsOnly);
+                    throw WarmupCapacityError("rank " + std::to_string(worker.rank) + ": " + error.what(), error.slotsOnly, error.contextOnly);
                 } catch (const std::exception &error) {
                     // 子进程退出时 socket 可比 pidfd 先就绪，保留真实退出码。
                     if (!complete && !exited && (fds[i].revents & POLLHUP)) {
@@ -2138,6 +2138,10 @@ struct ProcessGroup::Impl {
         if (options.reportCompatFeatures) { args.push_back("--report-compat-features"); args.push_back("1"); }
         if (options.reportDeviceMemory) { args.push_back("--report-device-memory"); args.push_back("1"); }
         if (options.pageSize) { args.push_back("--page-size"); args.push_back(std::to_string(options.pageSize)); }
+        if (options.legacyContext) {
+            args.push_back("--max-context-length");
+            args.push_back(std::to_string(options.legacyContext));
+        }
         if (options.cacheTokens) { args.push_back("--tokens"); args.push_back(std::to_string(options.cacheTokens)); }
         std::vector<char*> argv;
         for (auto &arg : args) {
@@ -2363,8 +2367,7 @@ void ProcessGroup::Start(const ProcessGroupOptions &options) {
             options.startupModelType != "qwen3_5")) ||
         (options.expertParallel && (options.controlOnly || options.cudaGraph || options.prefixCache ||
             options.customAllReduce || options.batchInvariant || options.devices.size() < 2 ||
-            options.startupModelType != "qwen3_5_moe" || (options.pageSize && options.pageSize != 128) ||
-            (options.cacheTokens && options.cacheTokens != 2048))) ||
+            options.startupModelType != "qwen3_5_moe" || (options.pageSize && options.pageSize != 128))) ||
         (options.reportCompatFeatures && (options.controlOnly || !options.startupModelType.empty())) ||
         options.startupModelType.empty() != options.startupModelDir.empty() ||
         (!options.startupModelDir.empty() && options.startupModelDir.front() != '/') ||

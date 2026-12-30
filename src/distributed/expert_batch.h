@@ -56,7 +56,7 @@ inline uint32_t ExpertRows(const std::vector<std::vector<ExecutorCommand>> &plan
 
 inline void CheckExpertLayout(ExpertLayout layout, const std::vector<ExecutorCommand> &plans) {
     if (layout.world < 2 || layout.world > 1024 || layout.rank >= layout.world ||
-        !layout.rows || layout.rows > 2048 * kMaxLocalRequests || layout.rows < ExpertTokens(plans))
+        !layout.rows || layout.rows > kMaxProcessPositions * kMaxLocalRequests || layout.rows < ExpertTokens(plans))
         throw std::invalid_argument("invalid expert communication layout");
 }
 

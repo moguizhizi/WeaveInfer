@@ -13,8 +13,9 @@ namespace weaveinfer::distributed {
 class WarmupCapacityError final : public std::runtime_error {
 public:
     const bool slotsOnly; ///< 仅固定状态容量不足时为真，调整分块大小无法增加可用槽位。
-    explicit WarmupCapacityError(const std::string &reason, bool slots = false)
-        : std::runtime_error(reason), slotsOnly(slots) {}
+    const bool contextOnly; ///< 单请求完整历史无法驻留，调整每轮 Token 数和并发均无效。
+    explicit WarmupCapacityError(const std::string &reason, bool slots = false, bool context = false)
+        : std::runtime_error(reason), slotsOnly(slots), contextOnly(context) {}
 };
 
 /** 已加载执行器上报的必要步长。协调器仅可据此重新核算自动参数，显式约束不变。 */
@@ -195,6 +196,7 @@ ScheduleCandidate SelectSingleSchedule(ScheduleCandidate candidate, int32_t batc
             plan = ApplyScheduleLimits(plan, batch, tokens, minimum);
             restart();
         } catch (const WarmupCapacityError &error) {
+            if (error.contextOnly) throw;
             const auto floor = plan.maxBatch - 1 + minimum;
             if (!error.slotsOnly && tokens == -1 && limit > floor) {
                 // 以实际预热长度折半，不能越过其他请求各一步 Decode 加最小 Prefill 的下限。

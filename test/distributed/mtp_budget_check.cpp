@@ -129,11 +129,11 @@ std::string Generate(const std::string &name) {
     const bool pair = name == "startup_fail" || name == "basic" || name == "share" || name == "switch";
     const bool repeatedEos = name == "single_repeat_eos";
     const bool single = repeatedEos || name == "single" || name == "single_stop" ||
-                        name == "single_switch" || name == "single_user_stop";
+                        name == "single_switch" || name == "single_user_stop" || name == "single_random";
     const bool userStop = name == "single_user_stop" || name == "user_stop";
     const bool stop = repeatedEos || userStop || name == "single_stop" || name == "stop";
     const bool resume = name == "switch" || name == "single_switch" || name == "resume";
-    const bool random = name == "random";
+    const bool random = name == "random" || name == "random_ready" || name == "single_random";
     const bool trace = name == "trace";
     const uint32_t tokens = name == "basic" || name == "startup_fail" ? 2 : name == "share" ? 4 : pair ? 6 : 5;
     const uint32_t slots = pair ? 2 : 1;
@@ -185,7 +185,7 @@ std::string Generate(const std::string &name) {
                 Check(cmd.trace && !cmd.draftCount);
                 reply.logits.resize(64);
             }
-            if (!random && name != "not_ready") reply.nextDraftLimit = 4;
+            if (name != "random" && name != "not_ready") reply.nextDraftLimit = 4;
             if (resume && reply.computed == 2) reply.nextDraftLimit = 2;
             if (resume && reply.computed == 5) reply.nextDraftLimit = 0;
             if (name == "bad_limit") reply.nextDraftLimit = 5;

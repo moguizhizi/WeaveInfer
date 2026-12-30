@@ -2842,8 +2842,9 @@ std::future<std::vector<std::vector<ExecutorReply>>> ProcessGroup::ExecuteExpert
 
 std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteRoutedBatchAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt) {
-    protocol::ValidatePlans(plans);
-    protocol::CheckMtpPlans(plans, 0);
+    // 先限制整个调度批次的大小。单行诊断的限制针对每张卡的应答帧，
+    // 在分卡后由 ExpertRows 统一校验行字段、重复身份和 MTP 能力，再发出首帧。
+    if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     return impl->Submit([this, plans = std::move(plans)] {
         const auto world = impl->children.size();
         std::vector<std::vector<ExecutorCommand>> local(world);

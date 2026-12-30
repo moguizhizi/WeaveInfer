@@ -121,7 +121,8 @@ def audit(lines, config, devices, evidence, row):
                 m["after"] < reserve + r["scratch"] + m["managed"]):
             raise ValueError("insufficient reserved memory")
 
-        margin = peak_balance(peaks[gpu], m, local, part, r["scratch"])
+        # 双槽进程组检查器加载旧协议固定的 2048 Token 上下文。
+        margin = peak_balance(peaks[gpu], m, local, part, r["scratch"], initial_pages=2048 // 128)
         known = sum(m[k] for k in ("weights", "kv", "conv", "recurrent"))
         charged = max(known, m["before"] - m["after"])
         available = m["engine"] - charged - reserve - m["managed"] - r["scratch"]

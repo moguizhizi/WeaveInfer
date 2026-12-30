@@ -80,7 +80,7 @@ def audit_snapshots(samples, layout, points, row, minimum_managed=8):
             raise ValueError(f"linear storage at {i}")
 
 
-def peak_balance(lines, data, layout, row, scratch):
+def peak_balance(lines, data, layout, row, scratch, *, initial_pages):
     """/**
      * 以实测最低空闲量和活动状态推导预热时允许的最大 KV 容量，检查每次扩容。
      * @param lines 单卡进程一次加载的日志，按实际顺序排列。
@@ -88,6 +88,7 @@ def peak_balance(lines, data, layout, row, scratch):
      * @param layout 独立推导的单页与单槽状态字节。
      * @param row 保存观测及复算结果。
      * @param scratch 多槽时保存全部 FP32 采样行所需字节，不计入结果槽。
+     * @param initial_pages 按单请求上下文上限向上取整的初始页数，独立于实测 KV 字节数。
      * @return 扣除最终 KV 池和托管用量后的预热余额。
      */"""
     records = [s for s in lines if s.startswith(("WORKER_WARMUP_MEMORY", "WORKER_KV_BUDGET", "WORKER_MEMORY "))]
@@ -104,7 +105,7 @@ def peak_balance(lines, data, layout, row, scratch):
     page, conv, recurrent = layout
     if gpu != data["gpu"] or samples < 3 or total != data["total"] or free > total:
         raise ValueError("warmup peak readings")
-    if base != page * 16 or active != conv + recurrent or states != active * data["slots"]:
+    if base != page * initial_pages or active != conv + recurrent or states != active * data["slots"]:
         raise ValueError("warmup peak layout")
 
     peak = max(data["before"] - free, data["weights"] + base + active)
@@ -113,14 +114,14 @@ def peak_balance(lines, data, layout, row, scratch):
     if available < 0 or cap != base + available or data["kv"] > cap:
         raise ValueError("warmup peak capacity")
 
-    current = 16
+    current = initial_pages
     previous = cap
     for i, line in enumerate(records[1:-1], 1):
         plan = re.fullmatch(r"WORKER_KV_BUDGET gpu=(\d+) current=(\d+) page_bytes=(\d+) available=(\d+) target=(\d+)", line)
         if not plan:
             raise ValueError("warmup peak plan")
         device, old, size, amount, target = map(int, plan.groups())
-        if (device != gpu or old != current or size != page or amount > previous or target < 16 or
+        if (device != gpu or old != current or size != page or amount > previous or target < initial_pages or
                 target != amount // page or (old == target) != (i == len(records) - 2)):
             raise ValueError("warmup peak resize")
         previous, current = amount, target
@@ -144,7 +145,7 @@ def sampling_bytes(lines, vocab):
     return total
 
 
-def audit_budget(log, layout, slots, row, *, require_peak=False, vocab, legacy_fixture=False):
+def audit_budget(log, layout, slots, row, *, require_peak=False, vocab, legacy_fixture=False, context_tokens=2048):
     """/**
      * 从本卡启动日志独立核对权重、各池预算及托管余额。仅用于默认比例的 TP1 Eager 普通推理。
      * @param log 包含实际 Worker 记录的文件。
@@ -154,6 +155,7 @@ def audit_budget(log, layout, slots, row, *, require_peak=False, vocab, legacy_f
      * @param require_peak 要求预热采样证据，历史合成记录可省略。
      * @param vocab 从模型配置读取的有效词表大小，单槽同样需要排序空间。
      * @param legacy_fixture 只用于原有不含排序工作区的合成预算样例。
+     * @param context_tokens 本次加载的单请求长度上限。旧检查器按 2048 构造，服务使用实际协商值。
      */"""
     lines = log.read_text().splitlines()
     if legacy_fixture and row["backend"] != "python/fixture":
@@ -171,7 +173,10 @@ def audit_budget(log, layout, slots, row, *, require_peak=False, vocab, legacy_f
     if min(data.values()) < 0 or not total or max(data["before"], data["after"]) > total or data["engine"] != engine:
         raise ValueError("invalid startup device readings")
     page, conv, recurrent = layout
-    if (min(page, conv, recurrent, slots) <= 0 or data["kv"] < page * 16 or
+    if type(context_tokens) is not int or context_tokens <= 0:
+        raise ValueError("invalid context limit")
+    initial_pages = row["initial_pages"] = (context_tokens + 127) // 128
+    if (min(page, conv, recurrent, slots) <= 0 or data["kv"] < page * initial_pages or
             data["slots"] != slots or data["conv_slot"] != conv or data["recurrent_slot"] != recurrent or
             data["conv_temp"] or data["recurrent_temp"]):
         raise ValueError("state layout")
@@ -186,7 +191,7 @@ def audit_budget(log, layout, slots, row, *, require_peak=False, vocab, legacy_f
     resident = max(known, data["before"] - data["after"])
     remaining = engine - resident - reserve - data["managed"] - scratch
     if require_peak or any(line.startswith("WORKER_WARMUP_MEMORY") for line in lines):
-        remaining = min(remaining, peak_balance(lines, data, layout, row, scratch))
+        remaining = min(remaining, peak_balance(lines, data, layout, row, scratch, initial_pages=initial_pages))
     if (not data["weights"] or data["managed"] != 4 * slots + sampler or
             known + reserve + data["managed"] + scratch > min(engine, data["before"]) or
             data["remaining"] != remaining):

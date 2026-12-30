@@ -2,6 +2,7 @@
 #include "distributed/process_sampling.h"
 #include "json11.hpp"
 
+#include <algorithm>
 #include <iostream>
 #include <set>
 #include <stdexcept>
@@ -198,13 +199,99 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
     Check(group.ExecuteModel({ExecutorOp::UnloadModel}).HasUsageFrom(world), "unconfirmed unload");
 }
 
+/**
+ * 用同一进程组的两次真实加载核对非排队请求的采样准入。第一轮仅根卡不分配随机采样工作区。
+ * @param group 已经握手的真实 TP2 或 EP2 进程组，测试前后都不替换 Worker。
+ * @param model 两轮使用同一份模型权重。
+ * @param ep 为真时检查自动选卡，否则检查普通初始化和抢占后的重算提交。
+ * @param report 保存两轮结果。首轮拒绝前后的探测帧序号由 Python 根据每卡实收记录复核。
+ */
+void SamplingAdmission(ProcessGroup &group, const std::string &model, bool ep, Json::object &report) {
+    ExecutorCommand load{ExecutorOp::LoadModel};
+    load.modelType = ep ? "qwen3_5_moe" : "qwen3_5";
+    load.modelDir = model;
+    load.requestSlots = 2;
+    load.prefillLimit = 4;
+    const auto supports = [](const FeatureSet &features) {
+        return std::find(features.begin(), features.end(), "random_sampling") != features.end();
+    };
+    const auto submit = [&](const ExecutorCommand &cmd) {
+        return ep ? group.ExecuteExpertControlAsync(std::nullopt, cmd).get() : group.ExecuteModel(cmd);
+    };
+    const auto refuse = [&](auto call) {
+        try {
+            call();
+        } catch (const std::invalid_argument &error) {
+            Check(std::string(error.what()) == "unsupported model feature: random_sampling",
+                  "wrong sampling rejection");
+            return;
+        }
+        throw std::runtime_error("missing sampling rejection");
+    };
+
+    Json::array samples;
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto loaded = group.ExecuteModel(load);
+        Check(loaded.rankFeatures.size() == 2 && supports(loaded.rankFeatures[0]) == bool(pass) &&
+              supports(loaded.rankFeatures[1]) && supports(loaded.enabled) == bool(pass),
+              "wrong sampling capability after load");
+
+        ExecutorCommand begin{ExecutorOp::BeginRequest, {{uint8_t(30 + pass)}, 1}};
+        begin.capacity = 8;
+        begin.prompt = {2, 5, 7};
+        begin.sampling.temperature = 1;
+        begin.sampling.topK = 1;
+        ExecutorCommand plan{ExecutorOp::ExecuteBatch, begin.key};
+        plan.phase = Phase::Prefill;
+        plan.count = 3;
+        plan.step = 1;
+        if (!pass) {
+            group.Ping();
+            refuse([&] { submit(begin); });
+            group.Ping();
+            if (!ep) {
+                auto restore = begin;
+                restore.key.generation = 2;
+                auto first = plan;
+                first.key = restore.key;
+                Check(IsRecomputeStart(restore, first), "invalid restore case");
+                refuse([&] { group.ExecuteRestoreBatchAsync(restore, {first}, nullptr).get(); });
+                group.Ping();
+            }
+            for (size_t rank = 0; rank < 2; ++rank) {
+                const auto usage = group.QueryWorker(rank, {ExecutorOp::QueryState}).usage;
+                Check(!usage.slots && !usage.pages, "rejected request occupied GPU");
+                Miss(group, rank, begin.key, ExecutorCode::REQUEST_NOT_FOUND);
+            }
+            begin.sampling = {};
+        }
+
+        const auto started = submit(begin);
+        Check(started.usage.slots == 1 && !started.usage.pages && !started.computed &&
+              (!ep || started.expertOwner == 0), "wrong greedy admission or expert owner");
+        const auto batch = ep ? group.ExecuteRoutedBatchAsync({plan}).get() : group.ExecuteModelBatch({plan});
+        Check(batch.size() == 1 && batch.front().computed == 3 && batch.front().token < loaded.vocab &&
+              batch.front().usage.pages == 1 && (!ep || batch.front().expertOwner == started.expertOwner),
+              "unexpected result after admission");
+        samples.push_back(int(batch.front().token));
+        ExecutorCommand end{ExecutorOp::EndRequest, begin.key};
+        end.reason = FinishReason::LENGTH;
+        const auto released = submit(end);
+        Check(!released.usage.slots && !released.usage.pages, "request leaked");
+        Check(group.ExecuteModel({ExecutorOp::UnloadModel}).HasUsageFrom(2), "admission unload failed");
+    }
+    report["samples"] = std::move(samples);
+    report["model_type"] = load.modelType;
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
     Json::object report{{"status", "FAIL"}, {"backend", "process/qwen35-group"}};
     try {
         const std::string last = argv[argc - 1];
-        const bool contract = last.rfind("--contract=", 0) == 0;
+        const bool admission = last.rfind("--sampling=", 0) == 0;
+        const bool contract = admission || last.rfind("--contract=", 0) == 0;
         const auto type = contract ? last.substr(11) : "qwen3_5";
         Check(type == "qwen3_5" || type == "qwen3_5_moe" || type == "qwen3" || type == "qwen2_moe",
               "unsupported contract model");
@@ -214,6 +301,12 @@ int main(int argc, char **argv) {
         if (contract) report["backend"] = "process/model-contract";
         ProcessGroupOptions options;
         options.workerPath = argv[1];
+        if (admission) {
+            Check(end == 5 && (type == "qwen3_5" || type == "qwen3_5_moe"), "expected two admission devices");
+            options.expertParallel = type == "qwen3_5_moe";
+            options.expertRoundRobin = options.expertParallel;
+            options.heartbeatIntervalMs = 120000;
+        }
         if (contract) {
             options.startupModelType = type;
             options.startupModelDir = argv[2];
@@ -233,7 +326,8 @@ int main(int argc, char **argv) {
         Json::array devices;
         for (const auto &worker : workers) devices.push_back(worker.device);
         report["devices"] = devices;
-        Exercise(group, argv[2], workers.size(), report, extended, type);
+        if (admission) SamplingAdmission(group, argv[2], options.expertParallel, report);
+        else Exercise(group, argv[2], workers.size(), report, extended, type);
         group.Stop();
         Check(group.Workers().empty() && group.State() == ProcessGroupState::Stopped && group.LastError().empty(),
               "group shutdown failed");

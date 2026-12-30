@@ -87,6 +87,11 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
     }
     if (const auto *trace = std::getenv("WEAVEINFER_EXECUTOR_LIFETIME_TRACE"))
         traceLifetime = std::string_view(trace) == "1";
+    if (const auto *test = std::getenv("WEAVEINFER_TEST_GREEDY_FIRST_LOAD")) {
+        if (!traceLifetime || parallel.world != 2 || std::string_view(test) != "1")
+            throw std::invalid_argument("greedy admission check needs traced two-rank workers");
+        greedyFirstLoad = parallel.rank == 0;
+    }
     if (const auto *slots = std::getenv("WEAVEINFER_TRACE_DECODE_SLOTS"))
         traceDecodeSlots = slots[0] == '1' && !slots[1];
     if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"); dir && *dir) {
@@ -761,9 +766,14 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     };
                 }
             }
+            if (greedyFirstLoad && (cmd.mtp || graphRequested || auditSampling ||
+                                    benchmark != SamplingBenchmark::Disabled))
+                throw std::invalid_argument("greedy admission check requires ordinary eager execution");
             params.options.recordWarmup = [&](const WarmupMemory &sample) {
                 const auto rows = sampleTraceDir.empty() ? size_t(cmd.requestSlots) * sample.draftLimit : 0;
-                sampling = group.Samples() ? PlanSampling(sample.vocab, rows) : SamplingWorkspace{sample.vocab};
+                // 首次加载实际省去排序工作区。能力仍由分配结果决定，准入与设备检查不变。
+                sampling = group.Samples() && !greedyFirstLoad ? PlanSampling(sample.vocab, rows)
+                                                               : SamplingWorkspace{sample.vocab};
                 vocabulary.emplace(sample.vocab, device, vocabularyGroup.rank, vocabularyGroup.world,
                                    expertParallel ? nullptr : comm);
                 if (sampling.Bytes() > SIZE_MAX - vocabulary->Bytes())
@@ -987,6 +997,7 @@ void ExecutorWorker::Unload() {
     if (memory.AllocatedBytes())
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "outstanding worker memory"});
     executor.reset();
+    greedyFirstLoad = false;
     if (traceLifetime)
         WriteWorkerRecord("WORKER_EXECUTOR %u %d unload %s\n", unsigned(parallel.rank), int(getpid()), model.modelType.c_str());
     warmup = {};

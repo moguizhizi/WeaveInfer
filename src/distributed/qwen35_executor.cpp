@@ -2696,6 +2696,44 @@ private:
     }
 
     /**
+     * 仅在进度诊断下核对已同步的回退副本。直接比较设备源和目标的原始字节，
+     * 不对另一条前向路径应用逐位相同的要求。按层复用临时主机缓冲区，不导出第二份快照。
+     * @param req 尚未提交新进度的请求，其已确认位置是本次验证的起点。
+     * @param state 本轮验证持有的卷积窗口与递归矩阵快照。
+     * @param slot 恢复使用的快照序号，由验收端按实际保留的输入长度独立复核。
+     */
+    void TraceRollback(const Request &req, const Qwen3_5Model::ProcessVerification &state, uint32_t slot) const {
+        std::vector<uint8_t> expected, actual;
+        size_t checked = 0;
+        auto compare = [&](const Data &live, const Data &saved, size_t layer, const char *part) {
+            const size_t bytes = saved.GetBytes();
+            if (!bytes || bytes != live.GetBytes() || saved.cudaData == live.cudaData ||
+                saved.isLinearAttentionTransposed != live.isLinearAttentionTransposed)
+                throw std::runtime_error("invalid Qwen3.5 rollback layout at layer " + std::to_string(layer));
+            expected.resize(bytes);
+            actual.resize(bytes);
+            RequireWorkerCuda(cudaMemcpy(expected.data(), saved.cudaData, bytes, cudaMemcpyDeviceToHost),
+                              "read Qwen3.5 verification snapshot");
+            RequireWorkerCuda(cudaMemcpy(actual.data(), live.cudaData, bytes, cudaMemcpyDeviceToHost),
+                              "read Qwen3.5 restored state");
+            if (actual != expected)
+                throw std::runtime_error("Qwen3.5 rollback copy mismatch at layer " + std::to_string(layer) + " " + part);
+            ++checked;
+        };
+
+        for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
+            if (plan.layerPlanId[i] != 'L') continue;
+            const auto &live = req.cache->layers.at(i);
+            const auto &saved = state.states.at(i).at(slot);
+            compare(live.first, saved.first, i, "convolution");
+            compare(live.second, saved.second, i, "recurrent");
+        }
+        std::fprintf(stderr, "QWEN35_ROLLBACK_COPY %llu %llu %u %u %zu\n",
+                     static_cast<unsigned long long>(req.handle),
+                     static_cast<unsigned long long>(req.params.key.generation), req.position.Confirmed(), slot, checked);
+    }
+
+    /**
      * 仅在部分接受时恢复请求持有的三类缓存。先检查所有后缀页，再同步完成本卡两份状态的复制。
      * @param req 仍处于等待确认状态的请求。
      * @param state 已校验的独占快照，按本请求内有效前缀选择。
@@ -2735,6 +2773,7 @@ private:
             restore(layers[i].second, snapshot.second);
         }
         RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "confirm Qwen3.5 verification rollback");
+        if (!progressTraceDir.empty()) TraceRollback(req, state, slot);
 
         for (auto *part : caches) {
             while (part->pageIndex.size() > keep) {

@@ -2,9 +2,11 @@
 """Qwen3.5 稠密 TP1 连续批处理。分别检查客户端协商、原生调度器和设备生成，模拟结果不用于设备验收。"""
 
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
+from unittest.mock import patch
 
 from run_http_admission import require
 from run_process_tp import run_case
@@ -112,6 +114,28 @@ def fixture(directory, name, row):
     require(valid, "accepted invalid admission limits")
 
 
+@contextmanager
+def submit_together(session, width, first):
+    """/** 合成 MoE 短请求组使用一次写入，保留原始帧和提交顺序。真实组批仍由调度器决定。
+     * @param session 独立常驻会话。每个请求先正常登记，写入只合并该组完整的生成帧。
+     * @param width 请求数。会话提交锁保护帧顺序，收集时不能持锁等待其他发送者。
+     * @param first 首帧已登记的通知，允许同组其他客户端提交。
+     */"""
+    frames = []
+    send = session._responses._send
+
+    def collect(frame):
+        require(len(frames) < width and json.loads(frame[4:])["op"] == "generate", "unexpected frame")
+        frames.append(frame)
+        first.set()
+        if len(frames) == width:
+            send(b"".join(frames))
+
+    with patch.object(session._responses, "_send", collect):
+        yield
+    require(len(frames) == width, "incomplete submission")
+
+
 def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=False, mtp=0, budget=17,
                    trace_scores=False, verification_batch=0, pressure_rank=None, qwen3_batch=False,
                    qwen2_moe_batch=False, moe_fixture=False):
@@ -159,15 +183,13 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
         # 同时运行三个长短不一的请求，待短请求退出后复查长请求是否能恢复多位置验证。
         for request, length in zip(requests, (9, 15, 22), strict=True):
             request["max_new_tokens"] = length
-    staged_short = verification_batch and not moe_fixture
     if verification_batch:
         require(mtp == 4 and verification_batch in (2, 3, 4), "verification test shape")
         # 先留足四个候选的位置，第二组反转提示顺序并将验证长度收窄到三。
         group = [dict(requests[0], token_ids=[i + 3]) for i in range(verification_batch)]
         requests = [dict(item, max_new_tokens=15) for item in group]
         requests.extend(dict(item, max_new_tokens=4) for item in reversed(group))
-    if staged_short:
-        # 稠密模型先让短输出组的首行独占四轮 Prefill 预算，其余行在此期间提交。
+        # 先让短输出组的首行独占四轮 Prefill 预算，其他行可在此期间到达。
         # 第五轮每行恰剩一个输入位置，随后可共同验证两个候选，无需等待线程同时到达。
         leader = requests[verification_batch]
         leader["token_ids"] = leader["token_ids"] * (4 * budget + 1)
@@ -207,7 +229,8 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
     session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker", model,
                                   ",".join(map(str, devices)), directory / "session", environment=env,
                                   online=True, max_batch=concurrency, cuda_graph=bool(verification_batch),
-                                  max_batched_tokens=budget, chunked_prefill_size=budget if staged_short else 16,
+                                  max_batched_tokens=budget, chunked_prefill_size=budget if verification_batch else 16,
+                                  timeout=60 if moe_fixture else 1800,
                                   mtp=mtp,
                                   qwen3_batch=qwen3_batch, qwen2_moe_batch=qwen2_moe_batch, **capacity)
     gate = Barrier(concurrency, timeout=15)
@@ -217,8 +240,8 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
     def run(i, concurrent):
         if concurrent:
             gate.wait()
-            if staged_short and i > verification_batch:
-                require(started.wait(15), "missing first Prefill load event")
+            if verification_batch and i > verification_batch:
+                require(started.wait(15), "missing first submission or Prefill load event")
         tokens = []
         result = session.generate(requests[i], on_token=tokens.append)
         require(result["token_ids"] == tokens and result["request"] == requests[i], "mismatched stream")
@@ -239,11 +262,13 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
         row["solo"] = [run(i, False) for i in range(len(requests))]
         row["batch"] = []
         for start in range(0, len(requests), concurrency):
-            if staged_short and start:
+            if verification_batch and start and not moe_fixture:
                 # 通过正式负载事件确认先行请求已计算，后续批次仍由调度器独立选择。
                 session.load_observer = lambda state: started.set()
-            jobs = [pool.submit(run, i, True) for i in range(start, start + concurrency)]
-            row["batch"].extend(job.result() for job in jobs)
+            together = moe_fixture and verification_batch and start
+            with submit_together(session, concurrency, started) if together else nullcontext():
+                jobs = [pool.submit(run, i, True) for i in range(start, start + concurrency)]
+                row["batch"].extend(job.result() for job in jobs)
     require(session.process_group_reaped, "native workers not reaped")
     return vocab, tokenizer
 

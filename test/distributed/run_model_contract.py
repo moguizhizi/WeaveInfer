@@ -19,7 +19,7 @@ from weaveinfer.qwen3_process_chat import model_output_spec
 from weaveinfer.qwen3_process_session import GenerationCancelled, Qwen3ProcessSession
 
 
-WORLDS = {f"{path}_tp{world}": world for world in (1, 2) for path in ("worker", "contract")}
+WORLDS = {f"{path}_tp{world}": world for world in (1, 2, 4) for path in ("worker", "contract")}
 BACKENDS = {"qwen3": "qwen3_batch", "qwen2_moe": "qwen2_moe_batch", "qwen3_5": "qwen35",
             "qwen3_5_moe": "qwen35_moe", "qwen3_5_moe_text": "qwen35_moe"}
 
@@ -28,6 +28,35 @@ def check_load(log, world, row):
     """/** 按本次设备顺序核对每卡仅完成一次执行器加载，保留 Rank 与可见设备编号。 */"""
     ready = row["loads"] = sorted(re.findall(r"^WORKER_MANAGED_READY rank=(\d+) gpu=(\d+) ", log, re.M))
     require(ready == [(str(i), str(i)) for i in range(world)], "missing or duplicate executor load")
+    kind = row["model_type"]
+    selected = "qwen3_5_moe" if kind == "qwen3_5_moe_text" else kind
+    native = row["case"].startswith("worker_")
+    # 常驻会话包含一条基准、两对并发请求和一条复用对照。独立命令用例另按提交的请求对数校验。
+    count = (4 if selected == "qwen3_5" else 2) if native else 2 + 2 * len(row["pairs"])
+    records = row["lifetime"] = [line.split()[1:] for line in log.splitlines() if line.startswith("WORKER_EXECUTOR ")]
+    require({int(r[0]) for r in records} == set(range(world)) and len({r[1] for r in records}) == world,
+            "worker rank or process mismatch")
+
+    for rank in range(world):
+        events = [(int(pid), op, value) for r, pid, op, value in records if int(r) == rank]
+        pid = events[0][0]
+        if not native:
+            require(pid == row["ready"]["workers"][rank]["pid"], "executor owner changed")
+        require(pid > 0 and events[0] == (pid, "create", selected) and events[-1] == (pid, "unload", selected),
+                "wrong factory or unload")
+        live = begins = batches = peak = 0
+        for actual, op, value in events[1:-1]:
+            require(actual == pid and op in ("begin", "batch", "end"), "recreated worker or executor")
+            if op == "batch":
+                require(0 < int(value) <= live, "batch outside active request lifetime")
+                batches += 1
+            else:
+                require(int(value) == live, "unexpected active request count")
+                begins += op == "begin"
+                live += 1 if op == "begin" else -1
+                require(0 <= live <= 2, "invalid lifetime")
+                peak = max(peak, live)
+        require(live == 0 and peak == 2 and begins == count and batches > 1, "incomplete reuse")
 
 
 def probe(args, directory, row, *, peer=False):
@@ -46,7 +75,8 @@ def probe(args, directory, row, *, peer=False):
         registered = "qwen3_5_moe" if kind == "qwen3_5_moe_text" else kind
         cmd = [str(build / "weaveinfer_qwen35_group_check"), str(build / "weaveinfer_tp_worker"),
                str(model), *map(str, range(world)), "--contract=" + registered]
-        data = row["wire"] = run_case(row["case"], cmd, directory, 300)
+        data = row["wire"] = run_case(row["case"], cmd, directory, 300,
+                                         environment=dict(os.environ, WEAVEINFER_EXECUTOR_LIFETIME_TRACE="1"))
         require(data["status"] == "PASS", data.get("reason", "worker command failed"))
         check_load((directory / (row["case"] + ".stderr.log")).read_text(), world, row)
         require(data["backend"] == "process/model-contract" and data["model_type"] == registered and
@@ -73,6 +103,7 @@ def probe(args, directory, row, *, peer=False):
     session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker", model,
                                   ",".join(map(str, range(world))), directory / "session",
                                   environment=dict(os.environ, WEAVEINFER_GENERATION_PROGRESS_TRACE="1",
+                                                   WEAVEINFER_EXECUTOR_LIFETIME_TRACE="1",
                                                    WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR=str(directory)),
                                   online=True, max_batch=2, max_batched_tokens=17, chunked_prefill_size=16,
                                   timeout=240, qwen3_batch=kind == "qwen3", qwen2_moe_batch=kind == "qwen2_moe")

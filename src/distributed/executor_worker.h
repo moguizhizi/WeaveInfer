@@ -76,6 +76,7 @@ private:
     SamplingWarmup warmup;                      ///< 仅独立计时使用的本卡预热结果，卸载时清空。
     const SamplingGroup group;                  ///< 本组固定的计算和广播职责，不随批次更换。
     std::optional<VocabularyLogits> vocabulary;   ///< 预热时建立，加载后核对本卡词表，卸载时清空。
+    bool traceLifetime{};                        ///< 仅在显式验收时逐卡记录工厂调用和接口边界，随本 Worker 固定。
     ExecutorRegistry registry;                   ///< 启动时注册的模型类型。
     std::unique_ptr<IModelExecutor> executor;     ///< 成功加载后持有至卸载确认。
     uint32_t mtpLimit{};                         ///< 本卡加载时确认的预测上限，卸载时清零。

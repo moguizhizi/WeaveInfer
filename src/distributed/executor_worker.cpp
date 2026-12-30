@@ -85,6 +85,8 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
         if (parallel.world == 1)
             qwen35_moe::Register(registry, startup ? std::move(startup->moe) : nullptr, nullptr, host);
     }
+    if (const auto *trace = std::getenv("WEAVEINFER_EXECUTOR_LIFETIME_TRACE"))
+        traceLifetime = std::string_view(trace) == "1";
     if (const auto *slots = std::getenv("WEAVEINFER_TRACE_DECODE_SLOTS"))
         traceDecodeSlots = slots[0] == '1' && !slots[1];
     if (const auto *dir = std::getenv("WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"); dir && *dir) {
@@ -358,6 +360,8 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
     submitted.expertRows = expertRows;
     submitted.allowInputRejection = !verify && !graphRows && parallel.world == 1 && plans.size() > 1 && !eligible &&
                                     original.empty() && !releasing;
+    if (traceLifetime)
+        WriteWorkerRecord("WORKER_EXECUTOR %u %d batch %zu\n", unsigned(parallel.rank), int(getpid()), plans.size());
     auto submission = Require(executor->ExecuteBatch(submitted));
     return pending.Start(std::move(submission.completion),
         [this, plans = std::move(plans), original = std::move(original), skipped, bindings, allocation = output,
@@ -623,6 +627,8 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
     params.accepted = cmd.step;
     if (cmd.restoreLimit) params.restore = RestorePlan{cmd.restoreLimit, {}, cmd.restorePages};
     const auto replay = cmd.step && cmd.restoreLimit ? params.input : TokenBufferRef{};
+    if (traceLifetime)
+        WriteWorkerRecord("WORKER_EXECUTOR %u %d begin %zu\n", unsigned(parallel.rank), int(getpid()), active.size());
     auto begin = executor->BeginRequest(std::move(params));
     return pending.Start(std::move(begin), [this, cmd = std::move(cmd), slot, history, replay](BeginInfo info) mutable {
         prefixVote.Confirm();
@@ -717,6 +723,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 (cmd.modelType != "qwen3_5" || cmd.mtp || cmd.prefix))
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Group, "unsupported sampling audit"});
             auto candidate = Require(registry.Create(cmd.modelType));
+            if (traceLifetime)
+                WriteWorkerRecord("WORKER_EXECUTOR %u %d create %s\n", unsigned(parallel.rank), int(getpid()), cmd.modelType.c_str());
             const auto device = parallel.device;
             LoadParams params{cmd.modelDir, cmd.modelType, parallel, {ContextPages(cmd.contextLimit), cmd.requestSlots, 0}, {}, {"text", "greedy"}};
             if (expertParallel) params.required.push_back("expert_parallel");
@@ -906,6 +914,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             // 仅测试指定 UUID 的在途通知。将首轮取结果延迟至事件循环，仍由执行器判定归还成败。
             const auto *defer = std::getenv("WEAVEINFER_TEST_DEFER_RELEASE_UUID");
             const bool deferOnce = defer && std::string_view(defer) == RequestIdText(cmd.key.uuid).data();
+            if (traceLifetime)
+                WriteWorkerRecord("WORKER_EXECUTOR %u %d end %zu\n", unsigned(parallel.rank), int(getpid()), active.size());
             auto end = executor->EndRequest({cmd.key, cmd.reason});
             releasing.emplace(std::move(cmd), std::move(end));
             if (deferOnce) return {};
@@ -977,6 +987,8 @@ void ExecutorWorker::Unload() {
     if (memory.AllocatedBytes())
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "outstanding worker memory"});
     executor.reset();
+    if (traceLifetime)
+        WriteWorkerRecord("WORKER_EXECUTOR %u %d unload %s\n", unsigned(parallel.rank), int(getpid()), model.modelType.c_str());
     warmup = {};
     model = {};
     prefixVote = PrefixParticipation();

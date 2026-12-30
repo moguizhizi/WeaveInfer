@@ -1898,6 +1898,10 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 
 Qwen3 兼容入口的 C++ 协调器分别报告空输入、零生成长度和超出上下文。前两项拒绝时须无执行步、无活动缓存，原组仍可接单。[Python 常驻测试](../../test/distributed/run_qwen3_session.py)按各卡实际页长构造跨页请求，对照冷启动、命中后重算末位置和取消后流式复用。固定种子的生成序列与单卡强制回放的分数分开核对。[Decode 测试](../../test/distributed/run_qwen3_decode.py)使用固定输入步骤，单独记录有限值超差、形状异常和非有限值。分层回载取消使用[独立观测进程](../../test/distributed/run_hicache_cancel.py)，Python 从 Makefiles 或 Ninja 提取构建参数，仅替换观测进程的 C++ 分页对象。正式 Worker 及其依赖保留原样。
 
+**Qwen3 兼容入口的初始化与应答检查**。C++ [执行器](../../src/distributed/qwen3_executor.cpp)在恢复前检查请求容量、物理页和输入词表，避免把非法输入归为全组恢复失败。初始查询可以尚未建池，首次有效前向后逐卡确认页长和容量。请求级错误说明错误归属，旧协议仍按通信约定结束失败组。
+
+[Python 前缀回归](../../test/distributed/run_qwen3_prefix_cache.py)的 `--check-order` 仅在独立结果目录按原 Ninja 参数编译观测 Worker，正式二进制保持不变。它在首批前后走执行器原接口，验证非法指令不推进状态。[C++ 检查入口](../../tools/src/tp_decode_check.cpp)从活动组尝试生成并核对原请求，另起一组检查首个回调之后的过期应答。只修改测试进程的回复序号，设备计算、NCCL 和协调器沿用原路径。
+
 <a id="qwen3-resident-batch"></a>
 
 #### Qwen3 稠密常驻多请求

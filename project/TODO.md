@@ -299,7 +299,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 **M3 测试进度**　[完整计划](../docs/tp/M3_TEST_PLAN.md) · [聊天简报与汇总规则](../docs/tp/M3_TEST_PLAN.md#reporting)
 
-**本轮进度**　已判定 **25/25 组**，通过 **25/25 组**，最后一批 **5/5**，本轮收尾。下表各列填场景组号，每个组号只在一列。已有历史验收仍以原条目为准。部分用例通过时保留对应条目结论，不能提前把整组移入通过列。
+**本轮进度**　已判定 **25/25 组**，通过 **25/25 组**，最后一批 **5/5**，本轮场景及补验已收尾。下表各列填场景组号，每个组号只在一列。已有历史验收仍以原条目为准。部分用例通过时保留对应条目结论，不能提前把整组移入通过列。
 
 | 测试阶段 | 待执行 | 执行中 | 通过 | 失败 | 暂挂 | 受阻 |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -321,8 +321,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 **交付评审（2026-12-30）**　建议先交接 V100 上显式启用进程后端的 Qwen3.5-4B FP16 Eager 主流程，按 TP1、TP2、TP4 各自实测负载说明范围。Graph、MTP、恢复及兼容路径仅按独立用例交付。保留默认入口和旧后端，遵循[分阶段约定](../docs/tp/QWEN35_PROCESS_MIGRATION.md#delivery-scope)。
 
-- 本次核对 25 个场景组表格直接列出的 83 个不同编号。该范围不含表外新增的补测子项和全部历史待办，不能据此计算项目完成率。[故障重算](#tp-04as2)和[混合交付中断](#tp-04as3)已按层补验。已补[通信协议与执行接口](#m3-contract-retest)的批内异常、应答归属和超时。分模型范围按原子项记录。
-- [协调进程旧组回收](#tp-04at2)和[提交中断](#tp-04at7)已验范围保留。设备不可确认、[故障组无法回收](#tp-04ar1)需隔离环境。[调度搜索上限](#tp-04l8c)的服务性能需单独测量。第 18 组依据[补齐](#tp-04ak2)及[回退](#tp-04al4)原验收摘要与用例清单关联四个多卡子项，未重跑，第 20、21 组补测沿用原组号，均不重复计组。
+- 本次核对 25 个场景组表格直接列出的 83 个不同编号。75 项验收成功，5 项部分通过，1 项仅正常回收通过，2 项真实设备故障未验收。该范围不含表外新增的补测子项和全部历史待办，不能据此计算项目完成率。[故障重算](#tp-04as2)和[混合交付中断](#tp-04as3)已按层补验。已补[通信协议与执行接口](#m3-contract-retest)的批内异常、应答归属和超时。分模型范围按原子项记录。
+- [协议](#tp-04q)和[模型接口](#tp-04b)尚缺跨模型字段对照及归还进行中再失败等实机条件。[贪心 MTP](#tp-04ao7)快照回退已核对，跨路径张量仍有差异。[调度搜索上限](#tp-04l8c)已测四档，需有长请求不可准入且短请求可准入的实际负载才能测越过队首的收益。
+- [提交中断](#tp-04at7)补齐排队和首次采样前的 TP2 实测。[协调进程旧组回收](#tp-04at2)仅正常回收通过，[故障组无法回收](#tp-04ar1)、设备安全不可确认及真实通信和上下文故障需专用隔离环境。第 18 组依据[补齐](#tp-04ak2)及[回退](#tp-04al4)原验收摘要与用例清单关联四个多卡子项，未重跑，第 20、21 组补测沿用原组号，均不重复计组。
 
 **接续记录**　首次判定顺序 01、02、03、04、06、05、07、09、08、10、12、13、11、14、15、23、16、17、18、20、21、19、22、25、24。实例 68911998 的工作目录为 `/workspace/m3`，先加载 `ops/activate` 再核对 `WeaveInfer/test/distributed/results/` 的在途进程、日志及退出码。18 复验解除暂挂，24 修复后两套长稳复验完成，25 性能仅记录基线。本轮任务均已退出。复测只改现状，问题计时和恢复条件随原验收项保存。
 
@@ -333,6 +334,13 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 - 主机与设备构建 `181dcba3`、`8ec5edbd`。主机并发用例 `1d733e88` 缺 Worker，补建 `f2e05c36` 后 `f52aa41d` 19/19。辅助构建 `ab72d2e9`、`b6b5810a`、`67d581ca` 均退出 0。控制重试 `039118b9` 30/30，候选场景四个连接收到 1、1、3、1 次，首次发送起 30010 ms 超时。另有批内心跳 `e4fee123` 20/20、交错归还 `4e14f58b` 7/7、交付 `c992cc09` 12/12。模拟对端不代表真实 CUDA/NCCL 故障。
 - 稠密输入、Decode、独占历史、原进程重载、末段完成及 MoE 单层全注意力首测依次为 `61fbba88`、`97867094`、`63244a1c`、`70d8f559`、`7cf7310a`、`8b2001bb`。原生检查退出 0，检查器误将启动输出计入结果。仅剥离首条回执前的已知提示，保留中途插行拒绝。对应复测 `51b4ba8f`、`fb2c58f5`、`8d6b5781`、`b6ec3447`、`b91a561d`、`f9ce8936` 均通过。合成检查 `e1af4e6c` 在用例数预检停止，复用合法样本覆盖预热，保留插行反例，`c846c79d` 28/28，连同主机和设备共 50 例。单卡混排、重入分别核对 16、6 行采样参数。MoE 为小型测试权重。旧代次检查沿用 `51aa2aa0`、`317f41fe`，两次均包含 `4d8456c43` 引入的拒绝和状态不变断言，未重复运行。
 - `a533ebbc` 主机 22/23。旧用例把 2049 当作越界，现行协议允许该位置。两处用例改用协议上界，不改模型上下文配置。主机与 CUDA 分别重建 `b956d6c1`、`5ab05e08`，`44ee7170` 23/23、`36c2acc5` 22/22，实机 `24b6e9f8` 2/2、`d9aa0093` 3/3 exact。
+
+**2026-12-30　模型接口、缓存和恢复补验**　服务器及环境同上。下列后台任务均已退出，复验通过项已核对退出码 0 和分项报告。原有场景不重复计数。
+
+- [空闲故障交接](#tp-04ar1a) `ebdcb432` 主机 32/32，含首尾卡退出、心跳超时和健康组隔离。[协调进程中断](#tp-04at7) `2082048a` 在 4B 双卡上验证排队、部分 Prefill 和半帧提交。上述退出路径不能代替真实 NCCL 或 CUDA 故障。
+- [专家组采样准入](#tp-04q12c) `ad622b83` 因缺少主机程序未进入检查。补建 `b53893a3` 后，`65fc1295` 22/22，单卡加载回执 `111354ff` 19/19。四卡共同支持时允许随机采样，首卡、末卡或所有卡缺少能力时拒绝随机请求，贪心请求仍获首个排队序号。非排队路径尚缺能正常加载但不提供随机采样的 Worker。
+- [逐池预检](#tp-04l20f)和[引用归还](#tp-04b15q)在服务器 CUDA 构建 `c3f904d6`、`67144b2d` 下执行主机检查。`a020ea15` 26/26、`9e5991f4` 21/21、`6bcfaed3` 18/18。[专家权重](#tp-04c4c2)与[归属容量](#tp-04l23o)主机复核 `9f6b24ea` 34/34、`2e35a670` 29/29。
+- [单卡小型 MoE 入口](#tp-04b15r) `60d1abfa` 13/13，其中普通前缀 6 项和 MTP 前缀 3 项冷、热输出均 exact。[4B 词表分片](#tp-04af) `0476b02f` TP2、TP4 2/2，每种拓扑各比较 8,939,520 个分数与相应的根卡汇总列，差异数、最大和平均绝对误差均为零。两套拓扑分别判定。
 
 **独立验收项**
 
@@ -347,7 +355,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | <a id="tp-03"></a>[TP-03](../docs/tp/IMPLEMENTATION_CHECKLIST.md#tp-03) | 分片 Embedding 显存与性能 | 待测量 | 待验证 | 未验收 | 功能通过后，对比显存、查表加通信及端到端性能 |
 | [TP-04](#tp-04) | [20.6 全项目移除旧线程推理后端](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段暂不开发，保留旧后端对照 | 待验证 | 未验收 | 全部保留能力验证通过并完成[默认切换](#tp-04j)后，保留[回滚版本](#tp-04au1)再移除。验收见 [TP-04AU1](#tp-04au1)～[TP-04AU14](#tp-04au14) |
 | [TP-04A](#tp-04a) | 线程后端依赖清单 | [已清点工厂显式分支及公开入口](../docs/tp/IMPLEMENTATION_CHECKLIST.md#process-entry-inventory)，其余模型和平台暂不开发 | 待核对 | 未验收 | 当前只核对交付范围内的依赖。保留其余模型、格式、平台、设备与入口的迁移清单 |
-| [TP-04A0](#tp-04a0) | M3 服务器磁盘空间保护 | 启动前和运行中监测磁盘与 inode，按规则轮换已结束结果 | 预检 149.9 GiB，长稳复验窗口最低 97.369 GiB。接口补验开始 99.943 GiB，最低 97.995 GiB，轮换后 98.057 GiB | 验收成功 | 未触发 15 GiB 预警。仅保留最近 5 条普通结果。 |
+| [TP-04A0](#tp-04a0) | M3 服务器磁盘空间保护 | 启动前和运行中监测磁盘与 inode，按规则轮换已结束结果 | 预检 149.9 GiB，长稳窗口最低 97.369 GiB。后续补测最低观测 95.908 GiB，最后轮换后 99.695 GiB | 验收成功 | 未触发 15 GiB 预警。仅保留最近 5 条普通结果。 |
 | <a id="m3-http"></a>M3-HTTP | [05 正式服务单卡生成](../docs/tp/M3_TEST_PLAN.md#m3-2) | 复用进程后端服务入口 | V100 单卡 HTTP 4/4，退出码 0，`20261230T072020Z_m3_http_05b411bb` | 验收成功 | 19 个输入 Token，贪心生成 16 个 Token。普通、流式、后续复用的正文、用量及终态 exact，SSE 仅一次 DONE，卸载成功且 Worker 退出 |
 | <a id="m3-cancel"></a>M3-CANCEL | [10 真实服务并发取消隔离](../docs/tp/M3_TEST_PLAN.md#m3-3) | 复用请求控制和在途取消路径 | bd45ad2c 服务 7/7，47ba05ba 设备 2/2，9e240b7d 主机 32/32 | 验收成功 | TP1 取消、断连、迟到输出隔离和正常请求复用。TP2/4 单列 TP-04S5 |
 | <a id="m3-soak"></a>M3-SOAK | [24 持续负载下的稳定性](../docs/tp/M3_TEST_PLAN.md#m3-8) | 修复 CUDA 设备算子归属，补常驻服务长稳用例 | TP1 `814235e4` 6629 请求、TP2 `8b2a7b57` 10052 请求，各 30 分钟，退出 0 | 验收成功 | [M3-24-RSS 定位及复验](#m3-24)。末 15 分钟各卡 Worker 主存和显存读数稳定，排空、取消和卸载通过。 |
@@ -355,15 +363,15 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04A1](#tp-04a1) | 进程迁移主机侧构建 | 已接构建目标 | 服务器 Release 构建成功 | 验收成功 | 两项主机产物已用于控制回归 |
 | [TP-04A2](#tp-04a2) | 稠密 Qwen3.5 单卡 CUDA 构建 | 已接构建目标 | CUDA 12.9 / SM70 编译链接通过 | 验收成功 | 生成以单卡实测为准 |
 | [TP-04B](#tp-04b) | 普通进程 TP 的统一模型执行接口 | 已接 Qwen3.5 稠密与 MoE 独立执行器。Qwen3、Qwen2 MoE 可显式启用普通 TP 常驻组批，保留原兼容入口。包括[七个接口的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles)、[执行器的创建、注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection)、[批次输入输出及异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io)和[11.4 接口参数、返回值与错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-signatures) | `762c34fd` 主机、`289abe9c` 单卡，补验真实终止错误及七指令混排 | 部分通过 | 保留分模型限制。[TP-04B10a](#tp-04b10a) 尚缺在途归还后再失败的实机证据。 |
-| [TP-04B1](#tp-04b1) | [11.1 请求上下文初始化与缓存恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已分离初始化，Qwen3 沿用原有前缀恢复，Qwen3.5 稠密执行器已接整页与混合状态恢复 | 待验证 | 未验收 | 核对缓存未命中和部分命中时的实际恢复进度，初始化期间不执行模型前向或采样 |
+| [TP-04B1](#tp-04b1) | [11.1 请求上下文初始化与缓存恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已分离初始化，Qwen3 沿用原有前缀恢复，Qwen3.5 稠密执行器已接整页与混合状态恢复 | 4B `bbb8029a` 初始化无页，`fece1164`、`8ba9c452` 冷热恢复，MoE `60d1abfa` | 部分通过 | 已核对恢复位置与后续输出。尚未逐模型独立跟踪初始化阶段内部前向及采样调用次数。 |
 | [TP-04B2](#tp-04b2) | [11.1 统一批次计算入口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已接单项批次与稠密 Qwen3.5 多请求混排 | `24b6e9f8` 单卡换序，`ce463c62` TP2、TP4 混排，结合第 07 组分块对照 | 验收成功 | 核对首次及后续 Prefill 分块、Decode 和混合批次统一按计划执行，首块只计算一次。混排结果见 [TP-04L26](#tp-04l26) |
-| [TP-04B3](#tp-04b3) | [11.2 模型执行器注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已确认共用 C++ 注册表和工厂，已接 C++ 工厂和精确注册键 | 待验证 | 未验收 | 核对各架构版本的稠密模型与 MoE 模型分别注册创建函数，Worker 按加载指令中的模型类型选择，无需在公共流程添加专属分支 |
-| [TP-04B4](#tp-04b4) | [11.2 本卡执行器的创建与复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-selection) | 已接各卡独立创建、常驻复用与卸载后重建 | 待验证 | 未验收 | 核对各卡独立创建，连续及并发请求复用各自卡上的实例。请求上下文隔离见 [TP-04L3b](#tp-04l3b) |
+| [TP-04B3](#tp-04b3) | [11.2 模型执行器注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已确认共用 C++ 注册表和工厂，已接 C++ 工厂和精确注册键 | 复核注册键，4B `bbb8029a`、小型 MoE `60d1abfa` 和未知类型 `37a0e9eb` | 部分通过 | 已核对 Qwen3.5 入口和错误类型拒绝。其他架构的每卡工厂选择未逐一取证。 |
+| [TP-04B4](#tp-04b4) | [11.2 本卡执行器的创建与复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-selection) | 已接各卡独立创建、常驻复用与卸载后重建 | `bbb8029a` 同组双请求及独立释放，`b6ec3447` 原进程卸载重载 | 部分通过 | 连续和并发行为有实测，尚缺各卡同一实例的创建次数记录。 |
 | [TP-04B5](#tp-04b5) | [11.2 卸载时销毁执行器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已接空闲销毁与原进程重载检查 | `b6ec3447` 稠密 TP1、TP2 原进程各两轮，2/2 | 验收成功 | 核对安全卸载后实例已销毁，重新加载时创建新实例。卸载指令和 Worker 存活见 [TP-04Q3](#tp-04q3) |
 | [TP-04B5a](#tp-04b5a) | 原进程两次加载与请求隔离 | 已补 TP1、TP2 设备专项 | `b6ec3447` 稠密 TP1、TP2 原进程各两轮，2/2 | 验收成功 | 重用请求键，检查第二次加载后无旧状态，逐步核对真实采样 |
 | [TP-04B6](#tp-04b6) | [11.2 未注册模型的加载错误](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已接未注册终止错误与真实单卡检查入口 | `37a0e9eb` TP1 未注册类型隔离 1/1 | 验收成功 | 核对错误指明模型类型，不创建其他类型的执行器，故障组不得报告就绪或接单 |
 | [TP-04B7](#tp-04b7) | [11.3 执行器的本卡批次输入](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已接本卡多请求的输入映射与采样槽位 | `f28d35f2` 混排 26/26、`c5cae182` 单卡映射、`ce463c62` TP2/TP4 混排 | 验收成功 | 逐请求核对实际 Token、位置、KV 页映射、上下文与采样位置，防止批次换序后错用其他请求的输入 |
-| [TP-04B8](#tp-04b8) | [11.3 采样位置与 GPU 端 Logits](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-batch-io) | 已接各卡有效词表分片和按行采样 | 待验证 | 未验收 | 核对中间 Prefill 分块无采样输出，需要生成的末块和 Decode 步分别提供对应的词表分片 |
+| [TP-04B8](#tp-04b8) | [11.3 采样位置与 GPU 端 Logits](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-batch-io) | 已接各卡有效词表分片和按行采样 | `bbb8029a` 中间分块、末块和 Decode，`0476b02f` TP2、TP4 逐卡分片及采样对照 | 验收成功 | 限 4B FP16 的实际混排、逐请求生成及逐卡词表范围。 |
 | [TP-04B9](#tp-04b9) | [11.3 执行器逐请求反馈进度](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已按完成回执核对逐请求进度，保留提交时的映射 | `ea2cda73` 主机 25/25、`ce463c62` TP2/TP4 混排进度、`e2ea517c` 提前续算 6/6 | 验收成功 | 对照计划与实际完成范围，核对 Worker 收到的进度和必要资源变化，未完成部分不得计入 |
 | [TP-04B10](#tp-04b10) | [11.3 执行器异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io) | 已接本地分类、跨进程终止错误与故障隔离，单卡 Prefill 越界、采样位置错误和普通 Decode 容量耗尽可保留其他行，稠密单卡已接独占线性历史缺失的预检隔离 | [批内拒绝](#tp-04b10c)、[真实代次冲突](#tp-04b10a)通过，集合通信故障未实测 | 部分通过 | 核对错误原因、受影响的请求、批次或通信组及结果有效性，禁止使用不完整的分数采样 |
 | [TP-04B10a](#tp-04b10a) | 真实进程执行终止错误 | 已接工作进程和协调器 | `352f4b4a` TP1、`e6574d7d` TP2 各 4/4，12 个 Worker 全部回收 | 部分通过 | 初始化、混排尾行、提前续算、交错归还首发号均已核对。实际归还当场报错，未覆盖返回进行中后再失败。 |
@@ -394,7 +402,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B11h](#tp-04b11h) | 稠密 TP1 批次末段完成 | 已接原线程流查询及设备用例 | `b91a561d` 稠密 TP1 两轮通过 | 验收成功 | 两次加载后逐步核对输出和确认位置 |
 | [TP-04B11i](#tp-04b11i) | 稠密 TP2 批次末段完成 | 已接原线程流查询及设备用例 | `b91a561d` 稠密 TP2 两轮通过 | 验收成功 | 逐卡检查回执，允许不同卡完成顺序不同 |
 | [TP-04B11j](#tp-04b11j) | 末段实际延迟完成 | 已记录每次是否遇到设备未就绪 | `b91a561d` 实测 TP1、TP2 延迟完成记录分别为 4、8 | 验收成功 | 立即完成不能代替延迟分支 |
-| [TP-04B12](#tp-04b12) | [11.4 公共执行错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-errors) | 已接 17 码映射、初始化冲突、批次预检与只读查询分类，其他异常待逐项核对 | 待验证 | 未验收 | 对照各错误条件核对错误码、影响范围与关联信息，各模型按相同语义反馈 |
+| [TP-04B12](#tp-04b12) | [11.4 公共执行错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-errors) | 已接 17 码映射、初始化冲突、批次预检与只读查询分类，其他异常待逐项核对 | 17 码往返及坏帧 `cbb5edc9`，TP1 和 TP2 终止错误 `352f4b4a`、`e6574d7d` | 部分通过 | 各模型产生全部错误码的实测范围有限，报文校验与真实故障分开判定。 |
 | [TP-04B12a](#tp-04b12a) | 公共执行错误报文合成检查 | Python 独立构造与解析 | 25/25 通过 | 验收成功 | 仅覆盖合成报文 |
 | [TP-04B12b](#tp-04b12b) | 公共执行错误主机编解码 | 已补 C++ 主机检查器与后台入口 | `cbb5edc9` C++ 报文 25/25，含 17 个合法、8 个异常输入 | 验收成功 | 对照逐字段往返及拒绝原因 |
 | [TP-04B12c](#tp-04b12c) | [批次预检与代次冲突](../docs/tp/IMPLEMENTATION_PLAN.md#executor-request-identity) | 已接 C++ 预检、错误回传和采样槽整体发布 | `8a4abfba` 错误帧 25/25，`68db1b7d` 预测计划 31/31 | 验收成功 | 核对原始请求键、错误范围和旧映射不变 |
@@ -413,18 +421,18 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B15i](#tp-04b15i) | [MoE 执行器记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-executor) | Python 独立重算与异常注入 | 14/14 模拟通过 | 验收成功 | 仅核对回执、四行或九行词表分数和数值告警分级 |
 | [TP-04B15j](#tp-04b15j) | [MoE 单卡执行器与抢占重入](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-executor) | 已接 C++ 工厂、独立执行器和设备完成事件 | `51aa2aa0` V100 单卡合成 MoE，整套 7/7，退出 0 | 验收成功 | 核对执行器预热、批次换序、旧代次回执、重算和归还。single、packed、mixed、split 的全词表分数无超差。 |
 | [TP-04B15k](#tp-04b15k) | [MoE 进程生成报告判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-native) | Python 路径与故障记录 | 16/16 模拟通过 | 验收成功 | 仅检查生成证据、三级接受规则和收尾报告 |
-| [TP-04B15l](#tp-04b15l) | [MoE 单卡权重加载回执](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-native) | 已接 C++ 协调器和主机检查器 | 待编译和主机验证 | 未验收 | 核对各层完整区间和错误回执触发单次卸载 |
+| [TP-04B15l](#tp-04b15l) | [MoE 单卡权重加载回执](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-native) | 已接 C++ 协调器和主机检查器 | `111354ff` 主机 4 种布局与 8 类错误回执 12/12 | 验收成功 | 核对各层完整区间和错误回执触发单次卸载 |
 | [TP-04B15m](#tp-04b15m) | [MoE 单卡进程命令行生成](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-native) | 已接正式 C++ 进程生成入口 | V100 单卡 9/9，`7f258f3a` | 验收成功 | 小模型 packed、single、split、mixed及 5 项 MTP，退出码 0 |
 | [TP-04B15n](#tp-04b15n) | [MoE 单卡 Python 显式入口与协议](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-entry) | Python 入口、会话和服务已接入 | 22/22 模拟通过 | 验收成功 | 仅验收 Python 参数、原生握手与模拟子进程收尾 |
 | [TP-04B15o](#tp-04b15o) | [MoE 单卡 Python 原生联调](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-entry) | 已有 4 个设备用例 | V100 单卡 13/13，`af2a69aa` | 验收成功 | 小模型常驻入口、预算、前缀恢复及关闭。未验证正式 MoE 容量或性能 |
 | [TP-04B15p](#tp-04b15p) | [MoE 本卡前缀入口与回执](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix) | Python 已接参数和能力检查 | 29/29 模拟通过 | 验收成功 | 含页和 Token 间隔、清缓存及不兼容组合 |
-| [TP-04B15q](#tp-04b15q) | [公共前缀页表引用归还](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix) | C++ 主机用例已补 | 0/1 待编译运行 | 未验收 | 两请求同时引用，清索引后逐次归还 |
-| [TP-04B15r](#tp-04b15r) | [MoE 单卡前缀恢复与生成](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix) | C++ 已接 GPU 状态快照和 KV 页复用 | 0/6 待编译及 GPU 验证 | 未验收 | 两种间隔、前缀变更、Decode 跨页及长块内多个快照 |
+| [TP-04B15q](#tp-04b15q) | [公共前缀页表引用归还](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix) | C++ 主机用例已补 | `9e5991f4` 主机双请求 1/1 | 验收成功 | 两请求同时引用，清索引后逐次归还 |
+| [TP-04B15r](#tp-04b15r) | [MoE 单卡前缀恢复与生成](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix) | C++ 已接 GPU 状态快照和 KV 页复用 | `60d1abfa` 小型 MoE 单卡 FP16 Eager，普通前缀 6/6 exact | 验收成功 | 两种间隔、前缀变更、Decode 跨页及长块内多个快照 |
 | [TP-04B15s](#tp-04b15s) | [MoE 单卡前缀与 MTP 组合入口](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-mtp) | Python 配置及会话已接 | 入口模拟 35/35 | 验收成功 | 含既有入口，仅模拟 |
-| [TP-04B15t](#tp-04b15t) | [MoE 前缀与预测加载回执](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-mtp) | C++ 协调器已接组合能力 | 0/1 待编译及主机运行 | 未验收 | 权重和页池核对 |
-| [TP-04B15u](#tp-04b15u) | [MoE 验证后发布前缀和实际恢复](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-mtp) | 已接保留位置、预测资格及可用页回报 | 0/3 待编译及 GPU 运行 | 未验收 | 分段、全接受、跨页回退 |
+| [TP-04B15t](#tp-04b15t) | [MoE 前缀与预测加载回执](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-mtp) | C++ 协调器已接组合能力 | `111354ff` 主机 MTP 与前缀组合 1/1，套件 19/19 | 验收成功 | 权重和页池核对 |
+| [TP-04B15u](#tp-04b15u) | [MoE 验证后发布前缀和实际恢复](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-mtp) | 已接保留位置、预测资格及可用页回报 | `60d1abfa` 小型 MoE 单卡分段、全接受及跨页拒绝后复用 3/3 exact | 验收成功 | 分段、全接受、跨页回退 |
 | [TP-04B15v](#tp-04b15v) | [单卡 MoE 分层前缀入口](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-tiers) | 已接 Python 启动配置及逐卡核对 | 模拟 10/10 | 验收成功 | 仅参数、会话回执与异常拒绝 |
-| [TP-04B15w](#tp-04b15w) | [单卡 MoE 直接页表回载预检](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-tiers) | C++ 已接驻留保护、补页及撤销 | 0/13 待编译及主机运行 | 未验收 | 两池引用、淘汰数和后续追加 |
+| [TP-04B15w](#tp-04b15w) | [单卡 MoE 直接页表回载预检](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-tiers) | C++ 已接驻留保护、补页及撤销 | `a020ea15` 主机独立页表 13/13 | 验收成功 | 两池引用、淘汰数和后续追加 |
 | [TP-04B15x](#tp-04b15x) | [单卡 MoE 分层回载生成](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix-tiers) | 已接主机、磁盘及 Graph 注册 | 5bcaa3d9 单卡 4/4 exact | 验收成功 | 自建 MoE，主机与磁盘回载及冷重算 |
 | [TP-04B16](#tp-04b16) | Qwen3 请求初始化与首次 Prefill 分离 | 已拆分 Worker 内调用，保留原协议 | 未编译 | 未验收 | 核对前缀恢复、首个输出、重复执行拒绝和取消清理 |
 | [TP-04B17](#tp-04b17) | Qwen3 接入统一执行接口 | 普通 TP Worker 已接入七项操作，保留旧协议与主机采样兼容 | 未编译 | 未验收 | 用正式 Worker 核对各卡分片、前缀恢复、取消收尾、清理及重载 |
@@ -472,11 +480,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04C4b2](#tp-04c4b2) | [进程双卡 MLP 与单卡完整计算对照](../docs/tp/IMPLEMENTATION_PLAN.md#dense-output) | 已接逐层同输入对照 | 待 TP2 设备验证 | 未验收 | 核对本卡贡献、各卡归约结果、全宽参考和残差只加一次 |
 | [TP-04C4c](#tp-04c4c) | [15.9 Qwen3.5 MoE 路由专家权重分配](../docs/tp/QWEN35_PROCESS_MIGRATION.md#parallel-weight-layout) | 已接读取、传输和 EP 回执核对及多卡进程组，已接 C++ 生成与 Python 入口 | 待验证 | 未验收 | 逐层核对各组内 Rank 实际加载的专家编号及完整权重，路由专家无遗漏、无重复 |
 | [TP-04C4c1](#tp-04c4c1) | [MoE 逐卡权重审计夹具](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-shards) | Python 原始区间与损坏证据核对 | 16/16 模拟通过 | 验收成功 | 覆盖打包、分离、非整除和空专家卡，识别错卡、错行、缺失和多读 |
-| [TP-04C4c2](#tp-04c4c2) | [MoE 主机读取及错误拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-shards) | 已实现独立 C++ 读取器和检查入口 | 待编译验证 | 未验收 | 逐卡核对专家和复制权重的源区间及完整字节，非法布局或超出单张量预算须拒绝 |
+| [TP-04C4c2](#tp-04c4c2) | [MoE 主机读取及错误拒绝](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-shards) | 已实现独立 C++ 读取器和检查入口 | `9f6b24ea` 主机 34/34，复核历史 `1199ec9c` | 验收成功 | 逐卡核对专家和复制权重的源区间及完整字节，非法布局或超出单张量预算须拒绝 |
 | [TP-04C4c3](#tp-04c4c3) | [MoE 设备权重回读判定](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-device-weights) | Python 合成设备记录 | 16/16 模拟通过 | 验收成功 | 仅验证目标内容、布局、计费和绑定证据判读 |
-| [TP-04C4c4](#tp-04c4c4) | [MoE 单卡设备权重加载与卸载](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-device-weights) | 已接 C++ 设备权重库和 CUDA 回读检查 | 待编译及 GPU 验证 | 未验收 | 按 EP 身份逐一回读，核对完整设备矩阵、失败清理、释放及精确预算重载 |
+| [TP-04C4c4](#tp-04c4c4) | [MoE 单卡设备权重加载与卸载](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-device-weights) | 已接 C++ 设备权重库和 CUDA 回读检查 | `351785a6` V100 单卡 15/15，按模拟 EP 身份核对设备权重与预算重载 | 验收成功 | 按 EP 身份逐一回读，核对完整设备矩阵、失败清理、释放及精确预算重载 |
 | [TP-04C4c5](#tp-04c4c5) | [EP 专家回执展开与源区间核验](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-receipt) | Python 独立判读 | 15/15 模拟通过 | 验收成功 | 按原始张量比对，覆盖非整除分配、空专家卡与错误记录 |
-| [TP-04C4c6](#tp-04c4c6) | [EP 权重回执编解码与失败处置](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-receipt) | 已接 C++ 协调器及主机检查器 | 待编译及主机验证 | 未验收 | 按连接核对本卡专家和复制权重，完整加载失败只卸载一次，部分加载隔离 |
+| [TP-04C4c6](#tp-04c4c6) | [EP 权重回执编解码与失败处置](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-ep-receipt) | 已接 C++ 协调器及主机检查器 | `65fc1295` 主机 5 种布局、7 种异常 12/12 | 验收成功 | 按连接核对本卡专家和复制权重，完整加载失败只卸载一次，部分加载隔离 |
 | [TP-04C4d](#tp-04c4d) | [15.9 MoE Token 路由与结果回传](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ep-weights) | 已接入整模型前向，待正式服务验证 | 待验证 | 未验收 | 核对本地及跨卡专家选择、路由信息和返回结果与原请求、Token 一一对应，合并结果与参考一致 |
 | [TP-04C4d1](#tp-04c4d1) | [专家回传记录判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-routes) | Python 合成证据 | 24/24 模拟通过 | 验收成功 | 仅验证位置、填充、故障判定和张量告警 |
 | [TP-04C4d2](#tp-04c4d2) | [单层专家路由与多进程回传](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-routes) | 已接 C++、CUDA C++、NCCL 单层实现和独立进程检查 | 待编译及 GPU 验证 | 未验收 | 核对 EP1、EP2、EP4 下本地与远端贡献、空闲卡、共享分支及数值故障 |
@@ -732,7 +740,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L17b1](#tp-04l17b1) | 本卡页池计数证据判定 | 已接 Python 合成证据 | 26/26 通过 | 验收成功 | 核对 12 组计数和 14 组负例，仅限报告判定 |
 | [TP-04L17b2](#tp-04l17b2) | 页池试算、确认与实际领页 | 已补 12 项 C++ 主机用例 | 待编译及主机执行 | 未验收 | 复用物理页管理器与本卡前缀索引，不含 CUDA 写入 |
 | [TP-04L17b3](#tp-04l17b3) | 回收容量和调度报告判定 | Python 合成记录 | 29/29 通过 | 验收成功 | 含共享页归还的模拟报告及异常证据识别 |
-| [TP-04L17b4](#tp-04l17b4) | 本卡双指标与追加预检的一致性 | 已写 5 项 C++ 主机用例 | 待编译及运行 | 未验收 | 两池瓶颈不同、传输、活动引用和逻辑上限 |
+| [TP-04L17b4](#tp-04l17b4) | 本卡双指标与追加预检的一致性 | 已写 5 项 C++ 主机用例 | `9e5991f4` 双池与逻辑限额 5/5 | 验收成功 | 两池瓶颈不同、传输、活动引用和逻辑上限 |
 | [TP-04L17c](#tp-04l17c) | [8.5.3 回收确认与容量更新](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-page-capacity) | 已接确认后更新及历史回执保护 | 待编译及 GPU 验证 | 未验收 | 归入空闲池后才允许分配，回收前后同一页不重复计数 |
 | [TP-04L17d](#tp-04l17d) | [8.5.3 逻辑预留对准入容量的影响](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-page-capacity) | 已接空闲量、本轮追加、增长预留和等待保护 | 待编译及 GPU 验证 | 未验收 | 核对准入时排除当前请求无权使用的额度，物理页统计不因预留改变 |
 | [TP-04L18a](#tp-04l18a) | [8.5.4 GPU 前缀页只读引用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefix-budget) | 已接 Qwen3.5 稠密完整页共享及逐卡来源核对 | 待编译及 GPU 验证 | 未验收 | 核对引用计数、物理页复用和后续追加页的写入范围 |
@@ -751,7 +759,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L18d3](#tp-04l18d3) | TP2 领取前失效与安全清理 | 已补 5 组正式设备对照 | 76561f6e 5/5 exact | 验收成功 | 单卡和两卡失效、冷启动和再次失效，逐卡撤销及安全重算 |
 | [TP-04L19a](#tp-04l19a) | [8.6.1 KV 页不足时优先缩小 Prefill 分块](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-prefill-shrink) | 已接[驻留前缀下的逐卡空闲量与缩块](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-prefill) | 待编译及 GPU 验证 | 未验收 | 核对最大合法块长，能缩块执行时保留缓存 |
 | [TP-04L19a1](#tp-04l19a1) | 逐轮缩块记录判定 | 已接 Python 合成证据 | 32/32 通过 | 验收成功 | 仅含预期长度、预算和异常记录判定 |
-| [TP-04L19a2](#tp-04l19a2) | 缩块、空闲量回执及提交顺序 | 已补 18 项 C++ 主机用例 | 待编译及主机执行 | 未验收 | 核对正式生成调度、四卡模拟回执、旧帧、非法证据与图 42 |
+| [TP-04L19a2](#tp-04l19a2) | 缩块、空闲量回执及提交顺序 | 已补 18 项 C++ 主机用例 | `6bcfaed3` 主机 18/18 | 验收成功 | 核对正式生成调度、四卡模拟回执、旧帧、非法证据与图 42 |
 | [TP-04L19a3](#tp-04l19a3) | 两卡页池压力记录判定 | 已接 Python 合成证据 | 24/24 通过 | 验收成功 | 核对 6 组逐层记录与 18 组损坏证据，不代表实际回收 |
 | [TP-04L19a4](#tp-04l19a4) | TP2 缩块、尾页与真实淘汰 | 已接 6 项常驻进程用例 | 2e40cdaa TP2 6/6 exact | 验收成功 | 逐卡缩块、淘汰、尾页及跨页 Decode |
 | [TP-04L19b](#tp-04l19b) | [8.6.1 缩块后的 KV 页与 Token 预算](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-prefill-shrink) | 已接缩块计费、撤回和 CPU 回载后空闲量，磁盘路径另验 | 待编译及 GPU 验证 | 未验收 | 按实际块长重算追加页数和计算量，保留必要回载页的预算 |
@@ -761,11 +769,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L20a](#tp-04l20a) | [8.6.2 最小执行需求与目标回收页数](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-demand-eviction) | 已按最小合法步长核算新增需求，普通文本无额外限制时最小一步 | 待编译及 GPU 验证 | 未验收 | 只补本轮最低需求的缺口，核对按整条目回收时的实际页数 |
 | [TP-04L20b](#tp-04l20b) | [8.6.2 淘汰候选页的安全检查](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-demand-eviction) | 已接驻留页引用、传输及索引检查，待真实传输验证 | 待编译及 GPU 验证 | 未验收 | 排除本轮计划复用、请求持有、在途访问、回收中和状态未知的页 |
 | [TP-04L20c](#tp-04l20c) | [8.6.2 避免无效淘汰](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-demand-eviction) | 已接[调度侧逐卡预算](../docs/tp/IMPLEMENTATION_PLAN.md#tp-kv-safe)及本卡全池预检 | 待编译及 GPU 验证 | 未验收 | 已知回收后仍有必需页池不能满足最低需求时，不为该请求淘汰缓存 |
-| [TP-04L20c1](#tp-04l20c1) | 回收后容量的回执与调度 | 已写 11 项 C++ 主机用例 | 待编译及运行 | 未验收 | 四卡模拟、预算交接和故障拒绝 |
-| [TP-04L20c2](#tp-04l20c2) | [单请求同步生成逐卡容量校验](../docs/tp/IMPLEMENTATION_PLAN.md#tp-direct-room) | 已接 C++ 同步入口及四卡故障用例 | 待编译及主机运行 | 未验收 | 核对非根卡余量、逻辑占用和归还异常后的隔离 |
+| [TP-04L20c1](#tp-04l20c1) | 回收后容量的回执与调度 | 已写 11 项 C++ 主机用例 | `9e5991f4` 回收容量 11/11，主机套件 21/21 | 验收成功 | 四卡模拟、预算交接和故障拒绝 |
+| [TP-04L20c2](#tp-04l20c2) | [单请求同步生成逐卡容量校验](../docs/tp/IMPLEMENTATION_PLAN.md#tp-direct-room) | 已接 C++ 同步入口及四卡故障用例 | `9e5991f4` 主机同步入口 4/4 | 验收成功 | 核对非根卡余量、逻辑占用和归还异常后的隔离 |
 | [TP-04L20d](#tp-04l20d) | [8.6.2 各 GPU Worker 独立回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-kv-demand-eviction) | 已接本卡独立预检及回收，待核对多卡差异 | 待编译及 GPU 验证 | 未验收 | 逐卡逐池核对不同缺口和回收动作，检查无额外全组同步屏障 |
 | [TP-04L20e](#tp-04l20e) | [回载与最小追加容量的模拟判读](../docs/tp/IMPLEMENTATION_PLAN.md#kv-reload-room) | 已补容量边界与证据错误 | Python 模拟 21/21 | 验收成功 | 仅验证页数、淘汰量和持有量的模拟记录 |
-| [TP-04L20f](#tp-04l20f) | [回载前逐池复核及引用解除](../docs/tp/IMPLEMENTATION_PLAN.md#kv-reload-room) | 已接 K、V 页池并补齐预检拒绝后的解绑和短前缀重试检查 | 待编译和主机运行 0/13 | 未验收 | 回载和最小追加同时可行才领取，不提前淘汰追加页，拒绝时无引用或旧绑定残留 |
+| [TP-04L20f](#tp-04l20f) | [回载前逐池复核及引用解除](../docs/tp/IMPLEMENTATION_PLAN.md#kv-reload-room) | 已接 K、V 页池并补齐预检拒绝后的解绑和短前缀重试检查 | `a020ea15` 主机张量描述符 13/13，套件 26/26 | 验收成功 | 回载和最小追加同时可行才领取，不提前淘汰追加页，拒绝时无引用或旧绑定残留 |
 | [TP-04L21](#tp-04l21) | [8.6.3 KV 页不足时的延迟执行](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-delay) | 常驻固定页池下，[新请求延后](#tp-04l21a)和[运行中请求暂缓调度](#tp-04l21c)已共用处理规则，采用[逐轮复查](#tp-04l21f)、[条件变量等待](#tp-04l21g)、[事件通知](#tp-04l21h)、[定时唤醒](#tp-04l21i1)和[无法推进时的处理规则](#tp-04l21j) | 待编译及验证 | 未验收 | 分项验证延迟执行及[归还期间独立续算](#tp-04l21l)。正式抢占策略见 [TP-04X](#tp-04x) |
 | [TP-04L21a](#tp-04l21a) | [8.6.3 新请求延后时的排队状态](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-new-request-delay) | 稠密单卡按轮复核，未选中的运行请求仍占名额 | 待验证 | 未验收 | 留在原等待队列，保持 WAITING 和原排队顺序，执行阶段无效，等待时间连续累计 |
 | [TP-04L21b](#tp-04l21b) | [8.6.3 未准入请求的资源占用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#kv-new-request-delay) | 稠密单卡按轮复核，未选中的运行请求仍占名额 | 待验证 | 未验收 | 不占并发名额，不扣本轮计算 Token 预算，不提前分配物理页 |
@@ -817,11 +825,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L23j](#tp-04l23j) | [稠密逐池加载回执和入队边界](../docs/tp/IMPLEMENTATION_PLAN.md#kv-layer-report) | C++ 已接入加载、协议、控制线程和逐池检查 | 待编译和主机运行 0/15 | 未验收 | 覆盖 TP1、TP2、TP4，分别使 K、V 池成为瓶颈，验证等于可入队、超限不占位置及畸形回执触发卸载 |
 | [TP-04L23k](#tp-04l23k) | [逐池容量扩展模拟](../docs/tp/IMPLEMENTATION_PLAN.md#kv-layer-report) | Python 独立核对小型权重的层计划和模拟容量帧 | 15/15 通过 | 验收成功 | 只覆盖模拟布局和回执证据判读 |
 | [TP-04L23l](#tp-04l23l) | [稠密模型重载时逐卡重建容量](../docs/tp/IMPLEMENTATION_PLAN.md#kv-layer-report) | 已接 C++ 进程重载检查 | `b6ec3447` TP1、TP2 2/2 | 验收成功 | TP1、TP2 在同一组进程重载两次，均核对每卡明细和共同上限 |
-| [TP-04L23m](#tp-04l23m) | [MoE 单卡及 EP 逐池加载回执](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | C++ 已接入预热后的容量快照和分组校验 | 待编译与主机运行 0/15 | 未验收 | 单卡 4 组、EP 5 组正常布局和 6 组损坏回执，核对按连接归属与卸载条件 |
+| [TP-04L23m](#tp-04l23m) | [MoE 单卡及 EP 逐池加载回执](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | C++ 已接入预热后的容量快照和分组校验 | `111354ff` 单卡 4/4、`65fc1295` EP 布局与坏帧 11/11，均为主机 | 验收成功 | 单卡 4 组、EP 5 组正常布局和 6 组损坏回执，核对按连接归属与卸载条件 |
 | [TP-04L23n](#tp-04l23n) | [MoE 损坏容量帧判读](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | Python 模拟逐卡解码 | 6/6 通过 | 验收成功 | 只覆盖部分卡缺报、层型错误、额外层、K 或 V 超限及预热不足伴随错层 |
-| [TP-04L23o](#tp-04l23o) | [EP 归属卡容量与推进边界](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | C++ 使用加载快照核对归属卡 | 待编译与主机运行 0/5 | 未验收 | 核对可写、暂时满、自身超限、正确选卡及错误归属阻断 |
-| [TP-04L23p](#tp-04l23p) | [MoE 预热扩池后的容量明细](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | C++ 检查器已接单卡与 EP 执行器 | 待编译与 GPU 验证 0/8 | 未验收 | 检查 16 页扩展到 32 页后两池实际容量，覆盖单卡和 EP2、EP4 |
-| [TP-04L23q](#tp-04l23q) | [EP 进程组加载容量与归属](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | C++ GPU 进程组检查器已接 | 待编译与 GPU 验证 0/4 | 未验收 | 正式加载后核对每卡回执、路由和生成结果 |
+| [TP-04L23o](#tp-04l23o) | [EP 归属卡容量与推进边界](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | C++ 使用加载快照核对归属卡 | `2e35a670` 归属卡和调度 5/5，主机套件 29/29 | 验收成功 | 核对可写、暂时满、自身超限、正确选卡及错误归属阻断 |
+| [TP-04L23p](#tp-04l23p) | [MoE 预热扩池后的容量明细](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | C++ 检查器已接单卡与 EP 执行器 | 复核 `51aa2aa0` 单卡及 `317f41fe` EP2、EP4，执行器逐池核对扩容后 32 页 | 验收成功 | 检查 16 页扩展到 32 页后两池实际容量，覆盖单卡和 EP2、EP4 |
+| [TP-04L23q](#tp-04l23q) | [EP 进程组加载容量与归属](../docs/tp/IMPLEMENTATION_PLAN.md#moe-pool-report) | C++ GPU 进程组检查器已接 | 复核 `21889e67` EP2、EP4 设备 4/4，检查每卡 K、V 回执与归属 | 验收成功 | 正式加载后核对每卡回执、路由和生成结果 |
 | [TP-04L23r](#tp-04l23r) | [EP 容量拒绝与增长故障的入口判读](../docs/tp/IMPLEMENTATION_PLAN.md#expert-input-capacity) | Python 会话校验及合成证据 | 17/17 后台通过 | 验收成功 | 输入按单卡最大值、增长按归属卡，对照 TP 与换组快照 |
 | [TP-04L23s](#tp-04l23s) | [EP 完整输入准入与错误选卡保护](../docs/tp/IMPLEMENTATION_PLAN.md#expert-input-capacity) | 已接 C++ 单次及常驻调度 | 待编译与主机运行 0/4 | 未验收 | 单次、分块、错误归属、全组无可用归属卡时拒绝且不消耗入队号 |
 | [TP-04L23t](#tp-04l23t) | [EP 暂时缺页与短请求绕过](../docs/tp/IMPLEMENTATION_PLAN.md#expert-input-capacity) | 已接 C++ 候选逐项预算 | 待编译与主机运行 0/1 | 未验收 | 长请求需要的大卡暂满，小卡仍接受短请求，归还后长请求继续 |
@@ -974,7 +982,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q3c](#tp-04q3c) | 模型忙碌拒绝后续算 | 已补 TP1、TP2 设备专项 | `b6ec3447` 稠密 TP1、TP2 原进程各两轮，2/2 | 验收成功 | 核对重复加载、活动中卸载均明确拒绝，原请求继续生成 |
 | [TP-04Q4](#tp-04q4) | [10.1.3 按需查询指定 Worker 或请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-query-state) | 已接[单卡和多卡定向查询](../docs/tp/IMPLEMENTATION_PLAN.md#tp-dense-group)、[批次](#tp-04l3f2)及[归还期间定向查询](#tp-04l3f4)和未命中反馈 | `36c2acc5`、`084c6275`、`979bb800` 定向查询，`ce463c62` TP2/TP4 实测 | 验收成功 | 核对查询目标与应答范围，正常推理不主动查询，定向查询不引入全组同步等待。执行器只读行为见 [TP-04L3d](#tp-04l3d) |
 | [TP-04Q5](#tp-04q5) | [10.1.3 批次执行计划的下发内容](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-execute-batch) | 已接单项及混排，计划校验见 [TP-04Q14b](#tp-04q14b) | `f28d35f2` 混排 26/26、`c5cae182` 单卡映射、`ce463c62` TP2/TP4 混排 | 验收成功 | 对照调度计划核对 Worker 解析出的请求列表、执行阶段、计算范围、输入来源、生成步和资源代次。执行反馈见 [TP-04Q7](#tp-04q7) |
-| [TP-04Q6](#tp-04q6) | [10.1.3 七条公共指令的消息体定义](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-payload-roles) | 已确认六条设计原则和各指令的下发与应答职责，已接 TP1 消息子集 | 待验证 | 未验收 | 核对各模型共用同一套定义，每条指令独立描述所需信息。初始化传递固定参数，后续批次优先引用 GPU 已持有的数据 |
+| [TP-04Q6](#tp-04q6) | [10.1.3 七条公共指令的消息体定义](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-payload-roles) | 已确认六条设计原则和各指令的下发与应答职责，已接 TP1 消息子集 | `bbb8029a` 稠密 TP2、TP4 同组七指令，`65fc1295`、`111354ff` MoE 加载回执 | 部分通过 | 尚未逐模型核对所有消息体。 |
 | [TP-04Q6a](#tp-04q6a) | 采样初始化帧对照工具 | Python 合成输出 | 10/10 通过 | 验收成功 | 检查固定参数、历史、停止条件、错误原因和程序退出状态的判定逻辑 |
 | [TP-04Q6b](#tp-04q6b) | [固定采样参数的初始化协议](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-begin-frame) | 已接单次和常驻计划、重入及编解码检查 | `4ab9cd10` 主机 31/31 | 验收成功 | 31 个主机用例核对原帧兼容、字段精度、错误值、批次限制及 1 MiB 边界 |
 | [TP-04Q6c](#tp-04q6c) | [本卡请求采样参数归属](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-owner) | 已接 Worker 逐步诊断和两组单卡对照 | `c5cae182` 映射 16 行，`24b6e9f8` 重入 6 行 | 验收成功 | 混排和独立运行对照 16 行，抢占重入和同卡请求暂缓后续算对照 6 行。核对参数原值和贪心输出 |
@@ -990,23 +998,23 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Q9d](#tp-04q9d) | 稠密多卡启用重试协议 | 已接多卡查询和归还验证 | `ce463c62` 4B TP2、TP4 2/2，未注入丢包 | 验收成功 | TP2、TP4 正常操作和未命中结果。实际丢包故障另验 |
 | [TP-04Q9e](#tp-04q9e) | 双连接归还进行中与最终确认 | C++ 主机套接字检查已编写 | `6f120a71` 进行中与确认 11/11，整套 24/24 | 验收成功 | 仅明确报告进行中的卡停止补发，其他卡的新增序号不能用于该卡 |
 | [TP-04Q9f](#tp-04q9f) | 回收进度报告判定 | Python 合成报告 | 18/18 后台通过 | 验收成功 | 只验轮数、时间、状态和路径判定 |
-| [TP-04Q10](#tp-04q10) | [10.2 公共协议的扩展方式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ipc-extensions) | 已接加载回执中的可选能力段与逐层页布局扩展，存量协议分开迁移 | 待验证 | 未验收 | 核对七条指令职责稳定，按功能共用扩展。仅独立操作考虑新增指令，模型内部计算留在执行器 |
-| [TP-04Q11](#tp-04q11) | [10.2 模型加载时的能力上报](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-extensions) | 已接 Qwen3.5 稠密与 MoE 以及 Qwen3、Qwen2 MoE 普通 TP 的加载回执和逐卡核对 | 待编译与实机验证 | 未验收 | 核对各 Worker 上报的能力与当前模型和运行配置实际支持的能力一致 |
+| [TP-04Q10](#tp-04q10) | [10.2 公共协议的扩展方式](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-ipc-extensions) | 已接加载回执中的可选能力段与逐层页布局扩展，存量协议分开迁移 | `ec014a11` 能力段，`111354ff`、`65fc1295` 逐卡容量扩展 | 部分通过 | 覆盖加载时扩展及错误拒绝，未覆盖各模型所有可选字段。 |
+| [TP-04Q11](#tp-04q11) | [10.2 模型加载时的能力上报](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-extensions) | 已接 Qwen3.5 稠密与 MoE 以及 Qwen3、Qwen2 MoE 普通 TP 的加载回执和逐卡核对 | 稠密与小型 MoE 见 [TP-04Q11c](#tp-04q11c)、[TP-04B15m](#tp-04b15m)、[TP-04L23q](#tp-04l23q) | 部分通过 | 普通 TP 兼容模型的逐卡能力与运行配置组合需独立核对。 |
 | [TP-04Q11a](#tp-04q11a) | [加载能力的会话核对](../docs/tp/IMPLEMENTATION_PLAN.md#tp-model-features) | Python 模拟协调器 | 20 例后台通过 | 验收成功 | 核对逐卡能力、顺序、汇总、畸形报告及卸载快照 |
 | [TP-04Q11b](#tp-04q11b) | 公共协议的能力帧与汇总 | 已接 C++ 编解码与主机检查 | `ec014a11` 主机能力校验 20/20 | 验收成功 | 20 例检查单卡、多卡交集、缺报、重复、截断、磁盘依赖及失败回滚 |
-| [TP-04Q11c](#tp-04q11c) | Qwen3.5 稠密进程实际能力 | 已接多卡加载与主机前缀检查 | 待 GPU 验证 | 未验收 | 逐卡对照工作区、前缀配置和实际执行结果 |
+| [TP-04Q11c](#tp-04q11c) | Qwen3.5 稠密进程实际能力 | 已接多卡加载与主机前缀检查 | `bbb8029a` TP2、TP4 核对六项能力、工作区与混排，`e23b98df` TP2 主机前缀 6/6 | 验收成功 | 逐卡对照工作区、前缀配置和实际执行结果 |
 | [TP-04Q11d](#tp-04q11d) | [稠密与 MoE 单卡能力误报](../docs/tp/IMPLEMENTATION_PLAN.md#family-features) | Python 正式入口接模拟协调器 | 5 个新增反例后台通过 | 验收成功 | 组内交集正确时仍逐卡拒绝错误的专家、释放或缓存能力，明确逻辑 Rank |
 | [TP-04Q11e](#tp-04q11e) | [稠密模型误报专家并行](../docs/tp/IMPLEMENTATION_PLAN.md#family-features) | 已补 C++ TP2 主机检查 | `27254473` TP2 主机 1/1 | 验收成功 | 拒绝错误身份并核对整组卸载次数 |
 | [TP-04Q11f](#tp-04q11f) | [容量不足与缓存配置矛盾同时出现](../docs/tp/IMPLEMENTATION_PLAN.md#family-features) | 已补 C++ TP4 主机检查 | `27254473` 缓存能力冲突 2/2 | 验收成功 | 首卡容量不足时，已加载卡的主机或磁盘前缀能力冲突必须阻止降档重试 |
 | [TP-04Q11g](#tp-04q11g) | [兼容会话的设备采样能力](../docs/tp/IMPLEMENTATION_PLAN.md#compat-device-sampling) | Python 正式会话接模拟协调器 | 4 例后台通过 | 验收成功 | 两种模型完整报告、缺随机采样、非根卡缺设备采样。仅覆盖 Python 侧 |
 | [TP-04Q11h](#tp-04q11h) | [兼容入口单次生成与卸载的逐卡归还回执](../docs/tp/IMPLEMENTATION_PLAN.md#compat-release-evidence) | Python 正式入口接模拟进程 | 9/9 模拟通过 | 验收成功 | 仅覆盖 Qwen3 和 Qwen2 MoE 的回执判定，设备释放另验 |
 | [TP-04Q11i](#tp-04q11i) | [常驻兼容会话归还异常隔离](../docs/tp/IMPLEMENTATION_PLAN.md#compat-release-evidence) | Python 正式会话接模拟协调器 | 3/3 新增反例通过 | 验收成功 | 仅覆盖错误身份、占用字段类型和卸载成员变更时的隔离与回收 |
-| [TP-04Q12](#tp-04q12) | [10.2 必要能力缺失时的错误反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-extensions) | 已接文本入口、稠密与 MoE 采样准入及进程组提交前检查 | 待验证 | 未验收 | 核对不支持请求所需能力时明确返回错误，禁止静默忽略。未使用该能力的请求仍按原语义处理 |
+| [TP-04Q12](#tp-04q12) | [10.2 必要能力缺失时的错误反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-extensions) | 已接文本入口、稠密与 MoE 采样准入及进程组提交前检查 | [图文拒绝](#tp-04q12a)、[普通采样](#tp-04q12b)及 [EP 采样准入](#tp-04q12c)通过 | 部分通过 | 尚缺非排队初始化缺少随机采样能力时的通信证据，见 [TP-04Q12d](#tp-04q12d)。 |
 | [TP-04Q12a](#tp-04q12a) | [文本入口拒绝图文输入](../docs/tp/IMPLEMENTATION_PLAN.md#tp-model-features) | 已接 Python 请求准备和 HTTP 校验 | 7 例后台通过 | 验收成功 | 仅检查模板调用前的拒绝及纯文本对照 |
 | [TP-04Q12b](#tp-04q12b) | 随机采样能力不足的单请求拒绝 | 已接 C++ 生成准入 | `ec014a11` 贪心与随机准入 2/2 | 验收成功 | 主机检查有无随机采样能力时的准入、序号、取消和卸载 |
-| [TP-04Q12c](#tp-04q12c) | [专家组采样能力与请求准入](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-admission) | 已接 C++ 共同能力检查及 EP4 场景 | 待编译和主机运行 0/4 | 未验收 | 核对首卡、末卡或全组缺少能力时单请求被拒，全组支持时准入，随后取消和卸载 |
+| [TP-04Q12c](#tp-04q12c) | [专家组采样能力与请求准入](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-admission) | 已接 C++ 共同能力检查及 EP4 场景 | `65fc1295` EP4 采样准入 4/4，套件 22/22 | 验收成功 | 核对首卡、末卡或全组缺少能力时单请求被拒，全组支持时准入，随后取消和卸载 |
 | [TP-04Q12d](#tp-04q12d) | [非排队初始化的采样能力拦截](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-admission) | 普通 TP、EP 归属控制和重算重叠已接 | 待进程实测 | 未验收 | 缺少随机采样时正温度请求不发送、不占卡，进程组仍可继续执行贪心请求 |
-| [TP-04Q13](#tp-04q13) | [10.3 Python 服务与 C++ 协调器的请求和结果编码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding) | 已接 C++ 和 Python 公共 JSON 校验 | 待各模型双向联调 | 未验收 | 核对各模型的请求、流式结果、最终结果和错误均可正确解析并关联原请求，保留后续切换二进制编码的能力 |
+| [TP-04Q13](#tp-04q13) | [10.3 Python 服务与 C++ 协调器的请求和结果编码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#ipc-encoding) | 已接 C++ 和 Python 公共 JSON 校验 | `8a0d9446` 主机协议、`2082048a` TP2 真实 HTTP 交错故障、`60d1abfa` 小型 MoE 入口 | 部分通过 | 已核对请求归属及中断回执，尚未逐模型覆盖流式、非流式和错误交错的所有组合。 |
 | [TP-04Q13a](#tp-04q13a) | [服务会话的并发 JSON 应答分发](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 已接 Python 唯一读者与发送前校验 | 17/17 套接字模拟通过 | 验收成功 | 只覆盖提交、乱序交付和歧义帧隔离 |
 | [TP-04Q13b](#tp-04q13b) | [同步 JSON 响应与单次报告](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 已接 Python 会话及文件解码 | 12/12 模拟通过 | 验收成功 | 7 项同步收发和 5 项文件报告，不含原生模型 |
 | [TP-04Q13c](#tp-04q13c) | [协调器接收请求和取消的编码检查](../docs/tp/IMPLEMENTATION_PLAN.md#session-json) | 已接 C++ 常驻服务和单次请求解码 | `8a0d9446` 主机 JSON 12/12 | 验收成功 | 验证按原始字节拒绝重复键、非法文本和非有限数 |
@@ -1099,7 +1107,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04S8](#tp-04s8) | [NCCL 故障时中止受影响的通信](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已接批次交付前的本卡通信检查及故障组隔离 | `d6f9e514` 通信收尾、`654464dd` 故障隔离，未注入真实 NCCL 故障 | 未验收 | 确认各卡终止记录、故障组不再使用部分结果和健康副本续算 |
 | [TP-04S8a](#tp-04s8a) | 本卡通信检查与批次进度提交的先后顺序 | 已写 C++ 主机检查器 | 主机 7/7 通过 | 验收成功 | 7 个用例覆盖纯前向、正常采样和非有限分数 |
 | [TP-04S8b](#tp-04s8b) | 故障组退出证据的判定 | Python 子进程与合成日志 | 7 个恢复场景及 12 个反例通过 | 验收成功 | 仅核对逐卡退出证据，不替代通信故障验收 |
-| [TP-04S8c](#tp-04s8c) | 强制回收快照与真实 waitpid 状态 | 已接 C++ 主机进程组 | 待编译运行 | 未验收 | 正常关组无强制记录，故障关组保留逐卡状态 |
+| [TP-04S8c](#tp-04s8c) | 强制回收快照与真实 waitpid 状态 | 已接 C++ 主机进程组 | `084c6275` 双进程主机 32/32，含正常退出无强制记录及退出码 23 保留 | 验收成功 | 正常关组无强制记录，故障关组保留逐卡状态 |
 | [TP-04S8d](#tp-04s8d) | 设备工作组重建前的逐卡退出记录 | 已接常驻入口和恢复专项 | 复测 `654464dd` 3/3、`d6370ae7` 4/4，均退出 0 | 验收成功 | 原 `01c7e2e5`、`d22a02e4` 读多行 JSON 失败。修复 C++ 逐卡退出日志为单行后核对旧 PID、会话和回收。 |
 | [TP-04S9](#tp-04s9) | [不可恢复的 CUDA 上下文故障](../docs/tp/QWEN35_PROCESS_MIGRATION.md#lifecycle-stop-scope) | 已接本卡流状态检查、首错保留和故障组隔离 | `654464dd` 进程退出与组重建，不含不可恢复 CUDA 故障 | 未验收 | 核对故障进程组隔离、重建及重新接单条件 |
 | [TP-04S9a](#tp-04s9a) | 原生错误与清理结果的协议交付 | 已写 C++ 主机检查器 | 主机 7/7 通过 | 验收成功 | 7 个用例核对原生码、影响范围和代次 |
@@ -1301,7 +1309,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AE9c](#tp-04ae9c) | 稠密 TP1 预热后选择单槽预算 | 已接单卡正式加载及 2 项设备用例 | 5f834310 显式单槽 2/2 | 验收成功 | 初次通过，压力下单槽 Token 预算从 8192 降至 1024，自动 16 槽另见 341d9c14 |
 | [TP-04AE10](#tp-04ae10) | [WeaveInfer 初始档位性能评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-batch-defaults) | 已确认后续独立优化 | 待确定验证方案 | 未验收 | 在相同硬件、模型和请求负载下，比较初始档位调整前后的启动耗时、吞吐量与延迟 |
 | [TP-04AE11](#tp-04ae11) | [根据实测性能自动选择参数组合](../docs/tp/QWEN35_PROCESS_MIGRATION.md#startup-parameter-selection) | 后续独立优化，首版不启用 | 待确定验证方案 | 未验收 | 以首个通过的组合为基线，评估自动调优对启动耗时、吞吐量、首 Token 延迟和逐 Token 延迟的影响 |
-| [TP-04AF](#tp-04af) | [普通进程 TP 的 LM Head 词表切分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#vocab-layout) | Qwen3.5 稠密版已接分片加载、分数汇总与逐列核对 | 待编译及 GPU 验证 | 未验收 | 在 TP2、TP4 核对各卡输出层权重的有效行范围与全局 Token ID 一一对应，完整覆盖词表 |
+| [TP-04AF](#tp-04af) | [普通进程 TP 的 LM Head 词表切分](../docs/tp/QWEN35_PROCESS_MIGRATION.md#vocab-layout) | Qwen3.5 稠密版已接分片加载、分数汇总与逐列核对 | `0476b02f` 4B TP2、TP4 2/2，各逐列比较 8,939,520 个分数，差异 0 | 验收成功 | 在 TP2、TP4 核对各卡输出层权重的有效行范围与全局 Token ID 一一对应，完整覆盖词表 |
 | [TP-04AF1](#tp-04af1) | [本地分数与全局列号的证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-lm-head) | Python 模拟 TP2、TP4 | 41/41 通过 | 验收成功 | 仅覆盖合成加载记录、分片、汇总及异常拒绝 |
 | [TP-04AG](#tp-04ag) | [15.1 Qwen3.5 普通进程 TP 的输入 Embedding 布局](../docs/tp/QWEN35_PROCESS_MIGRATION.md#embedding-layout) | 已接分片读取及设备回读检查 | 待验证 | 未验收 | 核对各卡加载的有效行覆盖完整词表、无重叠，每行保留完整隐藏维度。查表与合并见 [TP-01](#tp-01) |
 | [TP-04AG1](#tp-04ag1) | [词表布局夹具](../docs/tp/IMPLEMENTATION_PLAN.md#tp-vocabulary) | Python 独立列举 TP1、TP2 词表区间 | 7 组权重夹具通过 | 验收成功 | 限源数据、行号和形状参考，不含原生加载 |
@@ -1484,7 +1492,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AQ9](#tp-04aq9) | [18.5 MTP 验证图的填充隔离评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 评估 Padding 对候选、采样及缓存状态的影响 |
 | [TP-04AQ10](#tp-04aq10) | [18.5 MTP 验证图的捕获规格评估](../docs/tp/QWEN35_PROCESS_MIGRATION.md#mtp-tp-graph) | 已确认后续评估方向 | 待确定验证方案 | 未验收 | 按请求数和验证长度评估预热成本、显存占用、覆盖率与实际性能 |
 | [TP-04AR1](#tp-04ar1) | [19.1 故障组回收与资源隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-group-recovery) | C++ 已接退出状态、设备身份和显存读写检查 | `654464dd` 3/3、`d6370ae7` 4/4，旧组回收后重建 | 部分通过 | 未制造旧进程无法回收或设备状态不可确认的真实故障，保留阻止重建专项。 |
-| [TP-04AR1a](#tp-04ar1a) | [空闲会话的故障交接](../docs/tp/IMPLEMENTATION_PLAN.md#idle-group-failure) | 已接 C++ 隔离唤醒与独立退出核对 | 待编译和主机控制模式验证 | 未验收 | 首尾卡退出、心跳超时和健康组隔离 |
+| [TP-04AR1a](#tp-04ar1a) | [空闲会话的故障交接](../docs/tp/IMPLEMENTATION_PLAN.md#idle-group-failure) | 已接 C++ 隔离唤醒与独立退出核对 | `ebdcb432` 主机控制 4/4，套件 32/32 | 验收成功 | 首尾卡退出、心跳超时和健康组隔离 |
 | [TP-04AR2](#tp-04ar2) | [19.1 受影响 TP 组的自动重建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery) | 已接空闲和在途故障的整组重建 | `654464dd` 空闲组、`db2e0ba0` 在途 TP1、TP2 实机重建 | 部分通过 | 确认原协调进程更换整组 Worker。TP4 指定卡故障及旧会话迟到应答仍需联合验证。 |
 | [TP-04AR2a](#tp-04ar2a) | [空闲组重建控制流程](../docs/tp/IMPLEMENTATION_PLAN.md#idle-worker-rebuild) | 已接入六项主机用例 | 待编译和主机验证 | 未验收 | 验证有限重建、连续故障、主动关停与健康组保护 |
 | [TP-04AR3](#tp-04ar3) | [19.1 进程组自动重建次数限制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-worker-group-recovery) | 已接显式上限与间隔，默认值未定 | 待编译及实机验证 | 未验收 | 重建失败先清理，达到次数上限后保持隔离并上报。次数与间隔留待配置设计 |
@@ -1520,7 +1528,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AS8](#tp-04as8) | [19.2 运行中请求的透明恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 后续讨论如何从中断位置继续生成，首版不承诺恢复 Decode |
 | [TP-04AS9](#tp-04as9) | [19.2 已接收请求的跨副本迁移](../docs/tp/QWEN35_PROCESS_MIGRATION.md#requests-during-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 后续讨论故障组已有请求能否转交健康副本 |
 | [TP-04AT1](#tp-04at1) | [19.3 协调进程故障检测与副本隔离](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 普通 DP 已监听连接和组长退出 | 4B `41bbc708` DP1、DP2 2/2 | 验收成功 | 失联服务请求返回 503，健康副本独立生成。 |
-| [TP-04AT2](#tp-04at2) | [19.3 协调进程故障后的整组回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 旧组回收后逐卡检查，实机已验证重建 | 主机 `6e1f4f3d` 7/7、`60fad6d4` 3/3，模拟 `5b846daa` 38/38、`752fa712` 49/49，真机 `41bbc708`、`7923cdaa` 3/3 | 设备正常回收验收成功，极端故障未实测 | TP1、TP4、DP2 旧组回收和重建已实测。回收超时、设备安全不明未作真机注入。 |
+| [TP-04AT2](#tp-04at2) | [19.3 协调进程故障后的整组回收](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 旧组回收后逐卡检查，实机已验证重建 | 主机 `6e1f4f3d` 7/7、`60fad6d4` 3/3，模拟 `5b846daa` 38/38、`752fa712` 49/49，真机 `41bbc708`、`7923cdaa`、`2082048a` 4/4 | 设备正常回收验收成功，极端故障未实测 | TP1、TP2、TP4、DP2 旧组正常回收和重建已实测。回收超时、设备安全不明未作真机注入。 |
 | [TP-04AT3](#tp-04at3) | [19.3 新会话与副本重建](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-coordinator-recovery) | 普通 DP 已按原配置创建新会话 | 4B `41bbc708` 2/2、`7923cdaa` TP4 1/1 | 验收成功 | 旧进程消失，重新就绪，新组可继续服务。 |
 | [TP-04AT3a](#tp-04at3a) | [普通 DP 新会话重建模拟](../docs/tp/IMPLEMENTATION_PLAN.md#dp-recovery) | 进程回收、启动与接单恢复已接入 | 25/25 后台模拟通过 | 验收成功 | 三种路由、整池恢复、失败清理和停服，仅 Python 正式入口与模拟执行端 |
 | [TP-04AT3b](#tp-04at3b) | 单副本 HTTP 协调进程故障重建 | 已接正式服务与独立 HTTP 入口的单副本重建 | `41bbc708` 单副本 TP1 真机 1/1 | 验收成功 | HTTP 流中断后清理旧组并恢复生成。再次部分写入时明确报错且不重发。 |
@@ -1533,7 +1541,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04AT6](#tp-04at6) | [19.3 确定未提交的请求保留](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 普通 DP 已接排队及登记前改派、等待、超时与取消 | [重建](#tp-04at3a)与[提交边界模拟](#tp-04at6a)通过 | 未验收 | 仅保留 Python 已接收且确定尚未提交的请求，优先选择健康副本 |
 | [TP-04AT6a](#tp-04at6a) | 单副本及普通 DP 生成帧提交边界 | Python 模拟会话与副本池 | 14/14 | 验收成功 | 核对改派、等待、取消与发送不明时不重放，仅模拟 |
 | [TP-04AT6b](#tp-04at6b) | [已接收请求在预约时遇到全部副本重建](../docs/tp/IMPLEMENTATION_PLAN.md#dp-presubmit) | Python 副本池在选卡时判断是否等待重建 | 2/2 模拟通过 | 验收成功 | 单副本及双副本轮转，在原期限内恢复后按原 UUID 仅发送一次 |
-| [TP-04AT7](#tp-04at7) | [19.3 已提交或提交情况不明的请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已提交请求和不完整帧报错且不重发 | 4B `41bbc708`、`7923cdaa` 3/3 | 流式与发送中断验收成功 | HTTP、派发和原生记录逐请求对齐。未覆盖协调进程在每个排队、Prefill 位置退出。 |
+| [TP-04AT7](#tp-04at7) | [19.3 已提交或提交情况不明的请求](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已提交请求和不完整帧报错且不重发 | 4B `41bbc708`、`7923cdaa` 3/3，`2082048a` 双卡排队与 Prefill 1/1 | 验收成功 | 发送中断、队列、首次采样前、流式输出后均按原 UUID 报错，未重发。 |
 | [TP-04AT8](#tp-04at8) | [19.3 已完成响应的保护](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 已验证模拟服务终态只交付一次 | [模拟通过](#tp-04at3a) | 未验收 | 保留客户端已收到的最终结果，不重复响应或追加错误 |
 | [TP-04AT9](#tp-04at9) | [19.3 请求状态持久化](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 评估协调进程退出后能否可靠恢复请求进度 |
 | [TP-04AT10](#tp-04at10) | [19.3 协调进程热备](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery) | 后续扩展，待讨论 | 待确定验证方案 | 未验收 | 评估备用协调进程接管故障副本的条件 |
@@ -4433,7 +4441,7 @@ b81a8858 仅在 Python 兼容性设备测试透传正式入口支持的显存和
 
 <a id="tp-04l23q"></a>
 
-**TP-04L23q｜EP 进程组加载容量与归属**　[进程组检查器](../test/distributed/expert_group_check.cpp)通过 `--expert-group-only` 的设备模式核对各卡独立明细，并在相同组上生成。未运行 GPU。
+**TP-04L23q｜EP 进程组加载容量与归属**　[进程组检查器](../test/distributed/expert_group_check.cpp)通过 `--expert-group-only` 的设备模式核对各卡独立明细，并在相同组上生成。2026-12-30 复核 `21889e67` 设备 4/4，同次加载逐卡核对 K、V 页池容量与归属。
 
 <a id="tp-04l23r"></a>
 
@@ -5192,7 +5200,7 @@ b81a8858 仅在 Python 兼容性设备测试透传正式入口支持的显存和
 
 <a id="tp-04q12c"></a>
 
-**TP-04Q12c｜专家组采样能力与请求准入**　以 [EP 回执主机检查](../test/distributed/qwen35_moe_report_check.cpp)和 [Python 结果核对](../test/distributed/run_qwen35_moe_ep_report.py)覆盖共同能力与逐卡上报。先校验本代与重新准入指令，再经真实等待队列检查首次序号、取消和整组卸载。六组离线模拟复查 96 项通过，包含 EP 回执原有的 21 项（`20261229T065907Z_qwen35_moe_ep_report_b2073f73`），未执行新增主机用例。
+**TP-04Q12c｜专家组采样能力与请求准入**　以 [EP 回执主机检查](../test/distributed/qwen35_moe_report_check.cpp)和 [Python 结果核对](../test/distributed/run_qwen35_moe_ep_report.py)覆盖共同能力与逐卡上报。先校验本代与重新准入指令，再经真实等待队列检查首次序号、取消和整组卸载。六组离线模拟复查 96 项通过，包含 EP 回执原有的 21 项（`20261229T065907Z_qwen35_moe_ep_report_b2073f73`）。2026-12-30 在服务器补测 4 个主机准入用例，见 `65fc1295`。
 
 <a id="tp-04q12d"></a>
 
@@ -7184,7 +7192,7 @@ b81a8858 仅在 Python 兼容性设备测试透传正式入口支持的显存和
 
 <a id="tp-04ar1a"></a>
 
-**TP-04AR1a｜空闲会话的故障交接**　[常驻会话专项](../test/distributed/run_session_io.py)增加四项主机控制用例。直接在服务读取处等待，核对没有新请求时能收到故障、迟登记仍能观察失败、正常退出不误报、重建不继承旧通知，并检查子进程、描述符和健康组身份。2026-12-28 的 9 组 206 项 Python 模拟仅覆盖既有会话与入口兼容性，未启动 C++ 进程。
+**TP-04AR1a｜空闲会话的故障交接**　[常驻会话专项](../test/distributed/run_session_io.py)增加四项主机控制用例。直接在服务读取处等待，核对没有新请求时能收到故障、迟登记仍能观察失败、正常退出不误报、重建不继承旧通知，并检查子进程、描述符和健康组身份。2026-12-28 的 9 组 206 项 Python 模拟仅覆盖既有会话与入口兼容性，未启动 C++ 进程。2026-12-30 `ebdcb432` 另用真实子进程完成四项主机控制检查。
 
 <a id="tp-04ar2"></a>
 
@@ -7391,6 +7399,8 @@ b81a8858 仅在 Python 兼容性设备测试透传正式入口支持的显存和
 <a id="tp-04at7"></a>
 
 **TP-04AT7｜已提交或提交情况不明的请求**　2026-12-26 用户确认[第 19.3 节设计](../docs/tp/QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)。在发送中断、已进入 C++ 队列、Prefill 尚未输出、Decode 已流式输出时分别触发协调进程故障。核对客户端收到中断信息，已有内容不重复发送，任何副本都未自动重放原请求。与[协调进程存活时可重算的 Prefill](#tp-04as2)对照。
+
+2026-12-30 第 22 组补验。`a9657b6f` 服务器构建退出 0。`2082048a` 在同一 TP2 会话中限制一个运行名额，C++ 记录入队顺序 1、2。协调进程退出前，首请求已完成 64 个位置并提交第二块，尚未采样，第二请求只有入队记录。两者各返回一次 HTTP 503，未携带生成结果。重建一次后新 UUID 正常生成，随后半帧中断返回 503 并触发重建上限。Python 核对 4 份 HTTP 与派发记录、3 次完整入队和关组结果，无原请求重发。
 
 <a id="tp-04at8"></a>
 

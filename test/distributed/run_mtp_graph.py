@@ -6,6 +6,7 @@ import struct
 
 import run_mtp_process as process
 import run_mtp_tp as tp
+from run_process_tp import parse_report
 from run_qwen35_batch import run_suite
 from run_qwen35_graph import require
 from run_qwen35_tp_graph import events
@@ -31,7 +32,7 @@ FIXTURES.update(short_eager="", short_missing="verification sequence", short_rep
 def verification_events(directory, logs, records, world, row):
     """/** 逐卡对照共同规格、真实保留记录、每次成功回放和卸载总次数。 */"""
     width = min(5, row["requested"]) + 1
-    features = json.loads((directory / "mtp/stdout.log").read_text())["model_features"]
+    features = parse_report((directory / "mtp/stdout.log").read_text())["model_features"]
     tag = f"mtp_graph_1_{width}"
     require(all(tag in caps for caps in [features["common"], *features["ranks"]]), "verification capability")
     expected = [entry["start"] for entry in records if len(entry["candidates"]) + 1 == width]
@@ -136,7 +137,8 @@ def fixture(directory, name, row):
                 if short:
                     caps[caps.index("mtp_max_1")] = "mtp_max_2"
                     report.update(mtp=2, mtp_limit=2)
-        (folder / "stdout.log").write_text(json.dumps(report))
+        # 正式进程可在最终报告前输出 CPU 特性和预热信息。
+        (folder / "stdout.log").write_text("Warmup...\n" + json.dumps(report))
     calls = replay + int(name == "extra_replay") - int(name == "missing_replay")
     if world == 1:
         lines = ["QWEN35_GRAPH ready gpu=0 rows=1 pages=22", "QWEN35_MTP 1 1 2 1 2 1 1 0 7",

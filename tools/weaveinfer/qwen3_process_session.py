@@ -22,6 +22,7 @@ from .tp_load import validate_load
 from .tp_session_io import (SessionResponses, decode_session_object, encode_session_frame,
                             generation_wire_request, matches_generation_request)
 from . import worker_recovery
+from .qwen3_limits import LEGACY_CONTEXT, MAX_CONTEXT_TOKENS
 from .qwen3_process_chat import (BACKEND, SESSION_EXECUTORS, BATCH_EXECUTORS, QWEN3_BATCH_BACKEND,
                                  QWEN2_MOE_BATCH_BACKEND, QWEN35_MOE_BACKEND, DEFAULT_GPU_MEMORY_UTILIZATION,
                                  check_qwen35_process, gpu_memory_utilization, model_output_spec, qwen35_backend,
@@ -35,7 +36,8 @@ EMPTY = dict(active=False, tokens=0, capacity=0, device_bytes=0)
 class GenerationRejected(RuntimeError):
     """单个请求被拒绝且 KV 已清理；同一会话可以继续处理下一个请求。"""
 
-    def __init__(self, report):
+    def __init__(self, report, context_limit=LEGACY_CONTEXT):
+        self.context_limit = context_limit  # 绑定拒绝发生时的副本上限，不能由共享页池大小推导。
         self.report = report
         super().__init__(report.get("error", "generation rejected"))
 
@@ -249,7 +251,7 @@ class Qwen3ProcessSession:
 
     def __init__(self, binary, worker, model, devices, output, *, timeout=1800, trace=False, cuda_graph=False,
                  custom_allreduce=False, prefix_cache=False, environment=None, request_log=True, page_size=-1,
-                 cache_tokens=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION, online=False,
+                 cache_tokens=-1, max_context_length=-1, chunked_prefill_size=-1, utilization=DEFAULT_GPU_MEMORY_UTILIZATION, online=False,
                  max_batch=-1, max_batched_tokens=-1, scheduling_policy="fcfs", admission_lookahead=8,
                  waiting_protection_ms=5000, snapshot_tokens=None, snapshot_pages=-1,
                  worker_restart_limit=None, worker_restart_interval_ms=None, cuda_graph_padding=True, mtp=0,
@@ -313,8 +315,8 @@ class Qwen3ProcessSession:
                                      "--admission-lookahead", str(admission_lookahead),
                                      "--waiting-protection-ms", str(waiting_protection_ms)]
         if self._uses_executor and (custom_allreduce or
-                page_size not in (-1, 128) or cache_tokens not in (-1, 2048)):
-            raise ValueError("Qwen3.5 process requires FP16, page=128, tokens=2048 and no custom allreduce")
+                page_size not in (-1, 128)):
+            raise ValueError("Qwen3.5 process requires FP16, page=128 and no custom allreduce")
         self._prefix_options = None  # 进程执行器的前缀参数，两个零表示默认保存策略。
         if (type(snapshot_pages) is not int or
                 (snapshot_pages != -1 and not 1 <= snapshot_pages <= 2147483647 // 128) or
@@ -355,6 +357,11 @@ class Qwen3ProcessSession:
         for name, value in (('page_size', page_size), ('cache_tokens', cache_tokens)):
             if type(value) is not int or (value != -1 and not 1 <= value <= 2147483647):
                 raise ValueError(f'{name} must be -1 or a positive int32')
+        if (type(max_context_length) is not int or
+                (max_context_length != -1 and not 1 <= max_context_length <= MAX_CONTEXT_TOKENS) or
+                (cache_tokens > 0 and max_context_length > cache_tokens)):
+            raise ValueError("invalid process max_context_length or insufficient KV capacity")
+        self.max_context_length = max_context_length  # 显式值必须与启动回执一致，-1 允许协调器按容量收缩。
         self.page_size, self.cache_tokens = page_size, cache_tokens
         self.prefix_cache = prefix_cache
         self.cuda_graph = cuda_graph
@@ -719,6 +726,8 @@ class Qwen3ProcessSession:
                         command += ["--chunked-prefill-size", str(self.chunked_prefill_size)]
                 if self.page_size > 0:
                     command += ["--page-size", str(self.page_size)]
+                if self.max_context_length > 0:
+                    command += ["--max-context-length", str(self.max_context_length)]
                 if self.cache_tokens > 0:
                     command += ["--tokens", str(self.cache_tokens)]
                 command += self._graph_flags
@@ -787,11 +796,16 @@ class Qwen3ProcessSession:
                 if self._uses_executor and len(self.devices) > 1 and not self.ready.get("continuous_batching"):
                     raise RuntimeError("missing Qwen3.5 multi-worker batching capability")
                 process_admission.check_receipt(self.ready, self._admission)
+                context = self.ready.get("context_limit", LEGACY_CONTEXT)
+                if (type(context) is not int or not 0 < context <= MAX_CONTEXT_TOKENS or
+                        (self.max_context_length > 0 and self.ready.get("context_limit") != self.max_context_length) or
+                        (self.cache_tokens > 0 and "context_limit" in self.ready and context > self.cache_tokens)):
+                    raise RuntimeError("process context limit mismatch")
                 if "kv_capacity" in self.ready:
                     capacity = self.ready["kv_capacity"]
                     if (not self._uses_executor or not isinstance(capacity, dict)
                             or type(capacity.get("max_available_pages")) is not int
-                            or not 16 <= capacity["max_available_pages"] <= (2**31 - 1) // 128
+                            or not (context + 127) // 128 <= capacity["max_available_pages"] <= (2**31 - 1) // 128
                             or type(capacity.get("page_tokens")) is not int or capacity["page_tokens"] != 128):
                         raise RuntimeError(f"invalid TP{len(self.devices)} KV capacity")
                 workers = self.ready.get("workers", [])
@@ -946,7 +960,7 @@ class Qwen3ProcessSession:
                 token = event.get("token_id")
                 if (type(event.get("index")) is not int or event["index"] != len(tokens) or
                         type(token) is not int or not 0 <= token < self._vocab_size or
-                        len(tokens) >= request.get("max_new_tokens", 32) or len(tokens) >= 2048 or
+                        len(tokens) >= request.get("max_new_tokens", 32) or len(tokens) >= self.ready.get("context_limit", LEGACY_CONTEXT) or
                         (tokens and token_finish(request, tokens[-1]))):
                     raise RuntimeError("invalid or out-of-order token event")
                 tokens.append(token)
@@ -1063,7 +1077,7 @@ class Qwen3ProcessSession:
                     raise GenerationInterrupted(result)
                 if result.get("finish_reason") == "timeout":
                     raise GenerationTimedOut(result)
-                raise GenerationRejected(result)
+                raise GenerationRejected(result, self.ready.get("context_limit", LEGACY_CONTEXT))
             return result
         finally:
             if ticket is not None:

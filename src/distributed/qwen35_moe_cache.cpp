@@ -76,6 +76,7 @@ CacheStorage Cache::Storage(const Qwen35MoeText &c, uint32_t pageTokens, uint32_
 /** 所有状态都归本卡所有。单个逻辑页对应每个全注意力层中一份 K 和一份 V。 */
 struct Cache::Impl {
     CudaMemoryDriver driver;                                 ///< 只用本设备的分配与归还操作。
+    uint32_t requestPages;                                   ///< 初始单请求页数。扩容时保持图和前缀映射的每请求步长。
     ResidentKVLimit limit;                                   ///< 每池逻辑页预算和页长。
     uint32_t positions;                                      ///< 模型文本位置上限。
     size_t pageBytes;                                        ///< 单层单个 K 或 V 物理页的字节数。
@@ -138,7 +139,7 @@ struct Cache::Impl {
     }
 
     Impl(const Qwen35MoeText &c, int device, uint32_t pageTokens, uint32_t pages, uint32_t count,
-         const CacheStorage &storage) : driver(device), limit{pages, pageTokens}, positions(c.positions),
+         const CacheStorage &storage) : driver(device), requestPages(pages), limit{pages, pageTokens}, positions(c.positions),
          pageBytes(storage.kvPool / c.fullLayers / 2 / pages), linearLayers(c.linearLayers),
          banks(1ull + c.draftLimit), windowBytes(storage.convolution / count / c.linearLayers / banks),
          matrixBytes(storage.recurrent / count / c.linearLayers / banks), slots(count) {
@@ -229,11 +230,13 @@ void Cache::Expand(const Qwen35MoeText &config, int device, uint32_t pages, uint
     const auto slots = uint32_t(impl->slots.size());
     const auto page = impl->limit.pageTokens;
     const auto next = impl->next;
+    const auto requestPages = impl->requestPages;
     // 图只引用固定地址的批次索引。下次提交前必须重填所有有效映射，预热槽不能跨池复用。
     impl.reset();
     Cache replacement(config, device, page, pages, slots, budget);
     impl = std::move(replacement.impl);
     impl->next = next;
+    impl->requestPages = requestPages;
 }
 
 ContextRef Cache::Acquire(const RequestKey &key, uint32_t capacity, uint32_t prompt) {
@@ -322,13 +325,13 @@ void Cache::Restore(BeginInfo &info, const RestorePlan &plan, const std::vector<
     auto &slot = impl->Find(info.key, info.context);
     if (!impl->prefixes || !stream || slot.stage != Stage::Idle || slot.completed || !slot.inputs.empty() ||
         !plan.sources.empty() || !plan.tokens || plan.tokens % impl->limit.pageTokens ||
-        plan.tokens >= input.size() || input.size() > slot.capacity || slot.capacity > 2048)
+        plan.tokens >= input.size() || input.size() > slot.capacity || impl->limit.Required(slot.capacity) > impl->requestPages)
         throw std::logic_error("invalid MoE restore boundary");
 
-    // 单卡没有跨卡协商。按已确认的 2048 个位置、每页 128 个位置筛选完整快照。
-    const auto candidates = impl->prefixes->Candidates<2048 / 128>(input, plan.tokens,
+    // 单卡没有跨卡协商。按加载确认的逻辑页数筛选完整快照。
+    const auto candidates = impl->prefixes->Candidates<0>(input, plan.tokens,
         [&](const auto &pages) { return pages.size() - impl->Shared(slot, pages) <= plan.pageBudget; },
-        [](const Impl::Snapshot &state) { return state.inUse && state.data; });
+        [](const Impl::Snapshot &state) { return state.inUse && state.data; }, impl->requestPages);
     WorkerHostPrefix::Plan reload;
     if (impl->host) {
         reload = impl->host->Find(std::vector<int>(input.begin(), input.begin() + plan.tokens),
@@ -612,7 +615,7 @@ BatchIndex::BatchIndex(const Cache &cache, uint32_t maxRows, bool graph)
     if (!capacity || capacity > INT_MAX) throw std::invalid_argument("invalid MoE row limit");
     const auto positions = CacheBytes(capacity, sizeof(Position));
     // 启用共享后，两个请求可各自列出相同的完整页。按每槽最大可寻址位置预留映射。
-    const auto entries = (graph || c.prefixes) ? CacheBytes(c.slots.size(), c.limit.Required(2048)) : c.limit.pages;
+    const auto entries = (graph || c.prefixes) ? CacheBytes(c.slots.size(), c.requestPages) : c.limit.pages;
     if (entries > UINT32_MAX) throw std::overflow_error("MoE logical page count overflow");
     mapCapacity = uint32_t(entries);
     const auto maps = CacheBytes(CacheBytes(c.pools.size() / 2, mapCapacity), sizeof(Page));
@@ -683,7 +686,7 @@ void BatchIndex::Prepare(const std::vector<BatchItem> &items, cudaStream_t targe
     }
 
     // 图的参数保存每层页表和状态表的起始地址。实际历史页数变化不能改变这些地址。
-    mapStride = graphRequests ? uint32_t(requests * c.limit.Required(2048)) : pages;
+    mapStride = graphRequests ? uint32_t(requests * c.requestPages) : pages;
     if (mapStride < pages || mapStride > mapCapacity) throw std::logic_error("invalid MoE graph page stride");
     size_t used = size_t(rows) * sizeof(Position);
     for (size_t layer = 0; layer < c.pools.size() / 2; ++layer) {

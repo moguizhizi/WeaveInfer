@@ -95,10 +95,12 @@ namespace weaveinfer {
          * @param order 每层一个字符，F 为全注意力，L 为线性注意力。重复绑定或权重不符时抛出异常。
          * @param embedding 由进程执行器提供的本卡词表查表及合并操作，仅检查权重时允许为空。
          * @param sum 仅多卡进程使用的输出规约，借用 Worker 通信组，不依赖线程后端拓扑。
+         * @param context 本次部署的单请求上限，零仅用于离线核对层布局。
          * @param select 仅启用预测时绑定，借用 Worker 的汇总区和临时槽，不能用于最终采样。
          */
         void BindProcessLayerPlan(const std::string &order, ProcessEmbedding embedding = nullptr,
-                                  ProcessProjectionSum sum = nullptr, ProcessDraftSelection select = nullptr);
+                                  ProcessProjectionSum sum = nullptr, ProcessDraftSelection select = nullptr,
+                                  uint32_t context = 0);
 
         /**
          * 获取稠密进程单卡正式前向所用的全注意力池编号，供预热后核对和重建页池。
@@ -353,6 +355,7 @@ namespace weaveinfer {
         };
         struct DenseProcessGraph;
         std::map<int, std::shared_ptr<DenseProcessGraph>> processGraphs; ///< 按行数独占固定地址，卸载或重建页池前统一失效。
+        uint32_t processContext{}; ///< 进程模型绑定时确定的逻辑长度，不随物理页池扩容而变化。
         std::vector<ProcessLayer> processLayers;  ///< 按层号索引，整体验证通过后发布一次，线程实例保持为空。
         ProcessProjectionSum processProjectionSum; ///< 进程 TP 模型加载时绑定，单卡及线程实例保持为空。
         ProcessDraftSelection processSelectDraft; ///< 随模型绑定并释放，完成本次候选广播后才可发起下一次。

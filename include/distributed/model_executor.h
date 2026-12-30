@@ -1,6 +1,7 @@
 #pragma once
 
 #include "distributed/kv_page_demand.h"
+#include "distributed/context_limit.h"
 #include "distributed/prefill_limits.h"
 #include "distributed/weight_loading.h"
 
@@ -87,7 +88,8 @@ enum class ExecutorCode {
     RESTORE_FAILED, INVALID_STATE, COMPUTE_FAILED, COLLECTIVE_FAILED, RELEASE_FAILED,
     RESOURCE_UNKNOWN, INTERNAL_ERROR,
     WARMUP_CAPACITY, ///< 预热已经同步，显存读数可信但装不下当前组合。仅用于加载期间的资源核算。
-    SLOT_CAPACITY    ///< 权重、基础页池与单槽可用，额外状态槽或合并采样行无法同时驻留。
+    SLOT_CAPACITY,   ///< 权重、基础页池与单槽可用，额外状态槽或合并采样行无法同时驻留。
+    CONTEXT_CAPACITY, ///< 单请求完整历史超出本卡预算。仅自动上下文允许缩短后重新加载。
 };
 
 /**
@@ -193,6 +195,8 @@ struct RuntimeOptions {
     /// 本卡 Worker 在启用贪心预测时提供。借用设备端连续 FP32 分数和有效列数，同步返回全局候选 ID。
     /// 只在加载成功后的前向中使用，不跨进程传递，不写请求的真实结果槽，卸载时解除绑定。
     std::function<uint32_t(const float *, uint32_t)> selectDraft{};
+    uint32_t contextLimit{kLegacyContext}; ///< 本次加载确认的单请求位置上限，所有参与卡相同。
+    uint32_t cacheTokens{}; ///< 本卡 KV 池 Token 预算，零允许按预热余量扩容。
 };
 using FeatureSet = std::vector<std::string>;
 /** 由 Worker 转交的本地加载计划。 */

@@ -622,13 +622,15 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Group, "unsupported sampling audit"});
             auto candidate = Require(registry.Create(cmd.modelType));
             const auto device = parallel.device;
-            LoadParams params{cmd.modelDir, cmd.modelType, parallel, {16, cmd.requestSlots, 0}, {}, {"text", "greedy"}};
+            LoadParams params{cmd.modelDir, cmd.modelType, parallel, {ContextPages(cmd.contextLimit), cmd.requestSlots, 0}, {}, {"text", "greedy"}};
             if (expertParallel) params.required.push_back("expert_parallel");
             // 预测链逐候选串行消费，整卡共享一个临时槽，不能覆盖仍待主模型读取的上轮输出。
             const size_t resultBytes = sizeof(float) * (size_t(cmd.requestSlots) + (cmd.mtp ? 1 : 0));
             auto startup = memory.BeginLoad(resultBytes, cmd.gpuMemoryUtilization);
             params.options.modelStorageLimit = startup.modelStorageLimit;
             params.options.prefillLimit = cmd.prefillLimit;
+            params.options.contextLimit = cmd.contextLimit;
+            params.options.cacheTokens = cmd.cacheTokens;
             params.options.mtp = cmd.mtp;
             if (cmd.mtp) {
                 params.required.push_back("mtp");
@@ -686,8 +688,10 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             auto loaded = candidate->LoadModel(params);
             const auto *error = std::get_if<ExecutorError>(&loaded);
             if (error && error->scope == ErrorScope::Worker && cmd.prefillLimit &&
-                (error->code == ExecutorCode::WARMUP_CAPACITY || error->code == ExecutorCode::SLOT_CAPACITY))
-                return protocol::EncodeWarmupCapacity(cmd, error->message, error->code == ExecutorCode::SLOT_CAPACITY);
+                (error->code == ExecutorCode::WARMUP_CAPACITY || error->code == ExecutorCode::SLOT_CAPACITY ||
+                 error->code == ExecutorCode::CONTEXT_CAPACITY))
+                return protocol::EncodeWarmupCapacity(cmd, error->message, error->code == ExecutorCode::SLOT_CAPACITY,
+                                                       error->code == ExecutorCode::CONTEXT_CAPACITY);
             auto next = Require(std::move(loaded));
             try {
                 if (next.modelType != cmd.modelType || !vocabulary || !next.prefill.Valid() ||

@@ -6690,7 +6690,7 @@ namespace weaveinfer {
     }
 
     void Qwen3_5Model::BindProcessLayerPlan(const std::string &order, ProcessEmbedding embedding,
-                                             ProcessProjectionSum sum, ProcessDraftSelection select) {
+                                             ProcessProjectionSum sum, ProcessDraftSelection select, uint32_t context) {
         if ((sum || select) && !embedding) throw std::invalid_argument("missing Qwen3.5 process TP embedding");
         if (!processLayers.empty()) throw std::logic_error("Qwen3.5 process layers already bound");
         if (num_experts > 0 || block_cnt <= 0 || order.size() != size_t(block_cnt))
@@ -6722,6 +6722,7 @@ namespace weaveinfer {
         processEmbedding = std::move(embedding);
         processProjectionSum = std::move(sum);
         processSelectDraft = std::move(select);
+        processContext = context;
         processLayers = std::move(layers);
     }
 
@@ -8546,7 +8547,7 @@ namespace weaveinfer {
             return false;
         }
         int graphPageLen = pastKeyValues[firstAttentionLayer].first->pageLen;
-        int graphPlanPagesPerRequest = local ? std::min(graphMaxPagesPerRequest, 2048 / graphPageLen)
+        int graphPlanPagesPerRequest = local ? std::min(graphMaxPagesPerRequest, (int(processContext) + graphPageLen - 1) / graphPageLen)
                                              : graphMaxPagesPerRequest;
         if (max_positions > 0 && graphPageLen > 0) {
             int contextPages =
@@ -12360,7 +12361,7 @@ namespace weaveinfer {
         std::vector<std::pair<Data *, Data *>> inputs;
         std::vector<float> positions;
         for (const auto &row : rows) {
-            if (!row.token || !row.start || row.start >= 2048 || !row.layers ||
+            if (!row.token || !row.start || row.start >= processContext || !row.layers ||
                 row.layers->size() != size_t(block_cnt))
                 throw std::invalid_argument("invalid process decode row");
             positions.push_back(float(row.start));
@@ -12428,7 +12429,7 @@ namespace weaveinfer {
                        verify->written.size() != size_t(block_cnt)))
             throw std::invalid_argument("invalid Qwen3.5 verification input");
         const size_t length = tokens.size() + size_t(deviceToken != nullptr);
-        if (!CanUseGPUForward() || !length || length > 2048 || start > 2048 - length ||
+        if (!CanUseGPUForward() || !length || length > processContext || start > processContext - length ||
             (deviceToken && ((!verify && !tokens.empty()) || intermediate || !start)) ||
             layers.size() != size_t(block_cnt)) {
             throw std::invalid_argument("invalid process forward context");
@@ -22021,8 +22022,8 @@ namespace weaveinfer {
 #ifndef USE_CUDA
         throw std::logic_error("Qwen3.5 prediction requires CUDA");
 #else
-        if (!processSelectDraft || !start || start > 2048 || !token || count > QWEN35_MTP_PREFIX_SNAPSHOT_MAX ||
-            count >= 2048 - start || draft.kv.tokens != int(start - 1) ||
+        if (!processSelectDraft || !start || start > processContext || !token || count > QWEN35_MTP_PREFIX_SNAPSHOT_MAX ||
+            count >= processContext - start || draft.kv.tokens != int(start - 1) ||
             draft.last.dims != std::vector<int>{1, 1, embed_dim} || !draft.last.cudaData)
             throw std::logic_error("unaligned Qwen3.5 prediction inputs");
 
@@ -22063,7 +22064,7 @@ namespace weaveinfer {
         throw std::logic_error("Qwen3.5 prediction requires CUDA");
 #else
         const auto keep = shifted.size() + size_t(pending);
-        if (!keep || start > 2048 || keep > 2048 - start || draft.kv.tokens != int(start) ||
+        if (!keep || start > processContext || keep > processContext - start || draft.kv.tokens != int(start) ||
             !hidden.cudaData || hidden.dataDevice != DataDevice::CUDA || hidden.dataType != DataType::FLOAT16 ||
             hidden.dims.size() != 3 || hidden.dims[0] != 1 || hidden.dims[1] < int(keep) ||
             hidden.dims[2] != embed_dim || hidden.strides.at(1) != size_t(embed_dim) || hidden.strides.at(2) != 1)
@@ -22223,7 +22224,7 @@ namespace weaveinfer {
                 past.dataDeviceIds = {device};
             }
             // 进程部署已按完整上下文计入独占预测 KV，避免跨页扩容期间同时持有新旧分配。
-            const int unitLen = processLayers.empty() ? 128 : 2048;
+            const int unitLen = processLayers.empty() ? 128 : int(processContext);
             auto needsExpansion = [&]() {
                 if (past.dims.empty()) {
                     return past.expansionDims.size() != cur.dims.size() ||

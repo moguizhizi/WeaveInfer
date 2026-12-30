@@ -1,6 +1,7 @@
 #include "qwen35_moe_executor.h"
 #include "qwen35_moe_forward.h"
 #include "distributed/startup_schedule.h"
+#include "distributed/executor_command.h"
 #include "distributed/kv_page_demand.h"
 #include "startup_cache.h"
 #include "hicache.h"
@@ -26,8 +27,6 @@ namespace {
 using Code = ExecutorCode;
 using Scope = ErrorScope;
 constexpr uint32_t pageSize = 128;
-constexpr uint32_t positions = 2048;
-constexpr uint32_t minimumPages = positions / pageSize;
 constexpr const char *contextPool = "qwen35_moe.context";
 constexpr const char *pagePool = "qwen35_moe.page";
 
@@ -82,6 +81,8 @@ struct ForwardGraph {
 
 /** 一次加载的本卡资源。待完成对象和分数视图均保留实例，不能提前销毁其显存。 */
 struct Runtime {
+    const uint32_t positions; ///< 本次加载的逻辑上下文上限，也是预测 KV 的行数。
+    const uint32_t minimumPages; ///< 单个最长请求需要的物理页数，包含尾页。
     CudaMemoryDriver driver;                ///< 只操作本 Worker 已绑定设备。
     ncclComm_t experts;                     ///< 借用 Worker 的 EP 组至最后一次设备完成，单卡为空。
     Model model;                            ///< 本次加载的所有权重和逐层执行参数。
@@ -128,7 +129,8 @@ struct Runtime {
     }
 
     Runtime(const LoadParams &p, const Qwen35MoeShardLoader &loader, ncclComm_t group)
-        : driver(p.parallel.device), experts(group),
+        : positions(p.options.contextLimit), minimumPages(ContextPages(positions)),
+          driver(p.parallel.device), experts(group),
           model(loader, p.parallel.device, group, checkpoint::WorkerReaderCount(), SIZE_MAX,
                 p.options.modelStorageLimit) {}
 
@@ -495,6 +497,8 @@ struct Runtime {
             if (bytes > room) throw WarmupCapacityError("insufficient MoE startup capacity", fixed && slots > 1);
             room -= bytes;
         };
+        if (model.WeightBytes() <= budget && storage.kvPool > budget - model.WeightBytes())
+            throw WarmupCapacityError("insufficient MoE context capacity", false, true);
         charge(model.WeightBytes(), true);
         charge(storage.convolution, true);
         charge(storage.recurrent, true);
@@ -550,21 +554,23 @@ struct Runtime {
      */
     void Warmup(const LoadParams &p, const Qwen35MoeShardLoader &loader) {
         const auto world = p.parallel.world;
-        const auto ready = world * 2u;
+        const auto ready = world * 3u;
         auto localStatus = ready;
         uint64_t room = 0;
         try {
             room = PrepareWarmup(p, loader);
         } catch (const WarmupCapacityError &error) {
             if (!experts) throw;
-            localStatus = p.parallel.rank + (error.slotsOnly ? 0u : world);
+            localStatus = p.parallel.rank + (error.contextOnly ? 0u : error.slotsOnly ? world : 2u * world);
         }
         if (experts) {
             const auto status = WorkerWarmupMin(experts, localStatus);
             if (status < ready) {
-                const bool slotsOnly = status < world;
+                const bool contextOnly = status < world;
+                const bool slotsOnly = !contextOnly && status < 2u * world;
                 throw WarmupCapacityError("MoE preflight capacity on expert rank " +
-                    std::to_string(status % world) + (slotsOnly ? ": slots" : ": workspace"), slotsOnly);
+                    std::to_string(status % world) + (contextOnly ? ": context" : slotsOnly ? ": slots" : ": workspace"),
+                    slotsOnly, contextOnly);
             }
         }
 
@@ -632,7 +638,10 @@ struct Runtime {
         if (!more) return;
 
         // 仅实例尚未发布且预热流完成时允许扩池，不能让新旧两套同时驻留。
-        const auto pages = uint32_t(std::min<uint64_t>(minimumPages * slots, minimumPages + more));
+        const auto maximum = p.options.cacheTokens ? ContextPages(p.options.cacheTokens) : minimumPages * slots;
+        const auto pages = uint32_t(std::min<uint64_t>(std::min<uint64_t>(minimumPages * slots, maximum),
+                                                       minimumPages + more));
+        if (pages <= minimumPages) return;
         if (!fixed) index.reset();
         storage = Cache::Storage(c, pageSize, pages, slots);
         cache->Expand(c, p.parallel.device, pages, p.options.modelStorageLimit);
@@ -849,12 +858,13 @@ public:
         }
         if (p.modelType != "qwen3_5_moe" || group.rank >= group.world || group.world > uint32_t(INT_MAX) ||
             bool(experts) != (group.world > 1) || group.device < 0 ||
-            p.modelDir.empty() || p.limits.pages != minimumPages || !p.limits.slots || p.limits.slots > minimumPages ||
+            p.modelDir.empty() || !p.options.contextLimit || p.options.contextLimit > kMaxProcessPositions ||
+            p.limits.pages != ContextPages(p.options.contextLimit) || !p.limits.slots || p.limits.slots > kMaxLocalRequests ||
             p.limits.bytes || (p.options.graph && experts) || p.options.precision != "float16" ||
             (!p.options.prefixCache && (p.options.snapshotPages || p.options.snapshotTokens)) ||
             p.options.pageSize != pageSize ||
             (p.options.mtp && (experts || !p.options.selectDraft)) ||
-            p.options.prefillLimit > positions || (p.options.kvBudget && !p.options.recordWarmup))
+            p.options.prefillLimit > p.options.contextLimit || (p.options.kvBudget && !p.options.recordWarmup))
             return ExecutorError{Code::UNSUPPORTED, Scope::Operation, "requires Qwen3.5 MoE FP16 with a compatible execution mode and expert group"};
         for (const auto &feature : p.required)
             if (feature != "text" && feature != "greedy" && feature != "chunked_prefill" &&
@@ -887,7 +897,8 @@ public:
         } catch (const ExecutorFailure &e) {
             return e.detail;
         } catch (const WarmupCapacityError &e) {
-            return ExecutorError{e.slotsOnly ? Code::SLOT_CAPACITY : Code::WARMUP_CAPACITY, Scope::Worker, e.what()};
+            return ExecutorError{e.contextOnly ? Code::CONTEXT_CAPACITY :
+                                 e.slotsOnly ? Code::SLOT_CAPACITY : Code::WARMUP_CAPACITY, Scope::Worker, e.what()};
         } catch (const std::exception &e) {
             return ExecutorError{Code::LOAD_FAILED, Scope::Worker, e.what()};
         }
@@ -902,7 +913,7 @@ public:
         if (p.positionBegin || p.retryPrefix || (p.restore && !r.prefix) || p.cancelled)
             return reject(Code::UNSUPPORTED, "MoE requires original input or recomputed history");
         if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
-            p.input->size() > p.capacityTokens || p.capacityTokens > positions || p.accepted >= p.input->size() ||
+            p.input->size() > p.capacityTokens || p.capacityTokens > r.positions || p.accepted >= p.input->size() ||
             (p.restore && (!p.restore->tokens || p.restore->tokens % pageSize || !p.restore->sources.empty() ||
                            p.restore->tokens >= p.input->size())) ||
             (p.accepted && p.key.generation == 1) ||

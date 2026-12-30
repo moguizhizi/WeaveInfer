@@ -154,7 +154,7 @@ DenseConfig ReadDenseConfig(const LoadParams &p) {
     Require(c.valueHeads % c.keyHeads == 0, "incompatible attention layout: TP=" +
             std::to_string(p.parallel.world) + " linear K heads=" + std::to_string(c.keyHeads) +
             " must divide V heads=" + std::to_string(c.valueHeads));
-    Require(c.qHeads % c.kvHeads == 0 && c.kernel == 4 && c.maxPositions >= 2048,
+    Require(c.qHeads % c.kvHeads == 0 && c.kernel == 4 && c.maxPositions > 0,
             "incompatible attention layout or context length");
     const uint64_t full = 2ULL * (c.qHeads + c.kvHeads) * c.headDim;
     const uint64_t linear = 2ULL * c.keyHeads * c.keyDim + 2ULL * c.valueHeads * c.valueDim;

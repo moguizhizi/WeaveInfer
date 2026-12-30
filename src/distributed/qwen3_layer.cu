@@ -815,7 +815,7 @@ struct Qwen3LayerExecutor::Impl {
     /**
      * 在 GPU 原地更新一层隐藏状态；单层检查与全模型共用此计算和通信路径。
      * @param layer 层号，调用方已验证。
-     * @param tokens 序列长度，范围 1..2048。
+     * @param tokens 序列长度，受位置范围限制。
      * @param positionBegin 连续位置起点。
      * @param stage 指定 Attention、MLP 或完整层。
      * @param x FP16 [tokens,hidden] 行主序输入/输出，不读回 CPU。

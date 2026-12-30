@@ -172,6 +172,8 @@ struct ExecutorCommand {
     uint32_t draftCount{}; ///< 本次 Decode 计划验证的候选数 K，正数时 count 必须为 K+1。与加载上限及最终接受数独立。
     std::vector<uint32_t> expertRestorePages{}; ///< 组批时逐卡预留首块后可领取的零引用页上限。选卡后仅编码本卡额度。
     std::vector<bool> expertEligible{}; ///< 本次完整历史能常驻且首块可调度的候选卡，仅传给协调器通信线程，不写入 Worker 消息。
+    uint32_t contextLimit{kLegacyContext}; ///< 仅加载帧传递，按请求计的逻辑位置上限。
+    uint32_t cacheTokens{}; ///< 仅加载帧传递，零自动评估本卡页池，非零按页向上取整。
 
     /**
      * 判断初始化是否涉及前缀页占用变化。重试到零页时仅撤销旧引用，不再查询快照。
@@ -348,7 +350,7 @@ struct ExecutorReply {
         if (!cmd.draftCount) return !verified;
         if (!verified || cmd.op != ExecutorOp::ExecuteBatch || cmd.phase != Phase::Decode || cmd.release ||
             !cmd.start || cmd.step < 2 || cmd.trace || uint64_t(cmd.draftCount) + 1 != cmd.count ||
-            uint64_t(cmd.start) + cmd.count > 2048 || computed <= cmd.start || computed > cmd.start + cmd.count ||
+            uint64_t(cmd.start) + cmd.count > kMaxProcessPositions || computed <= cmd.start || computed > cmd.start + cmd.count ||
             failedSample || !rejectedInput.empty() || !logits.empty() || !vocab ||
             usage.pages != (computed + 127) / 128 || usage.slots != 1)
             return false;
@@ -368,7 +370,7 @@ struct ExecutorReply {
      */
     bool ValidFailedSample(const ExecutorCommand &cmd, size_t ranks) const {
         return !nextDraftLimit && !verified && !cmd.draftCount && failedSample && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release && !cmd.trace &&
-               cmd.count && uint64_t(cmd.start) + cmd.count == computed && computed <= 2048 &&
+               cmd.count && uint64_t(cmd.start) + cmd.count == computed && computed <= kMaxProcessPositions &&
                vocab && vocab <= 250000 && usage.slots == 1 && usage.pages == (computed + 127) / 128 &&
                HasUsageFrom(ranks) && !token && logits.empty() && rejectedInput.empty() && !missingState &&
                !sharedPages && sharedWith.empty() && !readyPages && !safePages && rankReadyPages.empty() &&
@@ -392,8 +394,8 @@ struct ExecutorReply {
         if (missingState && (!cmd.start || usage.pages != (uint64_t(cmd.start) + 127) / 128)) return false;
         return !nextDraftLimit && !verified && !cmd.draftCount && cmd.op == ExecutorOp::ExecuteBatch && !cmd.release &&
                (cmd.phase == Phase::Prefill || decode) && !cmd.trace && cmd.count &&
-               uint64_t(cmd.start) + cmd.count <= 2048 && computed == cmd.start && vocab && vocab <= 250000 &&
-               !token && logits.empty() && usage.slots == 1 && usage.pages <= 16 && !declinedPrefix && !sharedPages &&
+               uint64_t(cmd.start) + cmd.count <= kMaxProcessPositions && computed == cmd.start && vocab && vocab <= 250000 &&
+               !token && logits.empty() && usage.slots == 1 && usage.pages <= ContextPages(kMaxProcessPositions) && !declinedPrefix && !sharedPages &&
                sharedWith.empty() && rankUsage.empty() && rankReadyPages.empty() &&
                rankSafePages.empty() && ValidPageRoom() && weights.empty() && !memory && !kvPages &&
                rankKVPages.empty() && rankKVPools.empty() && !prefill && enabled.empty() && rankFeatures.empty() &&

@@ -2,6 +2,7 @@
 #define WEAVEINFER_PD_PROTOCOL_H
 #include "distributed/pd_native.h"
 #include "process_protocol.h"
+#include "distributed/context_limit.h"
 #include <cstring>
 
 namespace weaveinfer { namespace distributed { namespace protocol {
@@ -20,7 +21,7 @@ inline std::vector<uint8_t> EncodePD(const PDCommand &c) {
 /** 严格解析本地命令，不接收裸 GPU 地址。 */
 inline PDCommand DecodePD(const std::vector<uint8_t> &in) {
     if (in.size() < 32 || Get32(in, 0) < 1 || Get32(in, 0) > 7 || !Get64(in, 4) ||
-        Get32(in, 28) > 2048 || uint64_t(Get32(in, 28)) * 4 + 32 != in.size())
+        Get32(in, 28) > kMaxProcessPositions || uint64_t(Get32(in, 28)) * 4 + 32 != in.size())
         throw std::runtime_error("invalid PD storage command");
     PDCommand c{PDAction(Get32(in, 0)), Get64(in, 4), Get32(in, 12), Get32(in, 16), Get32(in, 20), int32_t(Get32(in, 24)), {}};
     for (size_t offset = 32; offset < in.size(); offset += 4) c.tokenIds.push_back(Get32(in, offset));

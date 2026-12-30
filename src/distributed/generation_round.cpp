@@ -1461,7 +1461,7 @@ AdmissionTicket::Clock::time_point ProcessGeneration::PollRecovery(const Generat
 }
 
 bool ProcessGeneration::MatchesExecution(const ProcessGeneration &old) const {
-    return loaded && old.loaded && backend.ranks == old.backend.ranks &&
+    return loaded && old.loaded && contextLimit == old.contextLimit && backend.ranks == old.backend.ranks &&
            backend.expertWorld == old.backend.expertWorld && confirmed.vocab == old.confirmed.vocab &&
            features == old.features && rankFeatures == old.rankFeatures && mtpLimit == old.mtpLimit &&
            prefill.minimum == old.prefill.minimum && prefill.alignment == old.prefill.alignment &&

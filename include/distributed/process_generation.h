@@ -1,5 +1,6 @@
 #pragma once
 #include "distributed/generation_budget.h"
+#include "distributed/context_limit.h"
 #include "distributed/prefix_references.h"
 #include "distributed/process_group.h"
 #include "distributed/process_sampling.h"
@@ -204,16 +205,16 @@ class ProcessGeneration {
 public:
     /** 使用 Worker 内注册的模型加载器，等待实际容量确认。 */
     ProcessGeneration(ProcessGroup &group, const std::string &directory, const std::string &type,
-                      uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
+                      uint32_t chunkSize = kDefaultProcessChunk, double utilization = kDefaultGpuMemoryUtilization,
                       ScheduleCandidate budget = ScheduleCandidate{1, 2048},
                       AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt,
-                      uint32_t mtp = 0);
+                      uint32_t mtp = 0, uint32_t context = kLegacyContext, uint32_t cacheTokens = 0);
     /** 按指定适配层加载模型，统一管理所有参与卡的生成和收尾。 */
     ProcessGeneration(GenerationBackend backend, const std::string &directory, const std::string &type,
-                      uint32_t chunkSize = 2048, double utilization = kDefaultGpuMemoryUtilization,
+                      uint32_t chunkSize = kDefaultProcessChunk, double utilization = kDefaultGpuMemoryUtilization,
                       ScheduleCandidate budget = ScheduleCandidate{1, 2048},
                       AdmissionPolicy policy = AdmissionPolicy{}, std::optional<PrefixOptions> prefix = std::nullopt,
-                      uint32_t mtp = 0);
+                      uint32_t mtp = 0, uint32_t context = kLegacyContext, uint32_t cacheTokens = 0);
     /** 仅供兼容入口借用已加载的进程组，提交前由适配层核对原活动请求。 */
     explicit ProcessGeneration(GenerationBackend backend);
     ProcessGeneration(const ProcessGeneration &) = delete;
@@ -371,6 +372,7 @@ private:
     };
     std::vector<Continuation> nextRound; ///< 只准备一轮。未复核前不能据此发送指令或推进轮转游标。
     uint32_t mtpLimit{}; ///< 本次加载确认的副本候选上限，零沿用普通解码，逐轮缩小不改变此值。
+    uint32_t contextLimit{kMaxProcessPositions}; ///< 已加载副本的逻辑上限，独立于单轮预算。借用的兼容组由其后端校验。
     ScheduleCandidate budget{1, 2048}; ///< 启动实测通过的每副本运行名额和单轮 Token 上限。
     std::optional<PrefixOptions> prefix; ///< 加载时确定，未设置时禁止请求持有跨请求快照。
     uint64_t sharedPages{}; ///< 当前逻辑页数超出实际占用的部分，只在确认领取或解除引用后调整。

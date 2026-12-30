@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <vector>
+#include <type_traits>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -16,24 +18,28 @@ namespace weaveinfer::distributed {
  */
 template<class Entry, size_t Pages>
 class PrefixPositions {
-    static_assert(Pages > 0);
-    std::array<const Entry *, Pages> entries{}; ///< 下标 i 对应前 i+1 页，空指针表示本卡不可恢复。
+    std::vector<const Entry *> entries; ///< 下标 i 对应前 i+1 页，空指针表示本卡不可恢复。
 
 public:
+    /** 运行时采用本次加载共同确认的页数；固定规格调用方沿用模板参数。 */
+    explicit PrefixPositions(size_t count = Pages) : entries(count) {
+        if (!count || (Pages && count != Pages)) throw std::invalid_argument("invalid prefix positions");
+    }
+
     /**
      * 登记一个已通过本卡完整性和预算检查的候选。
      * @param pages 从起点算起的完整页数，不能为零或重复。
      * @param entry 当前输入在该位置的唯一有效条目。
      */
     void Add(size_t pages, const Entry &entry) {
-        if (!pages || pages > Pages || entries[pages - 1])
+        if (!pages || pages > entries.size() || entries[pages - 1])
             throw std::logic_error("invalid local prefix position");
         entries[pages - 1] = &entry;
     }
 
     /** 该位置已有完整显存候选时，无需为它单独读入主机或磁盘状态。 */
     bool Has(size_t pages) const {
-        return pages && pages <= Pages && entries[pages - 1];
+        return pages && pages <= entries.size() && entries[pages - 1];
     }
 
     /** 单卡按完整页位置借用本地候选。多卡仍须通过 SelectIncluding 协商共同位置。 */
@@ -59,13 +65,15 @@ public:
      */
     template<class Reload, class Intersect>
     std::pair<size_t, const Entry *> SelectIncluding(Reload reload, Intersect intersect) const {
-        std::array<uint8_t, Pages> local{};
-        for (size_t i = 0; i < Pages; ++i) local[i] = entries[i] || reload(i + 1);
+        std::conditional_t<Pages == 0, std::vector<uint8_t>, std::array<uint8_t, Pages>> local{};
+        if constexpr (!Pages) local.resize(entries.size());
+        for (size_t i = 0; i < entries.size(); ++i) local[i] = entries[i] || reload(i + 1);
         auto flags = local;
         intersect(flags);
+        if (flags.size() != local.size()) throw std::runtime_error("changed prefix position count");
 
         size_t best = 0;
-        for (size_t i = 0; i < Pages; ++i) {
+        for (size_t i = 0; i < entries.size(); ++i) {
             if (!flags[i]) continue;
             if (flags[i] != 1 || !local[i]) throw std::runtime_error("invalid common prefix position");
             best = i + 1;

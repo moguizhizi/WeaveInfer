@@ -32,7 +32,8 @@ void ValidateFullAttentionTP(const ExecutorCommand &cmd, const std::vector<int> 
         const auto &plan = source.Plan();
         if (plan.model != model || !plan.forwardUnsupportedReason.empty() || reply.vocab != plan.vocabSize)
             throw std::runtime_error(where + "scheduled TP model mismatch");
-        if (!reply.prefill || reply.kvPages < 16 || reply.kvPages > 16ull * cmd.requestSlots ||
+        if (!reply.prefill || reply.kvPages < ContextPages(cmd.contextLimit) ||
+            reply.kvPages > uint64_t(ContextPages(cmd.contextLimit)) * cmd.requestSlots ||
             reply.rankKVPools.size() != 1 || reply.rankKVPools.front().size() != plan.layerCount)
             throw std::runtime_error(where + "invalid scheduled TP capacity");
         const auto &pools = reply.rankKVPools.front();
@@ -83,7 +84,8 @@ void ValidateMoe(const ExecutorCommand &cmd, const std::vector<int> &devices,
         if (reply.vocab != expected.Plan().vocab)
             throw std::runtime_error(where + "MoE vocabulary expected=" + std::to_string(expected.Plan().vocab) +
                                      " actual=" + std::to_string(reply.vocab));
-        if (!reply.prefill || reply.kvPages < 16 || reply.kvPages > 16ull * cmd.requestSlots)
+        if (!reply.prefill || reply.kvPages < ContextPages(cmd.contextLimit) ||
+            reply.kvPages > uint64_t(ContextPages(cmd.contextLimit)) * cmd.requestSlots)
             throw std::runtime_error(where + "invalid MoE cache or Prefill limits");
 
         if (!reply.rankKVPools.empty()) {
@@ -97,7 +99,7 @@ void ValidateMoe(const ExecutorCommand &cmd, const std::vector<int> &devices,
                 if ((pool.keyPageTokens || pool.valuePageTokens) &&
                     (pool.keyPageTokens != 128 || pool.valuePageTokens != 128))
                     throw std::runtime_error(where + "unexpected MoE KV page length");
-                if (std::max(pool.keys, pool.values) > 16ull * cmd.requestSlots)
+                if (std::max(pool.keys, pool.values) > uint64_t(ContextPages(cmd.contextLimit)) * cmd.requestSlots)
                     throw std::runtime_error(where + "oversized MoE KV pool");
             }
         }
@@ -139,10 +141,11 @@ ExecutorReply ConfirmWeightLoad(const ExecutorCommand &cmd, const std::vector<in
             protocol::CheckWarmupCapacity(cmd, messages[rank].payload);
         } catch (const WarmupCapacityError &error) {
             unavailable[rank] = true;
-            // 任何一张卡装不下固定槽位时，缩小 Prefill 块都不能解决该问题。
-            if (!shortage || (error.slotsOnly && !shortage->slotsOnly)) {
+            // 先处理单请求历史不足，再处理固定槽不足，二者都无法通过缩小 Prefill 块解决。
+            if (!shortage || (error.contextOnly && !shortage->contextOnly) ||
+                (error.slotsOnly && !shortage->slotsOnly && !shortage->contextOnly)) {
                 const auto prefix = devices.size() == 1 ? std::string{} : location(rank);
-                shortage.emplace(prefix + error.what(), error.slotsOnly);
+                shortage.emplace(prefix + error.what(), error.slotsOnly, error.contextOnly);
             }
         } catch (const std::exception &error) {
             throw std::runtime_error("LOAD_FAILED scope=Group " + location(rank) + error.what());

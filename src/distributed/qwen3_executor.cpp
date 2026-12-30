@@ -87,7 +87,8 @@ public:
         try {
             options = p.options;
             io.weights = std::make_unique<Qwen3DeviceWeights>(*source, io.stream, io.maxTensorBytes,
-                                                              io.maxDeviceBytes, GetPageLen(), GetMaxTokens());
+                                                              io.maxDeviceBytes, GetPageLen(), GetMaxTokens(),
+                                                              p.options.contextLimit);
             if (options.graph && io.weights->Offloaded())
                 throw std::runtime_error("CPU weight offload requires Eager execution");
             model = {p.modelType, std::string(plan.layerCount, 'F'), uint32_t(plan.vocabSize),

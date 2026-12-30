@@ -383,7 +383,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
         }
         if (cmd.draftCount) {
             if (cmd.draftCount > mtpLimit || cmd.draftCount > req.nextDraftLimit || cmd.phase != Phase::Decode || cmd.trace || !req.guard ||
-                req.sampling.temperature != 0 || !cmd.start || uint64_t(cmd.start) + cmd.count > 2048)
+                req.sampling.temperature != 0 || !cmd.start || uint64_t(cmd.start) + cmd.count > kMaxProcessPositions)
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Request, "unsupported worker mtp plan", cmd.key});
             item.draftCount = cmd.draftCount;
         }
@@ -517,7 +517,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
                 throw ExecutorFailure(*error);
         } else if (item.sampleStep) {
             if (item.draftCount && (item.phase != Phase::Decode || !item.start ||
-                uint64_t(item.draftCount) + 1 != item.count || uint64_t(item.start) + item.count > 2048))
+                uint64_t(item.draftCount) + 1 != item.count || uint64_t(item.start) + item.count > kMaxProcessPositions))
                 throw std::runtime_error("invalid verification range");
             rows += 1 + item.draftCount;
         } else if (item.draftCount) throw std::runtime_error("missing verification step");
@@ -553,7 +553,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
                             req.begin.usage.pages != layout.Required(item.start)))
                 throw std::runtime_error("unconfirmed missing request state");
             if (item.phase == Phase::Decode &&
-                (!item.start || item.start >= 2048 || (!missing && item.start != req.capacityTokens) ||
+                (!item.start || item.start >= kMaxProcessPositions || (!missing && item.start != req.capacityTokens) ||
                  item.count != 1 || item.draftCount || item.prepareDraft || !item.sampleStep || *item.sampleStep < 2 ||
                  !req.DecodeInput() || item.decodeId != req.DecodeInput() ||
                  !item.decodeToken || req.begin.usage.pages != layout.Required(item.start)))

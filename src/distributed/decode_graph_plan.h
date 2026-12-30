@@ -48,7 +48,7 @@ class DecodeGraphs {
         begin = first.ptr + 1;
         const auto last = std::from_chars(begin, end, width);
         const auto shape = std::make_pair(count, width);
-        if (last.ec != std::errc{} || last.ptr != end || *begin == '0' || width < 2 || width > 2048 ||
+        if (last.ec != std::errc{} || last.ptr != end || *begin == '0' || width < 2 || width > kMaxProcessPositions ||
             width - 1 > limit || std::find(verification.begin(), verification.end(), shape) != verification.end())
             throw std::invalid_argument("invalid mtp graph verification width");
         verification.push_back(shape);
@@ -92,11 +92,11 @@ public:
     static uint32_t VerificationWidth(const std::vector<ExecutorCommand> &plans) {
         if (plans.empty() || plans.size() > kMaxLocalRequests) return 0;
         const auto width = plans.front().count;
-        if (width < 2 || width > 2048) return 0;
+        if (width < 2 || width > kMaxProcessPositions) return 0;
         for (const auto &cmd : plans) {
             if (cmd.op != ExecutorOp::ExecuteBatch || cmd.release || cmd.trace || cmd.phase != Phase::Decode ||
                 cmd.count != width || cmd.draftCount != width - 1 || cmd.step < 2 || !cmd.start ||
-                cmd.start > 2048 - width)
+                cmd.start > kMaxProcessPositions - width)
                 return 0;
         }
         return width;

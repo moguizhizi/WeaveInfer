@@ -49,6 +49,7 @@ struct ProcessGroupOptions {
     bool auditSampling = false; ///< 仅显式多卡诊断时由协调器固定。各卡独立采样并在提交结果前核对一致性。
     SamplingBenchmark samplingBenchmark{}; ///< 仅固定输入的稠密 TP 性能对照启用。与逐步诊断互斥，整组同一模式。
     bool reportCompatFeatures = false; ///< 普通 TP 或联合 EP 生成组启动时固定，要求加载回执携带本次模型能力。权重诊断沿用旧帧。
+    uint32_t legacyContext = 0; ///< 旧接口模型的单请求上限，零表示由 Worker 解析。统一执行器使用加载帧。
 };
 
 /** 协调器核对进程身份后保存的启动快照，仅在当前进程组内有效。 */
@@ -395,7 +396,7 @@ public:
      * @param layer 层号。
      * @param hidden 模型隐藏维度；输入为有限 FP32 [T,hidden]，计算转为 FP16。
      * @param stage Full/Attention/Mlp；单阶段仍使用相同正式算子。
-     * @param inputs 按 rank 排列的输入；允许空 rank 和整组空闲，T 不超过 2048。
+     * @param inputs 按 rank 排列的输入；允许空 rank 和整组空闲，T 受位置和消息长度约束。
      * @param timeoutMs 整组截止时间；控制消息总量不超过 1 MiB，失败终止组。
      * @return 各 rank 实际输出、路由和通信证据；本阶段不创建请求 KV 或执行生成。
      */
@@ -446,7 +447,7 @@ public:
      * 内部 FP16 激活、FP32 GEMM 累加及 NCCL SUM，结果转回 FP32 仅用于控制面传输。
      * Full 执行 Attention+残差和 MLP+残差；另外两个阶段复用相同生产算子。
      * @param layer 从零开始的层号。
-     * @param tokens 输入 token 数，范围 1..2048。
+     * @param tokens 输入 token 数，须在可用位置范围内。
      * @param hidden 隐藏维度，必须匹配模型。
      * @param positionBegin 连续 RoPE 位置起点，最大 1048576，不表示已有 KV。
      * @param stage 执行阶段。
@@ -463,7 +464,7 @@ public:
      *
      * Embedding、全部 Decoder 层、最终 RMSNorm 和分片 lm_head 均在 worker GPU 执行。
      * 激活保持 FP16，末层投影输出 FP32；不建立 KV cache、不采样、不返回所有 token。
-     * @param tokenIds 单请求 token ID，长度 1..2048；每个 ID 必须小于模型词表大小。
+     * @param tokenIds 单请求 token ID，长度非零；每个 ID 必须小于模型词表大小。
      * @param positionBegin 连续位置起点，范围 0..1048576，不表示已有 KV。
      * @param timeoutMs 包括通信与读回的整组截止时间，必须为正。
      * @return 按全局词表顺序排列的有限 FP32 logits；分片不连续或 worker 出错终止整组。
@@ -477,8 +478,8 @@ public:
      * 绑定各 rank 共同命中的完整页，仅计算后缀。至少重算末 Token 以取得 logits。
      * 请求结束调用 EndQwen3Request 解除引用，模型卸载后释放物理页池。
      * 每 rank 的页池独立于临时工作区，任一 worker 失败终止整组。
-     * @param tokenIds Prompt ID，长度 1..2048，不能超过 capacity。
-     * @param capacity Prompt 加后续输入 token 的总容量，范围 1..2048。
+     * @param tokenIds Prompt ID，长度非零，不能超过 capacity。
+     * @param capacity Prompt 加后续输入 token 的总容量，须在可用位置范围内。
      * @param positionBegin RoPE 起点，整个容量的位置必须不超过 1048576。
      * @param timeoutMs 整组截止时间，必须为正。
      * @param cancelFd 借用会话取消通道，仅在本次等待期间监听，-1 表示禁用。
@@ -486,7 +487,7 @@ public:
      * @return Prompt 末 token 的完整 FP32 logits。已转发取消时返回空，仍须调用 End。
      */
     std::vector<float> BeginQwen3Request(const std::vector<uint32_t> &tokenIds,
-        uint32_t capacity = 2048, uint32_t positionBegin = 0, int timeoutMs = 300000,
+        uint32_t capacity = kLegacyContext, uint32_t positionBegin = 0, int timeoutMs = 300000,
         int cancelFd = -1, const std::function<bool()> &cancelled = {});
 
     /**

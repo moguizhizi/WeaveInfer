@@ -1,4 +1,5 @@
 #include "continuation_trace.h"
+#include "process_protocol.h"
 #include "distributed/mtp.h"
 #include "hicache.h"
 #include "distributed/process_generation.h"
@@ -160,8 +161,8 @@ GenerationBackend WorkerBackend(ProcessGroup &group) {
     backend.validate = [](const std::vector<uint32_t> &prompt, const GenerationOptions &options, uint32_t vocab) {
         if (!ValidSamplingParameters(options))
             throw std::invalid_argument("invalid GPU sampling parameters");
-        if (prompt.empty() || prompt.size() > 2048 || !options.maxNewTokens ||
-            prompt.size() + uint64_t(options.maxNewTokens) - 1 > 2048)
+        if (prompt.empty() || prompt.size() > kMaxProcessPositions || !options.maxNewTokens ||
+            prompt.size() + uint64_t(options.maxNewTokens) - 1 > kMaxProcessPositions)
             throw std::invalid_argument("invalid request length");
         auto outside = [vocab](uint32_t id) { return id >= vocab; };
         if (std::any_of(prompt.begin(), prompt.end(), outside) ||
@@ -176,11 +177,11 @@ GenerationBackend WorkerBackend(ProcessGroup &group) {
 ProcessGeneration::ProcessGeneration(ProcessGroup &group, const std::string &directory,
                                      const std::string &type, uint32_t chunkSize, double utilization,
                                      ScheduleCandidate schedule, AdmissionPolicy policy, std::optional<PrefixOptions> cache,
-                                     uint32_t mtp)
-    : ProcessGeneration(WorkerBackend(group), directory, type, chunkSize, utilization, schedule, policy, cache, mtp) {}
+                                     uint32_t mtp, uint32_t context, uint32_t cacheTokens)
+    : ProcessGeneration(WorkerBackend(group), directory, type, chunkSize, utilization, schedule, policy, cache, mtp, context, cacheTokens) {}
 
 ProcessGeneration::ProcessGeneration(GenerationBackend transport)
-    : backend(std::move(transport)), chunkSize(2048), loaded(true) {
+    : backend(std::move(transport)), chunkSize(kMaxProcessPositions), loaded(true) {
     if (!backend.ranks || !backend.submit || !backend.validate)
         throw std::invalid_argument("incomplete generation backend");
 }
@@ -188,7 +189,7 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport)
 ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::string &directory,
                                      const std::string &type, uint32_t chunk, double utilization,
                                      ScheduleCandidate schedule, AdmissionPolicy policy, std::optional<PrefixOptions> cache,
-                                     uint32_t mtp)
+                                     uint32_t mtp, uint32_t context, uint32_t cacheTokens)
     : ProcessGeneration(std::move(transport)) {
     if (!chunk) throw std::invalid_argument("prefill chunk size must be positive");
     if (!ValidGpuMemoryUtilization(utilization)) throw std::invalid_argument("invalid GPU memory utilization");
@@ -213,8 +214,14 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
     load.modelDir = directory;
     load.modelType = type;
     load.gpuMemoryUtilization = utilization;
-    // 当前独立初始化路径最多服务 2048 个位置。旧协议仍在首批提交完整提示词。
-    if (!backend.fusedPrefill) load.prefillLimit = std::min(chunkSize, 2048u);
+    if (!context || context > kMaxProcessPositions || (cacheTokens && cacheTokens < context))
+        throw std::invalid_argument("invalid process context or cache capacity");
+    contextLimit = context;
+    if (!backend.fusedPrefill) {
+        load.contextLimit = contextLimit;
+        load.cacheTokens = cacheTokens;
+        load.prefillLimit = std::min(chunkSize, contextLimit);
+    }
     // 加载本身失败时由进程组处理部分成功和未知结果，协调器不能对同一次加载重复发卸载。
     Run(load);
 
@@ -242,7 +249,9 @@ ProcessGeneration::ProcessGeneration(GenerationBackend transport, const std::str
         if (backend.residentPageTokens && (confirmed.kvPages || Participants() > 1))
             pools = ResidentKVPools(Participants(), {confirmed.kvPages, backend.residentPageTokens},
                                     std::move(confirmed.rankKVPages), std::move(confirmed.rankKVPools));
-        if ((mtp || budget.maxBatch > 1) && ResidentLimit().pages < budget.maxBatch)
+        if (budget.maxBatch > 1 && ResidentLimit().pages && ResidentLimit().pages < budget.maxBatch)
+            throw WarmupCapacityError("insufficient KV pages for all active slots", true);
+        if ((mtp || budget.maxBatch > 1) && !ResidentLimit().pages)
             throw std::runtime_error("unconfirmed batch KV capacity");
     } catch (const std::exception &failure) {
         // 构造失败后调用方拿不到会话。只有整组卸载得到确认，才允许按原预算异常重试。
@@ -734,6 +743,10 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
     }
 
     // 上下文和生成长度是独立的执行能力约束，不影响输入本身的最低驻留量。
+    if (prompt.empty() || !options.maxNewTokens || prompt.size() + uint64_t(options.maxNewTokens) - 1 > contextLimit)
+        throw std::invalid_argument("invalid generation length: prompt + max_new_tokens - 1 exceeds context_limit=" + std::to_string(contextLimit));
+    if (prompt.size() > protocol::kMaxInlinePromptTokens)
+        throw std::invalid_argument("prompt exceeds process message capacity");
     backend.validate(prompt, options, confirmed.vocab);
     // 仅沿用主机采样的旧组免查设备随机采样能力。
     if (options.temperature > 0 && !(backend.fusedPrefill && backend.sample))

@@ -23,7 +23,7 @@ GenerationBackend Qwen3GenerationAdapter::Bind() & {
         if (!ValidSamplingParameters(options)) throw std::runtime_error("invalid Qwen3 sampling parameters");
         if (prompt.empty() || prompt.size() > kQwen3MaxPromptTokens || !options.maxNewTokens ||
             uint64_t(prompt.size()) + options.maxNewTokens - 1 > kQwen3MaxContextTokens)
-            throw std::runtime_error("invalid Qwen3 generation length (prompt 1..2048, capacity <=2048)");
+            throw std::runtime_error("invalid Qwen3 generation length or position range");
 
         if (checkActive) {
             for (const auto &state : States()) {

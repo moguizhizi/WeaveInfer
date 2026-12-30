@@ -362,7 +362,7 @@ def main():
         for name, spec in selected:
             directory = output / name
             directory.mkdir()
-            metrics = dict(max=0.0, sum=0.0, count=0, failed=0)
+            metrics = dict(max=0.0, sum=0.0, count=0, failed=0, numeric_warnings=[])
             row = dict(case=name, backend=BACKEND, status="FAIL", reason="", input=spec,
                        max_abs_error=None, mean_abs_error=None, failed_elements=None)
             try:
@@ -432,7 +432,13 @@ def main():
                 if metrics["count"]:
                     row.update(max_abs_error=metrics["max"] if math.isfinite(metrics["max"]) else "inf",
                         mean_abs_error=metrics["sum"] / metrics["count"] if math.isfinite(metrics["sum"]) else "inf",
-                        failed_elements=metrics["failed"], compared_elements=metrics["count"])
+                        failed_elements=metrics["failed"], compared_elements=metrics["count"],
+                        atol=atol, rtol=rtol, repeat_atol=0, repeat_rtol=0,
+                        numeric_status="FAIL" if not math.isfinite(metrics["max"]) else
+                                       "WARNING" if metrics["failed"] else "PASS")
+                if metrics["numeric_warnings"]:
+                    row["numeric_warnings"] = metrics["numeric_warnings"]
+                    row["reason"] = (row["reason"] + " " + metrics["numeric_warnings"][0]).strip()
                 rows.append(row)
                 save_report(output, rows, metadata)
     except BaseException as error:

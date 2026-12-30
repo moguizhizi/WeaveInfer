@@ -101,16 +101,18 @@ def compare(directory, layout, prompt, row):
             stats["skipped"].append(dict(end=end, reason="different input history"))
             continue
         stats["compared_steps"].append(end)
+        phase = ("prefill" if end <= length else "rollback" if end in stats["rollback_ends"]
+                 else "all_accepted" if end in checks else "decode")
         for (layer, part), value in state.items():
             ref = reference[layer, part]
             delta = np.abs(value.astype(np.float32) - ref.astype(np.float32))
             count = int(np.count_nonzero(delta))
-            stats["tensors"].append(dict(end=end, layer=layer, part=part, shape=value.shape, failed_elements=count,
+            stats["tensors"].append(dict(end=end, phase=phase, layer=layer, part=part, shape=value.shape, failed_elements=count,
                                          max_abs_error=float(delta.max()), mean_abs_error=float(delta.mean(dtype=np.float64)),
                                          numeric_status="WARNING" if count else "PASS"))
             if count and stats["first_diff"] is None:
                 index = tuple(map(int, np.unravel_index((delta != 0).argmax(), delta.shape)))
-                stats["first_diff"] = dict(end=end, layer=layer, part=part, index=index,
+                stats["first_diff"] = dict(end=end, phase=phase, layer=layer, part=part, index=index,
                                            ordinary=float(ref[index]), mtp=float(value[index]))
     compared = stats["compared_steps"]
     stats["rollback_compared"] = [pos for pos in stats["rollback_ends"] if pos in compared]
@@ -274,9 +276,28 @@ def probe(args, directory, row, *, peer=False):
     return process.probe(args, directory, row, cases=DEVICE, progress=True)
 
 
+def verify_rollback_copies(log, row):
+    """/**
+     * 按已提交前缀独立核对每次回退的快照序号和层数，拒绝漏报、错代或多余记录。
+     * @param log 单卡执行器的原始标准错误文本，每次启动仅使用一个请求和一个代次。
+     * @param row 已按真实输出验证保留长度的记录，保存复制结果供与普通 Decode 的数值对照分开判读。
+     */"""
+    copies = row["rollback_copies"] = []
+    for line in log.splitlines():
+        if not line.startswith("QWEN35_ROLLBACK_COPY "):
+            continue
+        handle, generation, start, slot, checked = map(int, line.split()[1:])
+        copies.append(dict(handle=handle, generation=generation, start=start, slot=slot, checked=checked))
+    expected = [dict(handle=1, generation=1, start=r["start"], slot=r["end"] - r["start"] - 1,
+                     checked=2 * row["linear_layers"])
+                for r in row["retention"] if r["end"] < r["start"] + len(r["candidates"]) + 1]
+    require(copies == expected, f"rollback snapshot coverage: {copies} != {expected}")
+
+
 def audit(directory, request, vocab, decode, row):
     """/** 先验证实际候选、保留长度和生成结果，再校验各层张量。 */"""
     process.audit(directory, request, vocab, decode, row)
+    verify_rollback_copies((directory / "mtp" / "stderr.log").read_text(), row)
     verify_inputs(directory / "mtp", row)
     verify_pages(directory / "mtp", row["layout"], row)
     compare(directory, row["layout"], request["token_ids"], row)

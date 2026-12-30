@@ -162,6 +162,7 @@ struct Qwen3ShardLoader::Impl : checkpoint::Index {
         plan.queryHeadCount = q.second - q.first;
         plan.kvHeadBegin = kv.first;
         plan.kvHeadCount = kv.second - kv.first;
+        plan.intermediateSize = intermediate;
         plan.intermediateBegin = mlp.first;
         plan.intermediateCount = mlp.second - mlp.first;
         plan.vocabBegin = vocabulary.first;

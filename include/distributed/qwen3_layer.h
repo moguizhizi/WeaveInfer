@@ -180,7 +180,7 @@ private:
      * @param positionBegin 当前输入的 RoPE 起点，缓存模式必须紧接历史位置。
      * @param cached true 时读取并追加各层 FP16 KV；false 不接触活动请求缓存。
      * @param scores 非空时接管设备分数，临时工作区释放后仍可读取。
-     * @param deviceOnly 为真时不回读分数。
+     * @param deviceOnly 为真时不回读分数。单请求 Prefill 中间块不传 scores，仅追加 KV。
      * @param decodeToken 可选本卡 FP32[1]，仅单步 Decode 使用，执行完成前不得改写。
      * @param context 非零时按常驻批次的本卡上下文访问 KV。
      * @param row 批次借用的分数行，非采样位置为空。

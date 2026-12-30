@@ -273,11 +273,43 @@ struct Qwen3LayerExecutor::Impl {
     sockaddr_un pdNotifyAddress{};
     uint64_t pdPrefillKey = 0;
 
+    static constexpr size_t kWorkspaceBytes = 256ULL * 1024 * 1024; ///< 兼容 TP 每套临时或图工作区的字节上限。
+
+    /**
+     * 按稠密模型最宽分片确定单请求 Prefill 的块长，防止不均匀分片造成集合通信错位。
+     * 仅为尚未恢复的后缀预算临时空间。所有层复用同一组工作张量，末块需额外输出词表分数。
+     * @param remaining 尚需计算的 Token 数，必须为正。
+     * @return 可一次处理的 Token 数，需要拆分时尽量对齐 KV 页。单个位置无法容纳时抛异常。
+     */
+    size_t PrefillChunk(size_t remaining) const {
+        const auto &p = weights.Plan();
+        if (p.model != ShardModel::DenseQwen3) return remaining;
+        const uint64_t world = p.worldSize;
+        const auto widest = [world](uint64_t n) { return n / world + (n % world != 0); };
+        const uint64_t kv = widest(p.kvHeads);
+        const uint64_t group = p.queryHeads / p.kvHeads;
+        // 超过 KV 头数时，每头至少由 floor(world / kvHeads) 张卡分担其 Q 头。
+        const uint64_t replicas = std::max<uint64_t>(1, world / p.kvHeads);
+        const uint64_t q = kv * ((group + replicas - 1) / replicas);
+
+        // 对应 RunTokens 和 Prepare 中 ID、输入、归一化、FP32 部分和、QKV、注意力输出及两组 MLP 张量。
+        const uint64_t perToken = sizeof(uint32_t) + 8 * p.hiddenSize +
+                                  4 * (q + kv) * p.headDim + 6 * widest(p.intermediateSize);
+        const uint64_t scores = sizeof(float) * widest(p.vocabSize);
+        const size_t budget = batchWorkspaceLimit ? batchWorkspaceLimit : kWorkspaceBytes;
+        if (scores >= budget || perToken > budget - scores)
+            throw std::runtime_error("Qwen3 workspace cannot fit one prefill token");
+        const size_t limit = (budget - scores) / perToken;
+        if (remaining <= limit) return remaining;
+        const size_t page = paged->PageLen();
+        return limit >= page ? limit - limit % page : limit;
+    }
+
     void *Allocate(size_t bytes, bool persistent = false) {
         auto &pool = persistent ? graphBuffers : buffers;
         auto &used = persistent ? graphAllocated : allocated;
         const size_t budget = batchWorkspaceLimit ? batchWorkspaceLimit :
-                              (weights.Plan().model == ShardModel::Qwen2Moe ? 512ULL : 256ULL) * 1024 * 1024;
+                              (weights.Plan().model == ShardModel::Qwen2Moe ? 512ULL * 1024 * 1024 : kWorkspaceBytes);
         const size_t total = weights.Plan().model == ShardModel::Qwen2Moe ? graphAllocated + allocated + moeSamplingBytes : used;
         if (total > budget || bytes > budget - total) {
             if (batchWorkspaceLimit) throw std::runtime_error("scheduled TP layer exceeds worker memory budget");
@@ -1256,7 +1288,9 @@ std::vector<float> Qwen3LayerExecutor::RunTokens(const std::vector<uint32_t> &to
                                                const std::function<void()> &observe) {
     auto &r = *impl;
     const auto &p = r.weights.Plan();
-    if ((deviceOnly && !scores && !context) || (decodeToken && (!deviceOnly || !cached || tokenIds.size() != 1)))
+    const bool kvOnly = deviceOnly && !scores && !context;
+    if ((kvOnly && (!cached || !r.awaitingPrefill || decodeToken)) ||
+        (decodeToken && (!deviceOnly || !cached || tokenIds.size() != 1)))
         throw std::invalid_argument("invalid device score or decode slot");
     if (p.model == ShardModel::Qwen2Moe) throw std::runtime_error("EP generation requires the joint MoE step");
     if (tokenIds.empty() || tokenIds.size() > kQwen3MaxPromptTokens) {
@@ -1287,7 +1321,7 @@ std::vector<float> Qwen3LayerExecutor::RunTokens(const std::vector<uint32_t> &to
     auto workspace = r.Prepare(t, h, Qwen3LayerStage::Full);
     Impl::MoeWorkspace experts{};
     if (p.model == ShardModel::Qwen2MoeTP) experts = r.PrepareMoe(t);
-    auto logits = context ? row : r.AllocateScores(false, scores);
+    auto logits = context ? row : (kvOnly ? nullptr : r.AllocateScores(false, scores));
 
     if (!decodeToken)
         Cuda(cudaMemcpyAsync(ids, tokenIds.data(), tokenIds.size() * sizeof(uint32_t), cudaMemcpyHostToDevice, r.stream));
@@ -1358,9 +1392,16 @@ std::vector<float> Qwen3LayerExecutor::ExecutePrefill(std::shared_ptr<const void
     // 提交前取走输入，异常时禁止重放已经写过部分 KV 的同一后缀。
     std::vector<uint32_t> prompt;
     prompt.swap(r.pendingPrompt);
-    const auto restored = r.request.tokens;
-    std::vector<uint32_t> suffix(prompt.begin() + restored, prompt.end());
-    auto result = RunTokens(suffix, r.request.positionBegin + restored, true, scores, deviceOnly);
+    std::vector<float> result;
+    while (r.request.tokens < prompt.size()) {
+        const size_t start = r.request.tokens;
+        const size_t end = start + r.PrefillChunk(prompt.size() - start);
+        const bool last = end == prompt.size();
+        std::vector<uint32_t> block(prompt.begin() + start, prompt.begin() + end);
+        // 每块同步成功后 RunTokens 才提交实际 KV 长度。仅末块投影和交付分数。
+        result = RunTokens(block, r.request.positionBegin + start, true,
+                           last ? scores : nullptr, !last || deviceOnly);
+    }
     r.SavePrefix(prompt, r.request.positionBegin);
     r.awaitingPrefill = false;
     return result;

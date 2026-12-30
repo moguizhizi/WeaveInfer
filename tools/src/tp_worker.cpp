@@ -1324,6 +1324,7 @@ int main(int argc, char **argv) {
 
                     if (executor->PendingExecution()) {
                         phase = "execution_progress";
+                        const bool writingPrevious = previous.Pending();
                         payload = weaveinfer::distributed::sync_worker::DriveExecution(
                             kWorkerFd, previous, [&] { return executor->PollExecution(); }, [&] {
                                 if (deferred) advanceRelease();
@@ -1331,6 +1332,9 @@ int main(int argc, char **argv) {
                                 // 已提交的行必须完成，迟到撤销只能影响上层采纳，不能修改提交映射。
                                 if (ahead) cancellations();
                             });
+                        // 续算轮询也可能提前写完首帧。此时如实在 completed 前记录，
+                        // 避免漏报排空，也不能将其误算为完成续算后才解除的写端压力。
+                        if (writingPrevious && !previous.Pending()) traceReply("drain", sequence - 1);
                     }
                     if (traceAhead && ahead && world == 1)
                         std::fprintf(stderr, "WEAVEINFER_AHEAD completed %llu %u %u\n",

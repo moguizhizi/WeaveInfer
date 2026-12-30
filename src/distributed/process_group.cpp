@@ -1204,14 +1204,15 @@ size_t ReplyPressureRank(size_t world) {
 /**
  * 仅在续算已发出的压力测试中等待首字节并暂缓读取，避免小帧被立即排空。
  * @param fd 正式 Worker 套接字，不读写或替换任何帧。
- * @param deadline 原始首轮时限。等首字节至多一秒，暂缓读取至多 20 毫秒。
+ * @param deadline 原始首轮时限。等首字节至多一秒，暂缓读取至多 200 毫秒，
+ *                 给慢卡留出一次完整续算的时间，不能延长原始时限。
  */
 void HoldReplyReader(int fd, Deadline deadline) {
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
     if (ms <= 0) return;
     pollfd item{fd, POLLIN, 0};
     if (poll(&item, 1, int(std::min<int64_t>(ms, 1000))) == 1 && item.revents == POLLIN)
-        std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(20)));
+        std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(200)));
 }
 
 /**

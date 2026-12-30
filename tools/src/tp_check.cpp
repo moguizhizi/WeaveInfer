@@ -2345,6 +2345,47 @@ void CheckReplicaControl(const std::string &mode, size_t world, json11::Json::ob
 }
 
 /**
+ * 固定在两块原始输入之间，只改变重算所需的证据，直接调用正式故障分类条件。
+ * @param mode 分别检查只剩前半段输入、已有本地输出但服务未交付。
+ * @param report 保存正常对照和拒绝理由的判定数据，不访问设备或构造服务成功响应。
+ */
+void CheckPrefillEvidence(const std::string &mode, json11::Json::object &report) {
+    std::vector<uint32_t> prompt(8192, 1);
+    RequestLifecycle request({1}, 1, prompt.size());
+    request.Enqueue();
+    request.Admit();
+    const auto key = request.Key();
+    request.AllocationSubmitted(key, 0);
+    request.Allocated(key, 0);
+    request.Execute(key, 0, Phase::Prefill);
+    const auto first = PlanGenerationStep(request, 4096, false);
+    request.Submitted(first);
+    Require(request.ForwardCompleted(first, 4096) && !request.HasPendingStep(), "missing first Prefill block");
+
+    GenerationResult result;
+    GenerationEvents events;
+    events.noOutput = [](uint32_t id) { return id == 1; };
+    const auto restartError = [&] { return events.PrefillRestartError(1, request, prompt.size(), result); };
+    report["intact"] = restartError() == nullptr;
+    Require(report.at("intact").bool_value(), "complete prompt refused");
+    if (mode == "handoff_input") {
+        // 已确认位置仍有效，但丢失了尚未执行的输入，不能只重放已计算部分。
+        prompt.resize(request.Counts().computed);
+    } else {
+        // 控制线程已持有结果时，即使服务尚未发出 Token 也不能重算。
+        result.tokenIds.push_back(7);
+    }
+    report["computed"] = int(request.Counts().computed);
+    report["retained_input"] = int(prompt.size());
+    report["local_output"] = int(result.tokenIds.size());
+    const auto *error = restartError();
+    report["restart_allowed"] = error == nullptr;
+    Require(error != nullptr, "replayed unsafe Prefill");
+    report["interruption"] = error;
+    report["shape"] = "host Prefill recovery evidence at 4096/8192";
+}
+
+/**
  * 用前后两组独立的主机回执驱动正式入队、组批、故障隔离和终态交付。
  * @param mode 指定在分块输入、初始化、Decode 或清理发生的故障。
  * @param report 保存新组准入顺序、输出和原请求的终止原因。没有真实设备或模型。
@@ -2502,6 +2543,8 @@ void CheckRequestHandoff(const std::string &mode, json11::Json::object &report) 
         Require(result.finishReason == reason && errors.at(id).empty() == (reason == "length") &&
                 result.interruptedGeneration == uint64_t(interrupted) &&
                 result.cleanupGeneration == uint64_t(id == 1 && cleanup), "wrong retained reason");
+        if (interrupted)
+            Require(errors.at(id) == "generation interrupted by worker group failure", "missing interruption error");
         const bool generated = reason == "length" || (decode && id == 1);
         Require(outputs[id] == (generated ? std::vector<uint32_t>{id + 8} : std::vector<uint32_t>{}),
                 "unexpected generated output");
@@ -3134,7 +3177,10 @@ void Run(ProcessGroupOptions options, const std::string &caseName, json11::Json:
     }
     if (caseName.rfind("handoff_", 0) == 0) {
         Require(options.controlOnly, "handoff checks require control-only");
-        CheckRequestHandoff(caseName, report);
+        if (caseName == "handoff_input" || caseName == "handoff_result")
+            CheckPrefillEvidence(caseName, report);
+        else
+            CheckRequestHandoff(caseName, report);
         return;
     }
     if (caseName.rfind("round_", 0) == 0) {

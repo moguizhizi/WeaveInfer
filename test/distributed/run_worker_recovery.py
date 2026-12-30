@@ -17,7 +17,7 @@ from run_qwen35_dp import check_pool, environment, request
 from run_resident_load import factory
 from weaveinfer.process_dp import ReplicaUnavailable
 from weaveinfer.qwen3_process_session import GenerationInterrupted
-from weaveinfer.worker_recovery import WorkerUnavailable
+from weaveinfer.worker_recovery import INTERRUPTED, WorkerUnavailable
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 INVALID = {"no_ack": "worker restart handshake mismatch", "zero": "positive", "missing": "positive",
@@ -220,6 +220,7 @@ HOST = {"handoff_prefill": ([1, 2, 3], "length", "length", 1),
         "handoff_decode": ([2, 3], "error", "length", 1),
         "handoff_unknown": ([2, 3], "error", "length", 0),
         "handoff_cleanup": ([2, 3], "length", "length", 1)}
+EVIDENCE = {"handoff_input": (4096, 0), "handoff_result": (8192, 1)}
 DEVICE = ("restart_tp1", "restart_tp2", "route_dp2")
 
 
@@ -386,11 +387,17 @@ def audit(directory, row):
 def probe(args, directory, row, *, peer=False):
     """/** 主机模式核实 C++ 调度证据。仅在显式设备模式启动独立的正式协调器和 Worker。 */"""
     name = row["case"]
-    if name in HOST:
+    if name in HOST or name in EVIDENCE:
         binary = args.build.resolve() / "weaveinfer_tp_check"
         data = row["result"] = run_case(name, [str(binary), "--control-only", "--case", name], directory, 20)
         require(data.get("case") == name and data.get("status") == "PASS" and
-                data.get("backend") == "process/control-only" and data.get("deliveries") == 3 and
+                data.get("backend") == "process/control-only", "wrong handoff test or backend")
+        if name in EVIDENCE:
+            require(data.get("computed") == 4096 and data.get("intact") is True and
+                    data.get("restart_allowed") is False and data.get("interruption") == INTERRUPTED and
+                    (data["retained_input"], data["local_output"]) == EVIDENCE[name], "unsafe Prefill recovery")
+            return ()
+        require(data.get("deliveries") == 3 and
                 (data["order"], data["first_reason"], data["second_reason"], data["first_output_count"]) == HOST[name],
                 "unexpected scheduler handoff")
         return ()
@@ -414,5 +421,5 @@ def probe(args, directory, row, *, peer=False):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("服务入口接收 Worker 组故障与重建", CASES, HOST, DEVICE, fixture, audit,
+    raise SystemExit(run_suite("服务入口接收 Worker 组故障与重建", CASES, (*HOST, *EVIDENCE), DEVICE, fixture, audit,
                                probe=probe, device_backend="process/TP1、TP2、DP2"))

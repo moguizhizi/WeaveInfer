@@ -264,8 +264,36 @@ def terminal_handoff(directory, name, row):
         require(model.session.process_group_reaped, "worker group not reaped")
 
 
+def stale_prefill(directory, row):
+    """/** 同一次非流式提交跨组重算后，只改变结果中的 Worker 身份，旧组终帧不得交付。 */"""
+    root = directory / "resident_load_dp_wr_retry_stale"
+    root.mkdir()
+    (root / "trigger").touch()
+    (root / "resume").touch()
+    with environment():
+        config = factory(root, 2, "--worker-restart-limit", "1", "--worker-restart-interval-ms", "0")
+        with make_normal_llm_model(config) as model:
+            session = model.session
+            row["before"] = session.ready
+            row["loads"] = []
+            session.load_observer = row["loads"].append
+            try:
+                model.generate(request())
+            except RuntimeError as error:
+                row["after"] = session.ready
+                row["rejected"] = str(error)
+                require(session.ready["worker_epoch"] == 1 and row["before"]["workers"] != session.ready["workers"]
+                        and "wrong worker generation in response" in str(error) and model.state == "failed",
+                        f"unexpected recovery failure: {error}")
+            else:
+                raise AssertionError("delivered stale result for recomputed request")
+        require(session.process_group_reaped, "stale group not reaped")
+
+
 def fixture(directory, name, row):
     """/** 模拟服务路径使用独立的子进程和模型工厂，不加载模型或运行设备检查。 */"""
+    if name == "retry_stale":
+        return stale_prefill(directory, row)
     if name in TERMINAL:
         return terminal_handoff(directory, name, row)
     if name in STOPS:
@@ -302,6 +330,6 @@ def probe(args, directory, row, *, peer=False):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("分块输入与解码中的工作组恢复", (*DEVICE, *TRACE, *STOPS, *TERMINAL), (),
+    raise SystemExit(run_suite("分块输入与解码中的工作组恢复", (*DEVICE, *TRACE, *STOPS, *TERMINAL, "retry_stale"), (),
                                (*DEVICE, *LONG_PREFILL), fixture, audit,
                                probe=probe, device_backend="process/TP1、TP2"))

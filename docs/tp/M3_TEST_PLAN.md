@@ -34,8 +34,8 @@
 ### 执行入口与环境
 
 - 只在获授权的服务器编译和运行。记录本轮主机、真实 GPU UUID、可见编号、版本、构建目录、模型路径、独占端口和可用配额。Python 负责服务入口、请求、报告与对照，C++ 负责协调、调度、Worker 和模型执行，CUDA C++ 与 NCCL 分别负责设备计算和跨卡通信。
-- 首选 [launch_qwen35_process.sh:7](../../test/distributed/launch_qwen35_process.sh#L7) 的现有后台入口。下表中带行号的 `--…-only` 均为该文件的首个参数，每次选择一个。它会[生成独立目录并后台运行，launch_qwen35_process.sh:826](../../test/distributed/launch_qwen35_process.sh#L826)，检查最终退出码和报告后再启动依赖项。
-- **主机**通常传 `--build "$BUILD"`。**设备**通常再传 `--model "$MODEL" --architecture "$ARCH"`。**自建权重**的设备组使用 `--build "$BUILD" --architecture "$ARCH"`，不传外部模型。仅在入口支持时传 `--world` 或 `--devices`。通用选择规则见 [run_qwen35_batch.py:255](../../test/distributed/run_qwen35_batch.py#L255)。`--fixtures-only` 不能作为原生验收。
+- 首选 [launch_qwen35_process.sh:7](../../test/distributed/launch_qwen35_process.sh#L7) 的现有后台入口。下表中带行号的 `--…-only` 均为该文件的首个参数，每次选择一个。它会[生成独立目录并后台运行，launch_qwen35_process.sh:846](../../test/distributed/launch_qwen35_process.sh#L846)，检查最终退出码和报告后再启动依赖项。
+- **主机**通常传 `--build "$BUILD"`。**设备**通常再传 `--model "$MODEL" --architecture "$ARCH"`。**自建权重**的设备组使用 `--build "$BUILD" --architecture "$ARCH"`，不传外部模型。仅在入口支持时传 `--world` 或 `--devices`。通用选择规则见 [run_qwen35_batch.py:236](../../test/distributed/run_qwen35_batch.py#L236)。`--fixtures-only` 不能作为原生验收。
 - **服务联调**使用显式进程后端和独占的回环端口，客户端、服务、故障注入和采集统一由后台会话托管。未提供专用脚本的场景按表中请求步骤执行，保留原始请求和响应，不能用监听前握手代替。缺少必要工具时记录缺口，优先使用现有正式入口。
 - **对照基线**默认用 Qwen3.5-4B 稠密文本、FP16 权重和 KV、TP1、Eager、单活动请求、贪心、关闭前缀复用、分层、Graph 和 MTP。基线长输入是跨页用例，超过 2048 的上下文另见 17。下列各组只写变更条件。
 
@@ -72,7 +72,7 @@
 | 05 正式入口 · 04 | [`--entry-only` 第 393 行](../../test/distributed/launch_qwen35_process.sh#L393) 核对后端选择，再用真实单卡服务发普通与流式聊天各一次，固定相同输入，核对末帧后再提交下一请求 | 模型和 Worker 身份正确，CLI、非流式、流式分别有输出和唯一终态。流式拼接与对应对照一致，关闭无残留。入口脚本的监听前检查只覆盖启动。[TP-04F](../../project/TODO.md#tp-04f)、[M3-HTTP](../../project/TODO.md#m3-http) |
 | 06 单卡 MoE · 02、03 | [`--qwen35-moe-generate-only` 第 785 行](../../test/distributed/launch_qwen35_process.sh#L785)、[`--qwen35-moe-entry-only` 第 777 行](../../test/distributed/launch_qwen35_process.sh#L777) 使用自建权重，覆盖打包与分离布局、分块和常驻复用。长短输入按模型有效容量选择，另记正式权重可用范围 | 专家层加载与 CPU 独立重算对应，生成正确且能回收。原生生成和 Python 调用分别记录，本组取得的 MTP 证据可供 19 复用。[TP-04B15m](../../project/TODO.md#tp-04b15m)、[TP-04B15o](../../project/TODO.md#tp-04b15o) |
 
-04 的固定输入和对照见 [run_qwen35_process.py:82](../../test/distributed/run_qwen35_process.py#L82)。06 的自建权重见 [run_qwen35_moe_generate.py:52](../../test/distributed/run_qwen35_moe_generate.py#L52)。05、10、22 和 24 共用[正式服务请求入口 qwen3_process_server.py:799](../../tools/weaveinfer/qwen3_process_server.py#L799)，故障注入使用单独实例。
+04 的固定输入和对照见 [run_qwen35_process.py:82](../../test/distributed/run_qwen35_process.py#L82)。06 的自建权重见 [run_qwen35_moe_generate.py:52](../../test/distributed/run_qwen35_moe_generate.py#L52)。05、10、22 和 24 共用[正式服务请求入口 qwen3_process_server.py:812](../../tools/weaveinfer/qwen3_process_server.py#L812)，故障注入使用单独实例。
 
 <a id="m3-3"></a>
 
@@ -84,6 +84,8 @@
 | 08 准入、限流与公平 · 02，服务联调需 05 | [`--policy-only` 第 461 行](../../test/distributed/launch_qwen35_process.sh#L461)、[`--kv-admission-only` 第 477 行](../../test/distributed/launch_qwen35_process.sh#L477)、[`--round-budget-only` 第 457 行](../../test/distributed/launch_qwen35_process.sh#L457)、[`--deadline-only` 第 589 行](../../test/distributed/launch_qwen35_process.sh#L589) 分开取主机与模拟证据。实际服务下逐步占满并发槽，让长短请求排队，释放容量。对照无优先级、授权与越权输入 | 默认 FCFS，每轮有限跳过遵循配置，默认检查上限 8。累计等待 5 秒取得保护候选资格。暂时不足的请求恢复推进，永久无法容纳的输入在排队前拒绝。核对优先级、入口过载及到期反馈。[TP-04L6](../../project/TODO.md#tp-04l6)、[TP-04L7b](../../project/TODO.md#tp-04l7b)、[TP-04L9a](../../project/TODO.md#tp-04l9a)、[TP-04L25](../../project/TODO.md#tp-04l25) |
 | 09 普通采样与停止 · 04 | [`--device-sampling-only` 第 373 行](../../test/distributed/launch_qwen35_process.sh#L373) 用贪心和固定种子的随机请求，交替批次位置，启用重复惩罚、指定停止 Token、EOS 和长度上限。补跑主机 [`--sampling-penalty-only` 第 381 行](../../test/distributed/launch_qwen35_process.sh#L381) | 核实同一分数行的选择、随机状态与请求归属。逐请求检查输出和停止位置，终态唯一，结束后复用采样槽无旧状态。[TP-04Ob7](../../project/TODO.md#tp-04ob7)、[TP-04AA3](../../project/TODO.md#tp-04aa3) |
 | 10 取消与失效结果 · 05、07 | 在真实服务提交并发请求，分别取消排队及执行中的请求，模拟客户端断连和到期，保留一条正常请求。[`--ahead-late-only` 第 417 行](../../test/distributed/launch_qwen35_process.sh#L417) 查迟到结果，[`--http-cancellation-only` 第 489 行](../../test/distributed/launch_qwen35_process.sh#L489)、[`--http-admission-only` 第 485 行](../../test/distributed/launch_qwen35_process.sh#L485) 只补协议证据 | 用提交标识或请求 UUID 核实目标。重复取消、已结束及未知目标按约定反馈，不串请求、不重复归还。失效结果不写入新一代，同批其他请求正常完成。[M3-CANCEL](../../project/TODO.md#m3-cancel)、[TP-04S5](../../project/TODO.md#tp-04s5) |
+
+08 的 [KV 准入检查 run_kv_admission.py:91](../../test/distributed/run_kv_admission.py#L91)除主机与模拟模式外，可用 `--kv-admission-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH"` 验证真实 TP1 服务。使用已有诊断入口将本次物理池限制为 17 页，正式分词后提交需要 18 页的输入，校验入队前 HTTP 400、实际页数与缩短建议，随后在同一会话提交短请求。该限制仅在本用例内生效。
 
 <a id="m3-4"></a>
 
@@ -146,6 +148,24 @@
 - **服务指标。** 以客户端发出请求至首个非空生成 Token 为 TTFT。输出至少两个 Token 时，TPOT =（末 Token 时间 − 首 Token 时间）/（输出 Token 数 − 1）。一个流式片段含多个 Token 时按实际生成数计算，缺少必要时间信息时标为不可测。报告成功请求数、失败数、窗口时长、请求/秒和输出 Token/秒。冷暖、成功与中断分开统计。
 - **专项边界。** 对照 TP1 常规续算、提前准备与提前提交。普通 TP 比较 CPU、各卡独立和 Rank 0 广播的固定负载，保留实际启用的后端。时间线只说明重叠情况，主机微基准只说明准入开销。诊断和初始化放在计时区外。
 - **统计口径。** 保留原始样本、Median、P95、CV、实际执行路径和吞吐量。延迟加速比取对照耗时除以本项目耗时。共同配置与各自最佳配置分表，缺少可比基线时只报绝对值。
+
+#### 复现实机服务测量
+
+确认目标卡空闲，用 `nvidia-smi --query-gpu=index,uuid --format=csv,noheader` 取得完整 UUID。令 `GPU_UUIDS` 为本次独占的一张或两张卡的 UUID 列表，逗号分隔，`WORLD` 为列表长度。按组分别执行下列后台入口，等上一个占用相同设备的任务退出并核对报告后再启动下一个。性能测量独占测试设备，避免与压力测试并发。
+
+```bash
+# 24 持续负载
+CUDA_VISIBLE_DEVICES="$GPU_UUIDS" bash test/distributed/launch_qwen35_process.sh \
+  --service-soak-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH" --world "$WORLD"
+
+# 25 冷暖测量
+CUDA_VISIBLE_DEVICES="$GPU_UUIDS" bash test/distributed/launch_qwen35_process.sh \
+  --service-perf-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH" --world "$WORLD"
+```
+
+- [长稳入口 run_service_soak.py:110](../../test/distributed/run_service_soak.py#L110)由 Python 驱动正式 HTTP 服务，按 1、2、4 并发循环，每周期取消一个流。每批排空检查活动请求与 KV 使用，约每 30 秒记录服务进程、协调器和各 Worker 的主存、句柄、设备占用和磁盘余量。结束后按提交标识核对 HTTP、流式输出和原生回执。脚本通过后还须复核排空点趋势，区分负载驱动保存的请求索引、服务历史、常驻池和持续增长的分配。
+- [性能入口 run_service_perf.py:121](../../test/distributed/run_service_perf.py#L121)按短、长输入和 1、4 并发配对冷暖请求，输出 16 Token，每对预热一次、正式测量五次。测量指定快照间隔 256 Token，按设备回执逐请求确认恢复量。Python 关闭原生会话与 HTTP 的逐请求落盘，保留取消、交付、终态检查，在计时窗口外整理原始流式片段和 Token。HTTP 入口默认仍写请求记录。
+- 两组沿用 C++ 进程协调、GPU Worker、CUDA C++ 前向和采样。单卡 CUDA 设备负责销毁自身创建的算子，分派表与多卡包装器仅借用。复验时对比相同负载排空后的各个 Worker 主存，单独检查句柄和显存。
 
 ## 三、主流程通过后核对专项覆盖
 

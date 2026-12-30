@@ -2256,6 +2256,8 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 3. [Python 会话读者](../../tools/weaveinfer/tp_session_io.py)只为隔离时已登记的请求接受恢复回执。[会话适配器](../../tools/weaveinfer/qwen3_process_session.py)核对新组身份、资源代次和交付进度，保存请求级故障记录。[HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)将生成中断映射为 503，不把部分输出当作成功。
 4. [C++ 调度检查](../../project/TODO.md#tp-04as1a)、[Python 模拟协调器](../../project/TODO.md#tp-04as3a)和真实设备分别验收。重建期间及时处理取消与到期、最终失败时逐请求反馈分别见 [TP-04AS6](../../project/TODO.md#tp-04as6) 和 [TP-04AS7](../../project/TODO.md#tp-04as7)。
 
+[C++ 调度器](../../src/distributed/generation_round.cpp)对在途和已抢占重排的请求复用同一重算判定。先核对结束原因、执行阶段、生成计数、本地输出、原始输入长度和资源代次，再按原提交号查询服务交付记录。仅在本地证据与服务的未交付确认均满足时保留重算资格。新组仍须重新准入。[主机对照](../../project/TODO.md#tp-04as2d)只改变保留输入长度或本地输出，另用 [Python 模拟协调器](../../test/distributed/qwen35_entry_fixture.py)核对同一 UUID 收到旧组终帧时的隔离行为。
+
 **生成中断与收尾的区别。** C++ 调度器在每个已接受的 Token 上裁决停止条件。若最后一步已命中 EOS、指定停止 ID 或生成长度上限，随后发生的组故障只能影响收尾，须保留原结束原因。仍能继续生成的请求才可能收到生成中断回执。取消和超时保持原有的同一步裁决优先级。
 
 [Python 会话适配器](../../tools/weaveinfer/qwen3_process_session.py)依据原始请求及逐步记录核对中断回执。流式与非流式都要核对最后一步。回执与已确定的结束条件冲突时，隔离会话，禁止用错误的中断结果继续服务。[在途恢复用例](../../test/distributed/run_inflight_recovery.py)覆盖三种停止条件的合法收尾、矛盾回执以及可继续生成的非流式对照，见 [TP-04AS3c](../../project/TODO.md#tp-04as3c)。
@@ -2290,6 +2292,8 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 - [Python 检查器](../../test/distributed/run_inflight_recovery.py)经正式入口生成无故障对照，在同一连接的下一次提交中注入一次故障。[注入器](../../test/distributed/run_worker_recovery.py)核对专用协调器和目标子进程身份后，使用 pidfd 定向终止该 Worker。重建后再次提交独立请求，核验 Worker 更换及关闭结果。
 - [C++ 调度器](../../src/distributed/generation_round.cpp)通过[进度记录](../../src/distributed/process_generation.cpp)提供原提交 UUID、资源代次、前向区间及采样事件。分块阶段须有部分完成证据，新代从零连续覆盖输入。[长输入用例](../../project/TODO.md#tp-04as2c)还须在首代已完成 4096 个输入位置、尚未采样时触发故障。解码阶段须明确中断，已发片段逐步核验，禁止把片段当作完整生成。注入过晚或证据缺失均判失败。
 - 完整生成逐请求按 exact、top5、top5_near_tie 顺序验收。附加 `--fixtures-only` 仅运行[模拟进程与合成轨迹](../../project/TODO.md#tp-04as2a)，不覆盖[分块重算](../../project/TODO.md#tp-04as2b)或[解码中断](../../project/TODO.md#tp-04as3b)设备验收。
+
+[Python 混合请求专项](../../test/distributed/run_mixed_recovery.py)使用同一后台入口的 `--mixed-recovery-only`，通过正式 HTTP 服务提交流式和非流式请求，启用前缀缓存和一次 Worker 组重建。按 UUID 关联 C++ 调度进度、两条原生中断回执与 HTTP 响应。流式请求仅交付已确认前缀和一次错误，非流式请求只返回错误。两个请求不得在新组重放。分别在故障前和重建后提交相同的独立对照，核对实际输出及 Worker 身份。见 [TP-04AS3d](../../project/TODO.md#tp-04as3d)。
 
 <a id="startup-weights"></a>
 

@@ -34,7 +34,7 @@
 ### 执行入口与环境
 
 - 只在获授权的服务器编译和运行。记录本轮主机、真实 GPU UUID、可见编号、版本、构建目录、模型路径、独占端口和可用配额。Python 负责服务入口、请求、报告与对照，C++ 负责协调、调度、Worker 和模型执行，CUDA C++ 与 NCCL 分别负责设备计算和跨卡通信。
-- 首选 [launch_qwen35_process.sh:7](../../test/distributed/launch_qwen35_process.sh#L7) 的现有后台入口。下表中带行号的 `--…-only` 均为该文件的首个参数，每次选择一个。它会[生成独立目录并后台运行，launch_qwen35_process.sh:850](../../test/distributed/launch_qwen35_process.sh#L850)，检查最终退出码和报告后再启动依赖项。
+- 首选 [launch_qwen35_process.sh:7](../../test/distributed/launch_qwen35_process.sh#L7) 的现有后台入口。下表中带行号的 `--…-only` 均为该文件的首个参数，每次选择一个。它会[生成独立目录并后台运行，launch_qwen35_process.sh:854](../../test/distributed/launch_qwen35_process.sh#L854)，检查最终退出码和报告后再启动依赖项。
 - **主机**通常传 `--build "$BUILD"`。**设备**通常再传 `--model "$MODEL" --architecture "$ARCH"`。**自建权重**的设备组使用 `--build "$BUILD" --architecture "$ARCH"`，不传外部模型。仅在入口支持时传 `--world` 或 `--devices`。通用选择规则见 [run_qwen35_batch.py:236](../../test/distributed/run_qwen35_batch.py#L236)。`--fixtures-only` 不能作为原生验收。
 - **服务联调**使用显式进程后端和独占的回环端口，客户端、服务、故障注入和采集统一由后台会话托管。未提供专用脚本的场景按表中请求步骤执行，保留原始请求和响应，不能用监听前握手代替。缺少必要工具时记录缺口，优先使用现有正式入口。
 - **对照基线**默认用 Qwen3.5-4B 稠密文本、FP16 权重和 KV、TP1、Eager、单活动请求、贪心、关闭前缀复用、分层、Graph 和 MTP。基线长输入是跨页用例，超过 2048 的上下文另见 17。下列各组只写变更条件。
@@ -136,6 +136,10 @@
 
 **21 在途恢复补测。** 在独占会话中运行 `--inflight-recovery-only --build "$BUILD" --model "$MODEL" --architecture 70`。TP1、TP2 各保留 1025 Token 分块重算和流式 Decode 中断，另各加 8192 Token 长输入。分块大小与单轮预算均取 4096，关闭前缀缓存。按 [run_inflight_recovery.py:127](../../test/distributed/run_inflight_recovery.py#L127)核实故障前只确认第一块。新代应从零重算，核对完整输出、后续独立提交及进程组回收。详见 [TP-04AS2c](../../project/TODO.md#tp-04as2c)。模拟结果单独记录。
 
+**21 同组请求中断。** 在独占设备上使用 [`--mixed-recovery-only` 第 849 行](../../test/distributed/launch_qwen35_process.sh#L849) 加 `--build "$BUILD" --model "$MODEL" --architecture 70`。TP1、TP2 各用一个常驻 HTTP 会话。等流式请求已有文本、两请求均在 Decode 且进度不同后，仅终止该组末卡 Worker。核对流式前缀和唯一错误、非流式 503 无部分结果、原提交均未重放。核实新组独立请求与故障前对照、旧组退出及服务关闭。见 [TP-04AS3d](../../project/TODO.md#tp-04as3d)。
+
+**21 主机与模拟。** 将 `HOSTBUILD` 指向第 02 组生成 `weaveinfer_tp_check` 的主机构建目录。用 `--worker-recovery-only --build "$HOSTBUILD"` 检查正常重算及[禁止重算条件](../../project/TODO.md#tp-04as2d)，用 `--recovery-failure-only --build "$HOSTBUILD"` 检查[装载期间取消和到期](../../project/TODO.md#tp-04as6b)。另用 `--worker-recovery-only --fixtures-only` 和 `--inflight-recovery-only --fixtures-only` 核对服务回执及同一请求重算时的旧组迟到结果。模拟会话不加载权重，不能替代实机故障注入。
+
 23 的 [launch_qwen2_moe_compat.sh:11](../../test/distributed/launch_qwen2_moe_compat.sh#L11) 另需基线与本轮两份已有 CUDA 产物，使用 `--baseline-build "$BASELINE_BUILD" --baseline-revision 246d9802 --build "$BUILD" --devices 0,1`。保留基线版本、相同输入和 [19 对结果，run_qwen2_moe_compat.py:237](../../test/distributed/run_qwen2_moe_compat.py#L237)。缺基线只阻塞这项对照，不改当前工作树。
 
 <a id="m3-8"></a>
@@ -167,7 +171,7 @@ CUDA_VISIBLE_DEVICES="$GPU_UUIDS" bash test/distributed/launch_qwen35_process.sh
   --service-perf-only --build "$BUILD" --model "$MODEL" --architecture "$ARCH" --world "$WORLD"
 ```
 
-- [长稳入口 run_service_soak.py:110](../../test/distributed/run_service_soak.py#L110)由 Python 驱动正式 HTTP 服务，按 1、2、4 并发循环，每周期取消一个流。每批排空检查活动请求与 KV 使用，约每 30 秒记录服务进程、协调器和各 Worker 的主存、句柄、设备占用和磁盘余量。结束后按提交标识核对 HTTP、流式输出和原生回执。脚本通过后还须复核排空点趋势，区分负载驱动保存的请求索引、服务历史、常驻池和持续增长的分配。
+- [长稳入口 run_service_soak.py:112](../../test/distributed/run_service_soak.py#L112)由 Python 驱动正式 HTTP 服务，按 1、2、4 并发循环，每周期取消一个流。每批排空检查活动请求与 KV 使用，约每 30 秒记录服务进程、协调器和各 Worker 的主存、句柄、设备占用和磁盘余量。结束后按提交标识核对 HTTP、流式输出和原生回执。脚本通过后还须复核排空点趋势，区分负载驱动保存的请求索引、服务历史、常驻池和持续增长的分配。
 - [性能入口 run_service_perf.py:121](../../test/distributed/run_service_perf.py#L121)按短、长输入和 1、4 并发配对冷暖请求，输出 16 Token，每对预热一次、正式测量五次。测量指定快照间隔 256 Token，按设备回执逐请求确认恢复量。Python 关闭原生会话与 HTTP 的逐请求落盘，保留取消、交付、终态检查，在计时窗口外整理原始流式片段和 Token。HTTP 入口默认仍写请求记录。
 - 两组沿用 C++ 进程协调、GPU Worker、CUDA C++ 前向和采样。单卡 CUDA 设备负责销毁自身创建的算子，分派表与多卡包装器仅借用。复验时对比相同负载排空后的各个 Worker 主存，单独检查句柄和显存。
 

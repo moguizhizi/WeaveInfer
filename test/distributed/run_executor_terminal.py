@@ -5,7 +5,7 @@ from run_process_tp import run_case, worker_result_lines
 from run_qwen35_batch import run_suite
 
 
-EXPECTED = {"begin": (7, 2), "mixed": (7, 3), "ahead": (8, 3), "release": (7, 4)}
+EXPECTED = {"begin": (7, 2), "mixed": (7, 3), "ahead": (8, 3), "release": (7, 4), "deferred": (7, 4)}
 WORLDS = {f"{mode}_tp{world}": world for world in (1, 2) for mode in EXPECTED}
 
 
@@ -39,12 +39,17 @@ def verify(directory, mode, world, lines, row):
      * @param lines 按序输出的各卡回收记录及唯一错误。
      * @param row 汇总错误来源和回收情况。
      */"""
+    pending = lines.pop(0).split() if mode == "deferred" and lines else None
     if len(lines) != world + 1:
         raise ValueError(f"unexpected terminal lines in {directory}: {lines}")
     kind, actual, session, seq, rank, op = lines[-1].split()
     if (kind != "TERMINAL" or actual != mode or int(session) <= 0 or not 0 <= int(rank) < world or
             (int(seq), int(op)) != EXPECTED[mode]):
         raise ValueError(f"wrong terminal response {lines[-1]}")
+    if mode == "deferred":
+        if pending != ["PENDING", rank, seq]:
+            raise ValueError(f"missing first release notification: {pending}")
+        row["pending"] = pending
     pids = []
     for expected, line in enumerate(lines[:-1]):
         event, index, pid, identity = line.split()

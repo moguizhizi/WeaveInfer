@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <string_view>
 #include <unistd.h>
 
 namespace weaveinfer::distributed {
@@ -902,8 +903,12 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 });
         }
         case ExecutorOp::EndRequest: {
+            // 仅测试指定 UUID 的在途通知。将首轮取结果延迟至事件循环，仍由执行器判定归还成败。
+            const auto *defer = std::getenv("WEAVEINFER_TEST_DEFER_RELEASE_UUID");
+            const bool deferOnce = defer && std::string_view(defer) == RequestIdText(cmd.key.uuid).data();
             auto end = executor->EndRequest({cmd.key, cmd.reason});
             releasing.emplace(std::move(cmd), std::move(end));
+            if (deferOnce) return {};
             auto bytes = PollRelease();
             if (!bytes) return {};
             return std::move(*bytes);

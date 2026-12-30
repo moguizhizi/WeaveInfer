@@ -3,6 +3,7 @@
 #include "distributed/executor_result.h"
 #include "distributed/process_group.h"
 
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -97,8 +98,15 @@ void CheckFailure(const ExecutorFailure &failure, const Message &frame, uint32_t
  * @param world 本次独占的 GPU 数量，按可见设备序号建组。
  */
 void Terminal(const std::string &mode, const char *worker, const char *directory, uint32_t world) {
+    const RequestKey a{{1}, 1}, b{{2}, 1}, conflict{{2}, 2};
+    const bool deferred = mode == "deferred";
     Check((world == 1 || world == 2) &&
-          (mode == "begin" || mode == "mixed" || mode == "ahead" || mode == "release"));
+          (mode == "begin" || mode == "mixed" || mode == "ahead" || mode == "release" || deferred));
+    // 每个检查器只启动一个独立进程组。延迟取回真实的代次错误，不篡改回执或设备状态。
+    if (deferred)
+        Check(setenv("WEAVEINFER_TEST_DEFER_RELEASE_UUID", RequestIdText(conflict.uuid).data(), 1) == 0);
+    else
+        Check(unsetenv("WEAVEINFER_TEST_DEFER_RELEASE_UUID") == 0);
     ProcessGroupOptions options;
     options.workerPath = worker;
     options.operationTimeoutMs = 30000;
@@ -118,7 +126,6 @@ void Terminal(const std::string &mode, const char *worker, const char *directory
     load.prefillLimit = 8;
     load.requestSlots = 2;
     Check(group.ExecuteModel(load).vocab > 1002);
-    const RequestKey a{{1}, 1}, b{{2}, 1}, conflict{{2}, 2};
     ExecutorCommand begin{ExecutorOp::BeginRequest, a};
     begin.guard = ContinuationGuard{};
     begin.prompt = {1000, 1001};
@@ -138,7 +145,7 @@ void Terminal(const std::string &mode, const char *worker, const char *directory
     decode.count = 1;
 
     const auto op = mode == "begin" ? ExecutorOp::BeginRequest :
-                    mode == "release" ? ExecutorOp::EndRequest : ExecutorOp::ExecuteBatch;
+                    (mode == "release" || deferred) ? ExecutorOp::EndRequest : ExecutorOp::ExecuteBatch;
     auto wake = std::make_shared<SchedulerWake>();
     auto release = std::make_shared<ReleaseBatchWindow>(wake);
     auto ahead = std::make_shared<BatchWindow>(wake);
@@ -172,7 +179,17 @@ void Terminal(const std::string &mode, const char *worker, const char *directory
               error.detail.code == ExecutorCode::GENERATION_MISMATCH && !error.detail.usage);
     }
     Check(group.State() == ProcessGroupState::Failed && !group.LastError().empty() && group.Workers().empty());
-    if (mode == "release") Check(release->published == ReleaseBatchWindow::First::None);
+    if (op == ExecutorOp::EndRequest) {
+        Check(release->published == ReleaseBatchWindow::First::None);
+        std::vector<bool> draining(world);
+        for (const auto &ack : release->first->TakeReleases()) {
+            Check(ack.key == conflict && ack.rank < world && !draining[ack.rank] &&
+                  ack.stage == RankRelease::Stage::Draining && !ack.vocab);
+            draining[ack.rank] = true;
+        }
+        Check(draining[origin->rank] == deferred);
+        if (deferred) std::cout << "PENDING " << origin->rank << ' ' << origin->sequence << '\n';
+    }
     if (mode == "ahead") Check(ahead->replies.size() == 1 && ahead->replies.front().computed == 3);
     try {
         group.Ping();

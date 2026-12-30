@@ -97,6 +97,10 @@
 | 12 普通 DP · 相应单卡基线，TP2 需 11 | [`--qwen35-dp-native-only` 第 533 行](../../test/distributed/launch_qwen35_process.sh#L533) 跑稠密 DP2×TP1、DP2×TP2。[`--qwen35-moe-dp-only` 第 769 行](../../test/distributed/launch_qwen35_process.sh#L769) 跑自建 MoE DP2×TP1。并发提交可同批请求，观察副本选择及同副本混排 | 请求在正确副本完成，资源预算、缓存及取消相互隔离。组内词表和采样与对应 TP 基线一致。按支持范围验路由，不能据此确认专家组负载路由。[TP-04AHe](../../project/TODO.md#tp-04ahe)、[TP-04AHi](../../project/TODO.md#tp-04ahi) |
 | 13 Attention DP/EP · 06 | TP=1，EP2、EP4，Eager，关闭 Graph 与 MTP。[`--expert-capacity-only` 第 749 行](../../test/distributed/launch_qwen35_process.sh#L749) 验主机容量协议，[`--expert-group-only` 第 753 行](../../test/distributed/launch_qwen35_process.sh#L753)、[`--expert-generation-only` 第 741 行](../../test/distributed/launch_qwen35_process.sh#L741) 和 [`--expert-native-only` 第 725 行](../../test/distributed/launch_qwen35_process.sh#L725) 验启动容量不足、失败重载、路由和并发 | 检查通信前的容量确认、实际专家参与、结果回到归属卡、逐卡页数和冷缓存输出。暖缓存与分层回载的设备证据留给 14、15，避免重复运行。[TP-04C4e10](../../project/TODO.md#tp-04c4e10)、[TP-04C4e19](../../project/TODO.md#tp-04c4e19)、[TP-04C4e22](../../project/TODO.md#tp-04c4e22)、[TP-04C4e30](../../project/TODO.md#tp-04c4e30) |
 
+**追加 M3-X1，正式 MoE 文本推理。** 固定 Qwen/Qwen3.5-35B-A3B 的发布版本并核对 14 个权重分片。先用 C++ 加载器核对 EP4 的 256 个路由专家各归一张卡，再用 [Python 独立生成 qwen35_moe_hf_reference.py:58](../../test/distributed/qwen35_moe_hf_reference.py#L58) 在 CPU 上运行 Transformers 的 FP16 文本前向，传入同一模型目录和新建的输出目录作为 `--model`、`--output`。保留两条英文输入各 8 步的自由生成输出、配置和逐步分数。无需重复下载视觉或文本权重。
+
+将 `WEAVEINFER_M3_REFERENCE` 指向上述输出目录，后台运行 [Python 设备验收 run_qwen35_moe_checkpoint.py:18](../../test/distributed/run_qwen35_moe_checkpoint.py#L18)，参数为 `--build`、`--model`、`--architecture` 和本次独立的 `--output`。正式 C++ 进程、CUDA FP16、TP1、Attention DP4/EP4、Eager，关闭前缀缓存和 MTP。两条输入交替轮询四卡，按 UUID 和实际归属卡复核每一步采样，四个请求各自通过三级生成比对，流式输出与回执一致，关停回收成功才通过。范围限文本生成。
+
 <a id="m3-5"></a>
 
 ### M3.5 缓存与资源管理
@@ -125,6 +129,8 @@
 **19 回退后的发布保护。** 4B 单卡执行 `--mtp-guard-only --model "$MODEL" --build "$BUILD" --architecture 70`。Python 从正式进程入口对照 127 Token 提示，检查真实拒绝后截断至 128、发布单页和继续生成。C++ 在负例中仅对跟踪模式下的单卡 Eager 回退注入部分复制中断，CUDA C++ 沿用原缓存拷贝。必须拒绝续算和快照发布，整组收尾。结合逐层普通 Decode 对照判定 [TP-04AO7](../../project/TODO.md#tp-04ao7)，保留所有数值 WARNING。
 
 **20 稠密拒绝后续算补测。** 原输入未触发拒绝时，保留原三例。用 [`--mtp-rejection-only` 第 845 行](../../test/distributed/launch_qwen35_process.sh#L845) 加 `--build "$BUILD" --model "$MODEL" --architecture 70`，分别取 `--world 1`、`2`、`4`。[Python 用例 run_mtp_rejection.py:14](../../test/distributed/run_mtp_rejection.py#L14)用非重复的 127 个 Token、种子 0 和 32 个输出位置，复用全词表与截断参数。每例至少应发生一次拒绝且进入后续验证。[逐卡检查 run_mtp_rejection.py:31](../../test/distributed/run_mtp_rejection.py#L31)要求首个被拒的候选未提交，后续验证以补采样结果续算，生成步和缓存位置连续。三种拓扑分别见 [TP1](../../project/TODO.md#tp-04an8e)、[TP2](../../project/TODO.md#tp-04an8f)、[TP4](../../project/TODO.md#tp-04an8g)。
+
+**追加 M3-X2，Qwen3.5-4B 全词表条件分布。** 后台运行 [Python 配对验收 run_mtp_full_distribution.py:19](../../test/distributed/run_mtp_full_distribution.py#L19)，使用与 M3-X1 相同的四个参数名，模型换为 4B。走 C++ 进程后端与 CUDA 采样，单卡 Eager，沿用第 20 组非重复输入 `(7919 × i + 71) % 32000`，i 取 0 到 126。普通采样和随机 MTP 各生成 3 个 Token，温度 1，Top-K 关闭，Top-P 为 1，无重复惩罚和 EOS 截断。用随机种子 20270101 抽取 4 组各 1024 个不重复的新请求种子，排除旧探索和合成样本。逐对确认首 Token 相同，按实际出现的首 Token 分层。取普通路径第二步的 248320 个 FP32 分数作为目标，用 FP64 归一化。沿用下方两项合并检验及接受、拒绝门槛，固定蒙特卡洛种子 7033，两项共用按层样本数生成的 9999 份模拟。统计量按非零频数求和后减总数，包含未命中词项的贡献。结论仅限该输入和位置。不得据此宣称其他位置或任意采样参数等价。
 
 **20 条件分布验收（2026-12-30 用户确认）。** 用 `--mtp-distribution-only --build "$BUILD" --architecture 70` 在单卡合成 Qwen3.5 MoE 的 16 词表上，固定 127 Token 前缀、温度 1、全词表。排除探索试验的 1024 个种子，新取 4 组各 1024 个种子，两条路径逐种子配对。按相同首 Token 分层，比较第二个 Token 与普通生成该位置的目标概率。保存每组计数，合并四组后分别检验普通采样与随机 MTP。使用各层 Pearson 统计量之和，固定各层样本数，以目标概率模拟 9999 次，p = (1 + 模拟统计量不小于实测值的次数) / 10000。两项 p 均 ≥ 0.005 且实测覆盖接受和拒绝才通过。结论只限该场景未检出显著偏差，不能外推到其他模型、采样变换或所有输出位置。
 

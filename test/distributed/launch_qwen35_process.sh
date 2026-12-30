@@ -850,6 +850,10 @@ elif [[ ${1:-} == --mixed-recovery-only ]]; then
     shift
     name=mixed_recovery
     runner=run_mixed_recovery.py
+elif [[ ${1:-} == --executor-terminal-only ]]; then
+    shift
+    name=executor_terminal
+    runner=run_executor_terminal.py
 fi
 dir="$PWD/test/distributed/results/$(date -u +%Y%m%dT%H%M%SZ)_${name}_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 mkdir -p "$(dirname "$dir")"

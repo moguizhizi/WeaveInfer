@@ -122,6 +122,8 @@
 
 **20 的两种证据。** [run_mtp_random.py:12](../../test/distributed/run_mtp_random.py#L12) 和 [run_mtp_random.py:21](../../test/distributed/run_mtp_random.py#L21) 使用 127 Token 输入，申请 3 步预测。全词表温度 1 和截断采样（温度 0.75、Top-K 20、Top-P 0.875、重复惩罚 1.125）分别生成 12 个 Token，另用 2 个输出位置验证回退。没有实际发生的分支应列为未覆盖。
 
+**19 回退后的发布保护。** 4B 单卡执行 `--mtp-guard-only --model "$MODEL" --build "$BUILD" --architecture 70`。Python 从正式进程入口对照 127 Token 提示，检查真实拒绝后截断至 128、发布单页和继续生成。C++ 在负例中仅对跟踪模式下的单卡 Eager 回退注入部分复制中断，CUDA C++ 沿用原缓存拷贝。必须拒绝续算和快照发布，整组收尾。结合逐层普通 Decode 对照判定 [TP-04AO7](../../project/TODO.md#tp-04ao7)，保留所有数值 WARNING。
+
 **20 稠密拒绝后续算补测。** 原输入未触发拒绝时，保留原三例。用 [`--mtp-rejection-only` 第 845 行](../../test/distributed/launch_qwen35_process.sh#L845) 加 `--build "$BUILD" --model "$MODEL" --architecture 70`，分别取 `--world 1`、`2`、`4`。[Python 用例 run_mtp_rejection.py:14](../../test/distributed/run_mtp_rejection.py#L14)用非重复的 127 个 Token、种子 0 和 32 个输出位置，复用全词表与截断参数。每例至少应发生一次拒绝且进入后续验证。[逐卡检查 run_mtp_rejection.py:31](../../test/distributed/run_mtp_rejection.py#L31)要求首个被拒的候选未提交，后续验证以补采样结果续算，生成步和缓存位置连续。三种拓扑分别见 [TP1](../../project/TODO.md#tp-04an8e)、[TP2](../../project/TODO.md#tp-04an8f)、[TP4](../../project/TODO.md#tp-04an8g)。
 
 **20 条件分布验收（2026-12-30 用户确认）。** 用 `--mtp-distribution-only --build "$BUILD" --architecture 70` 在单卡合成 Qwen3.5 MoE 的 16 词表上，固定 127 Token 前缀、温度 1、全词表。排除探索试验的 1024 个种子，新取 4 组各 1024 个种子，两条路径逐种子配对。按相同首 Token 分层，比较第二个 Token 与普通生成该位置的目标概率。保存每组计数，合并四组后分别检验普通采样与随机 MTP。使用各层 Pearson 统计量之和，固定各层样本数，以目标概率模拟 9999 次，p = (1 + 模拟统计量不小于实测值的次数) / 10000。两项 p 均 ≥ 0.005 且实测覆盖接受和拒绝才通过。结论只限该场景未检出显著偏差，不能外推到其他模型、采样变换或所有输出位置。

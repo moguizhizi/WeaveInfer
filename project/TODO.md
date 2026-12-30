@@ -289,9 +289,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 [逐章核对与开发顺序](../docs/tp/IMPLEMENTATION_CHECKLIST.md#migration-audit) · [模型、格式、平台及入口依赖](../docs/tp/IMPLEMENTATION_CHECKLIST.md#process-entry-inventory) · [TP 功能实现清单](../docs/tp/IMPLEMENTATION_CHECKLIST.md)
 
-**当前阶段**　按[两阶段交付范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#delivery-scope)开发和验收公共进程框架、Qwen3.5 稠密与 MoE、Qwen3 和 Qwen2 MoE 现有兼容路径。[逐卡能力上报](#tp-04q11)、[指定停止条件](#tp-04aa3)和[重复惩罚](#tp-04ob7)已接入，仍待编译和实机验证。[单副本协调进程重建](#tp-04at3b)已接入。[Worker 组重建](#tp-04ar1)和[协调进程重建](#tp-04at2)已接逐卡检查，待编译和实机验证。
+**当前阶段**　按[两阶段交付范围](../docs/tp/QWEN35_PROCESS_MIGRATION.md#delivery-scope)验收进程框架、Qwen3.5 稠密与 MoE、Qwen3 和 Qwen2 MoE 既有兼容路径。已在四卡 V100 实例完成主机、CUDA 构建及主流程复测，见[M3 进度](#m3-progress)。MoE 合成权重与真实权重、功能正确性与性能测量分别判定。
 
-**[M1、M2 编码范围与 M3 验证顺序](../docs/tp/IMPLEMENTATION_PLAN.md#m1-m2-handoff)**　当前支持组合已进入待编译阶段。先验证[普通 TP 归还与续算](#tp-04l21l4)、[四卡恢复重试](#tp-04w2e)和[专家卡余量](#tp-04c4e30)，再验[设备前缀](#tp-04c4e25)、[主机回载](#tp-04c4e28)和[磁盘回载](#tp-04c4e29)。普通 TP 仍使用 [Rank 0 广播](#tp-04ob3)，[独立采样对照](#tp-04oc9)仅限固定负载。区分[页池布局限制](#tp-04l23d)、[M2 随机 MTP 待实测](#tp-04an8)与已写好但尚未运行的设备用例。
+**[M1、M2 编码范围与 M3 验证顺序](../docs/tp/IMPLEMENTATION_PLAN.md#m1-m2-handoff)**　已覆盖[普通 TP 归还与续算](#tp-04l21l4)、[四卡恢复重试](#tp-04w2e)、[专家卡余量](#tp-04c4e30)、[设备前缀](#tp-04c4e25)、[主机回载](#tp-04c4e28)和[磁盘回载](#tp-04c4e29)。普通 TP 仍使用 [Rank 0 广播](#tp-04ob3)，[独立采样对照](#tp-04oc9)仅限固定负载。[页池布局限制](#tp-04l23d)与[随机 MTP 分布验收边界](#tp-04an8)分别记录。
 
 **后续阶段暂不开发**　其他模型、平台及其余存量能力迁移、[默认入口切换](#tp-04j)和[旧后端移除](#tp-04)保留原验收要求，不计入当前交付缺口。当前阶段结束或等待外部验证时，不自动启动后续阶段。本节是当前状态的唯一入口，任务依赖见[实施计划](../docs/tp/IMPLEMENTATION_PLAN.md#rollout-inventory)。
 
@@ -312,7 +312,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [M3.7 异常恢复与兼容性](../docs/tp/M3_TEST_PLAN.md#m3-7) | — | — | 21、22、23 | — | — | — |
 | [M3.8 稳定性与性能](../docs/tp/M3_TEST_PLAN.md#m3-8) | — | 24、25 | — | — | — | — |
 
-**接续记录**　首次判定顺序 01、02、03、04、06、05、07、09、08、10、12、13、11、14、15、23、16、17、18、20、21、19、22。实例 68911998 的工作目录为 `/workspace/m3`，先加载 `ops/activate` 再核对 `WeaveInfer/test/distributed/results/` 的在途进程、日志及退出码。18 复验通过，解除暂挂，不增加首次判定计数。19 至 23 已通过。24 短测通过，正式持续负载与性能测量分时进行。25 主机基准通过，设备串行队列 `b9b2a1af`。复测只改现状，问题计时和恢复条件随原验收项保存。
+**接续记录**　首次判定顺序 01、02、03、04、06、05、07、09、08、10、12、13、11、14、15、23、16、17、18、20、21、19、22。实例 68911998 的工作目录为 `/workspace/m3`，先加载 `ops/activate` 再核对 `WeaveInfer/test/distributed/results/` 的在途进程、日志及退出码。18 复验通过，解除暂挂。24 单卡、双卡各测 30 分钟，工作进程主存增长另查。25 待冷暖服务测量。复测只改现状，问题计时和恢复条件随原验收项保存。
 
 **独立验收项**
 
@@ -330,8 +330,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04A0](#tp-04a0) | M3 服务器磁盘空间保护 | 已核对写入目录并启用构建监测 | 预检 149.9 GiB，待持续负载监测 | 未验收 | 运行期间记录最低及结束余量，不把初始检查扩大为全程验证 |
 | <a id="m3-http"></a>M3-HTTP | [05 正式服务单卡生成](../docs/tp/M3_TEST_PLAN.md#m3-2) | 复用进程后端服务入口 | V100 单卡 HTTP 4/4，退出码 0，`20261230T072020Z_m3_http_05b411bb` | 验收成功 | 19 个输入 Token，贪心生成 16 个 Token。普通、流式、后续复用的正文、用量及终态 exact，SSE 仅一次 DONE，卸载成功且 Worker 退出 |
 | <a id="m3-cancel"></a>M3-CANCEL | [10 真实服务并发取消隔离](../docs/tp/M3_TEST_PLAN.md#m3-3) | 复用请求控制和在途取消路径 | bd45ad2c 服务 7/7，47ba05ba 设备 2/2，9e240b7d 主机 32/32 | 验收成功 | TP1 取消、断连、迟到输出隔离和正常请求复用。TP2/4 单列 TP-04S5 |
-| <a id="m3-soak"></a>M3-SOAK | [24 持续负载下的稳定性](../docs/tp/M3_TEST_PLAN.md#m3-8) | 复用正式服务 | `661f77a0` 短测 49 请求，取消 7，命中 23 | 待 30 分钟实测 | 在已验证的组合下记录持续时间、并发量、排空前后资源和异常 |
-| <a id="m3-perf"></a>M3-PERF | [25 服务端到端性能基线](../docs/tp/M3_TEST_PLAN.md#m3-8) | 复用正式服务 | 主机专项已运行，待服务与设备专项 | 执行中 | 固定输入及并发，分配置记录吞吐、首 Token 和逐 Token 延迟、原始样本及波动 |
+| <a id="m3-soak"></a>M3-SOAK | [24 持续负载下的稳定性](../docs/tp/M3_TEST_PLAN.md#m3-8) | 复用正式服务 | `661f77a0` 短测 49 请求，`384eeaad`、`0d072ca8` 持续负载 | 执行中 | M3-24-RSS 排空后显存和句柄稳定，Worker 主存增长待核对。 |
+| <a id="m3-perf"></a>M3-PERF | [25 服务端到端性能基线](../docs/tp/M3_TEST_PLAN.md#m3-8) | 复用正式服务 | 续算、采样、时间线与主机专项通过 | 执行中 | `31e6a02d`、`9086d539` 并发 4 默认快照下部分重复请求未命中。显式指定间隔复测。 |
 | [TP-04A1](#tp-04a1) | 进程迁移主机侧构建 | 已接构建目标 | 服务器 Release 构建成功 | 验收成功 | 两项主机产物已用于控制回归 |
 | [TP-04A2](#tp-04a2) | 稠密 Qwen3.5 单卡 CUDA 构建 | 已接构建目标 | CUDA 12.9 / SM70 编译链接通过 | 验收成功 | 生成以单卡实测为准 |
 | [TP-04B](#tp-04b) | 普通进程 TP 的统一模型执行接口 | 已接 Qwen3.5 稠密与 MoE 独立执行器。Qwen3、Qwen2 MoE 可显式启用普通 TP 常驻组批，保留原兼容入口。包括[七个接口的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles)、[执行器的创建、注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection)、[批次输入输出及异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io)和[11.4 接口参数、返回值与错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-signatures) | 待回归 | 未验收 | 分模型核对七项操作、批内错误归属和逐卡收尾 |
@@ -845,9 +845,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04L28d1](#tp-04l28d1) | [续算对照模式的主机检查](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-benchmark) | 已接常驻入口和两项延迟回执用例 | 待编译及运行 0/2 | 未验收 | 核对三次异步提交、串行组无候选、准备组四次试排和复核，无提前发送，输出及归还一致 |
 | [TP-04L28d2](#tp-04l28d2) | [续算时延和路径证据判读](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-latency) | 已接 Python 独立判读 | 离线 27/27 通过 | 验收成功 | 仅验收模拟的请求归属、计数、时间顺序、实际路径日志与统计，不代表调度器或 GPU 实测 |
 | [TP-04L28d3](#tp-04l28d3) | [续算完成次数与收尾归属](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-latency) | 已扩展 C++ 主机检查 | 待编译和运行 | 未验收 | 区分试排、提交、提前批次完成与跳过，核对取消和迟到回执 |
-| [TP-04L28d4](#tp-04l28d4) | [稠密单卡续算的端到端对照](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-latency) | 已接正式常驻会话和 Python 基准 | 待设备实测 0/3 | 未验收 | 三种策略相同双请求，核对逐请求输出、排队、首 Token、流式间隔和吞吐量 |
-| [TP-04L28d5](#tp-04l28d5) | [调度准备与 GPU 执行时间线](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-timeline) | 已接可选 NVTX3 和设备采集 | 待编译和设备取证 0/3 | 未验收 | 同一时钟核对候选准备与 GPU 实际执行的交集，单独报告批间设备空闲 |
-| [TP-04L28d6](#tp-04l28d6) | [续算时间线离线判读](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-timeline) | 已接 SQLite 证据核对 | 离线 26/26 通过 | 验收成功 | 仅验收每批请求匹配、重叠和空隙计算、缺失或矛盾证据拒绝，不覆盖设备行为 |
+| [TP-04L28d4](#tp-04l28d4) | [稠密单卡续算的端到端对照](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-latency) | 已接正式常驻会话和 Python 基准 | `afb7222d` TP1 3/3，退出 0 | 验收成功 | 输入 16、输出 32、并发 2。串行、准备、提交分别 69.464、69.354、69.571 Token/s。 |
+| [TP-04L28d5](#tp-04l28d5) | [调度准备与 GPU 执行时间线](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-timeline) | 已接可选 NVTX3 和设备采集 | `20cd6547` 3/3，退出 0 | 验收成功 | V100 配套 Nsight Systems 2025.1.3。33、33、34 批均有内核证据，本次未见试排与内核重叠。 |
+| [TP-04L28d6](#tp-04l28d6) | [续算时间线离线判读](../docs/tp/IMPLEMENTATION_PLAN.md#continuation-timeline) | 已接 SQLite 证据核对 | `034be7e1` 27/27，退出 0 | 验收成功 | 新增多帧试排、前帧边界相接与提前 1 ns 拒绝。 |
 | [TP-04M](#tp-04m) | 推理协调器与具体模型解耦 | 已确认共用 [C++ 推理协调器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#inference-coordinator)，复用[现有 GPU 工作进程管理机制](../docs/tp/QWEN35_PROCESS_MIGRATION.md#gpu-worker-lifecycle)。Qwen3.5 稠密与 MoE、显式启用组批的 Qwen3 与 Qwen2 MoE 共用常驻计划及收尾，旧会话保留兼容处理 | 待验证 | 未验收 | 对照 Qwen3 与 Qwen3.5 的正式入口，核对公共协调流程是否独立于具体模型 |
 | [TP-04M1](#tp-04m1) | [GPU Worker 启动时独立准备本卡权重](../docs/tp/QWEN35_PROCESS_MIGRATION.md#worker-local-load) | Qwen3.5 稠密已接独立预读和 TP4 延迟启动入口 | 待编译及 TP4 实机验证 | 未验收 | 延迟一张卡的初始化，核对其他卡可提前读取本卡权重，跨卡传输遵守通信依赖，全组就绪后才接单 |
 | [TP-04M1a](#tp-04m1a) | [启动预读时序证据判定](../docs/tp/IMPLEMENTATION_PLAN.md#startup-weights) | Python 模拟 | 10/10 通过 | 验收成功 | 只验延迟放行条件和合成轨迹 |
@@ -884,11 +884,11 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04Oc2](#tp-04oc2) | [单卡采样回传量对照](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-traffic) | 已接正式稠密 TP1 单行采样 | 待编译及设备执行 0/3 | 未验收 | 单卡无 AllGather、无广播，贪心、随机和 Top5 三组分别核对回执与实际输出 |
 | [TP-04Oc3](#tp-04oc3) | [普通 TP 采样广播与回传量](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-traffic) | 已接正式稠密 TP2、TP4 | 65096fe2 设备 6/6 | 验收成功 | 逐卡分数分片、采样与回传长度 |
 | [TP-04Oc4](#tp-04oc4) | [部署采样基线判读](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-perf) | Python 合成计时与角色记录 | 34/34 离线通过 | 验收成功 | 只核对路径、预热剔除、计时、原始输出和统计，不作为性能结论 |
-| [TP-04Oc5](#tp-04oc5) | [稠密单卡采样性能基线](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-perf) | 已接普通 TP1 正式生成 | 待编译及设备测量 0/2 | 未验收 | 贪心和正温度各预热一次、测五轮，输出和采样角色须与取证组一致 |
-| [TP-04Oc6](#tp-04oc6) | [稠密多卡广播采样性能基线](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-perf) | 已接普通 TP2、TP4 正式生成 | 待编译及设备测量 0/4 | 未验收 | 各规模分别测贪心和随机。仅根卡采样，逐卡参与广播，逐步取证与计时分组 |
+| [TP-04Oc5](#tp-04oc5) | [稠密单卡采样性能基线](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-perf) | 已接普通 TP1 正式生成 | `d5fd6529` TP1 2/2，退出 0 | 验收成功 | 贪心、随机分别 59.926、60.622 Token/s。 |
+| [TP-04Oc6](#tp-04oc6) | [稠密多卡广播采样性能基线](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-perf) | 已接普通 TP2、TP4 正式生成 | `d5fd6529` TP2、TP4 4/4，退出 0 | 验收成功 | 广播路径贪心、随机分别为 TP2 89.654、88.517，TP4 89.364、90.874 Token/s。 |
 | [TP-04Oc7](#tp-04oc7) | [三路采样计时判读](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-comparison) | 已接离线对照 | 合成记录 19/19 通过 | 验收成功 | 仅验三路角色、预热证明、输出和配置不符时拒绝比值 |
 | [TP-04Oc8](#tp-04oc8) | [独立采样预热基准](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-comparison) | 已接 C++ 主机用例 | 待编译及执行 0/7 | 未验收 | 预热失败、输入或种子变化、重入、越界、结果分歧及有效重复 |
-| [TP-04Oc9](#tp-04oc9) | [普通 TP 三路生成实测](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-comparison) | 已接稠密 TP2、TP4 常驻入口 | 待编译及测量 0/12 | 未验收 | 双规模、贪心与随机，分别测 GPU 广播、根卡 Worker 内 CPU 采样并广播、预热核对后各卡独立 GPU 采样 |
+| [TP-04Oc9](#tp-04oc9) | [普通 TP 三路生成实测](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-comparison) | 已接稠密 TP2、TP4 常驻入口 | `15820394` 12/12，退出 0 | 验收成功 | 输入 16、输出 8，TP2/4 三路对照。仅验收实际路径和测量完整性。 |
 | [TP-04O1](#tp-04o1) | [12.3 Token 占位与设备端输入映射](../docs/tp/QWEN35_PROCESS_MIGRATION.md#sampling-async) | 已接[稠密单卡设备结果槽](../docs/tp/IMPLEMENTATION_PLAN.md#device-decode-token)及[普通 TP 换序与暂缓](#tp-04o1e) | 单卡 97b7909e、227ec7de，多卡 05447d66 | 验收成功 | 设备输入在重排、暂缓和恢复后对应原请求及代次 |
 | [TP-04O1a](#tp-04o1a) | 单卡采样槽主机映射 | 已接 12 项 C++ 主机用例 | 待编译及运行 | 未验收 | 核对换序、暂缓、重入及无效槽位、生成步和资源代次的拒绝 |
 | [TP-04O1b](#tp-04o1b) | 设备结果映射记录判定 | Python 合成输入、槽号和采样证据 | 14/14 通过 | 验收成功 | 只覆盖证据判定，含冲突、错代、错误输入、记录截断和缺失 |
@@ -4546,6 +4546,8 @@ b81a8858 仅在 Python 兼容性设备测试透传正式入口支持的显存和
 
 <a id="tp-04l28d5"></a>
 
+2026-12-30 M3-25。`ac00d878`、`38acab0d` 使用系统 CUPTI 13 只见 NVTX，无内核活动，缩短刷新间隔仍无效。切换 CUDA 12.9 对应的 Nsight Systems 2025.1.3 后，`6a6a0465` 采到三组内核，暴露 Python 判读未保留上一帧结束时间。补齐边界检查并移除临时刷新设置。`20cd6547` 独立 GPU 取证，串行、准备、提交的批间空隙合计 15.093、15.574、11.608 ms，试排耗时合计 0、0.282、0.123 ms，三组与内核交集均为零。独立无跟踪计时 `afb7222d` 对应的 Median 为 921.344、922.796、919.921 ms，P95 为 924.552、926.095、920.111 ms，CV 为 0.002、0.002、0.001。未证明稳定加速。
+
 **TP-04L28d5｜调度准备与 GPU 执行时间线**　CPU 发出候选、Worker 收件、执行完成和实际 GPU 内核活动是不同证据。端到端指标及提前收件记录无法代替本项。使用[独立采集](../test/distributed/run_continuation_timeline.py)对照三种策略，记录每批交集及本 Worker 的批间空隙，零交集保留为未观察到重叠。
 
 <a id="tp-04l28d6"></a>
@@ -4721,6 +4723,8 @@ b81a8858 仅在 Python 兼容性设备测试透传正式入口支持的显存和
 **TP-04Oc8｜独立采样预热基准**　检查首请求逐步完成全组核对，失败记录不可复用。重复生成仅比较本卡实际结果，不能读取预热 ID 作为输出，也不再增加核对通信。
 
 <a id="tp-04oc9"></a>
+
+2026-12-30 M3-25。Qwen3.5-4B、Eager、缓存关闭，预热 1 次、测量 5 次。按 GPU 广播、根卡 CPU 广播、各卡独立 GPU 顺序，TP2 贪心 Median 为 88.683、91.047、90.360 ms，TP2 随机为 88.189、91.856、88.464 ms，TP4 贪心为 85.734、88.749、88.492 ms，TP4 随机为 86.708、89.253、85.823 ms。仅限固定输入及同口径对照。
 
 **TP-04Oc9｜普通 TP 三路生成实测**　按[固定负载三路采样对照](../docs/tp/IMPLEMENTATION_PLAN.md#sampling-comparison)保留真实角色、通信量、严格结果、每轮计时和统计。主机参考只在根卡 Worker 内采样，结果经设备广播。不得将本项结果扩大为协调器 CPU 采样成本、任意请求的一致性或部署切换依据。
 

@@ -299,20 +299,20 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 
 **M3 测试进度**　[完整计划](../docs/tp/M3_TEST_PLAN.md) · [聊天简报与汇总规则](../docs/tp/M3_TEST_PLAN.md#reporting)
 
-**本轮进度**　已判定 **4/25 组**，通过 **4/25 组**，本组计数 **4/5**。下表各列填场景组号，每个组号只在一列。已有历史验收仍以原条目为准。部分用例通过时保留对应条目结论，不能提前把整组移入通过列。
+**本轮进度**　已判定 **6/25 组**，通过 **6/25 组**，本组计数 **1/5**。下表各列填场景组号，每个组号只在一列。已有历史验收仍以原条目为准。部分用例通过时保留对应条目结论，不能提前把整组移入通过列。
 
 | 测试阶段 | 待执行 | 执行中 | 通过 | 失败 | 暂挂 | 受阻 |
 | --- | --- | --- | --- | --- | --- | --- |
 | [M3.1 环境与编译](../docs/tp/M3_TEST_PLAN.md#m3-1) | — | — | 01、02、03 | — | — | — |
-| [M3.2 单卡基础推理](../docs/tp/M3_TEST_PLAN.md#m3-2) | 06 | 05 | 04 | — | — | — |
-| [M3.3 连续批处理与调度](../docs/tp/M3_TEST_PLAN.md#m3-3) | 07、08、09、10 | — | — | — | — | — |
+| [M3.2 单卡基础推理](../docs/tp/M3_TEST_PLAN.md#m3-2) | — | — | 04、05、06 | — | — | — |
+| [M3.3 连续批处理与调度](../docs/tp/M3_TEST_PLAN.md#m3-3) | 10 | 07、08、09 | — | — | — | — |
 | [M3.4 多卡并行推理](../docs/tp/M3_TEST_PLAN.md#m3-4) | 11、12、13 | — | — | — | — | — |
 | [M3.5 缓存与资源管理](../docs/tp/M3_TEST_PLAN.md#m3-5) | 14、15、16、17 | — | — | — | — | — |
 | [M3.6 CUDA Graph 与 MTP](../docs/tp/M3_TEST_PLAN.md#m3-6) | 18、19、20 | — | — | — | — | — |
 | [M3.7 异常恢复与兼容性](../docs/tp/M3_TEST_PLAN.md#m3-7) | 21、22、23 | — | — | — | — | — |
 | [M3.8 稳定性与性能](../docs/tp/M3_TEST_PLAN.md#m3-8) | 24、25 | — | — | — | — | — |
 
-**接续记录**　首次判定顺序 01、02、03、04。实例 68911998 的工作目录为 `/workspace/m3`，先加载 `ops/activate` 再核对 `WeaveInfer/test/distributed/results/` 的在途进程、日志及退出码。05 的显式入口验证 PID 6012，运行目录 `20261230T071412Z_qwen35_entry_759ded75`，还需实际 HTTP 和流式联调。复测只改现状，问题计时和恢复条件随原验收项保存。
+**接续记录**　首次判定顺序 01、02、03、04、06、05。实例 68911998 的工作目录为 `/workspace/m3`，先加载 `ops/activate` 再核对 `WeaveInfer/test/distributed/results/` 的在途进程、日志及退出码。07 首帧压力回执、08 容量准入、09 采样预热判读正在复核。复测只改现状，问题计时和恢复条件随原验收项保存。
 
 **独立验收项**
 
@@ -328,7 +328,7 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04](#tp-04) | [20.6 全项目移除旧线程推理后端](../docs/tp/QWEN35_PROCESS_MIGRATION.md#backend-retirement) | 后续阶段暂不开发，保留旧后端对照 | 待验证 | 未验收 | 全部保留能力验证通过并完成[默认切换](#tp-04j)后，保留[回滚版本](#tp-04au1)再移除。验收见 [TP-04AU1](#tp-04au1)～[TP-04AU14](#tp-04au14) |
 | [TP-04A](#tp-04a) | 线程后端依赖清单 | [已清点工厂显式分支及公开入口](../docs/tp/IMPLEMENTATION_CHECKLIST.md#process-entry-inventory)，其余模型和平台暂不开发 | 待核对 | 未验收 | 当前只核对交付范围内的依赖。保留其余模型、格式、平台、设备与入口的迁移清单 |
 | [TP-04A0](#tp-04a0) | M3 服务器磁盘空间保护 | 已核对写入目录并启用构建监测 | 预检 149.9 GiB，待持续负载监测 | 未验收 | 运行期间记录最低及结束余量，不把初始检查扩大为全程验证 |
-| <a id="m3-http"></a>M3-HTTP | [05 正式服务单卡生成](../docs/tp/M3_TEST_PLAN.md#m3-2) | 复用进程后端服务入口 | 待实机联调 | 未验收 | 分别记录普通与流式请求的输出、终态、后续请求和退出结果 |
+| <a id="m3-http"></a>M3-HTTP | [05 正式服务单卡生成](../docs/tp/M3_TEST_PLAN.md#m3-2) | 复用进程后端服务入口 | V100 单卡 HTTP 4/4，退出码 0，`20261230T072020Z_m3_http_05b411bb` | 验收成功 | 19 个输入 Token，贪心生成 16 个 Token。普通、流式、后续复用的正文、用量及终态 exact，SSE 仅一次 DONE，卸载成功且 Worker 退出 |
 | <a id="m3-cancel"></a>M3-CANCEL | [10 真实服务并发取消隔离](../docs/tp/M3_TEST_PLAN.md#m3-3) | 复用请求控制和在途取消路径 | 待实机联调 | 未验收 | 核对被取消请求身份、迟到结果、资源回收及同批其他请求的最终输出 |
 | <a id="m3-soak"></a>M3-SOAK | [24 持续负载下的稳定性](../docs/tp/M3_TEST_PLAN.md#m3-8) | 复用正式服务 | 待压力验证 | 未验收 | 在已验证的组合下记录持续时间、并发量、排空前后资源和异常 |
 | <a id="m3-perf"></a>M3-PERF | [25 服务端到端性能基线](../docs/tp/M3_TEST_PLAN.md#m3-8) | 复用正式服务 | 待性能实测 | 未验收 | 固定输入及并发，分配置记录吞吐、首 Token 和逐 Token 延迟、原始样本及波动 |
@@ -394,9 +394,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B15j](#tp-04b15j) | [MoE 单卡执行器与抢占重入](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-executor) | 已接 C++ 工厂、独立执行器和设备完成事件 | 待编译及 GPU 验证 | 未验收 | 检查实际预热、两请求混排、换序、旧代次回执、重算和资源归还 |
 | [TP-04B15k](#tp-04b15k) | [MoE 进程生成报告判读](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-native) | Python 路径与故障记录 | 16/16 模拟通过 | 验收成功 | 仅检查生成证据、三级接受规则和收尾报告 |
 | [TP-04B15l](#tp-04b15l) | [MoE 单卡权重加载回执](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-native) | 已接 C++ 协调器和主机检查器 | 待编译和主机验证 | 未验收 | 核对各层完整区间和错误回执触发单次卸载 |
-| [TP-04B15m](#tp-04b15m) | [MoE 单卡进程命令行生成](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-native) | 已接正式 C++ 进程生成入口 | 待编译及 GPU 验证 | 未验收 | 四种小模型布局分块计算，逐步核对生成与收尾 |
+| [TP-04B15m](#tp-04b15m) | [MoE 单卡进程命令行生成](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-native) | 已接正式 C++ 进程生成入口 | V100 单卡 9/9，`7f258f3a` | 验收成功 | 小模型 packed、single、split、mixed及 5 项 MTP，退出码 0 |
 | [TP-04B15n](#tp-04b15n) | [MoE 单卡 Python 显式入口与协议](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-entry) | Python 入口、会话和服务已接入 | 22/22 模拟通过 | 验收成功 | 仅验收 Python 参数、原生握手与模拟子进程收尾 |
-| [TP-04B15o](#tp-04b15o) | [MoE 单卡 Python 原生联调](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-entry) | 已有 4 个设备用例 | 待编译及 GPU 验证 | 未验收 | 单次与常驻生成、服务健康回执、显式调度配置 |
+| [TP-04B15o](#tp-04b15o) | [MoE 单卡 Python 原生联调](../docs/tp/IMPLEMENTATION_PLAN.md#tp-moe-entry) | 已有 4 个设备用例 | V100 单卡 13/13，`af2a69aa` | 验收成功 | 小模型常驻入口、预算、前缀恢复及关闭。未验证正式 MoE 容量或性能 |
 | [TP-04B15p](#tp-04b15p) | [MoE 本卡前缀入口与回执](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix) | Python 已接参数和能力检查 | 29/29 模拟通过 | 验收成功 | 含页和 Token 间隔、清缓存及不兼容组合 |
 | [TP-04B15q](#tp-04b15q) | [公共前缀页表引用归还](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix) | C++ 主机用例已补 | 0/1 待编译运行 | 未验收 | 两请求同时引用，清索引后逐次归还 |
 | [TP-04B15r](#tp-04b15r) | [MoE 单卡前缀恢复与生成](../docs/tp/IMPLEMENTATION_PLAN.md#moe-prefix) | C++ 已接 GPU 状态快照和 KV 页复用 | 0/6 待编译及 GPU 验证 | 未验收 | 两种间隔、前缀变更、Decode 跨页及长块内多个快照 |
@@ -551,9 +551,9 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04E2b](#tp-04e2b) | 提交前的错误归属 | 已写 10 组 C++ 主机用例 | 待编译及运行 | 未验收 | 仅单项且身份唯一时返回请求键，多项非法、身份歧义或诊断模式错误时整批拒绝 |
 | [TP-04E2c](#tp-04e2c) | 同批退出后的共享前缀引用 | 已接 TP1 [共享引用与退出续算对照](../docs/tp/IMPLEMENTATION_PLAN.md#tp-shared-prefix) | 待编译及 GPU 验证 | 未验收 | A 退出及清除索引后，B 保留活动页和私有状态，能继续生成 |
 | [TP-04E2d](#tp-04e2d) | 共享前缀退出记录判定 | Python 合成页号、逐层快照、回收和继续生成记录 | 21/21 通过 | 验收成功 | 仅验证合成证据，含未共享、可写尾页重叠、状态串写、退出顺序异常与漏回收 |
-| [TP-04F](#tp-04f) | [Qwen3.5 稠密 TP1 显式进程入口](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-entry-identity) | C++ 协调器已报告模型类型与 PID，Python 入口已接进程组和身份校验 | 待编译及设备验证 | 未验收 | 用实际加载的模型核对单次调用与 CLI 的执行后端、进程身份及退出回收。服务入口见 [TP-04Fb](#tp-04fb) |
+| [TP-04F](#tp-04f) | [Qwen3.5 稠密 TP1 显式进程入口](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-entry-identity) | C++ 协调器已报告模型类型与 PID，Python 入口已接进程组和身份校验 | V100 单卡入口 9/9，`759ded75` | 验收成功 | 单次生成、CLI、进程标识及退出均通过。监听见 [TP-04Fb](#tp-04fb) 和 [M3-HTTP](#m3-http) |
 | [TP-04Fa](#tp-04fa) | 进程入口选择与错误握手判定 | Python 子进程模拟与非法应答检查 | 31/31 通过 | 验收成功 | 仅验证 Python 入口与回收，覆盖不支持的组合、错误 PID、代替协调器的 Worker 及进程组不符 |
-| [TP-04Fb](#tp-04fb) | HTTP 监听前的 TP1 身份核对 | 已接正式模型工厂、服务创建和健康状态检查 | 待编译及设备验证 | 未验收 | 使用原生产物检查服务启动、Worker 身份、加载次数和停止回收，不含网络请求 |
+| [TP-04Fb](#tp-04fb) | HTTP 监听前的 TP1 身份核对 | 已接正式模型工厂、服务创建和健康状态检查 | 真实 Worker 启动及关闭通过，`759ded75` | 验收成功 | 仅监听前检查，网络见 [M3-HTTP](#m3-http) |
 | [TP-04Fc](#tp-04fc) | [稠密单卡 Eager 单次回收凭据](../docs/tp/IMPLEMENTATION_PLAN.md#qwen35-entry-identity) | 已接 Python 入口 | 5/5 模拟通过 | 验收成功 | 限生成后和卸载后两次零占用核对，设备验证见 [TP-04F](#tp-04f) |
 | [TP-04Fd](#tp-04fd) | 单次生成的逐步记录与最终输出 | 已接 Python 入口 | 4/4 模拟通过 | 验收成功 | 仅验证缺失、数量、ID 类型和取值冲突的拒绝 |
 | [TP-04Fe](#tp-04fe) | 常驻生成的成功回执一致性 | 已接 Python 会话 | 3/3 模拟通过 | 验收成功 | 仅验证未准入、缺步或混入其他请求的记录导致会话隔离 |
@@ -2616,6 +2616,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 
 **TP-04B15m｜MoE 单卡进程命令行生成**　[原生生成入口](../tools/src/tp_generate.cpp)显式选择单卡 MoE，记录实际执行器、词表分数、Worker 和回收状态。与同一份权重的独立逐步自由生成结果比较。
 
+2026-12-30 实机 `20261230T071844Z_qwen35_moe_generate_7f258f3a`。提交 `912307e56`，CUDA 12.9 SM70，NCCL 2.29.7。小模型四类布局和五项 MTP 走原生路径。
+
 <a id="tp-04b15n"></a>
 
 **TP-04B15n｜MoE 单卡 Python 显式入口与协议**　[入口模拟](../test/distributed/run_qwen35_moe_entry.py)以真实子进程代替原生计算，覆盖嵌套和扁平配置、模型身份错配、能力缺失、非法选项及退出检查。证据 `20261228T175227Z_qwen35_moe_entry_ffbe5613`。模拟不覆盖 C++ 读取、CUDA 前向或服务监听。
@@ -2623,6 +2625,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04b15o"></a>
 
 **TP-04B15o｜MoE 单卡 Python 原生联调**　[设备入口](../test/distributed/run_qwen35_moe_entry.py)使用微型混合模型和固定输入 ID，检查实际输出 Token 范围、预算、Worker 身份与正常卸载。仅替换分词器和网络监听循环。生成准确性由 [TP-04B15m](#tp-04b15m) 单列。
+
+2026-12-30 实机 `20261230T071845Z_qwen35_moe_entry_af2a69aa`。覆盖常驻生成、入口和九项前缀场景，未以微型权重推断正式 MoE 结果。
 
 <a id="tp-04b15p"></a>
 
@@ -3287,6 +3291,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04fb"></a>
 
 **TP-04Fb｜HTTP 监听前的 TP1 身份核对**　分别从 `serve`、`server` 启动，核对[Python 服务进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#python-service)、[C++ 协调进程](../docs/tp/QWEN35_PROCESS_MIGRATION.md#cpp-coordinator)与[单卡 Worker](../docs/tp/QWEN35_PROCESS_MIGRATION.md#one-worker-per-gpu)身份。比较服务健康信息与会话记录，确认只加载一次且结束后没有残留进程。
+
+2026-12-30 `20261230T071412Z_qwen35_entry_759ded75` 服务启动、模型工厂、Worker 身份及卸载随入口 9 项一并核对。后续独立 HTTP 使用 `912307e56` 和 NCCL 2.29.7，服务器回环端口实际监听。
 
 <a id="tp-04fc"></a>
 

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""针对独占的 Qwen3.5 TP 进程组验证异步终止错误。每个用例均另建一组。"""
+"""针对独占的普通 TP 进程组验证异步终止错误。每个用例均另建一组。"""
 
+from run_begin_device import registered_model
 from run_process_tp import run_case, worker_result_lines
 from run_qwen35_batch import run_suite
 
@@ -23,7 +24,7 @@ def probe(args, directory, row, *, peer=False):
     mode = case.split("_")[0]
     build = args.build.resolve()
     cmd = [str(build / "weaveinfer_executor_failure_check"), mode, str(build / "weaveinfer_tp_worker"),
-           str(args.model.resolve()), str(world)]
+           str(args.model.resolve()), str(world), registered_model(args.model, row)]
     result = row["native"] = run_case(case, cmd, directory, 300, parse_json=False)
     if result["status"] != "PASS":
         raise ValueError(result.get("reason") or "terminal error evidence missing")

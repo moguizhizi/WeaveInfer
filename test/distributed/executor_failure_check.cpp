@@ -94,10 +94,12 @@ void CheckFailure(const ExecutorFailure &failure, const Message &frame, uint32_t
  * 再确认旧组拒绝新工作，所有子进程已回收。本项不制造设备故障或强制终止外部进程。
  * @param mode 控制请求、混排尾行、提前续算或与独立批次交错的归还。
  * @param worker 服务器已编译的正式 GPU Worker。
- * @param directory 稠密 Qwen3.5 模型目录。
+ * @param directory 本机模型目录。
  * @param world 本次独占的 GPU 数量，按可见设备序号建组。
+ * @param type 模型注册类型。旧命令不传此参数时保持原来的 Qwen3.5 稠密加载路径。
  */
-void Terminal(const std::string &mode, const char *worker, const char *directory, uint32_t world) {
+void Terminal(const std::string &mode, const char *worker, const char *directory, uint32_t world,
+              const std::string &type) {
     const RequestKey a{{1}, 1}, b{{2}, 1}, conflict{{2}, 2};
     const bool deferred = mode == "deferred";
     Check((world == 1 || world == 2) &&
@@ -109,8 +111,14 @@ void Terminal(const std::string &mode, const char *worker, const char *directory
         Check(unsetenv("WEAVEINFER_TEST_DEFER_RELEASE_UUID") == 0);
     ProcessGroupOptions options;
     options.workerPath = worker;
+    if (!type.empty()) {
+        options.startupModelType = type;
+        options.startupModelDir = directory;
+    }
     options.operationTimeoutMs = 30000;
-    options.heartbeatIntervalMs = 30000;
+    // 本检查按首发序号逐条核对指令。大模型加载可能超过 30 秒，定时心跳也会消耗序号，
+    // 因此将本组的心跳间隔设为单个用例的总时限。指令超时和子进程退出监测保持生效。
+    options.heartbeatIntervalMs = 300000;
     options.pageSize = 128;
     options.cacheTokens = 2048;
     for (uint32_t i = 0; i < world; ++i) options.devices.push_back(int(i));
@@ -122,13 +130,14 @@ void Terminal(const std::string &mode, const char *worker, const char *directory
     // CreateId、Initialize、Load、两次 Begin、一次 Prefill 占用序号 1 到 6。
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelDir = directory;
-    load.modelType = "qwen3_5";
+    load.modelType = type.empty() ? "qwen3_5" : type;
     load.prefillLimit = 8;
     load.requestSlots = 2;
-    Check(group.ExecuteModel(load).vocab > 1002);
+    const uint32_t token = type == "qwen3_5_moe" ? 1u : 1000u;
+    Check(group.ExecuteModel(load).vocab > token + 2);
     ExecutorCommand begin{ExecutorOp::BeginRequest, a};
     begin.guard = ContinuationGuard{};
-    begin.prompt = {1000, 1001};
+    begin.prompt = {token, token + 1};
     begin.capacity = 5;
     group.ExecuteModel(begin);
     begin.key = b;
@@ -214,8 +223,8 @@ void Terminal(const std::string &mode, const char *worker, const char *directory
 /** 用协议帧或正式 Worker 校验错误回执，确保只允许原始请求与代次。 */
 int main(int argc, char **argv) {
     try {
-        if (argc == 5) {
-            Terminal(argv[1], argv[2], argv[3], std::stoul(argv[4]));
+        if (argc == 5 || argc == 6) {
+            Terminal(argv[1], argv[2], argv[3], std::stoul(argv[4]), argc == 6 ? argv[5] : "");
             return 0;
         }
         if (argc != 3) throw std::invalid_argument("expected case and frame");

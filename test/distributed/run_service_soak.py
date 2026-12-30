@@ -184,6 +184,6 @@ def audit(directory, plans, row):
 
 
 if __name__ == "__main__":
-    worlds = {"soak_tp1": 1, "soak_tp2": 2}
+    worlds = {f"soak_tp{world}": world for world in (1, 2, 4)}
     raise SystemExit(run_suite("常驻服务交替负载及排空", (), (), tuple(worlds), None, audit,
                                device_worlds=worlds, device_backend="Qwen3.5 HTTP/Eager", probe=probe))

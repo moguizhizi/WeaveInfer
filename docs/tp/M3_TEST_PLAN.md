@@ -97,6 +97,10 @@
 | 12 普通 DP · 相应单卡基线，TP2 需 11 | [`--qwen35-dp-native-only` 第 533 行](../../test/distributed/launch_qwen35_process.sh#L533) 跑稠密 DP2×TP1、DP2×TP2。[`--qwen35-moe-dp-only` 第 769 行](../../test/distributed/launch_qwen35_process.sh#L769) 跑自建 MoE DP2×TP1。并发提交可同批请求，观察副本选择及同副本混排 | 请求在正确副本完成，资源预算、缓存及取消相互隔离。组内词表和采样与对应 TP 基线一致。按支持范围验路由，不能据此确认专家组负载路由。[TP-04AHe](../../project/TODO.md#tp-04ahe)、[TP-04AHi](../../project/TODO.md#tp-04ahi) |
 | 13 Attention DP/EP · 06 | TP=1，EP2、EP4，Eager，关闭 Graph 与 MTP。[`--expert-capacity-only` 第 749 行](../../test/distributed/launch_qwen35_process.sh#L749) 验主机容量协议，[`--expert-group-only` 第 753 行](../../test/distributed/launch_qwen35_process.sh#L753)、[`--expert-generation-only` 第 741 行](../../test/distributed/launch_qwen35_process.sh#L741) 和 [`--expert-native-only` 第 725 行](../../test/distributed/launch_qwen35_process.sh#L725) 验启动容量不足、失败重载、路由和并发 | 检查通信前的容量确认、实际专家参与、结果回到归属卡、逐卡页数和冷缓存输出。暖缓存与分层回载的设备证据留给 14、15，避免重复运行。[TP-04C4e10](../../project/TODO.md#tp-04c4e10)、[TP-04C4e19](../../project/TODO.md#tp-04c4e19)、[TP-04C4e22](../../project/TODO.md#tp-04c4e22)、[TP-04C4e30](../../project/TODO.md#tp-04c4e30) |
 
+**追加 M3-X1，正式 MoE 文本推理。** 固定 Qwen/Qwen3.5-35B-A3B 的发布版本并核对 14 个权重分片。先用 C++ 加载器核对 EP4 的 256 个路由专家各归一张卡，再用 [Python 独立生成 qwen35_moe_hf_reference.py:58](../../test/distributed/qwen35_moe_hf_reference.py#L58) 在 CPU 上运行 Transformers 的 FP16 文本前向，传入同一模型目录和新建的输出目录作为 `--model`、`--output`。保留两条英文输入各 8 步的自由生成输出、配置和逐步分数。无需重复下载视觉或文本权重。
+
+将 `WEAVEINFER_M3_REFERENCE` 指向上述输出目录，后台运行 [Python 设备验收 run_qwen35_moe_checkpoint.py:18](../../test/distributed/run_qwen35_moe_checkpoint.py#L18)，参数为 `--build`、`--model`、`--architecture` 和本次独立的 `--output`。正式 C++ 进程、CUDA FP16、TP1、Attention DP4/EP4、Eager，关闭前缀缓存和 MTP。两条输入交替轮询四卡，按 UUID 和实际归属卡复核每一步采样，四个请求各自通过三级生成比对，流式输出与回执一致，关停回收成功才通过。范围限文本生成。
+
 <a id="m3-5"></a>
 
 ### M3.5 缓存与资源管理
@@ -126,6 +130,8 @@
 
 **20 稠密拒绝后续算补测。** 原输入未触发拒绝时，保留原三例。用 [`--mtp-rejection-only` 第 845 行](../../test/distributed/launch_qwen35_process.sh#L845) 加 `--build "$BUILD" --model "$MODEL" --architecture 70`，分别取 `--world 1`、`2`、`4`。[Python 用例 run_mtp_rejection.py:14](../../test/distributed/run_mtp_rejection.py#L14)用非重复的 127 个 Token、种子 0 和 32 个输出位置，复用全词表与截断参数。每例至少应发生一次拒绝且进入后续验证。[逐卡检查 run_mtp_rejection.py:31](../../test/distributed/run_mtp_rejection.py#L31)要求首个被拒的候选未提交，后续验证以补采样结果续算，生成步和缓存位置连续。三种拓扑分别见 [TP1](../../project/TODO.md#tp-04an8e)、[TP2](../../project/TODO.md#tp-04an8f)、[TP4](../../project/TODO.md#tp-04an8g)。
 
+**追加 M3-X2，Qwen3.5-4B 全词表条件分布。** 后台运行 [Python 配对验收 run_mtp_full_distribution.py:19](../../test/distributed/run_mtp_full_distribution.py#L19)，使用与 M3-X1 相同的四个参数名，模型换为 4B。走 C++ 进程后端与 CUDA 采样，单卡 Eager，沿用第 20 组非重复输入 `(7919 × i + 71) % 32000`，i 取 0 到 126。普通采样和随机 MTP 各生成 3 个 Token，温度 1，Top-K 关闭，Top-P 为 1，无重复惩罚和 EOS 截断。用随机种子 20270101 抽取 4 组各 1024 个不重复的新请求种子，排除旧探索和合成样本。逐对确认首 Token 相同，按实际出现的首 Token 分层。取普通路径第二步的 248320 个 FP32 分数作为目标，用 FP64 归一化。沿用下方两项合并检验及接受、拒绝门槛，固定蒙特卡洛种子 7033，两项共用按层样本数生成的 9999 份模拟。统计量按非零频数求和后减总数，包含未命中词项的贡献。结论仅限该输入和位置。不得据此宣称其他位置或任意采样参数等价。
+
 **20 条件分布验收（2026-12-30 用户确认）。** 用 `--mtp-distribution-only --build "$BUILD" --architecture 70` 在单卡合成 Qwen3.5 MoE 的 16 词表上，固定 127 Token 前缀、温度 1、全词表。排除探索试验的 1024 个种子，新取 4 组各 1024 个种子，两条路径逐种子配对。按相同首 Token 分层，比较第二个 Token 与普通生成该位置的目标概率。保存每组计数，合并四组后分别检验普通采样与随机 MTP。使用各层 Pearson 统计量之和，固定各层样本数，以目标概率模拟 9999 次，p = (1 + 模拟统计量不小于实测值的次数) / 10000。两项 p 均 ≥ 0.005 且实测覆盖接受和拒绝才通过。结论只限该场景未检出显著偏差，不能外推到其他模型、采样变换或所有输出位置。
 
 <a id="m3-7"></a>
@@ -154,6 +160,8 @@
 - 第 21、22 组设备无法核实的补测。`--rebuild-gate-only --model "$MODEL" --build "$BUILD" --architecture 70` 分别指定 `--world 2` 或 `--world 4`。Python 先核对 4B 实际输出与进程归属，用 pidfd 仅终止本例的 Worker 或协调器。临时 Bash 入口只对 0 号重建探针隐藏设备，执行真实 C++ Worker。要求 CUDA 查询失败、旧组退出已证实、未启动替代组、服务拒绝接单。此用例不覆盖 NCCL 故障或不可恢复的 CUDA 上下文。
 - 同一入口还会独立实测回收超时，设备保持原样。两卡时仅为本例 C++ 协调器设置 `WEAVEINFER_TEST_SHORT_WORKER_REAP=1`，四卡时仅对本例 Python 监督任务持有的进程传入 1 毫秒清理期限。沿用原有信号、退出检查和错误上报，必须有真实超时及未确认退出的证据。要求旧组隔离、重建尝试为零、未启动探针或替代组，服务最终自行收齐退出状态。测试脚本若需补收则判失败。两个卡数依次运行，不与其他 GPU 测试共用设备。
 - 第 23 组随机采样准入补测。按下条跨模型构建，在两卡上分别对稠密 4B TP2 和小型 MoE EP2 运行 `--sampling-gate-only`。Python 驱动仅对此进程组启用 `WEAVEINFER_EXECUTOR_LIFETIME_TRACE=1` 和 `WEAVEINFER_TEST_GREEDY_FIRST_LOAD=1`，C++ Worker 首次加载在根卡省去随机采样工作区。检查真实能力交集、拒绝前后逐卡指令序号、定向查询与贪心生成。原组卸载重载后，核实正温度 Top-1 恢复并对照 Token。仅验证受控的能力缺失，不代表自然显存耗尽。
+- 第 23 组跨模型错误反馈。C++ 检查器 `weaveinfer_begin_rejection_check` 与 `weaveinfer_executor_failure_check` 通过正式进程组发起指令。Python 的 `--begin-rejection-only` 保留合成和主机检查，传模型时转到独立设备矩阵。按注册类型和卡数运行，核对启动错误、占满、重复及非法参数的范围和原请求续算。`--executor-terminal-only` 对每条路径分别覆盖五种代次冲突，核实序号、归还首发、整组回收及停止接单。仅终止序号检查器将自动心跳间隔与单例 300 秒期限对齐，避免加载期间插入探测指令。
+- 第 23 组初始化时间线。服务器在独立结果目录运行 [Python 检查](../../test/distributed/run_begin_timeline.py)，配置 `NSYS`、`--build`、`--model`、`--world`、`--architecture`、`--output`。C++ 观测 Worker 仅为初始化、回调完成和首批提交增加 NVTX 标记，复用正式执行器和原 CUDA 计算。按进程身份对照 Nsight Systems 的 CUDA Runtime 和 GPU 内核活动。初始化不应提前前向或采样，要求后续有真实计算作为对照，缺卡、缺时间线或进度不符均失败。单卡 Qwen3.5 稠密及 MoE 另查部分命中与清空重算。
 - 第 23 组请求边界补测。双卡运行 [解码](../../test/distributed/run_qwen3_decode.py)和[前缀](../../test/distributed/run_qwen3_prefix_cache.py)的生成权重用例，分别核对首次分配后的页池边界和错误作用域。Qwen3-0.6B 双卡另加 `--check-order`。冷、热和重载首批均须拒绝提前解码、代次不符及重复首批，借用活动组不得干扰原请求。单列过期回复用例，仅允许交付先前已确认的首个 Token，失败组必须回收。该协议用例不替代真实设备故障验收。
 - 第 23 组兼容入口补测。Qwen3-0.6B 的 [Python 常驻测试](../../test/distributed/run_qwen3_session.py)启用 `--prefix-cache --cuda-graph`。双卡先跑常规用例，另加 `--paged-sampling` 分别跑单、双卡，检查跨页采样、重复命中、图回放取消和流式续算。以 [Decode](../../test/distributed/run_qwen3_decode.py) 和[前缀测试](../../test/distributed/run_qwen3_prefix_cache.py)复核缓存续算与清理。[回载取消](../../test/distributed/run_hicache_cancel.py)需指定 `--build --model --output --nccl` 对应路径，双卡独占，先检查通信库摘要，再通过独立观测进程检查真实回载、取消和重入。保留各请求的接受等级及张量告警。
 - 第 02、23 组卡间通信补测。以 `--worker-sum-only --world 4` 补测 Qwen3 和 Qwen3.5 稠密模型。对照各卡层内输入与输出，确认协调器没有转发层间张量，另与单卡相同输入的生成结果比较。详见[归约验收](../../project/TODO.md#tp-04q16)。
@@ -183,7 +191,7 @@
 
 #### 复现实机服务测量
 
-确认目标卡空闲，用 `nvidia-smi --query-gpu=index,uuid --format=csv,noheader` 取得完整 UUID。令 `GPU_UUIDS` 为本次独占的一张或两张卡的 UUID 列表，逗号分隔，`WORLD` 为列表长度。按组分别执行下列后台入口，等上一个占用相同设备的任务退出并核对报告后再启动下一个。性能测量独占测试设备，避免与压力测试并发。
+确认目标卡空闲，用 `nvidia-smi --query-gpu=index,uuid --format=csv,noheader` 取得完整 UUID。令 `GPU_UUIDS` 为本次独占的一张、两张或四张卡的 UUID 列表，逗号分隔，`WORLD` 为列表长度。按组分别执行下列后台入口，等上一个占用相同设备的任务退出并核对报告后再启动下一个。性能测量独占测试设备，避免与压力测试并发。
 
 ```bash
 # 24 持续负载
@@ -219,14 +227,16 @@ CUDA_VISIBLE_DEVICES="$GPU_UUIDS" bash test/distributed/launch_qwen35_process.sh
 3. **限时定位。** 按[问题定位与暂挂](../../AGENTS.md#问题定位与暂挂)处理。每个问题累计 30 分钟、连续两轮无进展或同一方案失败两次，任一达到就保存最小现场并转入独立路径。越界、误释放、数据污染或磁盘危险立即停止受影响路径。全局阻塞先报告，保留已尝试方向和恢复条件。修复后 Review，复验原始失败用例和受影响范围。
 4. **先交接再清理。** 在原验收项登记运行 ID、可复现配置、结论、未覆盖范围及问题编号，更新进度表和下一步。两端各只保留最近 5 条普通结果，按[保留规则](../../AGENTS.md#可复现性)额外保护每个暂挂问题的一份最小现场和所有未确认结束的任务。清理后保留文字摘要，注明原始记录已轮换。原始日志、张量、模型和报告不入 Git，默认不回传。
 5. **最终交付。** 按八阶段列出已通过的模型、拓扑和执行模式，以及失败、暂挂、受阻、未测范围与复验条件。列出编译记录、准确性等级、稳定性窗口、性能基线和磁盘最低余量。即使全部 25 组都已有首次判定，仍须核对全部独立验收项，不能据此自动切换默认入口。
-6. **按授权销毁 Vast.ai 实例（默认关闭）。** 销毁会永久删除实例本地数据。只有用户明确授权整轮 M3 结束后销毁指定实例，且已解除本轮保留实例的约定，才可执行。单组结束、目标暂停、测试异常退出或 SSH 断开均不触发销毁。
+6. <a id="m3-instance-closeout"></a>**整轮交付后自动销毁 Vast.ai 实例。** 2026-12-30 用户已授权本轮持续任务在全部测试收尾后自动销毁实例 `68911998`，并解除原目标中仅涉及该实例的保留限制。销毁会永久删除实例本地数据。授权仅限本轮、该编号、一次操作。单组结束、目标暂停或恢复、测试异常退出、GPU 空闲或 SSH 断开均不触发销毁。
 
-   完成整轮复测和最终交付后，确认实例上没有在途或排队任务，已核对远端提交，且需要保留的报告、暂挂现场及其他数据均已在实例外保存并验证。任一条件不满足时保留实例并说明原因。
+   由同一持续任务在原八项专项和[四项追加测试](../../project/TODO.md#m3-extended)逐项收尾后执行，不另设定时销毁。核对已执行项的退出码和报告，未验收项列明原因和复验条件，仍有本机可执行的复测时继续测试。完成最终报告、核对 `origin/sk` 的提交、在实例外保存并验证必要报告和暂挂现场后，最后检查没有在途或排队任务。任一条件不满足时保留实例并说明原因。
 
-   在目标实例中，将 `M3_DESTROY_INSTANCE_ID` 设为用户明确授权的编号，禁止从当前实例自动填入。使用具备本实例销毁权限的 [Vast.ai CLI](https://docs.vast.ai/guides/instances/docker-environment) 执行一次收尾命令。
+   确认授权仍有效、持续任务处于执行中且实例外无已提交或结果待核实的销毁记录。先在实例外登记本次操作与时间，再在目标实例中将 `M3_DESTROY_INSTANCE_ID` 显式设为用户授权编号，禁止从当前环境推导。用 [Vast.ai CLI](https://docs.vast.ai/guides/instances/docker-environment) 核对编号并仅发送一次销毁请求。
 
    ```bash
-   test -n "${CONTAINER_ID:-}" && test "$CONTAINER_ID" = "${M3_DESTROY_INSTANCE_ID:-}" && vastai destroy instance "$CONTAINER_ID"
+   test "${M3_DESTROY_INSTANCE_ID:-}" = '68911998' &&
+     test "${CONTAINER_ID:-}" = "$M3_DESTROY_INSTANCE_ID" &&
+     vastai destroy instance "$M3_DESTROY_INSTANCE_ID"
    ```
 
-   从实例外核对 Vast.ai 控制台或 API 的销毁结果。仅凭 SSH 断开不能判定销毁成功。
+   在实例外记录目标编号、请求时间与返回结果，从 Vast.ai 控制台或 API 核对销毁状态。结果不明时报告“销毁待核实”，只查询状态，不重复发出销毁请求。仅凭 SSH 断开不能判定销毁成功。

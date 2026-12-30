@@ -609,11 +609,19 @@ void Partial(const std::string &name, const std::string &worker) {
  * 使用正式独立 GPU Worker，验证未知模型类型的终止错误或首次请求冲突后的续算。
  * @param mode 对应真实设备用例。
  * @param worker 已构建的工作进程可执行文件。
- * @param directory 本机稠密模型目录。
+ * @param directory 本机模型目录。
  * @param ranks 顺序使用的可见设备数。
+ * @param type 正式加载的模型类型。保留不传类型的稠密旧入口以覆盖原有回归。
  */
-void Device(const std::string &mode, const std::string &worker, const std::string &directory, size_t ranks) {
+void Device(const std::string &mode, const std::string &worker, const std::string &directory, size_t ranks,
+            const std::string &type) {
     ProcessGroupOptions options;
+    const bool unloaded = mode == "unready";
+    const bool missing = mode == "badload";
+    if (!type.empty() && mode != "unregistered" && !unloaded && !missing) {
+        options.startupModelType = type;
+        options.startupModelDir = directory;
+    }
     options.workerPath = worker;
     for (size_t i = 0; i < ranks; ++i) options.devices.push_back(int(i));
     options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
@@ -624,8 +632,28 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     const auto workers = group.Workers();
     Check(workers.size() == ranks, "incorrect worker count");
     ExecutorCommand load{ExecutorOp::LoadModel};
-    load.modelType = mode == "unregistered" ? "unregistered_qwen35_check" : "qwen3_5";
+    load.modelType = mode == "unregistered" ? "unregistered_qwen35_check" : (type.empty() ? "qwen3_5" : type);
     load.modelDir = directory;
+    if (unloaded || missing) {
+        // 专用目录为空，仅触发加载器自身的读取失败。未加载场景直接调用卸载，禁止提前创建模型。
+        Check(ranks == 1, "expected one worker for startup error");
+        const auto command = unloaded ? ExecutorCommand{ExecutorOp::UnloadModel} : load;
+        try {
+            group.ExecuteModelAsync(command).get();
+            Check(false, "unexpected operation success before a valid load");
+        } catch (const ExecutorFailure &error) {
+            std::cerr << error.what() << '\n';
+            const auto &detail = error.detail;
+            Check(error.origin && error.origin->op == command.op && error.origin->rank == 0 &&
+                  error.origin->session && error.origin->sequence && !detail.key && !detail.message.empty() &&
+                  detail.code == (unloaded ? ExecutorCode::NOT_READY : ExecutorCode::LOAD_FAILED) &&
+                  detail.scope == (unloaded ? ErrorScope::Operation : ErrorScope::Worker) &&
+                  group.State() == ProcessGroupState::Failed && group.Workers().empty(), "lost executor startup failure");
+        }
+        std::cout << "ISOLATED " << (unloaded ? "NOT_READY" : "LOAD_FAILED") << '\n';
+        return;
+    }
+
     const bool busy = mode == "busy";
     load.requestSlots = busy ? 1 : 2;
     const bool prefix = mode == "prefix";
@@ -651,7 +679,9 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     const bool allocation = mode == "allocation" || mode == "partial" || prefix;
     Check(mode == "duplicate" || mode == "invalid" || busy || guarded || allocation, "unknown device case");
     const auto loaded = group.ExecuteModel(load);
-    Check(loaded.vocab > 1001, "unexpected vocabulary");
+    // 小型专家权重词表仅含 16 项。稠密模型继续沿用原输入，拒绝用例始终取实际词表边界。
+    const uint32_t token = type == "qwen3_5_moe" ? 1u : 1000u;
+    Check(loaded.vocab > token + 1, "unexpected vocabulary");
     ExecutorCommand seed{ExecutorOp::BeginRequest, {{4}, 1}};
     if (prefix) {
         // 独立发布一页快照，B 的健康卡必须放弃该命中，C 则必须能恢复它。
@@ -671,7 +701,7 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
     const RequestKey key{{1}, 1};
     ExecutorCommand begin{ExecutorOp::BeginRequest, key};
     begin.capacity = 3;
-    begin.prompt = {1000, 1001};
+    begin.prompt = {token, token + 1};
     if (guarded) {
         Check(ranks > 1, "expected multiple workers");
         begin.guard.emplace();
@@ -769,10 +799,10 @@ void Device(const std::string &mode, const std::string &worker, const std::strin
 /** 每次进程只检查一个场景，任何证据异常以非零状态保留。 */
 int main(int argc, char **argv) {
     try {
-        Check(argc == 2 || argc == 5 || (argc == 3 && std::string(argv[1]).rfind("roll", 0) == 0),
-              "expected case [worker [model world]]");
+        Check(argc == 2 || argc == 5 || argc == 6 || (argc == 3 && std::string(argv[1]).rfind("roll", 0) == 0),
+              "expected case [worker [model world [type]]]");
         const std::string mode = argv[1];
-        if (argc == 5) Device(mode, argv[2], argv[3], std::stoul(argv[4]));
+        if (argc >= 5) Device(mode, argv[2], argv[3], std::stoul(argv[4]), argc == 6 ? argv[5] : "");
         else if (argc == 3) Partial(mode, argv[2]);
         else if (mode.rfind("vote_fail_", 0) == 0) FailedVote(mode);
         else if (mode.rfind("vote_", 0) == 0) Vote(mode);

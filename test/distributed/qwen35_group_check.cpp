@@ -47,13 +47,14 @@ void Miss(ProcessGroup &group, size_t rank, RequestKey key, ExecutorCode code) {
  * @param model 本地 Qwen3.5 稠密权重目录。
  * @param world 参与该副本的卡数，按 Worker 启动顺序检查。
  * @param report 保存真实词表、逐卡查询、采样及资源归还证据。
+ * @param extended 启用七指令同组检查。原显存预算对照保留小分块的工作区配置。
  */
-void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json::object &report) {
+void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json::object &report, bool extended) {
     ExecutorCommand load{ExecutorOp::LoadModel};
     load.modelType = "qwen3_5";
     load.modelDir = model;
     load.requestSlots = 2;
-    load.prefillLimit = 8;
+    load.prefillLimit = extended ? 512 : 8;
     const auto loaded = group.ExecuteModel(load);
     Check(loaded.rankKVPages.size() == world && loaded.vocab > 1003 && loaded.kvPages >= 16,
           "missing TP model or capacity");
@@ -142,6 +143,42 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
     const int b2 = sample(group.ExecuteModel(plan(b, 3, 1, true)), 4, true);
     report["samples"] = Json::array{a1, a2, b1, b2};
     end(b);
+
+    if (extended) {
+        // 让第二个请求留下一个未计算位置，验证大分块不会提前采样或串用第一行的结果。
+        const RequestKey c{{3}, 1}, d{{4}, 1};
+        begin(c, {1000, 1001});
+        Check(sample(group.ExecuteModel(plan(c, 0, 2, true)), 2, true) == a1, "changed first sample");
+        begin(d, std::vector<uint32_t>(513, 1002));
+        auto chunk = plan(d, 0, 512, false);
+        chunk.step = 0;
+        const auto rows = group.ExecuteModelBatch({plan(c, 2, 1, false), chunk});
+        Check(rows.size() == 2 && rows[1].HasUsageFrom(world) && rows[1].computed == 512 &&
+              rows[1].usage.pages == 4 && rows[1].logits.empty(), "wrong mixed chunk progress");
+        const auto decoded = sample(rows[0], 3, false);
+        Json::array progress;
+        for (size_t rank = 0; rank < world; ++rank) {
+            const auto first = group.QueryWorker(rank, {ExecutorOp::QueryState, c});
+            const auto second = group.QueryWorker(rank, {ExecutorOp::QueryState, d});
+            progress.emplace_back(Json::array{int(rank), int(first.computed), int(first.usage.pages),
+                                               int(second.computed), int(second.usage.pages)});
+        }
+        end(c);
+        chunk.start = 512;
+        chunk.step = 1;
+        chunk.count = 1;
+        chunk.trace = true;
+        const auto last = group.ExecuteModel(chunk);
+        Check(last.HasUsageFrom(world) && last.computed == 513 && last.usage.pages == 5 &&
+              last.logits.size() == loaded.vocab && last.token == SampleCpuRow(last.logits, SamplingParameters{}, 0.0),
+              "bad suffix after mixed chunk");
+        end(d);
+        const auto cleared = group.ExecuteModel({ExecutorOp::ClearCache});
+        Check(cleared.HasUsageFrom(world) && !cleared.usage.pages && !cleared.usage.slots, "incomplete clear");
+        report["chunk_progress"] = std::move(progress);
+        report["chunk_samples"] = Json::array{decoded, int(last.token)};
+        report["cleared"] = true;
+    }
     for (size_t rank = 0; rank < world; ++rank) {
         const auto idle = group.QueryWorker(rank, {ExecutorOp::QueryState});
         Check(!idle.usage.slots && !idle.usage.pages && !idle.usage.bytes, "resource still held");
@@ -154,10 +191,12 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
 int main(int argc, char **argv) {
     Json::object report{{"status", "FAIL"}, {"backend", "process/qwen35-group"}};
     try {
-        Check(argc == 5 || argc == 7, "expected worker model and 2 or 4 GPUs");
+        const bool extended = argc > 1 && std::string(argv[argc - 1]) == "--long-mixed";
+        const int end = argc - int(extended);
+        Check(end == 5 || end == 7, "expected worker model and 2 or 4 GPUs");
         ProcessGroupOptions options;
         options.workerPath = argv[1];
-        for (int i = 3; i < argc; ++i) options.devices.push_back(std::stoi(argv[i]));
+        for (int i = 3; i < end; ++i) options.devices.push_back(std::stoi(argv[i]));
         options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
         // 仅本项设备验证启用设计中的评估参数，检查正常执行、未命中和收尾均可使用同一协议。
         options.releaseRetry = {10000, 2};
@@ -171,7 +210,7 @@ int main(int argc, char **argv) {
         Json::array devices;
         for (const auto &worker : workers) devices.push_back(worker.device);
         report["devices"] = devices;
-        Exercise(group, argv[2], workers.size(), report);
+        Exercise(group, argv[2], workers.size(), report, extended);
         group.Stop();
         Check(group.Workers().empty() && group.State() == ProcessGroupState::Stopped && group.LastError().empty(),
               "group shutdown failed");

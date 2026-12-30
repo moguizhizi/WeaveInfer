@@ -68,14 +68,14 @@ flowchart TD
 
 ### M1、M2 编码范围与 M3 验证顺序
 
-本轮按[当前阶段](QWEN35_PROCESS_MIGRATION.md#delivery-scope)交接。M1、M2 覆盖上表第 1～8 步及第 9 步的当前模型故障恢复。以[主表](../../project/TODO.md#tp-checklist)逐项区分代码接入、离线检查和设备验收。M3 需另获编译和实机操作授权。以下是依赖概览，执行时按[八阶段测试计划](M3_TEST_PLAN.md)推进，并持续更新[场景组进度](../../project/TODO.md#m3-progress)。
+本轮按[当前阶段](QWEN35_PROCESS_MIGRATION.md#delivery-scope)交接。M1、M2 覆盖上表第 1～8 步及第 9 步的当前模型故障恢复。以[主表](../../project/TODO.md#tp-checklist)逐项区分代码接入、离线检查和设备验收。本轮已在授权服务器完成[八阶段测试计划](M3_TEST_PLAN.md)规定的场景组。具体设备、模型和未覆盖的独立验收条件见[交付评审](../../project/TODO.md#m3-progress)。以下为复验时的依赖顺序。
 
 1. **构建与主机回归。** 分开核对[主机目标](../../project/TODO.md#tp-04a1)和 [CUDA 目标](../../project/TODO.md#tp-04a2)。从控制契约开始，验证命令与应答归属、超时、取消、跨代回执及资源回滚。用主机模拟回执验证[普通 TP 交错归还](#tp-resident-room)、[四卡缩短恢复](#tp-retry-batch)和[专家卡余量](#expert-prefix-room)，确认过期证据不能增加可用页。
 2. **单卡基线。** 从[首轮 Qwen3.5-4B](#first-round-tasks)的短、长、短三次生成开始。再用常驻入口检查并发混排、跨页续算、抢占恢复、前缀复用和回收。分别验证稠密及 MoE 的单卡路径。Qwen3 与 Qwen2 MoE 的旧入口和显式常驻组批分开回归。
-3. **多卡与高级功能。** 稠密 TP2、TP4 核对权重分片、逐卡缓存、集合通信和采样结果。按支持组合分别对照 Eager 与 Decode Graph、普通生成与贪心 MTP。[随机 MTP](#mtp-random-review)接入后单独验证目标分布、停止和回退。[MoE 专家组](#tp-moe-ep-generation)检查 TP=1 的 EP2、EP4，使用 Eager，关闭 Graph 与 MTP。先验[启动容量与失败重载](#ep-startup-gate)，再对照关闭前缀缓存和开启[归属卡前缀复用](#expert-prefix)的结果，最后分开验证[EP2 主机回载与 EP4 磁盘回载](#expert-prefix-tiers)。
+3. **多卡与高级功能。** 稠密 TP2、TP4 核对权重分片、逐卡缓存、集合通信和采样结果。按支持组合分别对照 Eager 与 Decode Graph、普通生成与贪心 MTP。[随机 MTP](#mtp-random-review)单独验证目标分布、停止和回退。[MoE 专家组](#tp-moe-ep-generation)检查 TP=1 的 EP2、EP4，使用 Eager，关闭 Graph 与 MTP。先验[启动容量与失败重载](#ep-startup-gate)，再对照关闭前缀缓存和开启[归属卡前缀复用](#expert-prefix)的结果，最后分开验证[EP2 主机回载与 EP4 磁盘回载](#expert-prefix-tiers)。
 4. **故障与性能。** 注入慢卡、断连和进程退出，分别复验 [Worker 组](../../project/TODO.md#tp-04ar1)与[协调进程](../../project/TODO.md#tp-04at3b)重建、请求终态和资源隔离。正确性通过后，采集[调度重叠时间线](#continuation-timeline)并执行[固定负载三路采样对照](#sampling-comparison)。[普通 TP](QWEN35_PROCESS_MIGRATION.md#tp-sampling)在一致性验证前保持 Rank 0 采样并广播。
 
-**保留的限制。** 当前常驻执行器采用 FP16，每页 128 个位置，按[加载时确定的上下文上限](QWEN35_PROCESS_MIGRATION.md#process-context-limit)规划容量。[非整数页映射与独立增长的异构页池](#kv-pool-geometry)、[同组在线扩缩容](../../project/TODO.md#tp-04l23e)没有对应的设备执行路径。[随机 MTP](../../project/TODO.md#tp-04an8)已接入 M2，待编译和设备分布验证。任何离线结果均不解除这些限制，也不触发默认入口切换。
+**保留的限制。** 当前常驻执行器采用 FP16，每页 128 个位置，按[加载时确定的上下文上限](QWEN35_PROCESS_MIGRATION.md#process-context-limit)规划容量。[非整数页映射与独立增长的异构页池](#kv-pool-geometry)、[同组在线扩缩容](../../project/TODO.md#tp-04l23e)没有对应的设备执行路径。[随机 MTP 条件分布试验](../../project/TODO.md#tp-04an8)限合成 MoE 的小词表第二步。4B 的[拒绝后续算](../../project/TODO.md#tp-04an8e)仅验证功能。以上结果不触发默认入口切换。
 
 <a id="first-round-tasks"></a>
 
@@ -2288,7 +2288,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 [后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--inflight-recovery-only` 专项分别在 Qwen3.5 稠密模型 TP1、TP2 下使用 Eager、关闭前缀缓存。只允许在专用测试会话中运行，禁止指向已有服务。
 
 - [Python 检查器](../../test/distributed/run_inflight_recovery.py)经正式入口生成无故障对照，在同一连接的下一次提交中注入一次故障。[注入器](../../test/distributed/run_worker_recovery.py)核对专用协调器和目标子进程身份后，使用 pidfd 定向终止该 Worker。重建后再次提交独立请求，核验 Worker 更换及关闭结果。
-- [C++ 调度器](../../src/distributed/generation_round.cpp)通过[进度记录](../../src/distributed/process_generation.cpp)提供原提交 UUID、资源代次、前向区间及采样事件。分块阶段须有部分完成证据，新代从零连续覆盖输入。解码阶段须明确中断，已发片段逐步核验，禁止把片段当作完整生成。注入过晚或证据缺失均判失败。
+- [C++ 调度器](../../src/distributed/generation_round.cpp)通过[进度记录](../../src/distributed/process_generation.cpp)提供原提交 UUID、资源代次、前向区间及采样事件。分块阶段须有部分完成证据，新代从零连续覆盖输入。[长输入用例](../../project/TODO.md#tp-04as2c)还须在首代已完成 4096 个输入位置、尚未采样时触发故障。解码阶段须明确中断，已发片段逐步核验，禁止把片段当作完整生成。注入过晚或证据缺失均判失败。
 - 完整生成逐请求按 exact、top5、top5_near_tie 顺序验收。附加 `--fixtures-only` 仅运行[模拟进程与合成轨迹](../../project/TODO.md#tp-04as2a)，不覆盖[分块重算](../../project/TODO.md#tp-04as2b)或[解码中断](../../project/TODO.md#tp-04as3b)设备验收。
 
 <a id="startup-weights"></a>

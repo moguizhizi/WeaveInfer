@@ -34,7 +34,7 @@
 ### 执行入口与环境
 
 - 只在获授权的服务器编译和运行。记录本轮主机、真实 GPU UUID、可见编号、版本、构建目录、模型路径、独占端口和可用配额。Python 负责服务入口、请求、报告与对照，C++ 负责协调、调度、Worker 和模型执行，CUDA C++ 与 NCCL 分别负责设备计算和跨卡通信。
-- 首选 [launch_qwen35_process.sh:7](../../test/distributed/launch_qwen35_process.sh#L7) 的现有后台入口。下表中带行号的 `--…-only` 均为该文件的首个参数，每次选择一个。它会[生成独立目录并后台运行，launch_qwen35_process.sh:846](../../test/distributed/launch_qwen35_process.sh#L846)，检查最终退出码和报告后再启动依赖项。
+- 首选 [launch_qwen35_process.sh:7](../../test/distributed/launch_qwen35_process.sh#L7) 的现有后台入口。下表中带行号的 `--…-only` 均为该文件的首个参数，每次选择一个。它会[生成独立目录并后台运行，launch_qwen35_process.sh:850](../../test/distributed/launch_qwen35_process.sh#L850)，检查最终退出码和报告后再启动依赖项。
 - **主机**通常传 `--build "$BUILD"`。**设备**通常再传 `--model "$MODEL" --architecture "$ARCH"`。**自建权重**的设备组使用 `--build "$BUILD" --architecture "$ARCH"`，不传外部模型。仅在入口支持时传 `--world` 或 `--devices`。通用选择规则见 [run_qwen35_batch.py:236](../../test/distributed/run_qwen35_batch.py#L236)。`--fixtures-only` 不能作为原生验收。
 - **服务联调**使用显式进程后端和独占的回环端口，客户端、服务、故障注入和采集统一由后台会话托管。未提供专用脚本的场景按表中请求步骤执行，保留原始请求和响应，不能用监听前握手代替。缺少必要工具时记录缺口，优先使用现有正式入口。
 - **对照基线**默认用 Qwen3.5-4B 稠密文本、FP16 权重和 KV、TP1、Eager、单活动请求、贪心、关闭前缀复用、分层、Graph 和 MTP。基线长输入是跨页用例，超过 2048 的上下文另见 17。下列各组只写变更条件。
@@ -120,6 +120,8 @@
 
 **20 的两种证据。** [run_mtp_random.py:12](../../test/distributed/run_mtp_random.py#L12) 和 [run_mtp_random.py:21](../../test/distributed/run_mtp_random.py#L21) 使用 127 Token 输入，申请 3 步预测。全词表温度 1 和截断采样（温度 0.75、Top-K 20、Top-P 0.875、重复惩罚 1.125）分别生成 12 个 Token，另用 2 个输出位置验证回退。没有实际发生的分支应列为未覆盖。
 
+**20 稠密拒绝后续算补测。** 原输入未触发拒绝时，保留原三例。用 [`--mtp-rejection-only` 第 845 行](../../test/distributed/launch_qwen35_process.sh#L845) 加 `--build "$BUILD" --model "$MODEL" --architecture 70`，分别取 `--world 1`、`2`、`4`。[Python 用例 run_mtp_rejection.py:14](../../test/distributed/run_mtp_rejection.py#L14)用非重复的 127 个 Token、种子 0 和 32 个输出位置，复用全词表与截断参数。每例至少应发生一次拒绝且进入后续验证。[逐卡检查 run_mtp_rejection.py:31](../../test/distributed/run_mtp_rejection.py#L31)要求首个被拒的候选未提交，后续验证以补采样结果续算，生成步和缓存位置连续。三种拓扑分别见 [TP1](../../project/TODO.md#tp-04an8e)、[TP2](../../project/TODO.md#tp-04an8f)、[TP4](../../project/TODO.md#tp-04an8g)。
+
 **20 条件分布验收（2026-12-30 用户确认）。** 用 `--mtp-distribution-only --build "$BUILD" --architecture 70` 在单卡合成 Qwen3.5 MoE 的 16 词表上，固定 127 Token 前缀、温度 1、全词表。排除探索试验的 1024 个种子，新取 4 组各 1024 个种子，两条路径逐种子配对。按相同首 Token 分层，比较第二个 Token 与普通生成该位置的目标概率。保存每组计数，合并四组后分别检验普通采样与随机 MTP。使用各层 Pearson 统计量之和，固定各层样本数，以目标概率模拟 9999 次，p = (1 + 模拟统计量不小于实测值的次数) / 10000。两项 p 均 ≥ 0.005 且实测覆盖接受和拒绝才通过。结论只限该场景未检出显著偏差，不能外推到其他模型、采样变换或所有输出位置。
 
 <a id="m3-7"></a>
@@ -131,6 +133,8 @@
 | 21 Worker 故障与慢卡 · 对应拓扑健康基线 | [`--worker-recovery-only` 第 529 行](../../test/distributed/launch_qwen35_process.sh#L529)、[`--inflight-recovery-only` 第 521 行](../../test/distributed/launch_qwen35_process.sh#L521) 覆盖空闲、Prefill、Decode 的组内故障。[`--tp-reply-pressure-only` 第 272 行](../../test/distributed/launch_qwen35_process.sh#L272) 让单条连接受压，区分根卡与其他卡。只注入本轮独占进程，先核对 PID、会话和所属设备 | 其余独立工作继续。旧组停止访问并隔离，等待中的请求按归属保留，未对外输出且满足重算条件的 Prefill 安全恢复，Decode 明确中断。新组重新报告容量并完成新请求。连接受压、进程退出、NCCL 或 CUDA 故障各按实际注入范围记录。[TP-04AR1](../../project/TODO.md#tp-04ar1)、[TP-04AS2](../../project/TODO.md#tp-04as2)、[TP-04AS3](../../project/TODO.md#tp-04as3)、[TP-04S8](../../project/TODO.md#tp-04s8)、[TP-04S9](../../project/TODO.md#tp-04s9) |
 | 22 协调进程重建 · 05，DP 需 12 | [`--session-rebuild-only` 第 597 行](../../test/distributed/launch_qwen35_process.sh#L597) 查主机，[`--dp-recovery-only` 第 505 行](../../test/distributed/launch_qwen35_process.sh#L505)、[`--recovery-failure-only` 第 525 行](../../test/distributed/launch_qwen35_process.sh#L525) 查模拟反馈。用 [`--coordinator-recovery-only` 第 833 行](../../test/distributed/launch_qwen35_process.sh#L833) 开独占 HTTP 服务。默认覆盖 TP1 的单副本与 DP2，另加 `--world 4` 验 TP4 的单副本。覆盖协调进程退出、发送中断和重建限额耗尽 | 已提交或提交情况不明的请求报错且不重发。旧组退出后重新就绪才能接收新请求，未受影响副本可用。限额耗尽后安全停止相关服务，无孤儿进程。[TP-04AT2](../../project/TODO.md#tp-04at2)、[TP-04AT3b](../../project/TODO.md#tp-04at3b)、[TP-04AT7](../../project/TODO.md#tp-04at7) |
 | 23 兼容路径 · 02、03 与对应权重 | [`--qwen3-batch-only` 第 469 行](../../test/distributed/launch_qwen35_process.sh#L469)、[`--qwen2-moe-batch-only` 第 465 行](../../test/distributed/launch_qwen35_process.sh#L465) 分别验 TP1、TP2 的原入口和显式常驻组批，检查跨页混排及后续复用。另按下文跑 Qwen2 MoE 历史版本对照 | 各模型独立加载，原入口兼容，生成和终态有对照。小型权重、真实模型和不同后端的覆盖分别列出。[TP-04B18c](../../project/TODO.md#tp-04b18c)、[TP-04B18d](../../project/TODO.md#tp-04b18d)、[TP-04B19](../../project/TODO.md#tp-04b19)、[TP-04B19f](../../project/TODO.md#tp-04b19f)、[TP-04B19g](../../project/TODO.md#tp-04b19g) |
+
+**21 在途恢复补测。** 在独占会话中运行 `--inflight-recovery-only --build "$BUILD" --model "$MODEL" --architecture 70`。TP1、TP2 各保留 1025 Token 分块重算和流式 Decode 中断，另各加 8192 Token 长输入。分块大小与单轮预算均取 4096，关闭前缀缓存。按 [run_inflight_recovery.py:127](../../test/distributed/run_inflight_recovery.py#L127)核实故障前只确认第一块。新代应从零重算，核对完整输出、后续独立提交及进程组回收。详见 [TP-04AS2c](../../project/TODO.md#tp-04as2c)。模拟结果单独记录。
 
 23 的 [launch_qwen2_moe_compat.sh:11](../../test/distributed/launch_qwen2_moe_compat.sh#L11) 另需基线与本轮两份已有 CUDA 产物，使用 `--baseline-build "$BASELINE_BUILD" --baseline-revision 246d9802 --build "$BUILD" --devices 0,1`。保留基线版本、相同输入和 [19 对结果，run_qwen2_moe_compat.py:237](../../test/distributed/run_qwen2_moe_compat.py#L237)。缺基线只阻塞这项对照，不改当前工作树。
 

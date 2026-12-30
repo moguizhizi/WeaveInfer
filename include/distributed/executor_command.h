@@ -94,6 +94,17 @@ public:
           confirmedRanks(ranks) {}
 };
 
+/** 不支持缓存清理，执行器在修改资源前拒绝本次操作。仅全组一致拒绝后可继续使用原组。 */
+class CacheClearRejected final : public ExecutorFailure {
+public:
+    const size_t confirmedRanks; ///< 本卡预检时为零，协调器逐连接校验后写入已确认的卡数。
+
+    explicit CacheClearRejected(std::string reason, std::optional<ExecutorOrigin> source = std::nullopt,
+                                size_t ranks = 0)
+        : ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Operation, std::move(reason)}, source),
+          confirmedRanks(ranks) {}
+};
+
 /**
  * 首代初始化被预检拒绝，或新代申请私有元数据失败且本次增量已清零。只证明本条指令没有遗留占用，
  * 不代表同名的既有请求已归还。单卡只报告本地拒绝，按卡归还证据由协调器保留。

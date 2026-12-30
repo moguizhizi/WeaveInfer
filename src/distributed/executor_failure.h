@@ -142,6 +142,39 @@ inline ModelBusy ConfirmModelBusy(ExecutorOp op, const std::vector<Message> &rep
     return ModelBusy(std::move(reason), ExecutorOrigin{session, sequence, 0, op}, ranks);
 }
 
+/** 仅清理前的明确拒绝可复用操作拒绝帧，不改变终止错误的处理。 */
+inline Message EncodeClearRejection(const CacheClearRejected &rejection, ExecutorOrigin origin) {
+    if (origin.op != ExecutorOp::ClearCache || rejection.origin || rejection.confirmedRanks)
+        throw std::invalid_argument("unexpected cache rejection");
+    auto frame = EncodeExecutorFailure(rejection.detail, origin);
+    frame.kind = Kind::ExecutorRejected;
+    return frame;
+}
+
+/**
+ * 按原连接顺序核对清理请求没有在任何卡上生效。缺失、混合或包含资源变化的应答都必须隔离。
+ * @param replies 各参与卡的完整应答帧。
+ * @param session 本组当前会话。
+ * @param sequence 本轮清理指令序号。
+ * @param ranks 预计收到应答的卡数。
+ * @return 保留首卡诊断和全组确认数的操作级错误。
+ */
+inline CacheClearRejected ConfirmClearRejection(const std::vector<Message> &replies, uint64_t session,
+                                                uint64_t sequence, size_t ranks) {
+    if (!ranks || ranks > UINT32_MAX || replies.size() != ranks)
+        throw std::runtime_error("incomplete cache rejection");
+    std::string reason;
+    for (size_t i = 0; i < ranks; ++i) {
+        const auto failure = DecodeExecutorFailure(replies[i], session, sequence, uint32_t(i), Kind::ExecutorRejected);
+        const auto &detail = failure.detail;
+        if (failure.origin->op != ExecutorOp::ClearCache || detail.code != ExecutorCode::UNSUPPORTED ||
+            detail.scope != ErrorScope::Operation || detail.key || detail.usage || detail.nativeCode || detail.message.empty())
+            throw std::runtime_error("inconsistent cache rejection");
+        if (!i) reason = detail.message;
+    }
+    return CacheClearRejected(std::move(reason), ExecutorOrigin{session, sequence, 0, ExecutorOp::ClearCache}, ranks);
+}
+
 /** 将工作进程确认无新增占用的初始化失败编码为独立帧，终止错误与请求拒绝不可混用。 */
 inline Message EncodeBeginRejection(const BeginRejected &rejection, ExecutorOrigin origin) {
     if (origin.op != ExecutorOp::BeginRequest || rejection.confirmedRanks || !rejection.released.empty() ||

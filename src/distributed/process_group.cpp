@@ -398,6 +398,26 @@ static Message ReceiveCurrent(int fd, Deadline deadline, const WaitContext *cont
         Transfer(fd, header.data(), header.size(), false, deadline, context);
         auto message = ParseHeader(header);
         Transfer(fd, message.payload.data(), message.payload.size(), false, deadline, context);
+        // 契约测试只记录两行普通批次的原始帧，不写入提示词、模型路径或输出。
+        constexpr size_t mixedBytes = 8 + 2 * (16 + 2 * 8 + 4 * 4); // 操作及行数，每行 UUID、代次、步号和四个字段。
+        if (!context && fd == kWorkerFd && message.kind == Kind::ExecutorCommand && message.payload.size() == mixedBytes) {
+            static const bool trace = [] {
+                const auto *flag = std::getenv("WEAVEINFER_TEST_MIXED_FRAME");
+                return flag && std::strcmp(flag, "1") == 0;
+            }();
+            if (trace && Get32(message.payload, 0) == uint32_t(ExecutorOp::ExecuteBatch) &&
+                Get32(message.payload, 4) == 2) {
+                constexpr char digits[] = "0123456789abcdef";
+                std::string frame;
+                for (const auto *part : {&header, &message.payload}) {
+                    for (const auto byte : *part) {
+                        frame.push_back(digits[byte >> 4]);
+                        frame.push_back(digits[byte & 15]);
+                    }
+                }
+                WriteWeightTrace("WORKER_MIXED_FRAME %d %s\n", int(getpid()), frame.c_str());
+            }
+        }
         if (!tail || !tail->Consume(message)) return message;
     }
 }
@@ -1809,7 +1829,8 @@ struct ProcessGroup::Impl {
                 const auto original = DecodeCommand(payload);
                 const bool newAllocation = original.op == ExecutorOp::BeginRequest && original.key.generation &&
                                            !original.retryPrefix;
-                if (!newAllocation && original.op != ExecutorOp::LoadModel && original.op != ExecutorOp::UnloadModel)
+                if (!newAllocation && original.op != ExecutorOp::LoadModel && original.op != ExecutorOp::UnloadModel &&
+                    original.op != ExecutorOp::ClearCache)
                     throw std::runtime_error("unexpected executor rejection");
                 Validate(message, Kind::ExecutorRejected, session, originalSequence);
             } else if (reply == Kind::ExecutorReply) {
@@ -2595,6 +2616,8 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
             if (!messages.empty() && messages.front().kind == Kind::ExecutorRejected) {
                 if (command.op == ExecutorOp::BeginRequest)
                     throw ConfirmBeginRejection(command, messages, impl->session, impl->sequence, impl->children.size());
+                if (command.op == ExecutorOp::ClearCache)
+                    throw ConfirmClearRejection(messages, impl->session, impl->sequence, impl->children.size());
                 throw ConfirmModelBusy(command.op, messages, impl->session, impl->sequence, impl->children.size());
             }
             if (command.op == ExecutorOp::LoadModel) {
@@ -2639,6 +2662,9 @@ std::future<ExecutorReply> ProcessGroup::ExecuteModelAsync(
                                                protocol::EncodeCommand(next), deadline);
                 return protocol::DecodeGroupControlReply(next, received, impl->children.size(), true);
             });
+        } catch (const CacheClearRejected &) {
+            // 只有逐卡核实的操作拒绝可继续使用本组，终止帧无法进入此分支。
+            throw;
         } catch (const ModelBusy &) {
             // 仅公开加载与卸载的统一拒绝到达这里，已开始的卸载故障仍由终止路径隔离。
             throw;

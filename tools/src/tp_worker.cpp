@@ -1310,12 +1310,17 @@ int main(int argc, char **argv) {
                     };
                     if (execution->op == weaveinfer::distributed::ExecutorOp::BeginRequest ||
                         execution->op == weaveinfer::distributed::ExecutorOp::LoadModel ||
+                        execution->op == weaveinfer::distributed::ExecutorOp::ClearCache ||
                         execution->op == weaveinfer::distributed::ExecutorOp::UnloadModel) {
                         try {
                             payload = executor->Dispatch(message.payload);
                             response = Kind::ExecutorReply;
                         } catch (const weaveinfer::distributed::ModelBusy &busy) {
                             auto frame = EncodeModelBusy(busy, *execution);
+                            response = frame.kind;
+                            payload = std::move(frame.payload);
+                        } catch (const weaveinfer::distributed::CacheClearRejected &rejection) {
+                            auto frame = EncodeClearRejection(rejection, *execution);
                             response = frame.kind;
                             payload = std::move(frame.payload);
                         } catch (const weaveinfer::distributed::BeginRejected &rejection) {

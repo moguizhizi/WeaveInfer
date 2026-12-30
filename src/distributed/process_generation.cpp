@@ -494,6 +494,11 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
             if (result.size() != 1) throw std::runtime_error("missing single verification result");
             reply = std::move(result.front());
         } else reply = backend.submit(cmd, input);
+    } catch (const CacheClearRejected &error) {
+        if (cmd.op == ExecutorOp::ClearCache && error.origin && error.origin->op == cmd.op &&
+            error.confirmedRanks == participants)
+            uncertain = false;
+        throw;
     } catch (const ModelBusy &busy) {
         if (cmd.op == ExecutorOp::UnloadModel && busy.origin && busy.origin->op == cmd.op &&
             busy.confirmedRanks == participants)

@@ -934,7 +934,13 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             return std::move(*bytes);
         }
         case ExecutorOp::ClearCache: {
-            const auto cleared = Require(executor->ClearCache({CacheKind::Prefix, AllPrefixes{}}));
+            auto result = executor->ClearCache({CacheKind::Prefix, AllPrefixes{}});
+            // 仅操作级的明确不支持可保留原组。清理中失败、资源状态不明仍沿原路径隔离。
+            if (const auto *error = std::get_if<ExecutorError>(&result);
+                error && error->scope == ErrorScope::Operation && error->code == ExecutorCode::UNSUPPORTED &&
+                !error->key && !error->usage && !error->nativeCode && !error->message.empty())
+                throw CacheClearRejected(error->message);
+            const auto cleared = Require(std::move(result));
             if (active.size() == 1) reply.computed = active.begin()->second.computed;
             reply.usage.pages = cleared.protectedPages;
             reply.usage.slots = active.size();

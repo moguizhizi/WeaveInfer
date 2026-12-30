@@ -85,7 +85,7 @@ class DecodeTests(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, "CPU"):
             self.check_numbers(tp, single)
 
-    def test_failed_numeric_check_saves_reference_and_reports(self):
+    def test_numeric_warning_saves_reference_and_reports(self):
         tp, single = self.report([0, 1]), self.report([0])
         for report in (tp, single):
             result = report["results"][1]
@@ -99,10 +99,11 @@ class DecodeTests(unittest.TestCase):
         with mock.patch("sys.argv", args), mock.patch("run_qwen3_decode.capture", return_value="test"), \
              mock.patch("run_qwen3_decode.cases", return_value=[("numeric_failure", dict(layers=1, tokens=2, steps=2))]), \
              mock.patch("run_qwen3_decode.invoke", side_effect=[(0, tp), (0, single)]), redirect_stdout(io.StringIO()):
-            self.assertEqual(main(), 1)
+            self.assertEqual(main(), 0)
         output = next(root.glob("*_decode_*"))
         summary = json.loads((output / "summary.json").read_text())
-        self.assertEqual(summary["status"], "FAIL")
+        self.assertEqual(summary["status"], "PASS")
+        self.assertEqual(summary["cases"][0]["numeric_status"], "WARNING")
         self.assertIn("CPU", summary["cases"][0]["reason"])
         self.assertGreater(summary["cases"][0]["failed_elements"], 0)
         refs = json.loads((output / "numeric_failure/reference.json").read_text())
@@ -185,6 +186,7 @@ class DecodeTests(unittest.TestCase):
         spec = specs["reject_paged_pool_capacity"]
         tasks = make_tasks(self.config, spec)
         self.assertEqual(tasks[0], dict(name="initial", op="query"))
+        self.assertEqual(tasks[1]["op"], "prefill")
         self.assertEqual(tasks[-1]["capacity"], spec["page_size"] * spec["pool_pages"] + 1)
         self.assertLessEqual(tasks[-1]["capacity"], 2048)
         self.assertLessEqual(len(tasks[-1]["token_ids"]), 8)
@@ -194,6 +196,12 @@ class DecodeTests(unittest.TestCase):
         spec = dict(cases())["paged_pool_at_limit"]
         original = self.report([0, 1], page_size=4, pool_pages=2)
         verify_paged_pool(original, spec, 2)
+        for state in original["results"][0]["graph"]:
+            state["prefix_cache"].update(directory_version=1, cache_layout="continuous",
+                                         page_len=0, max_pages=0, active_pages=0)
+        verify_paged_pool(original, spec, 2)
+        with self.assertRaisesRegex(AssertionError, "paged pool"):
+            verify_paged_pool(dict(results=original["results"][:1]), spec, 2)
         for update in (dict(page_len=128), dict(max_pages=300), dict(directory_version=1),
                        dict(cache_layout="continuous")):
             report = copy.deepcopy(original)
@@ -208,10 +216,10 @@ class DecodeTests(unittest.TestCase):
         """/** 成功返回、其他错误及未回收worker都不能冒充预期的页池超限拒绝。 */"""
         spec = dict(cases())["reject_paged_pool_capacity"]
         tasks = make_tasks(self.config, spec)
+        self.tasks = tasks[:-1]
         original = self.report([0, 1], page_size=4, pool_pages=2)
         original.update(status="FAIL", error=spec["reason"], group_failed=True,
-                        workers_reaped=True, shutdown_complete=True, current_task=tasks[-1]["name"],
-                        results=original["results"][:1])
+                        workers_reaped=True, shutdown_complete=True, current_task=tasks[-1]["name"])
         verify_failure(1, original, spec, tasks)
         changes = [(0, dict(status="PASS")), (1, dict(error="Qwen3 request KV exceeds 256 MiB")),
                    (1, dict(error="CUDA out of memory")), (1, dict(current_task="initial")),

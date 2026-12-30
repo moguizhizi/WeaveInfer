@@ -16,6 +16,7 @@ from run_process_tp import ROOT, capture, save_report
 from run_qwen3_prefill import compare_logits, invoke, make_model, report_error, require
 from run_qwen3_shards import decode, encode, save_fixture
 from qwen3_layer_reference import prefill
+from weaveinfer.qwen3_limits import MAX_CONTEXT_TOKENS, MAX_PROMPT_TOKENS
 from weaveinfer.tp_graph import validate_graph, validate_allreduce
 
 BACKEND = "qwen3_process_decode_cublas_nccl"
@@ -42,15 +43,15 @@ def cases():
         ("after_unload", "weights not loaded", True),
         ("duplicate", "Qwen3 request already active", True),
         ("exhausted", "Qwen3 request capacity exhausted", True),
-        ("bad_id", "token ID outside vocabulary", True),
-        ("bad_prompt", "token ID outside vocabulary", True),
+        ("bad_id", "executor error 0 scope=Request Qwen3 decode token ID outside vocabulary", True),
+        ("bad_prompt", "executor error 0 scope=Request Qwen3 prefill token ID outside vocabulary", True),
         ("zero_capacity", "invalid Qwen3 request capacity/position/timeout", False),
         ("large_capacity", "invalid Qwen3 request capacity/position/timeout", False),
         ("small_capacity", "invalid Qwen3 request capacity/position/timeout", False),
         ("position_overflow", "invalid Qwen3 request capacity/position/timeout", False),
         ("empty", "invalid Qwen3 request capacity/position/timeout", False),
         ("too_many_prompt", "invalid Qwen3 request capacity/position/timeout", False),
-        ("paged_pool_capacity", "Qwen3 request exceeds FT paged pool capacity", True),
+        ("paged_pool_capacity", "executor error 9 scope=Request Qwen3 request exceeds FT paged pool capacity", True),
         ("report_limit", "decode report logit limit exceeded", False)]
     return positive + [("reject_" + name, dict(reject=name, reason=reason, group_failed=failed,
         **(dict(page_size=4, pool_pages=2, capacity=9, layers=1) if name == "paged_pool_capacity" else
@@ -84,18 +85,19 @@ def make_tasks(config, spec):
         elif reject == "bad_prompt":
             actions[0]["token_ids"] = [vocab]
         elif reject in ("zero_capacity", "large_capacity", "small_capacity"):
-            actions[0]["capacity"] = dict(zero_capacity=0, large_capacity=2049,
+            actions[0]["capacity"] = dict(zero_capacity=0, large_capacity=MAX_CONTEXT_TOKENS + 1,
                                          small_capacity=len(ids)-1)[reject]
         elif reject == "position_overflow":
             actions[0]["position_begin"] = 1048576
         elif reject == "empty":
             actions[0]["token_ids"] = []
         elif reject == "too_many_prompt":
-            actions[0].update(token_ids=[1] * 2049, capacity=2048)
+            actions[0].update(token_ids=[1] * (MAX_PROMPT_TOKENS + 1), capacity=MAX_CONTEXT_TOKENS)
         tasks = [dict(action, name=f"reject-{i}-{action['op']}") for i, action in enumerate(actions)]
         if reject == "paged_pool_capacity":
-            # 拒绝前保存实际页池配置，排除参数未生效或意外进入连续KV路径。
-            tasks.insert(0, dict(name="initial", op="query"))
+            # 初次查询不创建页池。先执行合法的无状态前向，再核对实际容量与拒绝原因。
+            tasks[:0] = [dict(name="initial", op="query"),
+                         dict(name="allocate", op="prefill", position_begin=0, token_ids=[1])]
         return tasks
 
     tasks = [dict(name="initial", op="query")]
@@ -258,15 +260,22 @@ def verify_paged_pool(report, spec, world):
         return
     results = report.get("results", [])
     require(bool(results), "missing paged pool evidence before request")
-    for result in results:
+    checked = set()
+    for i, result in enumerate(results):
         states = result.get("graph", [])
         require(len(states) == world, "missing paged pool rank evidence")
         for rank, state in enumerate(states):
             prefix = state.get("prefix_cache", {})
+            if (i == 0 and result.get("task") == "initial" and result.get("op") == "query" and
+                    result.get("cache") == [EMPTY] * world and prefix.get("directory_version") == 1 and
+                    prefix.get("page_len") == prefix.get("max_pages") == prefix.get("active_pages") == 0):
+                continue
             require(prefix.get("directory_version") == 2 and prefix.get("cache_layout") == "paged" and
                     prefix.get("page_len") == spec["page_size"] and
                     prefix.get("max_pages") == spec["pool_pages"],
                     f'{result["task"]}: rank={rank} paged pool configuration differs: {prefix}')
+            checked.add(rank)
+    require(len(checked) == world, "missing initialized paged pool on one or more ranks")
 
 
 def verify_failure(code, report, spec, tasks):
@@ -279,8 +288,10 @@ def verify_failure(code, report, spec, tasks):
         require(report.get("workers_reaped") is True, "failed group left workers")
     if spec.get("reject") == "paged_pool_capacity":
         completed = report.get("results", [])
-        require(len(completed) == 1 and completed[0].get("task") == "initial" and
-                completed[0].get("op") == "query", "missing initial paged pool query before rejection")
+        require([(v.get("task"), v.get("op")) for v in completed] == [("initial", "query"), ("allocate", "prefill")]
+                and all(v.get("cache") == [EMPTY] * 2 for v in completed) and completed[1].get("logits")
+                and all(math.isfinite(v) for v in completed[1]["logits"]),
+                "missing initial query or stateless paged pool check before rejection")
         require(len(report.get("workers", [])) == 2, "missing paged pool worker identities")
         verify_paged_pool(report, spec, 2)
     if spec.get("reject") == "report_limit":
@@ -388,8 +399,9 @@ def main():
                 row["workers"] = tp.get("workers", [])
                 row["execution"] = tp.get("execution")
                 if "pool_pages" in spec:
-                    row["paged_pool"] = [state.get("prefix_cache", {})
-                        for state in tp.get("results", [{}])[0].get("graph", [])] if tp.get("results") else []
+                    # 未分配时的初始查询不能代表实际页池，展示首次完成前向后的逐卡容量。
+                    first = next((r for r in tp.get("results", []) if r.get("op") in ("begin", "prefill")), {})
+                    row["paged_pool"] = [state.get("prefix_cache", {}) for state in first.get("graph", [])]
                 if "reason" in spec:
                     verify_failure(code, tp, spec, tasks)
                 else:

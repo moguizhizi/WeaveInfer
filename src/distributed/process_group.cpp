@@ -1399,7 +1399,8 @@ struct ProcessGroup::Impl {
             [run = std::move(run), query, ping, this](bool send) mutable -> Result {
                 if (!send && ping && owner == this && probe)
                     throw std::runtime_error(error);
-                if (!send && query && query->sequence)
+                // 只有首发序号已登记的查询才可能在等待应答时失去连接。
+                if (!send && query && query->attempts && !query->attempts->sent.empty())
                     throw std::runtime_error("process TP group failed during worker query");
                 if (!send) throw std::runtime_error("process TP group closed before dispatch");
                 return run();

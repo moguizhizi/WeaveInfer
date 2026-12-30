@@ -31,7 +31,11 @@ public:
     /** 结束捕获并实例化，任一阶段失败后均不可回放。 */
     void Instantiate(Stream stream) {
         RequireWorkerCuda(cudaStreamEndCapture(stream, &graph), "end graph capture");
+#if CUDART_VERSION >= 12000
+        RequireWorkerCuda(cudaGraphInstantiate(&executable, graph, 0), "instantiate graph");
+#else
         RequireWorkerCuda(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0), "instantiate graph");
+#endif
     }
 
     /** 只提交回放，访问完成由模型执行器按本卡原有边界确认。 */

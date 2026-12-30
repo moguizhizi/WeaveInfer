@@ -9,12 +9,33 @@
 #include "worker_collective.h"
 #include "worker_cuda.h"
 #include <cuda_runtime_api.h>
+#include <cerrno>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <unistd.h>
 
 namespace weaveinfer::distributed {
 using sync_worker::Require;
+
+/**
+ * 将单卡诊断记录在栈上拼好后一次写入共享标准错误，避免多进程分段输出交错。
+ * 只用于本文件中长度有界的数值记录。诊断失败不改变推理结果，不输出截断的格式串。
+ * @param format 包含末尾换行的固定格式字符串。
+ * @param ... 当前 Worker 的记录字段。
+ */
+__attribute__((format(printf, 1, 2)))
+static void WriteWorkerRecord(const char *format, ...) {
+    char line[1024];
+    std::va_list args;
+    va_start(args, format);
+    const int size = std::vsnprintf(line, sizeof(line), format, args);
+    va_end(args);
+    if (size <= 0 || size_t(size) >= sizeof(line)) return;
+
+    while (::write(STDERR_FILENO, line, size_t(size)) < 0 && errno == EINTR) {}
+}
 
 /** 仅本卡 Worker 持有的执行器预读任务，通信层不解读模型布局。 */
 struct ExecutorWorker::Startup {
@@ -213,7 +234,7 @@ static void CheckSamplingAgreement(ncclComm_t comm, ParallelConfig parallel, voi
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Group, "independent sampling mismatch", key});
 
     const auto id = RequestIdText(key.uuid);
-    std::fprintf(stderr, "WEAVEINFER_SAMPLE_AGREEMENT %s %llu %llu %u %u %llu %u %zu\n", id.data(),
+    WriteWorkerRecord("WEAVEINFER_SAMPLE_AGREEMENT %s %llu %llu %u %u %llu %u %zu\n", id.data(),
                  static_cast<unsigned long long>(key.generation), static_cast<unsigned long long>(step),
                  parallel.rank, parallel.world, static_cast<unsigned long long>(draw), token, sizeof(proof));
 }
@@ -240,7 +261,7 @@ static void TraceSamplingTraffic(ParallelConfig parallel, const SamplingGroup &g
 
     const auto id = RequestIdText(plan.key.uuid);
     const auto &part = vocabulary.Local();
-    std::fprintf(stderr, "WEAVEINFER_SAMPLING_TRAFFIC %s %llu %llu %u %u %u %u %u %u %u %u %u %u %zu %zu %zu %u %u %u\n",
+    WriteWorkerRecord("WEAVEINFER_SAMPLING_TRAFFIC %s %llu %llu %u %u %u %u %u %u %u %u %u %u %zu %zu %zu %u %u %u\n",
                  id.data(), static_cast<unsigned long long>(plan.key.generation),
                  static_cast<unsigned long long>(plan.step), parallel.rank, parallel.world, part.total, part.begin,
                  part.count, vocabulary.GatherCount(), unsigned(group.Samples()), unsigned(group.Broadcasts()),
@@ -438,7 +459,7 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
             if (traceDecodeSlots && !item.draftCount) {
                 // 前向实际消费的 ID 由执行器在覆盖设备槽前另行取证。这里记录已校验的源槽和预期 ID。
                 const auto id = RequestIdText(item.key.uuid);
-                std::fprintf(stderr, "WORKER_DECODE_SLOT %u %u %s %llu %llu %llu %zu %zu %u %u %u %d %u %d %u %llu\n",
+                WriteWorkerRecord("WORKER_DECODE_SLOT %u %u %s %llu %llu %llu %zu %zu %u %u %u %d %u %d %u %llu\n",
                              parallel.rank, parallel.world, id.data(),
                              static_cast<unsigned long long>(item.key.generation),
                              static_cast<unsigned long long>(item.context),
@@ -746,12 +767,12 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     sampling.draftRows = 0;
                     startup.RecordWarmup(sample, sampling.Bytes() + vocabulary->Bytes());
                 }
-                std::fprintf(stderr, "WORKER_SAMPLING_MEMORY vocab=%u stride=%zu temporary=%zu bytes=%zu\n",
+                WriteWorkerRecord("WORKER_SAMPLING_MEMORY vocab=%u stride=%zu temporary=%zu bytes=%zu\n",
                              sampling.vocab, sampling.stride, sampling.temporary, sampling.Bytes());
                 if (vocabulary->Bytes())
-                    std::fprintf(stderr, "WORKER_LOGITS_MEMORY gpu=%d local=%u bytes=%zu\n",
+                    WriteWorkerRecord("WORKER_LOGITS_MEMORY gpu=%d local=%u bytes=%zu\n",
                                  device, vocabulary->Local().count, vocabulary->Bytes());
-                std::fprintf(stderr, "WORKER_WARMUP_MEMORY gpu=%d samples=%zu total=%zu min_free=%zu "
+                WriteWorkerRecord("WORKER_WARMUP_MEMORY gpu=%d samples=%zu total=%zu min_free=%zu "
                              "base_kv=%zu active_state=%zu states=%zu kv_limit=%zu\n",
                              device, size_t(sample.samples), size_t(sample.total), size_t(sample.minFree),
                              size_t(sample.kv), size_t(sample.activeState), size_t(sample.states),
@@ -792,7 +813,7 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 startup.ConfirmScratch(next.residentScratch);
                 const auto after = memory.PlanRemaining(startup, next.weightBytes, *state.storage, pools);
                 if (startup.residentScratch)
-                    std::fprintf(stderr, "WORKER_BATCH_WORKSPACE rank=%u warmup=%zu reserved=%zu resident=%zu pending=%zu\n",
+                    WriteWorkerRecord("WORKER_BATCH_WORKSPACE rank=%u warmup=%zu reserved=%zu resident=%zu pending=%zu\n",
                                  parallel.rank, warmupScratch, reservedScratch, startup.residentScratch, startup.batchScratch);
 
                 const auto missing = pools.Additional(*state.storage);
@@ -805,21 +826,21 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 prefixVote = PrefixParticipation(next.prefixPositions);
                 const auto ready = memory.ConfirmLoad(startup, missing);
                 if (benchmark != SamplingBenchmark::Disabled)
-                    std::fprintf(stderr, "WORKER_SAMPLING_BENCHMARK %u %u %u %u\n", parallel.rank,
+                    WriteWorkerRecord("WORKER_SAMPLING_BENCHMARK %u %u %u %u\n", parallel.rank,
                                  unsigned(benchmark), unsigned(group.CpuReference()), unsigned(group.Broadcasts()));
                 // 显式性能对照只在加载时输出本卡实际采样角色，不在生成计时区内写逐步日志。
                 if (const auto *profile = std::getenv("WEAVEINFER_SAMPLING_PROFILE");
                     profile && profile[0] == '1' && !profile[1]) {
-                    std::fprintf(stderr, "WORKER_SAMPLING_ROLE %u %u %u %u %u %u %u %u\n",
+                    WriteWorkerRecord("WORKER_SAMPLING_ROLE %u %u %u %u %u %u %u %u\n",
                                  parallel.rank, parallel.world, next.vocabSize, unsigned(group.Samples()),
                                  unsigned(group.Broadcasts()), unsigned(auditSampling),
                                  unsigned(!sampleTraceDir.empty()), unsigned(!vocabularyTraceDir.empty()));
                 }
-                std::fprintf(stderr, "WORKER_MANAGED_READY rank=%u gpu=%d free=%zu result=%zu sampling=%zu "
+                WriteWorkerRecord("WORKER_MANAGED_READY rank=%u gpu=%d free=%zu result=%zu sampling=%zu "
                              "logits=%zu scratch=%zu reserved=%zu\n",
                              parallel.rank, device, ready.free, resultBytes, sampling.Bytes(),
                              vocabulary->Bytes(), startup.batchScratch, size_t(missing));
-                std::fprintf(stderr, "WORKER_MEMORY gpu=%d total=%zu before=%zu after=%zu engine=%zu "
+                WriteWorkerRecord("WORKER_MEMORY gpu=%d total=%zu before=%zu after=%zu engine=%zu "
                              "weights=%zu kv=%zu conv=%zu recurrent=%zu managed=%zu remaining=%zu "
                              "slots=%zu conv_slot=%zu recurrent_slot=%zu conv_temp=%zu recurrent_temp=%zu "
                              "reserved=%zu\n",

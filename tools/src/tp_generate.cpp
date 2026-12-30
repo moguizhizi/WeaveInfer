@@ -52,7 +52,12 @@ void ReportWorkerStops(const ProcessGroup &group) {
             if (WIFEXITED(status)) item["exit_code"] = WEXITSTATUS(status);
             if (WIFSIGNALED(status)) item["signal"] = WTERMSIG(status);
         }
-        std::cerr << ("WEAVEINFER_WORKER_STOP " + Json(item).dump() + "\n");
+        // 诊断读取方按行关联 PID 和会话。仅去掉 json11 的排版空白，保留字符串内的转义。
+        auto record = Json(item).dump();
+        record.erase(std::remove_if(record.begin(), record.end(), [](char c) {
+            return c == '\n' || c == '\r' || c == '\t';
+        }), record.end());
+        std::cerr << ("WEAVEINFER_WORKER_STOP " + record + "\n");
     }
 }
 

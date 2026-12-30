@@ -367,8 +367,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | [TP-04B](#tp-04b) | 普通进程 TP 的统一模型执行接口 | 已接 Qwen3.5 稠密与 MoE 独立执行器。Qwen3、Qwen2 MoE 可显式启用普通 TP 常驻组批，保留原兼容入口。包括[七个接口的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles)、[执行器的创建、注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection)、[批次输入输出及异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io)和[11.4 接口参数、返回值与错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-signatures) | [跨模型](#tp-04q6) 8/8，[终止错误](#tp-04b10a) TP1、TP2 共 10/10 | 部分通过 | 在途后失败已通过。保留分模型接口限制与未覆盖的错误码和设备故障。 |
 | [TP-04B1](#tp-04b1) | [11.1 请求上下文初始化与缓存恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已分离初始化，Qwen3 沿用原有前缀恢复，Qwen3.5 稠密执行器已接整页与混合状态恢复 | 4B `bbb8029a` 初始化无页，`fece1164`、`8ba9c452` 冷热恢复，MoE `60d1abfa` | 部分通过 | 已核对恢复位置与后续输出。尚未逐模型独立跟踪初始化阶段内部前向及采样调用次数。 |
 | [TP-04B2](#tp-04b2) | [11.1 统一批次计算入口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已接单项批次与稠密 Qwen3.5 多请求混排 | `24b6e9f8` 单卡换序，`ce463c62` TP2、TP4 混排，结合第 07 组分块对照 | 验收成功 | 核对首次及后续 Prefill 分块、Decode 和混合批次统一按计划执行，首块只计算一次。混排结果见 [TP-04L26](#tp-04l26) |
-| [TP-04B3](#tp-04b3) | [11.2 模型执行器注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已确认共用 C++ 注册表和工厂，已接 C++ 工厂和精确注册键 | 四路径加载键、能力和逐卡回执见 [TP-04Q6](#tp-04q6)，未知类型 `37a0e9eb` | 部分通过 | 实测普通 TP 入口，未跟踪每卡工厂内部调用。 |
-| [TP-04B4](#tp-04b4) | [11.2 本卡执行器的创建与复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-selection) | 已接各卡独立创建、常驻复用与卸载后重建 | `d026c80f`、`9009c3cc`、`b029e582`、`d455b8e4`，每卡仅一次加载完成，取消后同组续算 | 部分通过 | 已核对加载完成次数及复用，未独立统计工厂内部调用次数。 |
+| [TP-04B3](#tp-04b3) | [11.2 模型执行器注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已确认共用 C++ 注册表和工厂，已接 C++ 工厂和精确注册键 | `c1965833`、`4029601c`、`b2186fb1`、`f45110b0` 各 2/2，真实工厂键和各卡加载回执匹配。未知键 `37a0e9eb` | 验收成功 | 覆盖进程后端普通 TP，区分稠密、MoE 以及两条既有兼容路径。 |
+| [TP-04B4](#tp-04b4) | [11.2 本卡执行器的创建与复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-selection) | 已接各卡独立创建、常驻复用与卸载后重建 | `c1965833` 4B TP4 及另外三条模型路径共 8/8。每卡 1 次创建、6 个常驻请求、32 批、1 次卸载 | 验收成功 | 绑定真实 Worker PID，核对并发、取消后续算与再次使用。见 [逐卡记录](#tp-04b4)。 |
 | [TP-04B5](#tp-04b5) | [11.2 卸载时销毁执行器](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已接空闲销毁与原进程重载检查 | `b6ec3447` 稠密 TP1、TP2 原进程各两轮，2/2 | 验收成功 | 核对安全卸载后实例已销毁，重新加载时创建新实例。卸载指令和 Worker 存活见 [TP-04Q3](#tp-04q3) |
 | [TP-04B5a](#tp-04b5a) | 原进程两次加载与请求隔离 | 已补 TP1、TP2 设备专项 | `b6ec3447` 稠密 TP1、TP2 原进程各两轮，2/2 | 验收成功 | 重用请求键，检查第二次加载后无旧状态，逐步核对真实采样 |
 | [TP-04B6](#tp-04b6) | [11.2 未注册模型的加载错误](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已接未注册终止错误与真实单卡检查入口 | `37a0e9eb` TP1 未注册类型隔离 1/1 | 验收成功 | 核对错误指明模型类型，不创建其他类型的执行器，故障组不得报告就绪或接单 |
@@ -2469,6 +2469,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04b4"></a>
 
 **TP-04B4｜本卡执行器的创建与复用**　按[图 73](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-selection)核对同一次模型加载期间各 Worker 的实例创建记录。以 TP4 为例，四个 Worker 各自在加载时创建一个本卡实例。连续和并发提交请求 A、B，核对各卡跨请求、跨批次复用实例，结束 A 后 B 可继续执行。上下文和输出隔离见 [TP-04L3b](#tp-04l3b)。
+
+2026-12-30　`0396cbfa3` 加执行器跟踪，`9cfa7ffb` 构建成功。C++ 仅显式开启时记录工厂实际返回、请求开始、前向批次、归还和卸载。Python 核实注册键、每卡 PID、活动数和批次宽度。首测 `98fecfad` 误漏常驻基准请求，计数从 5 修正为基准、两对并发和末次复用共 6 项。复测 4B TP4 `c1965833`、合成 Qwen3.5 MoE TP1 `4029601c`、Qwen3-0.6B TP1 `b2186fb1`、Qwen2 MoE TP2 `f45110b0` 均 2/2 且退出 0。四条常驻会话共 8 个 Worker，各自一次创建、6 次初始化、32 批、6 次归还、一次卸载，每卡并发峰值 2，取消后同卡其他请求继续。单独的 C++ 执行命令也分别检查各卡只创建并卸载一次。
 
 <a id="tp-04b5"></a>
 

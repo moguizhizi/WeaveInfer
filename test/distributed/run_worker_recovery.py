@@ -245,12 +245,13 @@ def stop_test_worker(session):
     return worker
 
 
-def verify_stops(output, old, victim=None):
+def verify_stops(output, old, victim=None, *, expect_timeout=False):
     """/**
      * 按受测旧组 PID 定位故障会话，区分启动阶段可能已结束的试探组。
      * @param output 已停止的本次独立协调器的日志目录。
      * @param old 注入故障前已核验的成员表，健康副本不能有本组强制回收记录。
      * @param victim 受测目标。空值表示不应受故障影响。
+     * @param expect_timeout 仅回收期限专项要求超时证据。退出状态缺失时还须由上层确认最终清理。
      * @return 与本次受测组匹配的完整逐卡记录，信号已发送不能替代实际退出证据。
      */"""
     tag = "WEAVEINFER_WORKER_STOP "
@@ -266,12 +267,17 @@ def verify_stops(output, old, victim=None):
     key = matched[0]["session"]
     require(type(key) is str and key.isascii() and key.isdecimal() and 0 < int(key) < 2 ** 64 and
             matched == [event for event in events if event["session"] == key], "mixed worker sessions")
+    require(any(item["timed_out"] is True for item in matched) == expect_timeout, "unconfirmed child cleanup")
     for event, member in zip(matched, old, strict=True):
         require(all(type(event[k]) is int and event[k] == member[k] for k in ("pid", "device", "rank")),
                 "wrong stopped member")
-        require(event["reaped"] is True and event["timed_out"] is False, "unconfirmed child cleanup")
+        require(type(event["timed_out"]) is bool and type(event["reaped"]) is bool, "invalid stop flags")
         require("signal_errno" not in event or
                 (type(event["signal_errno"]) is int and event["signal_errno"] >= 0), "bad signal evidence")
+        if not event["reaped"]:
+            require(expect_timeout and event["timed_out"] and "signal" not in event and "exit_code" not in event,
+                    "unconfirmed child cleanup")
+            continue
         require(("exit_code" in event) != ("signal" in event), "missing or contradictory wait evidence")
         if "signal" in event:
             require(type(event["signal"]) is int and 0 < event["signal"] < signal.NSIG, "bad exit signal")

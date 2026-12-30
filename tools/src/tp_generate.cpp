@@ -919,6 +919,12 @@ int main(int argc, char **argv) {
             }
             options.devices.push_back(std::stoi(item));
         }
+        if (const auto *shortReap = std::getenv("WEAVEINFER_TEST_SHORT_WORKER_REAP")) {
+            // 仅独立回收测试缩短真实等待期限。故障检测、发送信号、waitpid 与重建判断均沿用正式流程。
+            if (!session || restartLimit != 1 || options.devices.size() != 2 || std::string(shortReap) != "1")
+                throw std::invalid_argument("short worker reap test requires a resident two-rank group with one restart");
+            options.shutdownTimeoutMs = 1;
+        }
         if (args.count("--attention-dp") || args.count("--ep") || args.count("--dp-routing")) {
             const auto world = std::to_string(options.devices.size());
             const auto policy = args.count("--dp-routing") ? args.at("--dp-routing") : "load";

@@ -822,6 +822,10 @@ elif [[ ${1:-} == --config-only ]]; then
     shift
     name=qwen35_config
     runner=run_qwen35_config.py
+elif [[ ${1:-} == --qwen35-context-only ]]; then
+    shift
+    name=qwen35_context
+    runner=run_qwen35_context.py
 fi
 dir="$PWD/test/distributed/results/$(date -u +%Y%m%dT%H%M%SZ)_${name}_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 mkdir -p "$(dirname "$dir")"

@@ -40,6 +40,10 @@ def audit(directory, name, output, row):
     ranges = expected_ranges(restored)
     lines = output.splitlines()
     world = len(POOLS[name]) if name in DEVICE else 2
+    # 设备 Worker 启动时会打印 CPU 能力和预热提示。只跳过交付前已知的启动行。
+    if name in DEVICE:
+        while lines and (lines[0].startswith("CPU Instruction Info: [") or lines[0] == "Warmup..."):
+            lines.pop(0)
     if len(lines) != 3 or lines[-1] != f"CHECKED reenter_{name} {world}":
         raise ValueError("missing shutdown or extra output")
     delivered = {}
@@ -73,6 +77,21 @@ def audit(directory, name, output, row):
             observed[owner].append((event, phase, *map(int, values)))
     if not reentered:
         raise ValueError("missing reentry")
+    if name in DEVICE and restored < 1024:
+        # 冷重入可以按当轮可用页缩块。严格检查无重叠、无缺口、每块不越过当前页，
+        # 再逐项核对提交、完成、采样和各卡真实前向索引，末尾已生成的 Token 单独续算。
+        cursor = restored
+        tail = []
+        for event, _, start, count, *_ in observed[B, 2]:
+            if event != "submit" or start >= 1024:
+                continue
+            if start != cursor or not 0 < count <= 128 - start % 128:
+                raise ValueError("noncontiguous or oversized recomputation")
+            tail.append((start, count, "prefill", 0))
+            cursor += count
+        if cursor != 1024:
+            raise ValueError("incomplete recomputation")
+        ranges[B, 2] = tail + [(1024, 1, "prefill", 2)]
     for (key, generation), intervals in ranges.items():
         history = generation - 1
         expected = []
@@ -208,8 +227,11 @@ def fixture(directory, name, row):
                  "wrong_suffix": 8}[name]] = "9"
     if name != "missing_reentry":
         log.extend([" ".join(receipt)] * (2 if name == "double_reentry" else 1))
-    for page in range(restored // 128, 8):
-        block(B, 2, page * 128, 128)
+    chunks = [(start, 128) for start in range(restored, 1024, 128)]
+    if target == "plain":
+        chunks[1:2] = [(128, 1), (129, 127)]
+    for start, count in chunks:
+        block(B, 2, start, count)
     decode = (restored == 1024 and name != "unexpected_prefill") or name == "premature_decode"
     block(B, 2, 1024, 1, 18, "decode" if decode else "prefill")
     if name in ("extra_forward", "repeat_sample"):
@@ -217,6 +239,8 @@ def fixture(directory, name, row):
     (directory / f"{target}.stderr.log").write_text("\n".join(log) + "\n")
     world = 4 if target.startswith("tp4_") else 2
     lines = ["REENTER 1 0 9 10", f"REENTER 2 {restored} 17 18", f"CHECKED reenter_{target} {world}"]
+    if target == "plain":
+        lines[:0] = ["CPU Instruction Info: [AVX2: ON]", "Warmup..."]
     if name == "wrong_delivery":
         lines[1] = lines[1].replace("17 18", "17 17")
     if name in ("lost_output", "missing_shutdown"):
@@ -247,8 +271,8 @@ def fixture(directory, name, row):
                 pages = "8 0" if name == "wrong_source" else "7 1"
                 parts = 4 if name == "wrong_components" else 6
                 (path / "host_3.txt").write_text(f"{B} 2 3 1024 {pages} {parts}")
-            for start in range(0 if name == "extra_index" else restored, 1025, 128):
-                count = 128 if start != 1024 or name == "wrong_count" else 1
+            indexes = ([(0, 128)] if name == "extra_index" else []) + chunks
+            for start, count in indexes + [(1024, 128 if name == "wrong_count" else 1)]:
                 token = 17 if decode else 0
                 if (name == "wrong_decode_input" and rank == 1) or (name == "stale_last_id" and rank == 3):
                     token = 9

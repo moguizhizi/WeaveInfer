@@ -4,6 +4,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import os
 import re
+import struct
 from threading import Barrier, Event
 import uuid
 
@@ -22,6 +23,12 @@ from weaveinfer.qwen3_process_session import GenerationCancelled, Qwen3ProcessSe
 WORLDS = {f"{path}_tp{world}": world for world in (1, 2, 4) for path in ("worker", "contract")}
 BACKENDS = {"qwen3": "qwen3_batch", "qwen2_moe": "qwen2_moe_batch", "qwen3_5": "qwen35",
             "qwen3_5_moe": "qwen35_moe", "qwen3_5_moe_text": "qwen35_moe"}
+
+
+HOST = {"clear_valid": "UNSUPPORTED 2", "clear_mixed": "ISOLATE invalid executor failure frame",
+        "clear_fatal": "ISOLATE invalid executor failure frame", "clear_missing": "ISOLATE incomplete cache rejection",
+        "clear_duplicate": "ISOLATE invalid executor failure source",
+        "clear_wrong_op": "ISOLATE inconsistent cache rejection", "clear_usage": "ISOLATE inconsistent cache rejection"}
 
 
 def check_load(log, world, row):
@@ -59,6 +66,34 @@ def check_load(log, world, row):
         require(live == 0 and peak == 2 and begins == count and batches > 1, "incomplete reuse")
 
 
+def check_mixed_frames(log, dense, row):
+    """/**
+     * 独立按小端解析各卡从控制连接收到的普通双行混排帧，核对共用头、两份请求记录和实际归属。
+     * @param log 仅本次真实指令用例的标准错误。测试 UUID 为固定值，不使用服务请求数据。
+     * @param dense 稠密 4B 另含一个 512 位置的非末分块。
+     * @param row 按 Worker PID 保存原始混排帧，便于按当前协议复算。
+     */"""
+    workers = {int(pid) for _, pid, op, _ in row["lifetime"] if op == "create"}
+    frames = row["mixed_frames"] = {str(pid): [] for pid in workers}
+    for pid, body in re.findall(r"^WORKER_MIXED_FRAME (\d+) ([0-9a-f]+)$", log, re.M):
+        require(int(pid) in workers, "unknown frame source")
+        frames[pid].append(body)
+    incoming = next(iter(frames.values()))
+    require(len(incoming) == (2 if dense else 1) and all(v == incoming for v in frames.values()),
+            "missing, duplicate or inconsistent mixed frame")
+    session = sequence = 0
+    for i, body in enumerate(incoming):
+        raw = bytes.fromhex(body)
+        magic, version, kind, size, current, number = struct.unpack_from("<4I2Q", raw)
+        require((magic, version, kind, size) == (0x46545031, 7, 45, len(raw) - 32) and
+                current and (not session or current == session) and number > sequence, "invalid envelope")
+        session, sequence = current, number
+        require(struct.unpack_from("<2I", raw, 32) == (3, 2), "missing batch command or row")
+        expected = [(bytes([1 + 2 * i]) + bytes(15), 1, 1, 2, 1, 2, 0),
+                    (bytes([2 + 2 * i]) + bytes(15), 1, 0, 0, 512 if i else 3, 0 if i else 1, 0)]
+        require(list(struct.iter_unpack("<16sQ3IQI", raw[40:])) == expected, "wrong per-request metadata")
+
+
 def probe(args, directory, row, *, peer=False):
     """/** 按本地模型配置核对执行路径。两次同批提交分别以流式和非流式接收幸存请求。
      * @param args 本次实测的模型及程序目录。
@@ -67,6 +102,14 @@ def probe(args, directory, row, *, peer=False):
      * @param peer 此套件不启动额外的对照模型。
      * @return 传给逐请求准确性比对的文本解码函数。
      */"""
+    if row["case"] in HOST:
+        name = row["case"]
+        cmd = [str(args.build.resolve() / "weaveinfer_model_lifetime_check"), name]
+        data = row["wire"] = run_case(name, cmd, directory, 30, parse_json=False)
+        require(data["status"] == "PASS", data.get("reason", "host check failed"))
+        row["verdict"] = (directory / f"{name}.stdout.log").read_text().strip()
+        require(row["verdict"] == HOST[name], "wrong verification outcome")
+        return
     world = WORLDS[row["case"]]
     build, model = args.build.resolve(), args.model.resolve()
     _, kind, vocab = model_output_spec(model)
@@ -75,10 +118,12 @@ def probe(args, directory, row, *, peer=False):
         registered = "qwen3_5_moe" if kind == "qwen3_5_moe_text" else kind
         cmd = [str(build / "weaveinfer_qwen35_group_check"), str(build / "weaveinfer_tp_worker"),
                str(model), *map(str, range(world)), "--contract=" + registered]
-        data = row["wire"] = run_case(row["case"], cmd, directory, 300,
-                                         environment=dict(os.environ, WEAVEINFER_EXECUTOR_LIFETIME_TRACE="1"))
+        flags = row["environment"] = dict(WEAVEINFER_EXECUTOR_LIFETIME_TRACE="1", WEAVEINFER_TEST_MIXED_FRAME="1")
+        data = row["wire"] = run_case(row["case"], cmd, directory, 300, environment=dict(os.environ, **flags))
         require(data["status"] == "PASS", data.get("reason", "worker command failed"))
-        check_load((directory / (row["case"] + ".stderr.log")).read_text(), world, row)
+        log = (directory / (row["case"] + ".stderr.log")).read_text()
+        check_load(log, world, row)
+        check_mixed_frames(log, registered == "qwen3_5", row)
         require(data["backend"] == "process/model-contract" and data["model_type"] == registered and
                 data["vocab"] == vocab and data["shutdown"] and data["devices"] == list(range(world)) and
                 data["states"] == [[rank, 3, 2, 2] for rank in range(world)] and
@@ -87,6 +132,8 @@ def probe(args, directory, row, *, peer=False):
         if registered in ("qwen3", "qwen2_moe"):
             require("cleared" not in data and all("prefix_cache" not in caps for caps in data["rank_features"]),
                     "unexpected compatibility prefix support")
+            require(data.get("clear_rejection") == "scheduled TP prefix cache disabled", "wrong clear rejection")
+            row["clear_cache_rejection"] = "PASS"
             row["clear_cache"] = "SKIP"
         else:
             require(data.get("cleared") is True, "missing cache clear")
@@ -210,5 +257,5 @@ def verify(directory, decode, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("跨模型常驻组批与交错应答", (), (), tuple(WORLDS), None, verify,
+    raise SystemExit(run_suite("跨模型常驻组批与交错应答", (), tuple(HOST), tuple(WORLDS), None, verify,
                                probe=probe, device_worlds=WORLDS))

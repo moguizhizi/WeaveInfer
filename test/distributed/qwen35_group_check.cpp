@@ -122,6 +122,24 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
     begin(a, {token, token + 1});
     const int a1 = sample(group.ExecuteModel(plan(a, 0, 2, true)), 2, true);
     Miss(group, world - 1, {a.uuid, 2}, ExecutorCode::GENERATION_MISMATCH);
+    // 兼容组批未启用前缀，清理应返回操作级拒绝。随后 B 加入，A 仍能按原位置续算。
+    if (type == "qwen3" || type == "qwen2_moe") {
+        try {
+            group.ExecuteModel({ExecutorOp::ClearCache});
+            throw std::runtime_error("disabled cache clear succeeded");
+        } catch (const CacheClearRejected &failure) {
+            Check(failure.confirmedRanks == world && failure.detail.code == ExecutorCode::UNSUPPORTED && failure.detail.scope == ErrorScope::Operation &&
+                  failure.origin && failure.origin->op == ExecutorOp::ClearCache,
+                  "unexpected clear failure");
+            report["clear_rejection"] = failure.detail.message;
+            Check(group.State() == ProcessGroupState::Ready, "unsupported clear terminated the group");
+        }
+        for (size_t rank = 0; rank < world; ++rank) {
+            const auto current = group.QueryWorker(rank, {ExecutorOp::QueryState, a});
+            Check(current.computed == 2 && current.usage.pages == 1 && current.usage.slots == 1,
+                  "unsupported clear changed active request");
+        }
+    }
     begin(b, {token + 1, token + 2, token + 3});
     const auto mixed = group.ExecuteModelBatch({plan(a, 2, 1, false), plan(b, 0, 3, false)});
     Check(mixed.size() == 2, "invalid mixed batch");
@@ -186,7 +204,7 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
         report["chunk_progress"] = std::move(progress);
         report["chunk_samples"] = Json::array{decoded, int(last.token)};
     }
-    // 兼容组批执行器禁用前缀缓存，不能把未发送的清理记为成功。
+    // 实际清理只适用于已接入的执行器，操作级拒绝单独记录。
     if (extended || moe) {
         const auto cleared = group.ExecuteModel({ExecutorOp::ClearCache});
         Check(cleared.HasUsageFrom(world) && !cleared.usage.pages && !cleared.usage.slots, "incomplete clear");

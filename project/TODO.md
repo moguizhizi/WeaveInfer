@@ -364,8 +364,8 @@ GGUF 的两项兼容补丁已随 `986b9685` 回退；表格不再将它们列为
 | <a id="m3-perf"></a>M3-PERF | [25 服务端到端性能基线](../docs/tp/M3_TEST_PLAN.md#m3-8) | 正式服务支持关闭逐请求落盘，新增冷暖对照 | TP1 `6a99c87b`、TP2 `6401d9a9` 各 8/8，计时请求 200/200。续算、采样、时间线与主机专项分别判定 | 验收成功 | [测量口径与数据](#m3-25)。只验基线完整性，无加速承诺。 |
 | [TP-04A1](#tp-04a1) | 进程迁移主机侧构建 | 已接构建目标 | 服务器 Release 构建成功 | 验收成功 | 两项主机产物已用于控制回归 |
 | [TP-04A2](#tp-04a2) | 稠密 Qwen3.5 单卡 CUDA 构建 | 已接构建目标 | CUDA 12.9 / SM70 编译链接通过 | 验收成功 | 生成以单卡实测为准 |
-| [TP-04B](#tp-04b) | 普通进程 TP 的统一模型执行接口 | 已接 Qwen3.5 稠密与 MoE 独立执行器。Qwen3、Qwen2 MoE 可显式启用普通 TP 常驻组批，保留原兼容入口。包括[七个接口的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles)、[执行器的创建、注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection)、[批次输入输出及异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io)和[11.4 接口参数、返回值与错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-signatures) | [跨模型](#tp-04q6) 8/8，另一规模 2/2，[终止错误](#tp-04b10a) 10/10，补测[兼容入口](#tp-04b17)及[跨页采样](#tp-04b18a) | 部分通过 | 尚有初始化、异常反馈与分模型错误的未测范围，包括真实通信故障。 |
-| [TP-04B1](#tp-04b1) | [11.1 请求上下文初始化与缓存恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已分离初始化，Qwen3 沿用原有前缀恢复，Qwen3.5 稠密执行器已接整页与混合状态恢复 | 4B `bbb8029a` 初始化无页，`fece1164`、`8ba9c452` 冷热恢复，MoE `60d1abfa` | 部分通过 | 已核对恢复位置与后续输出。尚未逐模型独立跟踪初始化阶段内部前向及采样调用次数。 |
+| [TP-04B](#tp-04b) | 普通进程 TP 的统一模型执行接口 | 已接 Qwen3.5 稠密与 MoE 独立执行器。Qwen3、Qwen2 MoE 可显式启用普通 TP 常驻组批，保留原兼容入口。包括[七个接口的职责](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles)、[执行器的创建、注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection)、[批次输入输出及异常反馈](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-batch-io)和[11.4 接口参数、返回值与错误码](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-signatures) | [跨模型](#tp-04q6) 8/8，另一规模 2/2，[终止错误](#tp-04b10a) 10/10，补测[兼容入口](#tp-04b17)及[跨页采样](#tp-04b18a) | 部分通过 | [初始化](#tp-04b1)、[首次计算](#tp-04b16)和[公共协调](#tp-04b18)已通过。余下[执行器异常](#tp-04b10)与[跨模型错误码](#tp-04b12)，包括真实通信故障。 |
+| [TP-04B1](#tp-04b1) | [11.1 请求上下文初始化与缓存恢复](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已分离初始化，Qwen3 沿用原有前缀恢复，Qwen3.5 稠密执行器已接整页与混合状态恢复 | [初始化时间线](#tp-04b1) 6/6，四条路径逐卡共 18 个区间。前缀恢复与清空后重算两组均 exact | 验收成功 | Qwen3、Qwen3.5 稠密和 MoE 用 TP1，Qwen2 MoE 用 TP2。初始化期无 GPU 内核与启动调用，后续计算均有设备证据。MoE 小权重的范围见详情。 |
 | [TP-04B2](#tp-04b2) | [11.1 统一批次计算入口](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles) | 已接单项批次与稠密 Qwen3.5 多请求混排 | `24b6e9f8` 单卡换序，`ce463c62` TP2、TP4 混排，结合第 07 组分块对照 | 验收成功 | 核对首次及后续 Prefill 分块、Decode 和混合批次统一按计划执行，首块只计算一次。混排结果见 [TP-04L26](#tp-04l26) |
 | [TP-04B3](#tp-04b3) | [11.2 模型执行器注册与选择](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-selection) | 已确认共用 C++ 注册表和工厂，已接 C++ 工厂和精确注册键 | `c1965833`、`4029601c`、`b2186fb1`、`f45110b0` 各 2/2，真实工厂键和各卡加载回执匹配。未知键 `37a0e9eb` | 验收成功 | 覆盖进程后端普通 TP，区分稠密、MoE 以及两条既有兼容路径。 |
 | [TP-04B4](#tp-04b4) | [11.2 本卡执行器的创建与复用](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor-selection) | 已接各卡独立创建、常驻复用与卸载后重建 | `c1965833` 4B TP4 及另外三条模型路径共 8/8。每卡 1 次创建、6 个常驻请求、32 批、1 次卸载 | 验收成功 | 绑定真实 Worker PID，核对并发、取消后续算与再次使用。见 [逐卡记录](#tp-04b4)。 |
@@ -2457,6 +2457,8 @@ P/D 独立权重放置汇总 PASS，原 5 项逐项 PASS，退出码 0。远端�
 <a id="tp-04b1"></a>
 
 **TP-04B1｜请求上下文初始化与缓存恢复**　2026-12-26 用户确认 [`BeginRequest` 只初始化请求上下文并按需恢复缓存](../docs/tp/QWEN35_PROCESS_MIGRATION.md#executor-roles)。沿正式进程入口分别提交未命中缓存和部分命中前缀的请求，对照[图 72](../docs/tp/QWEN35_PROCESS_MIGRATION.md#fig-executor)核对本卡上下文、实际恢复位置和资源归属。未命中时输入进度从零开始，部分命中时仅记录已恢复的前缀，初始化本身不得执行 Prefill、Decode 或采样。
+
+2026-12-30　`3d84b531f` 加[时间线检查](../test/distributed/run_begin_timeline.py)，4×V100 环境，按会话独立运行。Qwen3-0.6B TP1 `3cb23ad8` 两次冷启动，Qwen3.5-4B TP1 `1637417f` 四次冷启动，Qwen3.5 MoE TP1 `e26f52dd` 小型合成权重走真实 GPU 两次冷启动。两条 Qwen3.5 路径各另查一次常驻会话，恢复进度均为 0、128、0，命中与清空重算逐 Token exact。上述五项原始时间线按进程身份复核 `59ded426` 通过。Qwen1.5-MoE-A2.7B-Chat 使用 Qwen2 MoE 执行器，单卡 `05aaa614` 预热峰值 31495028736 字节，超过预算 30665303654 字节，未执行请求。双卡 `40bb8520` 每卡两次冷启动通过，未放宽预算。合计 6 个有效用例，逐卡共 18 个初始化区间，均无 GPU 内核执行和 CUDA Runtime 启动调用。每卡最后一批标记之后均有内核活动与启动调用，覆盖本次模型、输入与拓扑，未测吞吐。
 
 <a id="tp-04b2"></a>
 

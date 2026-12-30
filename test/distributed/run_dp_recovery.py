@@ -326,7 +326,7 @@ def standalone(template, directory):
                            worker=template.fixture.fixture.binary, devices="1", request_timeout=2,
                            queue_size=4, session_timeout=5, gpu_memory_utilization=DEFAULT_GPU_MEMORY_UTILIZATION,
                            dp_restart_limit=1, dp_restart_interval_ms=0, cuda_graph=False, cuda_graph_padding=True,
-                           mtp=0, max_batch=-1, max_batched_tokens=-1)
+                           mtp=0, max_batch=-1, max_batched_tokens=-1, max_context_length=-1)
     return _supervised_model(args, directory)
 
 

@@ -53,8 +53,25 @@ def probe(args, directory, row, *, peer=False):
     weights(directory, "mtp_packed")
     seeds = fresh_seeds()
     row.update(group_size=SIZE, groups=GROUPS, simulations=SIMULATIONS, threshold=ALPHA, seed=20261231)
-    inputs = row["prefix"] = [(i % 23 + 3) % VOCAB for i in range(127)]
+    row["prefix"] = [(i % 23 + 3) % VOCAB for i in range(127)]
+    return paired_samples(args, directory, row, directory / "model", "qwen35_moe_process_tp1_eager", VOCAB, seeds)
+
+
+def paired_samples(args, directory, row, model, backend, vocab, seeds):
+    """/**
+     * 对同一模型的普通采样与 MTP 重放相同输入和种子，仅普通路径转储目标分数。
+     * @param args 正式进程可执行文件所在的构建目录等参数。
+     * @param directory 每项测试独占的原始记录目录。
+     * @param row 携带固定前缀，返回逐样本输出和会话回收依据。
+     * @param model 两个会话加载的同一份模型。
+     * @param backend 要求实际命中的单卡执行路径。
+     * @param vocab 有效词表大小，不计填充。
+     * @param seeds 已排除探索样本的配对种子。
+     * @return 空元组，复核只使用目录与上述记录。
+     */"""
+    inputs = row["prefix"]
     build = args.build.resolve()
+    row["sessions"] = {}
     for mode, limit in (("reference", 0), ("mtp", 3)):
         root = directory / mode
         env = dict(os.environ, WEAVEINFER_QWEN35_MTP_TRACE="1")
@@ -63,19 +80,21 @@ def probe(args, directory, row, *, peer=False):
             env["WEAVEINFER_EXECUTOR_SAMPLE_TRACE_DIR"] = str(root)
         samples = row[mode] = []
         with Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker",
-                                 directory / "model", "0", root, timeout=120, request_log=False, mtp=limit,
+                                 model, "0", root, timeout=180, request_log=False, mtp=limit,
                                  max_context_length=512, environment=env) as session:
             require(session.ready.get("mtp_limit", 0) == limit and
-                    session.ready["backend"] == "qwen35_moe_process_tp1_eager", "unexpected backend")
+                    session.ready["backend"] == backend, "unexpected backend")
+            row["sessions"][mode] = dict(ready=session.ready)
             for i, seed in enumerate(seeds):
                 request = dict(token_ids=inputs, max_new_tokens=3, temperature=1.0, top_k=0, top_p=1.0,
                                eos_token_ids=[], seed=seed)
                 reply = session.generate(request)
                 tokens = reply["token_ids"]
-                require(len(tokens) == 3 and all(type(t) is int and 0 <= t < VOCAB for t in tokens), "output")
+                require(len(tokens) == 3 and all(type(t) is int and 0 <= t < vocab for t in tokens), "output")
                 samples.append(dict(seed=seed, tokens=tokens, uuid=reply["uuid"]))
                 if (i + 1) % SIZE == 0:
                     print(mode, i + 1, flush=True)
+        row["sessions"][mode].update(shutdown=session.shutdown, reaped=session.process_group_reaped)
         require(session.process_group_reaped, "unreaped sampling group")
     return ()
 

@@ -114,6 +114,9 @@ def verify(directory, world, reference, mode, row, expected=None):
     vocab = len(reference[0])
     record = struct.Struct(f"=I{vocab}f")
     errors, ids = [], []
+    if mode == "mtp":
+        # 同分布、概率比接受、支持集分离、拒绝后仅 16 有正残差、截断到单项。
+        expected = [0, 0, 8, 16, 16]
     if expected is None:
         expected = [choose(values, mode) for values in reference]
     # 固定 17 列的人工对照，避免模拟结果和参考同时遗漏重复惩罚时仍判通过。
@@ -150,6 +153,7 @@ def matrix(devices):
     if not devices:
         cases.extend((SHAPES[3], "top_p", fault) for fault in FAULTS)
     else:
+        cases.extend(((world, 17, 3, 5), "mtp", None) for world in (1, 2, 4) if world <= len(devices))
         cases.append((SHAPES[0], "short_stride", None))
         if len(devices) >= 2:
             cases.append((SHAPES[3], "short_workspace", None))

@@ -43,6 +43,13 @@ def audit(directory, request, world, vocab, decode, row, *, replay=None, eos_ste
     limit = min(row["requested"], 5)
     require(mtp["mtp_limit"] == limit, "capability")
     require("QWEN35_MTP" not in (directory / "eager/stderr.log").read_text(), "unexpected prediction")
+    rank_history(directory, request, world, vocab, mtp["token_ids"], limit, row["mtp"]["ranks"], replay)
+    row["alignment"] = compare_generation_all(mtp, eager, eos_step=eos_step)
+    require(row["alignment"]["status"] == "PASS", "alignment")
+
+
+def rank_history(directory, request, world, vocab, tokens, limit, histories, replay=None):
+    """按卡还原已验证前缀。贪心和随机策略都必须在每次广播后保留相同的进度和结果。"""
     streams = [[] for _ in range(world)]
     for line in (directory / "mtp/stderr.log").read_text().splitlines():
         if "QWEN35_MTP" not in line:
@@ -54,8 +61,6 @@ def audit(directory, request, world, vocab, decode, row, *, replay=None, eos_ste
         require(kind == "QWEN35_MTP_RANK" and 0 <= int(rank) < world, "rank")
         streams[int(rank)].append((int(result), "QWEN35_MTP " + record))
 
-    tokens = mtp["token_ids"]
-    histories = row["mtp"]["ranks"]
     for rank, records in enumerate(streams):
         info = histories[rank]
         process.history("\n".join(record for _, record in records), request, tokens, limit, vocab, info)
@@ -63,8 +68,6 @@ def audit(directory, request, world, vocab, decode, row, *, replay=None, eos_ste
             item["last"] = result
             require(result == tokens[item["end"] - len(request["token_ids"])], "final token")
         require(info["retention"] == histories[0]["retention"], f"inconsistent verification rank={rank}")
-    row["alignment"] = compare_generation_all(mtp, eager, eos_step=eos_step)
-    require(row["alignment"]["status"] == "PASS", "alignment")
 
 
 def probe(args, directory, row, *, peer=False):

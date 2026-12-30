@@ -26,6 +26,19 @@ ExecutorCommand Row(uint8_t id, uint32_t drafts) {
  * @return 该批次实际的主模型位置数，负一表示按预期拒绝。
  */
 int Verify(const std::string &name) {
+    if (name == "random_stream") {
+        MtpStreams streams(7, 1);
+        const auto first = streams.Preview(2, 4);
+        if (first != streams.Preview(2, 4)) throw std::logic_error("preview advanced proposal");
+        streams.Advance(2);
+        streams.Advance(3);
+        MtpStreams resumed(7, 3);
+        if (streams.Preview(4, 2) != std::vector<double>{first[2], first[3]} ||
+            streams.Preview(4, 2) != resumed.Preview(4, 2) || streams.Advance(4) != resumed.Advance(4))
+            throw std::logic_error("discarded suffix changed sampling stream");
+        return 2;
+    }
+
     const std::map<std::string, std::string> errors{
         {"zero", "empty mtp verification"}, {"negative_size", "invalid mtp verification plan"},
         {"prefill", "invalid mtp verification plan"}, {"trace", "invalid mtp verification plan"},
@@ -37,7 +50,7 @@ int Verify(const std::string &name) {
         {"over_limit", "mtp prediction limit exceeded"}, {"disabled", "mtp prediction limit exceeded"}
     };
     const std::map<std::string, ExecutorCode> preflight{
-        {"worker_limit", ExecutorCode::UNSUPPORTED}, {"random", ExecutorCode::UNSUPPORTED},
+        {"worker_limit", ExecutorCode::UNSUPPORTED}, {"no_guard", ExecutorCode::UNSUPPORTED},
         {"lost_sample", ExecutorCode::INVALID_STATE}, {"generation", ExecutorCode::GENERATION_MISMATCH},
         {"wrong_step", ExecutorCode::INVALID_STATE}
     };
@@ -91,6 +104,7 @@ int Verify(const std::string &name) {
             const BeginInfo begin{cmd.key, id, 0, {0, 1, 0}, false, "test"};
             ActiveRequest entry{begin, cmd.start, id - 1, 2, id - 1};
             entry.guard.emplace();
+            if (name == "no_guard") entry.guard.reset();
             entry.nextDraftLimit = 4;
             if (name == "lost_sample") entry.sample.reset();
             if (name == "generation") ++entry.begin.key.generation;
@@ -108,7 +122,7 @@ int Verify(const std::string &name) {
             const auto &plan = plans[i];
             const auto slot = plan.key.uuid.front() - 1u;
             const bool decode = plan.phase == Phase::Decode;
-            if (!(item.key == plan.key) || item.offset != offset || item.start != plan.start ||
+            if (!item.prepareDraft || !(item.key == plan.key) || item.offset != offset || item.start != plan.start ||
                 item.draftCount != plan.draftCount || item.count != plan.count || item.phase != plan.phase ||
                 item.sampleStep.value_or(0) != plan.step || item.decodeToken != (decode ? results + slot : nullptr) ||
                 (decode ? item.decodeId != slot : item.decodeId.has_value()))

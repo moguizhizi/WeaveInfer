@@ -1896,6 +1896,8 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [词表汇总](../../src/distributed/vocabulary_logits.h)、[采样](../../src/distributed/executor_sampling.cu)与[嵌入](../../src/distributed/qwen3_layer.cu)，C++、CUDA C++、NCCL | C++ 按实际分片组织 NCCL 汇总及结果广播。CUDA C++ 在 Rank 0 执行重复惩罚、贪心或随机采样。每卡回读单个 ID 供校验和历史登记，Eager 与 Graph 的下一次嵌入直接读取本卡 FP32 槽。此路径仍逐步同步确认，不含提前提交或多请求混排 |
 | [服务核对](../../tools/weaveinfer/qwen3_process_chat.py)与回归，Python | 模拟会话核对模型族、能力缺失及卸载快照。[Qwen3 常驻](../../test/distributed/run_qwen3_session.py)和 [Qwen2 MoE 候选版](../../test/distributed/run_qwen2_moe_compat.py)在支持范围内同时核对加载能力和每个成功请求的 `gpu_sampling_steps`。该值仅在收到并核验整组设备应答后增加，仍须验证实际输出和取消后的复用 |
 
+Qwen3 兼容入口的 C++ 协调器分别报告空输入、零生成长度和超出上下文。前两项拒绝时须无执行步、无活动缓存，原组仍可接单。[Python 常驻测试](../../test/distributed/run_qwen3_session.py)按各卡实际页长构造跨页请求，对照冷启动、命中后重算末位置和取消后流式复用。固定种子的生成序列与单卡强制回放的分数分开核对。[Decode 测试](../../test/distributed/run_qwen3_decode.py)使用固定输入步骤，单独记录有限值超差、形状异常和非有限值。分层回载取消使用[独立观测进程](../../test/distributed/run_hicache_cancel.py)，Python 从 Makefiles 或 Ninja 提取构建参数，仅替换观测进程的 C++ 分页对象。正式 Worker 及其依赖保留原样。
+
 <a id="qwen3-resident-batch"></a>
 
 #### Qwen3 稠密常驻多请求
@@ -2332,7 +2334,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [CUDA C++ 通信模块](../../src/distributed/process_allreduce.cu)统一提交 FP16、FP32 原地 SUM。Qwen3 稠密层沿用 FP32，按已选配置和元素上限使用共享显存或 NCCL。[Qwen3.5 的 C++ 适配器](../../src/distributed/fp16_sum.h)在加载时校验本卡通信组，查表、注意力输出及 MLP 下投影沿用 FP16 和同流 NCCL。单卡查表只校验输入。模型执行器仍决定各次调用和结果消费顺序。
 - [C++ Worker](../../tools/src/tp_worker.cpp)只在显式设置 `WEAVEINFER_WORKER_SUM_TRACE_DIR` 时启用[短请求诊断](../../tools/src/tp_sum_trace.h)。仅支持多卡 Eager，按进程号和指令序号分别保存布局与原始向量，每卡复用 32 MiB 页锁定主机存储。CUDA Runtime 在计算流上依次复制本卡贡献和全组结果，每条诊断命令结束时等复制完成再落盘。禁止将这些数据发送给协调器，禁止截断超限记录。此模式用于功能验证，不能用于测速。
-- [Python 专项](../../test/distributed/run_worker_sum.py)通过[后台启动器](../../test/distributed/launch_qwen35_process.sh)的 `--worker-sum-only` 进入。[模拟模式](../../project/TODO.md#tp-04q16a)添加 `--fixtures-only`，设备模式指定已有构建目录、编译架构和模型目录，分别运行 [Qwen3](../../project/TODO.md#tp-04q16b) 和 [Qwen3.5](../../project/TODO.md#tp-04q16c) 稠密快照。对相同三个输入位置和三步生成，核对同一命令两卡贡献之和、各卡输出、精度、形状、实际后端和调用次数。张量非零误差记 WARNING，缺失或非法证据判失败。模型最终输出另与 TP1 逐请求分级比对。
+- [Python 专项](../../test/distributed/run_worker_sum.py)通过[后台启动器](../../test/distributed/launch_qwen35_process.sh)的 `--worker-sum-only` 进入。[模拟模式](../../project/TODO.md#tp-04q16a)添加 `--fixtures-only`，设备模式指定已有构建目录、编译架构和模型目录，分别运行 [Qwen3](../../project/TODO.md#tp-04q16b) 和 [Qwen3.5](../../project/TODO.md#tp-04q16c) 稠密快照。对相同三个输入位置和三步生成，核对同一命令各卡贡献之和、各卡输出、精度、形状、实际后端和调用次数。默认双卡按原精度相加。`--world 4` 用 FP64 累加后一次转换为输出精度，另行统计各卡输出与 Rank 0 的差异，区分归约顺序的影响和卡间结果不一致。张量非零误差记 WARNING，缺失或非法证据判失败。模型最终输出另与 TP1 逐请求分级比对。
 
 <a id="forward-plan"></a>
 

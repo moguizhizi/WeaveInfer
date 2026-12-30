@@ -88,17 +88,27 @@ def audit(name, stdout, log, row):
                 row["target_stream"] = tokens
             else:
                 row["batch"].append(delivery(i, tokens))
+        # 允许正式续算在首轮回执前提交第二轮。此时计划位置已前移，
+        # 实际计算和生成计数必须仍为零，确认首轮时也不能提前计入第二轮。
+        ahead = len(records) > 1 and records[1].startswith(f"{PROGRESS} {identity(i)} 1 submit decode ")
+        require(not ahead or device, "unexpected host continuation")
         for step in range(1, steps + 1):
             token = tokens[step - 1] if device else i * 4 + step
             if not device and not fault:
                 require(tokens[step - 1] == token, "wrong host token")
             start, count, phase = (126 + step, 1, "decode") if step > 1 else (0, 128, "prefill")
             end = start + count
-            common = f"{phase} {start} {count} {step} {end}"
-            expected += [f"submit {common} {start} {step - 1} -1", f"forward {common} {end} {step - 1} -1",
-                         f"sample {common} {end} {step} {token}"]
+            common = f"{phase} {start} {count} {step}"
+            if not ahead or step != 2:
+                expected.append(f"submit {common} {end} {start} {step - 1} -1")
+            if ahead and step == 1:
+                expected.append("submit decode 128 1 2 129 0 0 -1")
+            planned = end + int(ahead and step == 1)
+            expected += [f"forward {common} {planned} {end} {step - 1} -1",
+                         f"sample {common} {planned} {end} {step} {token}"]
         if fault or stopped:
-            expected.append("submit decode 128 1 2 129 128 1 -1")
+            if not ahead:
+                expected.append("submit decode 128 1 2 129 128 1 -1")
             if not fault:
                 expected.append("discard decode 128 1 2 129 128 1 -1")
         require(records == [f"{PROGRESS} {identity(i)} 1 {event}" for event in expected], "invalid row history")

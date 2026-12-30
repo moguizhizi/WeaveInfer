@@ -28,7 +28,8 @@ struct Qwen3ShardPlan {
     std::string forwardUnsupportedReason;
     uint64_t queryHeadBegin = 0, queryHeadCount = 0;
     uint64_t kvHeadBegin = 0, kvHeadCount = 0;
-    uint64_t intermediateBegin = 0, intermediateCount = 0;
+    uint64_t intermediateSize = 0; ///< 切分前的 MLP 中间维度，各卡据此计算一致的稠密 Prefill 分块上限。
+    uint64_t intermediateBegin = 0, intermediateCount = 0; ///< 本卡持有的首个通道及连续通道数。
     uint64_t vocabBegin = 0, vocabCount = 0;
     uint64_t tensorBytes = 0;
     std::vector<ShardTensorPlan> tensors;

@@ -338,7 +338,8 @@ def device(directory, config, tokenizer, row):
     log = directory / "session" / "native.stderr.log"
     vocab = config["vocab_size"]
     slots = row["slots"] = row["ready"]["startup_attempts"][-1]["max_batch"]
-    audit_budget(log, storage_layout(config), slots, row, vocab=vocab, require_peak=True)
+    audit_budget(log, storage_layout(config), slots, row, vocab=vocab, require_peak=True,
+                 context_tokens=row["ready"]["context_limit"])
     frames = row["frames"] = [list(map(int, line.split()[1:])) for line in log.read_text().splitlines()
                               if line.startswith("WEAVEINFER_GENERATION_BATCH ")]
     require(slots == 3 and any(n == 3 and p == 0 for n, p, _ in frames), "no concurrent Decode")

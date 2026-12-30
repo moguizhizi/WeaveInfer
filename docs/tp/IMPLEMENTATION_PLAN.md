@@ -68,7 +68,7 @@ flowchart TD
 
 ### M1、M2 编码范围与 M3 验证顺序
 
-本轮按[当前阶段](QWEN35_PROCESS_MIGRATION.md#delivery-scope)交接。M1、M2 覆盖上表第 1～8 步及第 9 步的当前模型故障恢复。以[主表](../../project/TODO.md#tp-checklist)逐项区分代码接入、离线检查和设备验收。M3 需另获编译和实机操作授权，按以下依赖执行。
+本轮按[当前阶段](QWEN35_PROCESS_MIGRATION.md#delivery-scope)交接。M1、M2 覆盖上表第 1～8 步及第 9 步的当前模型故障恢复。以[主表](../../project/TODO.md#tp-checklist)逐项区分代码接入、离线检查和设备验收。M3 需另获编译和实机操作授权。以下是依赖概览，执行时按[八阶段测试计划](M3_TEST_PLAN.md)推进，并持续更新[场景组进度](../../project/TODO.md#m3-progress)。
 
 1. **构建与主机回归。** 分开核对[主机目标](../../project/TODO.md#tp-04a1)和 [CUDA 目标](../../project/TODO.md#tp-04a2)。从控制契约开始，验证命令与应答归属、超时、取消、跨代回执及资源回滚。用主机模拟回执验证[普通 TP 交错归还](#tp-resident-room)、[四卡缩短恢复](#tp-retry-batch)和[专家卡余量](#expert-prefix-room)，确认过期证据不能增加可用页。
 2. **单卡基线。** 从[首轮 Qwen3.5-4B](#first-round-tasks)的短、长、短三次生成开始。再用常驻入口检查并发混排、跨页续算、抢占恢复、前缀复用和回收。分别验证稠密及 MoE 的单卡路径。Qwen3 与 Qwen2 MoE 的旧入口和显式常驻组批分开回归。

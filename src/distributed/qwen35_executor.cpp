@@ -2479,7 +2479,8 @@ private:
         }
 
         Data seed(DataType::FLOAT32, {1, 1}, std::vector<float>{1});
-        seed.ToDevice(DataDevice::CUDA, {parallel.device});
+        // 显式指定设备列表及复制标志，避免设备号 0 匹配布尔重载而跳过种子拷贝。
+        seed.ToDevice(DataDevice::CUDA, {parallel.device}, true);
         auto *token = static_cast<const float *>(seed.cudaData);
         auto capture = [&](uint32_t batch, uint32_t width) {
             auto &spec = verificationGraphs[{batch, width}];

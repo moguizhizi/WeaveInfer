@@ -99,7 +99,8 @@ def probe(args, directory, row, *, peer=False):
                 os.environ, WEAVEINFER_GENERATION_PROGRESS_TRACE="1"):
             with (root / "stdout.log").open("w") as out, (root / "stderr.log").open("w") as err:
                 with redirect_stdout(out), redirect_stderr(err):
-                    return run_entry(args, root, "run")
+                    # 固定单槽以隔离 Token 预算重试，避免默认并发降档掩盖块长变化。
+                    return run_entry(args, root, "run", batch=1, extra=["--max_batch", "1"])
 
     ratio = 0.9
     if name == "pressure":
@@ -120,14 +121,17 @@ def probe(args, directory, row, *, peer=False):
         # 留出测量波动空间。比例落在两个整数之间，避免浮点表示影响向下取整。
         ratio = (peak - (peak - floor) // 8 - 0.5) / data["total"]
         row["pressure_ratio"] = ratio
-    row["result"] = launch(directory, ratio)
-    return (2048,)
+    report = row["result"] = launch(directory, ratio)
+    return (min(report["chunked_prefill_size"], report["startup_candidate"]["max_batched_tokens"],
+                report["startup_attempts"][0]["context_limit"]),)
 
 
 def audit(directory, length, row):
     """/** 核对真实预热次数、原进程回收，以及最终新进程的执行和采样结果。 */"""
     report = row["result"]
     attempts = report["startup_attempts"]
+    if any(attempt["max_batch"] != 1 for attempt in attempts):
+        raise ValueError("single-slot retry changed concurrency")
     if (len(attempts) > 1) != (row["case"] == "pressure"):
         raise ValueError("required startup path not observed")
     if any(Path(f"/proc/{entry['worker_pid']}").exists() for entry in attempts):

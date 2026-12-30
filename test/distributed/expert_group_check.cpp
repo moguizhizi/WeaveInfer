@@ -688,6 +688,10 @@ void Host(const std::string &mode) {
         const auto rows = DecodeExpertReplies(active, decoded.plans, reply);
         Check(ExpertRows({{}, pair}) == 4 && decoded.layout.rank == 1 && rows.size() == 2 &&
               !rows[0].token && rows[1].token == 9 && rows[1].computed == 4, "wrong EP output");
+        // 分在两张卡的单行诊断各有独立应答，同卡两行仍不得回传整行词表。
+        a.trace = b.trace = true;
+        Check(ExpertRows({{a}, {b}}) == 3, "rejected independent rank traces");
+        Refused([&] { ExpertRows({{a, b}, {}}); });
     } else if (mode == "idle") {
         const auto local = DecodeExpertBatch(EncodeExpertBatch(idle, {}));
         Check(local.plans.empty() && local.layout.rows == 4 &&

@@ -124,7 +124,11 @@ def device(directory, vocab, tokenizer, row):
     """/** 逐卡核对实际预取，结合协调器原始顺序验证跳过位置、设备输入槽和每个请求的输出。 */"""
     world = row["world"]
     if row["case"] in GUARDS:
-        state, ranks, first, second, vocab = (directory / f"{row['case']}.stdout.log").read_text().split()
+        # 子进程继承标准输出，设备初始化也会写入日志。只接受一条完整的恢复回执。
+        lines = (directory / f"{row['case']}.stdout.log").read_text().splitlines()
+        replies = [line.split() for line in lines if line.startswith("RESUMED")]
+        require(len(replies) == 1 and len(replies[0]) == 5, "missing or malformed guarded continuation")
+        state, ranks, first, second, vocab = replies[0]
         row.update(tokens=[int(first), int(second)], vocab=int(vocab))
         require(state == "RESUMED" and int(ranks) == world and all(0 <= t < int(vocab) for t in row["tokens"]),
                 "invalid guarded continuation")

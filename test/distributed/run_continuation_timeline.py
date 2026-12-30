@@ -109,7 +109,7 @@ def verify_rows(frames, drafts, counters, mode):
         if frame["ahead"]:
             require(mode == "submit" and previous and previous["prepare"] and
                     owners == previous["owners"], "orphan advance")
-        previous = dict(prepare=span, owners=owners)
+        previous = dict(prepare=span, owners=owners, end=frame["end"])
 
     for uid, entry in seen.items():
         require(entry.pop("steps") == OUTPUT, "incomplete batch history")
@@ -225,6 +225,7 @@ FAULTS = {
     "unknown": "unknown or repeated", "duplicate": "unknown or repeated", "truncated": "incomplete batch",
     "orphan": "orphan advance", "cpu_range": "invalid CPU range", "cpu_duplicate": "duplicate or empty draft",
     "cpu_wrong": "unmatched draft", "cpu_late": "draft after next submission", "wrong_count": "counter mismatch",
+    "cpu_early": "draft before parent submission",
     "device": "ambiguous device", "kernel": "missing kernel", "wrong_pid": "missing kernel",
     "boundary": "ambiguous batch", "clock": "invalid device interval",
 }
@@ -247,7 +248,8 @@ def fixture(db, mode, fault, row):
     pid = 4 << 24
     worker, cpu = pid + 5, (2 << 24) + 7
     ids = ["a" * 32, "b" * 32]
-    counters = {uid: dict(drafted=int(mode != "serial"), ahead=int(mode == "submit"),
+    drafts = {"serial": 0, "prepare": 2, "submit": 1}[mode]
+    counters = {uid: dict(drafted=drafts, ahead=int(mode == "submit"),
                           shared_decode=OUTPUT - 1) for uid in ids}
     for i in range(OUTPUT - int(fault == "truncated")):
         t = (i + 1) * 100
@@ -260,6 +262,10 @@ def fixture(db, mode, fault, row):
 
         if i == 0 and mode != "serial":
             start = t - 20 if mode == "prepare" else t + 10
+            db.execute("INSERT INTO NVTX_EVENTS VALUES(?,?,?,?,NULL)", (start, start + 40, cpu, "wi.prepare" + plans))
+        if i == 2 and (mode == "prepare" or fault == "cpu_early"):
+            # 前一个 Worker 区间在 t-20 结束。边界相接合法，重叠 1 ns 必须拒绝。
+            start = t - 20 - int(fault == "cpu_early")
             db.execute("INSERT INTO NVTX_EVENTS VALUES(?,?,?,?,NULL)", (start, start + 40, cpu, "wi.prepare" + plans))
         for a, b in ((20, 40), (35, 60)):
             db.execute("INSERT INTO CUPTI_ACTIVITY_KIND_KERNEL VALUES(?,?,?,0)", (t + a, t + b, pid))
@@ -321,7 +327,7 @@ def fixture(db, mode, fault, row):
     frames = OUTPUT + int(fault == "mixed")
     gap = 60 if fault == "no_transfer" else 40
     require(info["batches"] == frames and info["kernel_ns"] == 40 * frames and
-            info["gpu_gap_ns"] == gap * (frames - 1) and info["cpu_prepare_ns"] == 40 * (mode != "serial") and
+            info["gpu_gap_ns"] == gap * (frames - 1) and info["cpu_prepare_ns"] == 40 * drafts and
             info["kernel_overlap_ns"] == 30 * (mode == "submit") and
             info["overlapping_batches"] == int(mode == "submit"), "incorrect interval union")
     row["synthetic_ns"] = {k: v for k, v in info.items() if k.endswith("_ns")}

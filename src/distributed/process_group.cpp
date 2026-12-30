@@ -1204,14 +1204,15 @@ size_t ReplyPressureRank(size_t world) {
 /**
  * 仅在续算已发出的压力测试中等待首字节并暂缓读取，避免小帧被立即排空。
  * @param fd 正式 Worker 套接字，不读写或替换任何帧。
- * @param deadline 原始首轮时限。等首字节至多一秒，暂缓读取至多 20 毫秒。
+ * @param deadline 原始首轮时限。等首字节至多一秒，暂缓读取至多 200 毫秒，
+ *                 给慢卡留出一次完整续算的时间，不能延长原始时限。
  */
 void HoldReplyReader(int fd, Deadline deadline) {
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
     if (ms <= 0) return;
     pollfd item{fd, POLLIN, 0};
     if (poll(&item, 1, int(std::min<int64_t>(ms, 1000))) == 1 && item.revents == POLLIN)
-        std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(20)));
+        std::this_thread::sleep_until(std::min(deadline, Clock::now() + std::chrono::milliseconds(200)));
 }
 
 /**
@@ -1399,7 +1400,8 @@ struct ProcessGroup::Impl {
             [run = std::move(run), query, ping, this](bool send) mutable -> Result {
                 if (!send && ping && owner == this && probe)
                     throw std::runtime_error(error);
-                if (!send && query && query->sequence)
+                // 只有首发序号已登记的查询才可能在等待应答时失去连接。
+                if (!send && query && query->attempts && !query->attempts->sent.empty())
                     throw std::runtime_error("process TP group failed during worker query");
                 if (!send) throw std::runtime_error("process TP group closed before dispatch");
                 return run();
@@ -2840,8 +2842,9 @@ std::future<std::vector<std::vector<ExecutorReply>>> ProcessGroup::ExecuteExpert
 
 std::future<std::vector<ExecutorReply>> ProcessGroup::ExecuteRoutedBatchAsync(
         std::vector<ExecutorCommand> plans, std::shared_ptr<WorkerReceipt> receipt) {
-    protocol::ValidatePlans(plans);
-    protocol::CheckMtpPlans(plans, 0);
+    // 先限制整个调度批次的大小。单行诊断的限制针对每张卡的应答帧，
+    // 在分卡后由 ExpertRows 统一校验行字段、重复身份和 MTP 能力，再发出首帧。
+    if (plans.empty() || plans.size() > kMaxLocalRequests) throw std::invalid_argument("invalid batch size");
     return impl->Submit([this, plans = std::move(plans)] {
         const auto world = impl->children.size();
         std::vector<std::vector<ExecutorCommand>> local(world);

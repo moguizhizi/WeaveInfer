@@ -155,7 +155,10 @@ void Run(const std::string &mode) {
         if (timeout && cmd.key == first) {
             promise.set_exception(std::make_exception_ptr(std::runtime_error("process TP control timeout")));
         } else {
-            auto reply = group(ExecutorReply{32}, mode == "flow_empty" ? 0 : 1);
+            // 双页准入场景中 A 释放了两页，B 续算仍写原尾页。B 归还后再增加一页，
+            // 不能用其他用例的一页固定回执覆盖此前已确认的两页，导致 C 永远无法准入。
+            const auto available = twoPages && cmd.key.uuid[0] == 0x20 ? 3u : mode == "flow_empty" ? 0u : 1u;
+            auto reply = group(ExecutorReply{32}, available);
             if (badRelease && cmd.key == first) reply.rankReadyPages[0] = 16;
             promise.set_value(std::move(reply));
         }

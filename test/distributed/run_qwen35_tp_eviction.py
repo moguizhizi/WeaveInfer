@@ -31,9 +31,16 @@ ERRORS = {
 LABELS = ("seed", "result", "reference")
 
 
-def mask(positions):
-    """/** 页 i 的标记对应从序列起点到该页末尾的完整前缀，按页序输出。 */"""
-    return "".join("1" if end in positions else "0" for end in range(128, 2049, 128))
+def mask(positions, context_tokens):
+    """/**
+     * 按加载回执推导 TP 前缀标记宽度，独立核对本卡和跨卡交集的每一位。
+     * @param positions 已发布且符合本次恢复边界的整页末尾位置，单位 Token。
+     * @param context_tokens 协调器协商的单请求长度上限，与物理页池容量和分块大小独立。
+     * @return 每个逻辑页一位，最后不足整页时保留零位。
+     */"""
+    if type(context_tokens) is not int or context_tokens <= 0:
+        raise ValueError("invalid prefix context limit")
+    return "".join("1" if start + 128 in positions else "0" for start in range(0, context_tokens, 128))
 
 
 def forward_pages(folder, layers, used, ctx, result, length, expected, seed_pages):
@@ -77,6 +84,7 @@ def audit(directory, layers, scenario, row):
     if max(common, default=0) != selected:
         raise ValueError("incorrect test expectation")
 
+    context = row["ready"]["context_limit"]
     row["positions"] = []
     for rank, evicted in enumerate(evictions):
         folder = root / f"rank_{rank}"
@@ -99,9 +107,9 @@ def audit(directory, layers, scenario, row):
                 raise ValueError("wrong request identity")
             if int(limit) != (length - 1) // 128 * 128:
                 raise ValueError("wrong boundary")
-            if local != mask(valid.difference({evicted}) if ctx == 2 else ()):
+            if local != mask(valid.difference({evicted}) if ctx == 2 else (), context):
                 raise ValueError("wrong local positions")
-            if group != mask(common if ctx == 2 else ()):
+            if group != mask(common if ctx == 2 else (), context):
                 raise ValueError("wrong common positions")
             if int(actual) != expected:
                 raise ValueError("wrong selection")
@@ -169,6 +177,8 @@ def device(directory, args, row):
 def fixture(directory, name, row):
     """/** 用不同物理页号和独立请求身份构造各卡记录，每个负例只扰动一个检查条件。 */"""
     scenario = name if name in SCENARIOS else "sparse"
+    context = 8193
+    row["ready"] = dict(context_limit=context)
     seed_len, target_len, evictions, selected = SCENARIOS[scenario]
     for rank in range(2):
         folder = directory / "trace" / f"rank_{rank}"
@@ -185,7 +195,7 @@ def fixture(directory, name, row):
             local = [p for p in (256, 512, 768) if ctx == 2 and p < length and p != evictions[rank]]
             group = [p for p in local if p != evictions[1 - rank]]
             limit = (length - 1) // 128 * 128
-            record = f"{key} 1 {limit} {mask(local)} {mask(group)} {resume}"
+            record = f"{key} 1 {limit} {mask(local, context)} {mask(group, context)} {resume}"
             (folder / f"prefix_{ctx}.txt").write_text(record)
             for start in [resume, *range(length, length + len(row[label]["token_ids"]) - 1)]:
                 count = length - start if start < length else 1
@@ -199,8 +209,8 @@ def fixture(directory, name, row):
         vote = folder / "prefix_2.txt"
         line = vote.read_text().split()
         for error, i, value in (("wrong_owner", 0, "x"), ("bad_boundary", 2, "0"),
-                                ("extra_local", 3, mask([256, 512, 768])), ("damaged_mask", 3, "01"),
-                                ("min_of_max", 4, mask([512])), ("not_longest", 5, "0")):
+                                ("extra_local", 3, mask([256, 512, 768], context)), ("damaged_mask", 3, "01"),
+                                ("min_of_max", 4, mask([512], context)), ("not_longest", 5, "0")):
             if name == error:
                 line[i] = value
                 vote.write_text(" ".join(line))

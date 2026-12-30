@@ -124,7 +124,12 @@ void WorkerFailure(const ExecutorCommand &cmd, const std::string &worker, int de
     Rejected([&] { group.ExecuteModel(cmd); }, reason);
     if (group.State() != ProcessGroupState::Failed || !group.Workers().empty())
         throw std::runtime_error("failed group still active");
-    Rejected([&] { group.ExecuteModel(cmd); }, {"requires a ready GPU group"});
+
+    // 通信线程已公布失败。再次提交应在入队前被拒绝，并保留原始加载诊断。
+    reason.push_back("process TP group not ready:");
+    Rejected([&] { group.ExecuteModel(cmd); }, reason);
+    if (group.State() != ProcessGroupState::Failed || !group.Workers().empty())
+        throw std::runtime_error("resubmission revived a failed group");
     group.Stop();
 }
 

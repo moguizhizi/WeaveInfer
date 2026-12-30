@@ -93,6 +93,7 @@ def save_report(output, rows, metadata):
                 'workers_reaped', 'observed_error', 'median_ms', 'p95_ms', 'cv', 'tokens_per_second',
                 'speedup', 'prompt_length', 'output_tokens', 'concurrency', 'repeats', 'ttft_median_ms', 'itl_median_ms', 'queue_median_ms',
                 'ttft_p95_ms', 'ttft_p99_ms', 'itl_p95_ms', 'itl_p99_ms', 'goodput_requests_s',
+                'ttft_cv', 'tpot_median_ms', 'tpot_p95_ms', 'tpot_cv', 'failed_requests',
                 'offload_bytes', 'reload_bytes', 'gpu_evictions', 'peak_used_bytes', 'd2h_gb_s', 'h2d_gb_s',
                 'search_limit', 'scan_rounds', 'checked_per_round', 'head_wait_rounds', 'queue_median_rounds',
                 'queue_p95_rounds', 'admissions_per_s', 'scan_median_us',

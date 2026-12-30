@@ -822,6 +822,26 @@ elif [[ ${1:-} == --config-only ]]; then
     shift
     name=qwen35_config
     runner=run_qwen35_config.py
+elif [[ ${1:-} == --qwen35-context-only ]]; then
+    shift
+    name=qwen35_context
+    runner=run_qwen35_context.py
+elif [[ ${1:-} == --mtp-distribution-only ]]; then
+    shift
+    name=mtp_distribution
+    runner=run_mtp_distribution.py
+elif [[ ${1:-} == --coordinator-recovery-only ]]; then
+    shift
+    name=coordinator_recovery
+    runner=run_coordinator_recovery.py
+elif [[ ${1:-} == --service-perf-only ]]; then
+    shift
+    name=service_perf
+    runner=run_service_perf.py
+elif [[ ${1:-} == --service-soak-only ]]; then
+    shift
+    name=service_soak
+    runner=run_service_soak.py
 fi
 dir="$PWD/test/distributed/results/$(date -u +%Y%m%dT%H%M%SZ)_${name}_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 mkdir -p "$(dirname "$dir")"

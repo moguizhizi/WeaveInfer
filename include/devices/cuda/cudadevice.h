@@ -7,6 +7,7 @@
 
 #include "device.h"
 #include "devices/cpu/kimi_k3_ops.h"
+#include <memory>
 
 namespace weaveinfer {
     void DoCudaAttentionReshape(Data &q, Data &v, Data &output);
@@ -35,9 +36,17 @@ namespace weaveinfer {
     bool FastllmCudaMergeMOEUsedGraphUnsafeFallback();
     void DoCudaAttentionPaged(Data &q, Data &k, Data &v, Data &output, int group, float scale, bool inited = false);
     
+    /**
+     * 单卡 CUDA 设备持有本实例创建的算子。既可随执行器常驻，也可随一次前向调用销毁。
+     * BaseDevice 的分派表和多卡包装器只借用指针，均不参与释放。
+     */
     class CudaDevice : BaseDevice {
+        std::vector<std::unique_ptr<BaseOperator>> ownedOps; ///< 独占注册的算子，构造中断时也自动释放。
+
     public:
         CudaDevice ();
+        CudaDevice(const CudaDevice &) = delete;
+        CudaDevice &operator=(const CudaDevice &) = delete;
 
         bool Malloc (void **ret, size_t size); // 分配尺寸为size的空间
         bool Free(void *ret); // 释放ret

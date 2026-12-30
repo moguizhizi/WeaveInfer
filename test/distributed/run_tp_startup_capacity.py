@@ -126,7 +126,8 @@ def device(directory, args, row):
         env["WEAVEINFER_BENCH_CONTINUATION"] = "prepare"
     session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker", model,
                                   ",".join(map(str, devices)), directory / "session", environment=env, online=True,
-                                  max_batch=4, max_batched_tokens=512, chunked_prefill_size=512, prefix_cache=True,
+                                  max_batch=4, max_context_length=16 * 128, max_batched_tokens=512,
+                                  chunked_prefill_size=512, prefix_cache=True,
                                   cuda_graph=graph, cuda_graph_padding=mode != "graph_no_pad")
     row["page_limits"] = caps
     job = row["request"] = request(list(range(100, 2147)), 2)

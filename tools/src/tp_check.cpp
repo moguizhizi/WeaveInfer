@@ -815,7 +815,7 @@ void RunRebuildCase(ProcessGroupOptions options, const std::string &name, json11
 
 /**
  * 在 A 的计算或归还尚未确认时，要求控制线程独立接收并取消 B。
- * 模拟通信端只有收到 B 的完整拒绝应答才发布 A 的回执，避免靠睡眠猜测是否交叠。
+ * 模拟通信端只有收到 B 的取消终态才发布 A 的回执，避免靠睡眠猜测是否交叠。
  * @param release 为真时延迟归还，否则延迟计算。
  * @param report 保存实际输出与交付先后关系。
  */
@@ -843,10 +843,7 @@ void CheckInFlight(bool release, json11::Json::object &report) {
                                                   value = std::move(value)]() mutable {
                 try {
                     stream.Expect(Json::object{{"event", "result"}, {"id", 2}, {"uuid", uuidB},
-                        {"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"},
-                        {"status", "FAIL"}, {"reusable", true}, {"admitted", false}, {"cancelled", true},
-                        {"steps", Json::array{}}, {"cache_after_error", session::UnallocatedCache()},
-                        {"error", GenerationCancelled().what()}});
+                        {"finish_reason", "cancelled"}, {"admitted", false}, {"error", GenerationCancelled().what()}});
                     promise.set_value(std::move(value));
                 } catch (...) {
                     promise.set_exception(std::current_exception());
@@ -888,10 +885,22 @@ void CheckInFlight(bool release, json11::Json::object &report) {
     session::WaitingSubmissions pending(io, generation, metadata);
     GenerationEvents events;
     events.cancelled = [&](uint32_t id) { return io.Cancelled(id); };
-    bool delivered = false;
+    bool delivered = false, cancelledB = false;
     const Json done = Json::object{{"event", "result"}, {"id", 1}, {"uuid", uuidA}};
     events.done = [&](uint32_t id, const GenerationResult &result, const std::string &error) {
-        Require(!delivered && id == 1 && error.empty() && result.finishReason == "length" &&
+        // 轮次调度通过统一终态回调交付等待中取消，B 不应占用设备或产生 Token。
+        if (id == 2) {
+            Require(!delivered && !cancelledB && result.tokenIds.empty() && !result.admitted &&
+                    result.finishReason == "cancelled" && error == GenerationCancelled().what(),
+                    "wrong waiting cancellation");
+            cancelledB = true;
+            io.Write(Json::object{{"event", "result"}, {"id", 2}, {"uuid", pending.Message(id)["uuid"]},
+                {"finish_reason", result.finishReason}, {"admitted", result.admitted}, {"error", error}});
+            return;
+        }
+
+        Require(!delivered && cancelledB && id == 1 && pending.Message(id)["uuid"].string_value() == uuidA &&
+                error.empty() && result.finishReason == "length" &&
                 result.tokenIds == std::vector<uint32_t>{1}, "wrong in-flight delivery");
         delivered = true;
         io.Write(done);
@@ -1602,7 +1611,13 @@ void RunResidentCase(const std::string &mode, json11::Json::object &report) {
         Require(!first.ResidentLimit().pages, "unload retained capacity");
     }
 
-    ProcessGeneration executor(std::move(backend), "current", "fixture", fragment ? 128 : 2048);
+    // 覆盖各用例的最长位置，独立于本次模拟的 KV 页数和单轮分块上限。
+    // 否则长度检查会遮蔽未知容量放行和输出不预占页这两项验证。
+    const uint32_t length = fragment ? 8192 : mode == "resident_below" ? 2047 :
+                            (over || used || unknown || restore) ? 2049 : 2048;
+    const uint32_t context = length + options.maxNewTokens - 1;
+    ProcessGeneration executor(std::move(backend), "current", "fixture", fragment ? 128 : 2048,
+                               kDefaultGpuMemoryUtilization, {1, 2048}, {}, std::nullopt, 0, context);
     Require(executor.ResidentLimit().pages == pages, "wrong capacity");
     if (used) {
         const auto result = executor.Generate({1}, options, "10112233445546778899aabbccddeeff", false, {}, {});
@@ -1614,7 +1629,7 @@ void RunResidentCase(const std::string &mode, json11::Json::object &report) {
         ServiceIO io(stream.fds[0], -1);
         const Json::object metadata{{"backend", "host"}, {"workers", Json::array{}}, {"execution", "eager"}};
         session::WaitingSubmissions pending(io, executor, metadata);
-        const Json prompt = Json::array(8192, Json(1));
+        const Json prompt = Json::array(length, Json(1));
         stream.Put(SessionPair::Frame(Json::object{{"op", "generate"}, {"id", 1}, {"uuid", uuid},
             {"request", Json::object{{"token_ids", prompt}, {"max_new_tokens", 1}}}}));
         stream.Put(SessionPair::Frame(Json::object{{"op", "shutdown"}, {"id", 2}}));
@@ -1629,7 +1644,6 @@ void RunResidentCase(const std::string &mode, json11::Json::object &report) {
         io.Finish();
         rejected = true;
     } else {
-        const size_t length = mode == "resident_below" ? 2047 : (over || used || unknown || restore) ? 2049 : 2048;
         try {
             const auto order = executor.Enqueue(7, uuid, std::vector<uint32_t>(length, 1), options);
             Require(order == 1 && executor.NextWaiting() == 7 && executor.CancelWaiting(7), "invalid queue order");

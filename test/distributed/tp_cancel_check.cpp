@@ -122,7 +122,9 @@ void Exercise(ProcessGeneration &engine, size_t world, uint32_t target, bool fau
         planned.clear();
     };
     events.wait = [&](const WorkerReceipt &receipt, auto until) {
-        if (armed) {
+        // 提前提交时第二轮已入队，第一次等待仍在收第一轮回执。保留撤销触发器，
+        // 直到首轮对外交付完毕，再在控制线程读取第二轮结果之前送达取消。
+        if (armed && !output.empty()) {
             if (engine.ActivePages() != 3 || cancelled || output.at(target).size() != 1)
                 throw std::runtime_error("unexpected cancellation boundary");
             armed = false;

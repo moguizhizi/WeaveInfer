@@ -71,7 +71,8 @@ def audit(root, row, layers, scenario):
             raise ValueError("unconfirmed rollback")
         if {p.name for p in folder.glob("prefix_*")} != {f"prefix_{i}.txt" for i in range(1, 6)}:
             raise ValueError("selection count")
-        hit = mask([256])
+        context = row["ready"]["context_limit"]
+        hit = mask([256], context)
         if (folder / "prefix_3.txt").read_text().split() != [key, "1", "256", hit, hit, "256"]:
             raise ValueError("initial selection")
 
@@ -82,7 +83,7 @@ def audit(root, row, layers, scenario):
                 raise ValueError("unexpected progress")
             maximum = 128 if ctx == 4 else (size - 1) // 128 * 128
             if (folder / f"prefix_{ctx}.txt").read_text().split() != [
-                    result["uuid"], "1", str(maximum), mask([]), mask([]), "0"]:
+                    result["uuid"], "1", str(maximum), mask([], context), mask([], context), "0"]:
                 raise ValueError("wrong selection boundary")
             pages = forward_pages(folder, layers, used, ctx, result, size, 0, ())
             if not pages or min(pages) < 0 or max(pages) >= capacity:
@@ -110,7 +111,8 @@ def fixture(directory, name, row):
     capacities, pressure, evicted = PLANS[plan]
     root = directory / "trace"
     key = f"{4:032x}"
-    row["ready"] = dict(kv_capacity=dict(max_available_pages=min(capacities), page_tokens=128))
+    context = min(capacities) * 128
+    row["ready"] = dict(context_limit=context, kv_capacity=dict(max_available_pages=min(capacities), page_tokens=128))
     for rank, capacity in enumerate(capacities):
         if rank == 1 and name == "missing_rank":
             continue
@@ -118,7 +120,7 @@ def fixture(directory, name, row):
         folder.mkdir(parents=True)
         count = max(0, 2 + (pressure + 127) // 128 - capacity)
         head = f"{key} 1 3 256"
-        (folder / "prefix_3.txt").write_text(f"{key} 1 256 {mask([256])} {mask([256])} 256")
+        (folder / "prefix_3.txt").write_text(f"{key} 1 256 {mask([256], context)} {mask([256], context)} 256")
         if name != "missing_retry" or rank == 0:
             (folder / "rollback_3.txt").write_text(f"{head} {0 if faults[rank] else 256}")
         if faults[rank]:
@@ -148,7 +150,7 @@ def fixture(directory, name, row):
             row[label] = dict(uuid=uid, restored_tokens=256 if name == "reused" and ctx == 4 else 0,
                               token_ids=[3] if ctx < 3 else [3, 4])
             bound = 128 if ctx == 4 and name != "wrong_limit" else (size - 1) // 128 * 128
-            (folder / f"prefix_{ctx}.txt").write_text(f"{uid} 1 {bound} {mask([])} {mask([])} 0")
+            (folder / f"prefix_{ctx}.txt").write_text(f"{uid} 1 {bound} {mask([], context)} {mask([], context)} 0")
             for start in ([0] if ctx < 3 else [0, size]):
                 token = (7 if name == "wrong_token" else 3) if start else 0
                 length = 1 if start else size

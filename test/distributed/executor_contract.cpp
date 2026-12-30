@@ -570,6 +570,8 @@ void CheckGenerationChunks() {
             reply.computed = cmd.start + cmd.count;
             reply.token = uint32_t(cmd.step);
             reply.usage.slots = 1;
+            // 本例三个回执分别覆盖 2、3、4 个位置，始终占用同一张 128 Token 的 KV 页。
+            reply.usage.pages = 1;
         } else if (cmd.op == ExecutorOp::EndRequest) {
             Require(cmd.reason == FinishReason::LENGTH);
         }

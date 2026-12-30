@@ -131,7 +131,9 @@ inline void Wire(const std::string &mode) {
     }
     if (bad) {
         try { job.get(); } catch (const std::runtime_error &e) {
-            Check(std::string(e.what()) == "rank 0: process TP session/sequence mismatch", "unrelated sequence failure");
+            // 后一帧重复了首轮序号，必须拒绝该卡重复提交首轮回执。
+            Check(std::string(e.what()) == "rank 0: process TP session/sequence mismatch: duplicate first reply",
+                  "unrelated sequence failure");
             return;
         }
         throw std::runtime_error("wrong sequence accepted");

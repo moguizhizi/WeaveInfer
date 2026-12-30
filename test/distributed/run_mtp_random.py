@@ -51,7 +51,11 @@ def audit(directory, request, vocab, model_type, world, row):
             report["shutdown_complete"] is True, "cleanup")
     histories = row["ranks"] = [{} for _ in range(world)]
     if world == 1:
-        history((path / "stderr.log").read_text(), request, tokens, row["requested"], vocab, histories[0])
+        # 每例新建 Eager 进程。MoE 预热先申请并归还一个上下文，句柄递增且不复用。
+        # 用预期分配顺序核对所有回执，不从待检的第一条回执反推身份。
+        warmup_contexts = int(model_type == "qwen3_5_moe")
+        history((path / "stderr.log").read_text(), request, tokens, row["requested"], vocab, histories[0],
+                expected_context=warmup_contexts + 1)
     else:
         rank_history(directory, request, world, vocab, tokens, row["requested"], histories)
     require(bool(histories[0]["retention"]) == (request["max_new_tokens"] > 2), "unexpected prediction path")

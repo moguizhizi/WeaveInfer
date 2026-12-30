@@ -49,6 +49,7 @@ def audit(directory, layers, scenario, row):
     trace = directory / "trace"
     if {p.name for p in trace.iterdir()} != {"rank_0", "rank_1"}:
         raise ValueError("wrong rank evidence")
+    context = row["ready"]["context_limit"]
     row["rollbacks"] = []
     final = 2 + len(failures)
     for rank in (0, 1):
@@ -71,7 +72,7 @@ def audit(directory, layers, scenario, row):
             result = row[label]
             key = result["uuid"]
             maximum = failures[ctx - 3] - 128 if 2 < ctx <= final else length - 1
-            flags = mask(range(256, maximum + 1, 256) if label == "result" else ())
+            flags = mask(range(256, maximum + 1, 256) if label == "result" else (), context)
             expected = [key, "1", str(maximum), flags, flags, str(end)]
             if (folder / f"prefix_{ctx}.txt").read_text().split() != expected:
                 raise ValueError("invalid selection or limit")
@@ -112,6 +113,8 @@ def fixture(directory, name, row):
     """/** 生成两卡独立页号和撤销记录。每个负例只破坏一项证据，不执行模型或通信。 */"""
     scenario = name if name in SCENARIOS else ("state_peer" if name.startswith("state_") else "root_lost")
     length, lost, failures, selected = SCENARIOS[scenario]
+    context = 4096
+    row["ready"] = dict(context_limit=context)
     for i, label in enumerate(LABELS, 1):
         row[label] = dict(uuid=f"{i:032x}", restored_tokens=selected if i == 2 else 0,
                           token_ids=[3] * (1 if i == 1 else 8))
@@ -123,7 +126,7 @@ def fixture(directory, name, row):
         for ctx, (kind, end) in enumerate(contexts, 1):
             result = row["result" if kind == "failed" else kind]
             key = result["uuid"]
-            flags = mask([i for i in (256, 512, 768) if i <= maximum] if kind in ("failed", "result") else ())
+            flags = mask([i for i in (256, 512, 768) if i <= maximum] if kind in ("failed", "result") else (), context)
             (folder / f"prefix_{ctx}.txt").write_text(f"{key} 1 {maximum} {flags} {flags} {end}")
             if kind == "failed":
                 held = 0 if lost[rank] == end else end

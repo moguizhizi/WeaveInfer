@@ -89,7 +89,7 @@ def audit(root, row, layers, scenario):
             result = row[label]
             if result["restored_tokens"] != expected or len(result["token_ids"]) != (1 if handle < handle_id else 2):
                 raise ValueError("wrong progress")
-            flags = mask([256] if expected else [])
+            flags = mask([256] if expected else [], row["ready"]["context_limit"])
             if (folder / f"prefix_{handle}.txt").read_text().split() != [
                     result["uuid"], "1", str((length - 1) // 128 * 128), flags, flags, str(expected)]:
                 raise ValueError("wrong positions")
@@ -132,6 +132,7 @@ def capture(directory, args, row, name, state_failure=(0, 0), *, disk=False, bef
     with patch.dict(os.environ, settings):
         options_ = options(directory / "logs", model_path, build / "weaveinfer_tp_generate",
                            build / "weaveinfer_tp_worker", ["--enable-hierarchical-cache",
+                           "--max-context-length", str(min(limits) * 128),
                            "--prefix-cache-snapshot-interval-tokens", "256"], (0, 1))
         if disk:
             # 给每卡约 96 MiB 主机额度，利用异前缀的多个完整状态挤出种子，设备测试必须实测命中来源。
@@ -190,7 +191,8 @@ def fixture(directory, name, row):
     scenario = "state_only" if name in ("modified", "truncated", "wrong_input") else (
         "different" if name in BAD else name)
     limits, pressure, evicted = CASES[scenario]
-    row["ready"] = dict(kv_capacity=dict(max_available_pages=min(limits), page_tokens=128))
+    context = min(limits) * 128
+    row["ready"] = dict(context_limit=context, kv_capacity=dict(max_available_pages=min(limits), page_tokens=128))
     root = directory / "trace"
     for rank, capacity in enumerate(limits):
         folder = root / f"rank_{rank}"
@@ -200,7 +202,7 @@ def fixture(directory, name, row):
         for handle, (label, size, start) in enumerate(jobs, 1):
             key = f"{handle:032x}"
             row[label] = dict(uuid=key, restored_tokens=start, token_ids=[3] if handle < len(jobs) - 1 else [3, 4])
-            flags = mask([256] if start else [])
+            flags = mask([256] if start else [], context)
             (folder / f"prefix_{handle}.txt").write_text(
                 f"{key} 1 {(size - 1) // 128 * 128} {flags} {flags} {start}")
             for offset, length in [(start, size - start)] + ([(size, 1)] if label in ("result", "reference") else []):
@@ -256,7 +258,7 @@ def corrupt(root, row, name):
     elif name in ("incorrect_mask", "late_hit"):
         path = rank / ("prefix_3.txt" if name == "incorrect_mask" else "prefix_4.txt")
         values = path.read_text().split()
-        values[3] = mask([128])
+        values[3] = mask([128], row["ready"]["context_limit"])
         path.write_text(" ".join(values))
     else:
         path = rank / "restore_3_1.bin"

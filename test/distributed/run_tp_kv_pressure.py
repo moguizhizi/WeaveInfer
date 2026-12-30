@@ -117,6 +117,7 @@ def device(directory, args, row):
     with patch.dict(os.environ, settings):
         args = options(directory / "logs", model_path, build / "weaveinfer_tp_generate",
                        build / "weaveinfer_tp_worker", ["--prefix-cache", "true",
+                       "--max-context-length", str(min(limits) * 128),
                        "--prefix-cache-snapshot-interval-tokens", str(cached * 128)], (0, 1))
         with make_normal_llm_model(args) as model:
             row["ready"] = model.ready

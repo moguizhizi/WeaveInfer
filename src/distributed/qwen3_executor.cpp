@@ -1,5 +1,6 @@
 #include "qwen3_executor.h"
 #include "executor_result.h"
+#include "distributed/context_limit.h"
 #include "distributed/qwen3_generation.h"
 #include "fastllm.h"
 #include "release_history.h"
@@ -112,9 +113,16 @@ public:
         if (released.AlreadyReleased(p.key))
             return reject(Code::GENERATION_MISMATCH, "already released generation");
         if (!p.key.generation || p.key.uuid == RequestId{} || !p.input || p.input->empty() ||
-            p.input->size() > p.capacityTokens || p.capacityTokens > io.weights->ContextLimit() ||
-            p.positionBegin > 1048576 || p.capacityTokens - 1 > 1048576 - p.positionBegin)
+            p.input->size() > p.capacityTokens || p.positionBegin > kMaxProcessPositions ||
+            p.capacityTokens - 1 > kMaxProcessPositions - p.positionBegin)
             return reject(Code::INVALID_ARGUMENT, "invalid Qwen3 request capacity/position");
+        // 在建页表和恢复前区分物理页不足、单请求上限和非法输入，避免将参数错误归为全组恢复失败。
+        if (Pages(p.capacityTokens) > model.capacity.pages)
+            return reject(Code::RESOURCE_EXHAUSTED, "Qwen3 request exceeds FT paged pool capacity");
+        if (p.capacityTokens > io.weights->ContextLimit())
+            return reject(Code::INVALID_ARGUMENT, "Qwen3 request exceeds context limit");
+        if (std::any_of(p.input->begin(), p.input->end(), [&](uint32_t id) { return id >= model.vocabSize; }))
+            return reject(Code::INVALID_ARGUMENT, "Qwen3 prefill token ID outside vocabulary");
         if (bool(p.restore) != options.prefixCache ||
             (p.restore && (!p.restore->sources.empty() || p.restore->tokens != p.input->size() - 1)))
             return reject(Code::UNSUPPORTED, "Qwen3 requires the local prefix lookup plan");
@@ -166,7 +174,7 @@ public:
             if (item.count > req.capacity - req.computed)
                 return ExecutorError{Code::RESOURCE_EXHAUSTED, Scope::Request, "Qwen3 request capacity exhausted", item.key};
             if (!prefill && (slot ? *item.decodeId : input.localTokens->front()) >= model.vocabSize)
-                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "Qwen3 prefill token ID outside vocabulary", item.key};
+                return ExecutorError{Code::INVALID_ARGUMENT, Scope::Request, "Qwen3 decode token ID outside vocabulary", item.key};
         }
 
         try {

@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import signal
@@ -23,6 +24,23 @@ from linux_process import check_pidfd_support, open_pidfd
 
 sys.path.insert(0, str(ROOT / "tools"))
 from tp_process_utils import enable_child_subreaper, wait_case, cleanup_process_group, isolated_process
+
+
+def worker_result_lines(lines):
+    """/**
+     * 分离设备子进程在首条检查回执前写入的 CPU、预热与容量提示，原始日志不变。
+     * @param lines 按行读取的检查器标准输出。多卡和原进程重载时允许多次启动提示。
+     * @return 从第一条非启动信息开始的全部原始行，未知行和回执间杂行由调用者严格核对。
+     */"""
+    for index, line in enumerate(lines):
+        if line in ("Warmup...", "finish.") or re.fullmatch(r"CPU Instruction Info:(?: \[\w+: (?:ON|OFF)\])+ *", line):
+            continue
+        if line.startswith(("[Fastllm] AutoWarmup ", "[Fastllm] FlashInfer attention disabled on GPU ",
+                            "[Fastllm] Native paged prefill uses ", "[Fastllm] KV Cache Token limit: ",
+                            "[Fastllm] AddPrefill Pages limit: ", "[Fastllm] Batch limit: ")):
+            continue
+        return lines[index:]
+    return []
 
 
 @contextmanager

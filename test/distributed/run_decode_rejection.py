@@ -7,7 +7,7 @@ import struct
 
 from qwen35_batch import SAMPLE
 from run_input_rejection import probe as host_probe
-from run_process_tp import run_case
+from run_process_tp import run_case, worker_result_lines
 from run_qwen35_batch import run_suite
 from run_qwen35_moe_forward import weights
 
@@ -25,6 +25,7 @@ FIXTURES = ("valid_moe", "valid_dense", *BAD)
 
 def audit(directory, name, lines, row):
     """/** 逐步核对同一行的控制应答、采样 ID、原始分数和槽位。被拒绝行只能留下首步。 */"""
+    lines = worker_result_lines(lines)
     computed, pages = (130, 2) if name == "moe_prefix_decode" else (2, 1)
     if len(lines) != 7 or lines[3] != f"REJECT 2 {computed} {pages}" or lines[-1] != f"CHECKED {name}":
         raise ValueError("missing rejection, prior page or shutdown")

@@ -152,7 +152,7 @@ def device_metrics(result, scenario, limit, baseline, row):
     """/**
      * 先逐轮核对正式组批的检查范围、实际准入和输出，再汇总五次独立样本。
      * @param result 正式进程组返回的完整记录，含每次的 Token 和原始时间。
-     * @param scenario 空闲或两页同时占满的负载。后者不等于可越过长请求。
+     * @param scenario 空闲、仅剩一页或两页同时占满的负载。单页允许长请求分块推进。
      * @param limit 首个受阻位置之后允许搜索的数量。
      * @param baseline 同一场景通过核对的零搜索数据，零档使用自身。
      * @param row 接收逐请求输出验证及统计结果，失败时仍保留原始记录。
@@ -163,7 +163,8 @@ def device_metrics(result, scenario, limit, baseline, row):
     if not baseline or baseline["scenario"] != scenario or baseline["lookahead"] != 0:
         raise ValueError("missing device baseline")
     reference = baseline["samples"][0]["outputs"]
-    pressure = scenario == "blocked"
+    pressure = scenario != "ready"
+    first_pages = {"ready": 2, "partial": 1, "blocked": 0}[scenario]
     times, plans, heads, waits, counts = [], [], [], [], []
     row["alignment"] = []
     for sample in result["samples"]:
@@ -189,8 +190,8 @@ def device_metrics(result, scenario, limit, baseline, row):
 
         pending = list(range(1, 19))
         rounds = sample["rounds"]
-        if (not rounds or rounds[0]["pages"] != (0 if pressure else 2) or
-                (pressure and rounds[0]["admitted"]) or (not pressure and rounds[0]["admitted"][:1] != [1])):
+        if (not rounds or rounds[0]["pages"] != first_pages or
+                (not first_pages and rounds[0]["admitted"]) or (first_pages and rounds[0]["admitted"][:1] != [1])):
             raise ValueError("initial resource condition not observed")
         for trial in rounds:
             checked, admitted = trial["checked"], trial["admitted"]
@@ -237,7 +238,8 @@ def main():
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():
         parser.error("需要独立输出目录")
-    cases = [(s, k, "") for s in WORKLOADS for k in LIMITS]
+    workloads = (*WORKLOADS, "partial") if args.model else WORKLOADS
+    cases = [(s, k, "") for s in workloads for k in LIMITS]
     if args.fixtures_only:
         cases.extend(("blocked", 8, f) for f in FAULTS)
     description = ("合成判读用例，无主机实测。" if args.fixtures_only else
@@ -259,9 +261,9 @@ def main():
                     prefix_cache=False, cuda_graph=False, temperature=0, eos=[], available_slots=2,
                     page_tokens=128, kv_pages=2, token_budget=256, chunk_size=128,
                     prompt_lengths=[129] + [4] * 17, prompt_token="100 + sequence (1..18)", output_per_request=2,
-                    background="blocked: 129 x 119, first of four outputs delivered before foreground arrives",
+                    background="partial: 4 x 119, blocked: 129 x 119, first of four outputs delivered before foreground arrives",
                     report_description="每批前台 18 请求，统计提交入队至回收的 36 个前台输出。同负载与零搜索比较。"
-                    "逐轮计划耗时含请求初始化。blocked 为两页均占满，不验证短请求越过长请求。")
+                    "逐轮计划耗时含请求初始化。partial 仅剩一页时检验队首分块准入，blocked 两页均占满。两者均不预设越过队首的收益。")
     rows, baselines = [], {}
     for scenario, limit, fault in cases:
         name = "fault_" + fault if fault else f"{scenario}_lookahead{limit}"

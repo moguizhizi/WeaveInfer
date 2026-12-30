@@ -126,11 +126,11 @@ struct DeviceSample {
 /**
  * 在同一常驻会话内重放固定的前台请求，通过正式回调观察实际试算、提交和输出。
  * @param session 已加载且无前缀缓存的稠密会话。
- * @param pressure 是否先让一条在运行的请求持有两页 KV。
+ * @param backgroundTokens 先行请求的提示长度，零表示不开先行请求，4 和 129 分别占一页和两页。
  * @param trial 本次模型加载内的样本号，用于生成不重复的请求 UUID。
  * @return 排空后的时间和输出。缺失提交、请求异常或未排空时抛错。
  */
-DeviceSample Measure(ProcessGeneration &session, bool pressure, uint32_t trial) {
+DeviceSample Measure(ProcessGeneration &session, uint32_t backgroundTokens, uint32_t trial) {
     DeviceSample sample;
     sample.rounds.reserve(64);
     std::array<bool, background> finished{};
@@ -153,9 +153,10 @@ DeviceSample Measure(ProcessGeneration &session, bool pressure, uint32_t trial) 
         GenerationOptions options;
         options.maxNewTokens = id == background ? 4 : 2;
         const auto uuid = "00112233445546778899aabbccdd" + std::to_string(1000 + trial * 100 + id);
-        session.Enqueue(id, uuid, std::vector<uint32_t>(id == 1 || id == background ? 129 : 4, 100 + id), options);
+        const auto tokens = id == background ? backgroundTokens : (id == 1 ? 129u : 4u);
+        session.Enqueue(id, uuid, std::vector<uint32_t>(tokens, 100 + id), options);
     };
-    if (pressure) {
+    if (backgroundTokens) {
         enqueue(background);
         for (int i = 0; i < 4 && sample.outputs.back().empty(); ++i) session.Advance(events);
         if (sample.outputs.back().size() != 1 || completed) throw std::runtime_error("missing background prefix");
@@ -176,7 +177,7 @@ DeviceSample Measure(ProcessGeneration &session, bool pressure, uint32_t trial) 
     };
     const auto start = Clock::now();
     for (uint32_t id = 1; id <= foreground; ++id) enqueue(id);
-    while (completed < foreground + pressure) {
+    while (completed < foreground + (backgroundTokens != 0)) {
         if (sample.rounds.size() >= 64) throw std::runtime_error("queue did not drain");
         sample.rounds.emplace_back();
         planning = Clock::now();
@@ -190,7 +191,7 @@ DeviceSample Measure(ProcessGeneration &session, bool pressure, uint32_t trial) 
 
 /**
  * 运行正式单卡连续组批，加载及卸载不计时。核对实际容量和最终占用，禁止静默改用主机结果。
- * @param scenario ready 代表空闲，blocked 代表两页均被占用。
+ * @param scenario ready 代表空闲，partial 占用一页，blocked 占用两页。
  * @param limit FCFS 向后搜索上限。
  * @param worker GPU Worker 可执行文件路径。
  * @param model Qwen3.5 稠密模型目录。
@@ -210,7 +211,7 @@ int RunDevice(const std::string &scenario, uint32_t limit, const char *worker, c
     if (session.ResidentLimit().pages != 2) throw std::runtime_error("expected two resident KV pages");
     std::vector<DeviceSample> measurements;
     for (uint32_t trial = 0; trial <= 5; ++trial) {
-        auto sample = Measure(session, scenario == "blocked", trial);
+        auto sample = Measure(session, scenario == "blocked" ? 129u : (scenario == "partial" ? 4u : 0u), trial);
         const auto state = group.QueryWorker(0, {ExecutorOp::QueryState});
         if (state.usage.slots || state.usage.pages || state.usage.bytes)
             throw std::runtime_error("request resources still held");
@@ -258,7 +259,7 @@ int main(int argc, char **argv) try {
     if (argc != 3 && argc != 5) throw std::invalid_argument("expected scenario, limit and optional worker/model");
     const std::string scenario = argv[1];
     const std::string value = argv[2];
-    if ((scenario != "ready" && scenario != "blocked") ||
+    if ((scenario != "ready" && scenario != "blocked" && !(argc == 5 && scenario == "partial")) ||
         (value != "0" && value != "8" && value != "16" && value != "32"))
         throw std::invalid_argument("unexpected admission benchmark configuration");
 

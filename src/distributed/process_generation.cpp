@@ -747,7 +747,9 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
     }
 
     // 上下文和生成长度是独立的执行能力约束，不影响输入本身的最低驻留量。
-    if (prompt.empty() || !options.maxNewTokens || prompt.size() + uint64_t(options.maxNewTokens) - 1 > contextLimit)
+    if (!options.maxNewTokens)
+        throw std::invalid_argument("invalid generation length: max_new_tokens must be positive");
+    if (prompt.size() + uint64_t(options.maxNewTokens) - 1 > contextLimit)
         throw std::invalid_argument("invalid generation length: prompt + max_new_tokens - 1 exceeds context_limit=" + std::to_string(contextLimit));
     if (prompt.size() > protocol::kMaxInlinePromptTokens)
         throw std::invalid_argument("prompt exceeds process message capacity");

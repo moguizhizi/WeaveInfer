@@ -139,6 +139,39 @@ void Busy(const std::string &mode) {
     }
 }
 
+/**
+ * 两张卡必须逐条确认清理未执行。任一成功或终止回执、附带资源占用或身份错误都不允许复用原组。
+ * @param mode 选择合法应答或仅破坏一张卡的一项证明。
+ */
+void CacheRejection(const std::string &mode) {
+    const ExecutorOrigin root{17, 9, 0, ExecutorOp::ClearCache}, peer{17, 9, 1, ExecutorOp::ClearCache};
+    const CacheClearRejected unsupported("prefix disabled");
+    std::vector<Message> frames{EncodeClearRejection(unsupported, root), EncodeClearRejection(unsupported, peer)};
+    if (mode == "clear_mixed") frames.back().kind = Kind::ExecutorReply;
+    else if (mode == "clear_fatal") frames.back().kind = Kind::ExecutorFailure;
+    else if (mode == "clear_missing") frames.pop_back();
+    else if (mode == "clear_duplicate") frames.back() = frames.front();
+    else if (mode == "clear_wrong_op")
+        frames.back() = EncodeModelBusy(ModelBusy("busy"), {17, 9, 1, ExecutorOp::UnloadModel});
+    else if (mode == "clear_usage") {
+        auto detail = unsupported.detail;
+        detail.usage = ResourceUsage{1, 0, 0};
+        frames.back() = EncodeExecutorFailure(detail, peer);
+        frames.back().kind = Kind::ExecutorRejected;
+    } else Check(mode == "clear_valid", "unknown cache case");
+
+    try {
+        const auto error = ConfirmClearRejection(frames, 17, 9, 2);
+        Check(mode == "clear_valid" && error.origin && error.confirmedRanks == 2 &&
+              error.origin->op == ExecutorOp::ClearCache && error.detail.code == ExecutorCode::UNSUPPORTED,
+              "wrong cache rejection");
+        std::cout << "UNSUPPORTED 2\n";
+    } catch (const std::runtime_error &error) {
+        Check(mode != "clear_valid", "valid cache rejection lost");
+        std::cout << "ISOLATE " << error.what() << '\n';
+    }
+}
+
 /** 通过正式异步调用核对模型变更被拒绝，仅限当前操作，不能改写进程状态。 */
 void ExpectBusy(ProcessGroup &group, const ExecutorCommand &command, size_t world) {
     try {
@@ -257,6 +290,7 @@ int main(int argc, char **argv) {
         else if (mode.rfind("release_", 0) == 0) CacheLedger(mode);
         else if (mode == "empty") EmptyFrame();
         else if (mode.rfind("busy_", 0) == 0) Busy(mode);
+        else if (mode.rfind("clear_", 0) == 0) CacheRejection(mode);
         else Invalid(mode);
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';

@@ -17,7 +17,7 @@ from run_qwen35_dp import check_pool, environment, request
 from run_resident_load import factory
 from weaveinfer.process_dp import ReplicaUnavailable
 from weaveinfer.qwen3_process_session import GenerationInterrupted
-from weaveinfer.worker_recovery import WorkerUnavailable
+from weaveinfer.worker_recovery import INTERRUPTED, WorkerUnavailable
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 INVALID = {"no_ack": "worker restart handshake mismatch", "zero": "positive", "missing": "positive",
@@ -220,6 +220,7 @@ HOST = {"handoff_prefill": ([1, 2, 3], "length", "length", 1),
         "handoff_decode": ([2, 3], "error", "length", 1),
         "handoff_unknown": ([2, 3], "error", "length", 0),
         "handoff_cleanup": ([2, 3], "length", "length", 1)}
+EVIDENCE = {"handoff_input": (4096, 0), "handoff_result": (8192, 1)}
 DEVICE = ("restart_tp1", "restart_tp2", "route_dp2")
 
 
@@ -244,12 +245,13 @@ def stop_test_worker(session):
     return worker
 
 
-def verify_stops(output, old, victim=None):
+def verify_stops(output, old, victim=None, *, expect_timeout=False):
     """/**
      * 按受测旧组 PID 定位故障会话，区分启动阶段可能已结束的试探组。
      * @param output 已停止的本次独立协调器的日志目录。
      * @param old 注入故障前已核验的成员表，健康副本不能有本组强制回收记录。
      * @param victim 受测目标。空值表示不应受故障影响。
+     * @param expect_timeout 仅回收期限专项要求超时证据。退出状态缺失时还须由上层确认最终清理。
      * @return 与本次受测组匹配的完整逐卡记录，信号已发送不能替代实际退出证据。
      */"""
     tag = "WEAVEINFER_WORKER_STOP "
@@ -265,12 +267,17 @@ def verify_stops(output, old, victim=None):
     key = matched[0]["session"]
     require(type(key) is str and key.isascii() and key.isdecimal() and 0 < int(key) < 2 ** 64 and
             matched == [event for event in events if event["session"] == key], "mixed worker sessions")
+    require(any(item["timed_out"] is True for item in matched) == expect_timeout, "unconfirmed child cleanup")
     for event, member in zip(matched, old, strict=True):
         require(all(type(event[k]) is int and event[k] == member[k] for k in ("pid", "device", "rank")),
                 "wrong stopped member")
-        require(event["reaped"] is True and event["timed_out"] is False, "unconfirmed child cleanup")
+        require(type(event["timed_out"]) is bool and type(event["reaped"]) is bool, "invalid stop flags")
         require("signal_errno" not in event or
                 (type(event["signal_errno"]) is int and event["signal_errno"] >= 0), "bad signal evidence")
+        if not event["reaped"]:
+            require(expect_timeout and event["timed_out"] and "signal" not in event and "exit_code" not in event,
+                    "unconfirmed child cleanup")
+            continue
         require(("exit_code" in event) != ("signal" in event), "missing or contradictory wait evidence")
         if "signal" in event:
             require(type(event["signal"]) is int and 0 < event["signal"] < signal.NSIG, "bad exit signal")
@@ -386,11 +393,17 @@ def audit(directory, row):
 def probe(args, directory, row, *, peer=False):
     """/** 主机模式核实 C++ 调度证据。仅在显式设备模式启动独立的正式协调器和 Worker。 */"""
     name = row["case"]
-    if name in HOST:
+    if name in HOST or name in EVIDENCE:
         binary = args.build.resolve() / "weaveinfer_tp_check"
         data = row["result"] = run_case(name, [str(binary), "--control-only", "--case", name], directory, 20)
         require(data.get("case") == name and data.get("status") == "PASS" and
-                data.get("backend") == "process/control-only" and data.get("deliveries") == 3 and
+                data.get("backend") == "process/control-only", "wrong handoff test or backend")
+        if name in EVIDENCE:
+            require(data.get("computed") == 4096 and data.get("intact") is True and
+                    data.get("restart_allowed") is False and data.get("interruption") == INTERRUPTED and
+                    (data["retained_input"], data["local_output"]) == EVIDENCE[name], "unsafe Prefill recovery")
+            return ()
+        require(data.get("deliveries") == 3 and
                 (data["order"], data["first_reason"], data["second_reason"], data["first_output_count"]) == HOST[name],
                 "unexpected scheduler handoff")
         return ()
@@ -414,5 +427,5 @@ def probe(args, directory, row, *, peer=False):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("服务入口接收 Worker 组故障与重建", CASES, HOST, DEVICE, fixture, audit,
+    raise SystemExit(run_suite("服务入口接收 Worker 组故障与重建", CASES, (*HOST, *EVIDENCE), DEVICE, fixture, audit,
                                probe=probe, device_backend="process/TP1、TP2、DP2"))

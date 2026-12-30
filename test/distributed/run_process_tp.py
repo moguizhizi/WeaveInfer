@@ -8,6 +8,7 @@ from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import select
 import shlex
 import signal
@@ -23,6 +24,23 @@ from linux_process import check_pidfd_support, open_pidfd
 
 sys.path.insert(0, str(ROOT / "tools"))
 from tp_process_utils import enable_child_subreaper, wait_case, cleanup_process_group, isolated_process
+
+
+def worker_result_lines(lines):
+    """/**
+     * 分离设备子进程在首条检查回执前写入的 CPU、预热与容量提示，原始日志不变。
+     * @param lines 按行读取的检查器标准输出。多卡和原进程重载时允许多次启动提示。
+     * @return 从第一条非启动信息开始的全部原始行，未知行和回执间杂行由调用者严格核对。
+     */"""
+    for index, line in enumerate(lines):
+        if line in ("Warmup...", "finish.") or re.fullmatch(r"CPU Instruction Info:(?: \[\w+: (?:ON|OFF)\])+ *", line):
+            continue
+        if line.startswith(("[Fastllm] AutoWarmup ", "[Fastllm] FlashInfer attention disabled on GPU ",
+                            "[Fastllm] Native paged prefill uses ", "[Fastllm] KV Cache Token limit: ",
+                            "[Fastllm] AddPrefill Pages limit: ", "[Fastllm] Batch limit: ")):
+            continue
+        return lines[index:]
+    return []
 
 
 @contextmanager
@@ -97,6 +115,7 @@ def save_report(output, rows, metadata):
                 'offload_bytes', 'reload_bytes', 'gpu_evictions', 'peak_used_bytes', 'd2h_gb_s', 'h2d_gb_s',
                 'search_limit', 'scan_rounds', 'checked_per_round', 'head_wait_rounds', 'queue_median_rounds',
                 'queue_p95_rounds', 'admissions_per_s', 'scan_median_us',
+                'plan_median_us', 'plan_p95_us', 'head_median_ms', 'head_p95_ms', 'bypass_observed',
                 'batches', 'cpu_prepare_ns', 'kernel_ns', 'kernel_overlap_ns', 'gpu_gap_ns', 'overlapping_batches',
                 'sampling_mode', 'cpu_score_read_bytes', 'cpu_id_write_bytes', 'warmup_verification_bytes',
                 'sampling_calls', 'token_bytes', 'score_bytes', 'control_bytes', 'reply_bytes',

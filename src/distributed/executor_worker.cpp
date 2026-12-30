@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <string_view>
 #include <unistd.h>
 
 namespace weaveinfer::distributed {
@@ -83,6 +84,13 @@ ExecutorWorker::ExecutorWorker(ParallelConfig parallel, ncclComm_t comm, const h
         RegisterQwen35Dense(registry, comm, host, startup ? std::move(startup->dense) : qwen35::DenseReader{});
         if (parallel.world == 1)
             qwen35_moe::Register(registry, startup ? std::move(startup->moe) : nullptr, nullptr, host);
+    }
+    if (const auto *trace = std::getenv("WEAVEINFER_EXECUTOR_LIFETIME_TRACE"))
+        traceLifetime = std::string_view(trace) == "1";
+    if (const auto *test = std::getenv("WEAVEINFER_TEST_GREEDY_FIRST_LOAD")) {
+        if (!traceLifetime || parallel.world != 2 || std::string_view(test) != "1")
+            throw std::invalid_argument("greedy admission check needs traced two-rank workers");
+        greedyFirstLoad = parallel.rank == 0;
     }
     if (const auto *slots = std::getenv("WEAVEINFER_TRACE_DECODE_SLOTS"))
         traceDecodeSlots = slots[0] == '1' && !slots[1];
@@ -357,6 +365,8 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
     submitted.expertRows = expertRows;
     submitted.allowInputRejection = !verify && !graphRows && parallel.world == 1 && plans.size() > 1 && !eligible &&
                                     original.empty() && !releasing;
+    if (traceLifetime)
+        WriteWorkerRecord("WORKER_EXECUTOR %u %d batch %zu\n", unsigned(parallel.rank), int(getpid()), plans.size());
     auto submission = Require(executor->ExecuteBatch(submitted));
     return pending.Start(std::move(submission.completion),
         [this, plans = std::move(plans), original = std::move(original), skipped, bindings, allocation = output,
@@ -622,6 +632,8 @@ std::vector<uint8_t> ExecutorWorker::Begin(ExecutorCommand cmd) {
     params.accepted = cmd.step;
     if (cmd.restoreLimit) params.restore = RestorePlan{cmd.restoreLimit, {}, cmd.restorePages};
     const auto replay = cmd.step && cmd.restoreLimit ? params.input : TokenBufferRef{};
+    if (traceLifetime)
+        WriteWorkerRecord("WORKER_EXECUTOR %u %d begin %zu\n", unsigned(parallel.rank), int(getpid()), active.size());
     auto begin = executor->BeginRequest(std::move(params));
     return pending.Start(std::move(begin), [this, cmd = std::move(cmd), slot, history, replay](BeginInfo info) mutable {
         prefixVote.Confirm();
@@ -716,6 +728,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 (cmd.modelType != "qwen3_5" || cmd.mtp || cmd.prefix))
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Group, "unsupported sampling audit"});
             auto candidate = Require(registry.Create(cmd.modelType));
+            if (traceLifetime)
+                WriteWorkerRecord("WORKER_EXECUTOR %u %d create %s\n", unsigned(parallel.rank), int(getpid()), cmd.modelType.c_str());
             const auto device = parallel.device;
             LoadParams params{cmd.modelDir, cmd.modelType, parallel, {ContextPages(cmd.contextLimit), cmd.requestSlots, 0}, {}, {"text", "greedy"}};
             if (expertParallel) params.required.push_back("expert_parallel");
@@ -752,9 +766,14 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     };
                 }
             }
+            if (greedyFirstLoad && (cmd.mtp || graphRequested || auditSampling ||
+                                    benchmark != SamplingBenchmark::Disabled))
+                throw std::invalid_argument("greedy admission check requires ordinary eager execution");
             params.options.recordWarmup = [&](const WarmupMemory &sample) {
                 const auto rows = sampleTraceDir.empty() ? size_t(cmd.requestSlots) * sample.draftLimit : 0;
-                sampling = group.Samples() ? PlanSampling(sample.vocab, rows) : SamplingWorkspace{sample.vocab};
+                // 首次加载实际省去排序工作区。能力仍由分配结果决定，准入与设备检查不变。
+                sampling = group.Samples() && !greedyFirstLoad ? PlanSampling(sample.vocab, rows)
+                                                               : SamplingWorkspace{sample.vocab};
                 vocabulary.emplace(sample.vocab, device, vocabularyGroup.rank, vocabularyGroup.world,
                                    expertParallel ? nullptr : comm);
                 if (sampling.Bytes() > SIZE_MAX - vocabulary->Bytes())
@@ -902,14 +921,26 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 });
         }
         case ExecutorOp::EndRequest: {
+            // 仅测试指定 UUID 的在途通知。将首轮取结果延迟至事件循环，仍由执行器判定归还成败。
+            const auto *defer = std::getenv("WEAVEINFER_TEST_DEFER_RELEASE_UUID");
+            const bool deferOnce = defer && std::string_view(defer) == RequestIdText(cmd.key.uuid).data();
+            if (traceLifetime)
+                WriteWorkerRecord("WORKER_EXECUTOR %u %d end %zu\n", unsigned(parallel.rank), int(getpid()), active.size());
             auto end = executor->EndRequest({cmd.key, cmd.reason});
             releasing.emplace(std::move(cmd), std::move(end));
+            if (deferOnce) return {};
             auto bytes = PollRelease();
             if (!bytes) return {};
             return std::move(*bytes);
         }
         case ExecutorOp::ClearCache: {
-            const auto cleared = Require(executor->ClearCache({CacheKind::Prefix, AllPrefixes{}}));
+            auto result = executor->ClearCache({CacheKind::Prefix, AllPrefixes{}});
+            // 仅操作级的明确不支持可保留原组。清理中失败、资源状态不明仍沿原路径隔离。
+            if (const auto *error = std::get_if<ExecutorError>(&result);
+                error && error->scope == ErrorScope::Operation && error->code == ExecutorCode::UNSUPPORTED &&
+                !error->key && !error->usage && !error->nativeCode && !error->message.empty())
+                throw CacheClearRejected(error->message);
+            const auto cleared = Require(std::move(result));
             if (active.size() == 1) reply.computed = active.begin()->second.computed;
             reply.usage.pages = cleared.protectedPages;
             reply.usage.slots = active.size();
@@ -972,6 +1003,9 @@ void ExecutorWorker::Unload() {
     if (memory.AllocatedBytes())
         throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Worker, "outstanding worker memory"});
     executor.reset();
+    greedyFirstLoad = false;
+    if (traceLifetime)
+        WriteWorkerRecord("WORKER_EXECUTOR %u %d unload %s\n", unsigned(parallel.rank), int(getpid()), model.modelType.c_str());
     warmup = {};
     model = {};
     prefixVote = PrefixParticipation();

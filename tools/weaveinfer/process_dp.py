@@ -20,7 +20,7 @@ from .parallel_config import build_parallel_plan
 from .process_tp import ProcessTPModel, validate_options
 from .qwen3_process_chat import validate_request, visible_tokens
 from .qwen3_process_session import BACKEND, GenerationCancelled
-from .tp_process_utils import native_environment
+from .tp_process_utils import GroupCleanupTimeout, native_environment, wait_group_exit
 
 
 class ReplicaUnavailable(RuntimeError):
@@ -339,6 +339,7 @@ class ProcessDPModel:
          * @param rank 普通副本池中的固定编号，重建不改变设备分配。
          * @param old 本次隔离的实例，终态回调不能覆盖后来安装的实例。
          */"""
+        pending = None
         try:
             self._reap_replica(old)
             while True:
@@ -403,6 +404,8 @@ class ProcessDPModel:
                         with self._condition:
                             self._recovery_log_errors[rank] = str(error)
         except Exception as error:
+            if isinstance(error, GroupCleanupTimeout) and error.process is old.session._process:
+                pending = error.process
             with self._condition:
                 self._cleanup_errors[rank] = str(error)
         finally:
@@ -413,6 +416,15 @@ class ProcessDPModel:
                         self._cancel_queued(ReplicaUnavailable('no available DP replica'))
                     self._condition.notify_all()
                     self._notify_monitor()
+
+        # 先发布终态。原监督任务在锁外限时补收，防止迟到退出的 Worker 留成僵尸。
+        # 补收成功也不能改写超时记录、恢复资源额度或触发重建。
+        if pending is not None:
+            try:
+                wait_group_exit(pending, time.monotonic() + 5)
+            except (OSError, GroupCleanupTimeout) as error:
+                with self._condition:
+                    self._cleanup_errors[rank] += f"; late reap failed: {error}"
 
     @property
     def state(self):

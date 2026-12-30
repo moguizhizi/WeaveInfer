@@ -1157,6 +1157,7 @@ int main(int argc, char **argv) {
         std::optional<Message> queued;
         bool allowAhead = false;
         uint32_t aheadCount = 0, revoked = 0;
+        const bool traceAdmission = std::getenv("WEAVEINFER_TEST_GREEDY_FIRST_LOAD") != nullptr;
         const auto diagnostics = std::getenv("WEAVEINFER_GENERATION_PROGRESS_TRACE");
         const bool traceAhead = diagnostics && std::string(diagnostics) == "1";
         const bool pressureTarget = traceAhead && ReplyPressureRank(size_t(world)) == size_t(rank);
@@ -1225,6 +1226,11 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("worker session/sequence mismatch");
             }
             sequence = message.sequence;
+#ifdef WEAVEINFER_PROCESS_TP_CUDA
+            if (traceAdmission && message.kind == Kind::Ping)
+                std::fprintf(stderr, "WORKER_ADMISSION_PING %d %llu\n", int(rank),
+                             static_cast<unsigned long long>(sequence));
+#endif
             command = static_cast<uint32_t>(message.kind);
             phase = "execute";
             Kind response;
@@ -1304,12 +1310,17 @@ int main(int argc, char **argv) {
                     };
                     if (execution->op == weaveinfer::distributed::ExecutorOp::BeginRequest ||
                         execution->op == weaveinfer::distributed::ExecutorOp::LoadModel ||
+                        execution->op == weaveinfer::distributed::ExecutorOp::ClearCache ||
                         execution->op == weaveinfer::distributed::ExecutorOp::UnloadModel) {
                         try {
                             payload = executor->Dispatch(message.payload);
                             response = Kind::ExecutorReply;
                         } catch (const weaveinfer::distributed::ModelBusy &busy) {
                             auto frame = EncodeModelBusy(busy, *execution);
+                            response = frame.kind;
+                            payload = std::move(frame.payload);
+                        } catch (const weaveinfer::distributed::CacheClearRejected &rejection) {
+                            auto frame = EncodeClearRejection(rejection, *execution);
                             response = frame.kind;
                             payload = std::move(frame.payload);
                         } catch (const weaveinfer::distributed::BeginRejected &rejection) {

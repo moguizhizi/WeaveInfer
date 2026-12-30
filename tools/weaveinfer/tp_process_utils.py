@@ -46,6 +46,14 @@ def wait_case(process, timeout):
         time.sleep(min(0.02, remaining))
 
 
+class GroupCleanupTimeout(RuntimeError):
+    """/** 隔离组到期仍未收齐退出状态。仅允许持有原进程的监督任务补收，禁止重发信号。 */"""
+
+    def __init__(self, process):
+        super().__init__(f"process group {process.pid} cleanup timed out")
+        self.process = process  # 保留同一次启动的组长对象，供原监督任务核实归属，不按 PID 查找其他组。
+
+
 def cleanup_process_group(process, timeout=5):
     """终止并回收该组所有后代；超时报错，不回收其他并发进程组的子进程。"""
     deadline = time.monotonic() + timeout
@@ -54,9 +62,21 @@ def cleanup_process_group(process, timeout=5):
         os.killpg(process.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    process.wait(timeout=max(0, deadline - time.monotonic()))
+    wait_group_exit(process, deadline)
 
-    # 只回收本 case 的进程组，不能使用 waitpid(-1) 抢走其他子进程的状态。
+
+def wait_group_exit(process, deadline):
+    """/**
+     * 只收取已发终止信号的自有进程组退出状态。仅由原清理任务调用，不重新发信号或改变隔离结论。
+     * @param process 独立会话组长。组长先退出后，尚未收取的子进程仍属于此进程组。
+     * @param deadline 本次收取截止时刻，按单调时钟秒数计。逾期仍有子进程时报告回收超时。
+     */"""
+    try:
+        process.wait(timeout=max(0, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired as error:
+        raise GroupCleanupTimeout(process) from error
+
+    # 仅收取原组后代，不能使用 waitpid(-1) 抢走其他子进程的状态。
     while True:
         try:
             pid, _ = os.waitpid(-process.pid, os.WNOHANG)
@@ -65,7 +85,7 @@ def cleanup_process_group(process, timeout=5):
         if pid == 0:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise RuntimeError(f"process group {process.pid} cleanup timed out")
+                raise GroupCleanupTimeout(process)
             time.sleep(min(0.02, remaining))
 
 

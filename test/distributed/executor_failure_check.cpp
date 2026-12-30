@@ -1,7 +1,9 @@
 #include "distributed/executor_failure.h"
 #include "distributed/executor_batch.h"
 #include "distributed/executor_result.h"
+#include "distributed/process_group.h"
 
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -86,11 +88,136 @@ void CheckFailure(const ExecutorFailure &failure, const Message &frame, uint32_t
               encoded.payload == frame.payload);
     }
 }
+
+/**
+ * 在隔离的 GPU 进程组中提交与在用资源代次不符的命令。必须由正式异步调用返回原错误，
+ * 再确认旧组拒绝新工作，所有子进程已回收。本项不制造设备故障或强制终止外部进程。
+ * @param mode 控制请求、混排尾行、提前续算或与独立批次交错的归还。
+ * @param worker 服务器已编译的正式 GPU Worker。
+ * @param directory 稠密 Qwen3.5 模型目录。
+ * @param world 本次独占的 GPU 数量，按可见设备序号建组。
+ */
+void Terminal(const std::string &mode, const char *worker, const char *directory, uint32_t world) {
+    const RequestKey a{{1}, 1}, b{{2}, 1}, conflict{{2}, 2};
+    const bool deferred = mode == "deferred";
+    Check((world == 1 || world == 2) &&
+          (mode == "begin" || mode == "mixed" || mode == "ahead" || mode == "release" || deferred));
+    // 每个检查器只启动一个独立进程组。延迟取回真实的代次错误，不篡改回执或设备状态。
+    if (deferred)
+        Check(setenv("WEAVEINFER_TEST_DEFER_RELEASE_UUID", RequestIdText(conflict.uuid).data(), 1) == 0);
+    else
+        Check(unsetenv("WEAVEINFER_TEST_DEFER_RELEASE_UUID") == 0);
+    ProcessGroupOptions options;
+    options.workerPath = worker;
+    options.operationTimeoutMs = 30000;
+    options.heartbeatIntervalMs = 30000;
+    options.pageSize = 128;
+    options.cacheTokens = 2048;
+    for (uint32_t i = 0; i < world; ++i) options.devices.push_back(int(i));
+    ProcessGroup group;
+    group.Start(options);
+    const auto workers = group.Workers();
+    Check(workers.size() == world);
+
+    // CreateId、Initialize、Load、两次 Begin、一次 Prefill 占用序号 1 到 6。
+    ExecutorCommand load{ExecutorOp::LoadModel};
+    load.modelDir = directory;
+    load.modelType = "qwen3_5";
+    load.prefillLimit = 8;
+    load.requestSlots = 2;
+    Check(group.ExecuteModel(load).vocab > 1002);
+    ExecutorCommand begin{ExecutorOp::BeginRequest, a};
+    begin.guard = ContinuationGuard{};
+    begin.prompt = {1000, 1001};
+    begin.capacity = 5;
+    group.ExecuteModel(begin);
+    begin.key = b;
+    group.ExecuteModel(begin);
+    ExecutorCommand prefill{ExecutorOp::ExecuteBatch, b};
+    prefill.step = 1;
+    prefill.count = 2;
+    Check(group.ExecuteModel(prefill).computed == 2);
+    prefill.key = a;
+    ExecutorCommand decode{ExecutorOp::ExecuteBatch, b};
+    decode.phase = Phase::Decode;
+    decode.step = 2;
+    decode.start = 2;
+    decode.count = 1;
+
+    const auto op = mode == "begin" ? ExecutorOp::BeginRequest :
+                    (mode == "release" || deferred) ? ExecutorOp::EndRequest : ExecutorOp::ExecuteBatch;
+    auto wake = std::make_shared<SchedulerWake>();
+    auto release = std::make_shared<ReleaseBatchWindow>(wake);
+    auto ahead = std::make_shared<BatchWindow>(wake);
+    std::optional<ExecutorOrigin> origin;
+    try {
+        if (mode == "begin") {
+            begin.key = conflict;
+            group.ExecuteModelAsync(begin).get();
+        } else if (mode == "mixed") {
+            decode.key = conflict;
+            group.ExecuteModelBatchAsync({prefill, decode}).get();
+        } else if (mode == "ahead") {
+            auto tail = decode;
+            tail.key = conflict;
+            ++tail.step;
+            ++tail.start;
+            Check(ahead->Offer({tail}));
+            group.ExecuteWindowAsync({decode}, ahead).get();
+        } else {
+            ExecutorCommand end{ExecutorOp::EndRequest, conflict};
+            end.reason = FinishReason::LENGTH;
+            group.ExecuteReleaseBatchAsync(end, {prefill}, release).get();
+        }
+        throw std::runtime_error("stale generation returned success");
+    } catch (const ExecutorFailure &error) {
+        origin = error.origin;
+        std::cerr << error.what() << '\n';
+        Check(origin && origin->rank < world && origin->session && origin->op == op &&
+              origin->sequence == (mode == "ahead" ? 8 : 7) && error.detail.key &&
+              *error.detail.key == conflict && error.detail.scope == ErrorScope::Request &&
+              error.detail.code == ExecutorCode::GENERATION_MISMATCH && !error.detail.usage);
+    }
+    Check(group.State() == ProcessGroupState::Failed && !group.LastError().empty() && group.Workers().empty());
+    if (op == ExecutorOp::EndRequest) {
+        Check(release->published == ReleaseBatchWindow::First::None);
+        std::vector<bool> draining(world);
+        for (const auto &ack : release->first->TakeReleases()) {
+            Check(ack.key == conflict && ack.rank < world && !draining[ack.rank] &&
+                  ack.stage == RankRelease::Stage::Draining && !ack.vocab);
+            draining[ack.rank] = true;
+        }
+        Check(draining[origin->rank] == deferred);
+        if (deferred) std::cout << "PENDING " << origin->rank << ' ' << origin->sequence << '\n';
+    }
+    if (mode == "ahead") Check(ahead->replies.size() == 1 && ahead->replies.front().computed == 3);
+    try {
+        group.Ping();
+        throw std::logic_error("failed group accepted new work");
+    } catch (const std::runtime_error &error) {
+        Check(std::string(error.what()).find("group not ready") != std::string::npos);
+    }
+    group.StopForRebuild();
+    const auto stops = group.ForcedStops();
+    Check(stops.size() == world);
+    for (size_t i = 0; i < world; ++i) {
+        const auto &stop = stops[i];
+        Check(stop.rank == workers[i].rank && stop.pid == workers[i].pid && stop.session == origin->session &&
+              stop.reaped && stop.waitStatus && !stop.timedOut);
+        std::cout << "REAPED " << stop.rank << ' ' << stop.pid << ' ' << stop.session << '\n';
+    }
+    std::cout << "TERMINAL " << mode << ' ' << origin->session << ' ' << origin->sequence << ' '
+              << origin->rank << ' ' << int(origin->op) << '\n';
+}
 }
 
-/** 使用实际混合计划校验错误回执，确保只允许原始请求与代次。 */
+/** 用协议帧或正式 Worker 校验错误回执，确保只允许原始请求与代次。 */
 int main(int argc, char **argv) {
     try {
+        if (argc == 5) {
+            Terminal(argv[1], argv[2], argv[3], std::stoul(argv[4]));
+            return 0;
+        }
         if (argc != 3) throw std::invalid_argument("expected case and frame");
         std::ifstream source(argv[2], std::ios::binary);
         if (!source) throw std::runtime_error("missing input");

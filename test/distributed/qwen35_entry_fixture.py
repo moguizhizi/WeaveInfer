@@ -657,25 +657,30 @@ def fail_group(channel, reader, mode):
 
 
 def handoff(channel, root, report, ready, children, stack, cache, data):
-    """/** 首步后重建，按原提交的流式选项反馈中断或收尾。中断只携带逐步记录。 */"""
+    """/** 在 Prefill 或首步后重建，按原提交反馈重算、中断或收尾。中断只携带逐步记录。 */"""
     mode = recovery_mode(root.name)
     cleanup = mode == "cleanup" or mode.startswith("terminal_cleanup_")
+    retry = mode in ("retry", "retry_stale")
     key = dict(id=data["id"], uuid=data["uuid"])
     send(channel, dict(key, event="load", sequence=0, phase="running", **resident_load(report, 2)))
-    if mode != "retry" and data.get("stream_tokens"):
+    if not retry and data.get("stream_tokens"):
         send(channel, dict(key, event="token", index=0, token_id=3))
     replace_workers(channel, root, report, ready, children, stack)
-    if mode == "retry":
+    if retry:
         send(channel, dict(key, event="load", sequence=1, phase="running", **resident_load(report, 2)))
-        send(channel, dict(key, event="token", index=0, token_id=3))
-    send(channel, dict(key, event="load", sequence=2 if mode == "retry" else 1, phase="complete",
+        if data.get("stream_tokens"):
+            send(channel, dict(key, event="token", index=0, token_id=3))
+    send(channel, dict(key, event="load", sequence=2 if retry else 1, phase="complete",
                        **resident_load(report, 0)))
     result = dict(report, event="result", **key, request=data["request"], steps=[dict(token_id=3)],
                   admitted=True, reusable=True)
-    if mode != "retry":
+    if mode == "retry_stale":
+        # 新组已汇报重算进度。旧组迟到的终帧使用同一提交号、同一 UUID 和合法输出。
+        result["workers"] = report["initial_workers"]
+    if not retry:
         result["worker_recovery"] = dict(generation="1", worker_epoch=1,
                                          kind="cleanup" if cleanup else "interrupted")
-    if mode == "retry" or cleanup:
+    if retry or cleanup:
         reason = mode.removeprefix("terminal_cleanup_") if mode.startswith("terminal_cleanup_") else "length"
         result.update(token_ids=[3], finish_reason=reason, cache_after_generate=cache)
     else:
@@ -839,7 +844,8 @@ def serve(args, report, children, stack):
         send(channel, ready)
         stopping = case.startswith("resident_load_dp_wr_stop_")
         restarting = recovery_mode(case)
-        midflight = (stopping or restarting in ("retry", "cleanup", "interrupt", "bad_epoch", "bad_generation", "bad_output")
+        midflight = (stopping or restarting in ("retry", "retry_stale", "cleanup", "interrupt",
+                                               "bad_epoch", "bad_generation", "bad_output")
                      or case.startswith("resident_load_dp_wr_terminal_"))
         deferred = (resize in ("waiting", "retry", "leak", "stale", "unmarked", "old_reject")
                     or resize.startswith("growth_cleanup"))

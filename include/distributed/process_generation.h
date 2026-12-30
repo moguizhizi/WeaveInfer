@@ -91,6 +91,17 @@ struct GenerationEvents {
     std::function<void(const RankBatchProgress &)> rankProgress;
     bool measureContinuation{}; ///< 显式对照会话在所有轮次保持开启，普通生成不收集续算计数。
     ContinuationMode continuationMode{ContinuationMode::Submit}; ///< 由控制线程在建立会话时设置，不能放宽后端的执行限制。
+
+    /**
+     * 组故障时核对已准入请求能否从原输入重算。先查本地进度，再向服务确认尚未交付。
+     * @param sequence 原服务连接上的提交号，仅用于查询对应请求的交付证据。
+     * @param request 旧组尚未清理的生命周期记录，保留执行阶段及已确认进度。
+     * @param inputTokens 调度器实际持有的原始输入长度，不含已生成的 Token。
+     * @param result 控制线程已接收的结果，可能尚未对外发送。
+     * @return 失败时返回静态的中断错误文本。空指针表示保留重算资格，新组仍须重新准入。
+     */
+    const char *PrefillRestartError(uint32_t sequence, const RequestLifecycle &request, size_t inputTokens,
+                                    const GenerationResult &result) const;
 };
 
 /** 协调器独占的重建等待快照。只复制控制信息，不持有输入、GPU 资源或交付回调。 */

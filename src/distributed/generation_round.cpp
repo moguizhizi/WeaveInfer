@@ -1350,25 +1350,30 @@ void ProcessGeneration::Advance(const GenerationEvents &events) {
     }
 }
 
+const char *GenerationEvents::PrefillRestartError(uint32_t sequence, const RequestLifecycle &request,
+                                                  size_t inputTokens, const GenerationResult &result) const {
+    const bool intact = request.Reason() == FinishReason::NONE && request.CurrentPhase() != Phase::Decode &&
+                        request.Counts().generated == 0 && result.tokenIds.empty() &&
+                        request.PrefillEnd() == inputTokens && inputTokens != 0 &&
+                        request.Key().generation != std::numeric_limits<uint64_t>::max() &&
+                        noOutput && noOutput(sequence);
+    return intact ? nullptr : "generation interrupted by worker group failure";
+}
+
 /**
  * 故障边界只保留控制线程已核实的进度。输出记录或完整输入无法核实时不重算。
  * @param events 持有服务交付证据。旧组仍可能占有资源，不能在这里增加可用额度。
  */
 void ProcessGeneration::InterruptRound(const GenerationEvents &events) {
-    const auto intact = [&](const Waiting &item) {
-        const auto &request = item.request;
-        return request.Reason() == FinishReason::NONE && request.CurrentPhase() != Phase::Decode &&
-               request.Counts().generated == 0 && item.result.tokenIds.empty() &&
-               request.PrefillEnd() == item.prompt.size() && !item.prompt.empty() &&
-               request.Key().generation != std::numeric_limits<uint64_t>::max() &&
-               events.noOutput && events.noOutput(item.sequence);
+    const auto restartError = [&](const Waiting &item) {
+        return events.PrefillRestartError(item.sequence, item.request, item.prompt.size(), item.result);
     };
     const auto now = AdmissionTicket::Clock::now();
     // 抢占重排项不能按初次等待处理。已经有输出的历史不得经新组再次执行。
     for (auto it = waiting.begin(); it != waiting.end();) {
         auto current = it++;
         auto &item = current->second;
-        if (!item.admission || intact(item)) continue;
+        if (!item.admission || !restartError(item)) continue;
         queue.Remove(item.ticket, now);
         positions.erase(item.sequence);
         running.insert(waiting.extract(current));
@@ -1381,9 +1386,9 @@ void ProcessGeneration::InterruptRound(const GenerationEvents &events) {
         const auto key = request.Key();
         if (request.Reason() != FinishReason::NONE) {
             item.result.cleanupGeneration = key.generation;
-        } else if (!intact(item)) {
+        } else if (const auto *error = restartError(item)) {
             item.result.interruptedGeneration = key.generation;
-            item.error = "generation interrupted by worker group failure";
+            item.error = error;
         }
         request.GroupLost();
         request.Finish(FinishReason::ERROR);

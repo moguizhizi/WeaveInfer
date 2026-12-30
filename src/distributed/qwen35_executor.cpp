@@ -628,6 +628,7 @@ class DenseExecutor final : public IModelExecutor {
     std::string recurrentTraceDir;        ///< 加载时读取，空目录表示不采集递归矩阵。
     uint32_t clearHistoryHandle{};       ///< 仅单卡索引验收时清除指定上下文的一层逻辑历史，命中或卸载后清零。
     std::optional<uint32_t> faultStart;   ///< 仅索引验收时指定故障段起点，默认关闭，卸载时清除。
+    bool interruptRollback{};            ///< 仅单卡进度验收中断首次实际回退，不改变候选或接受结果，卸载时清除。
     uint32_t failDescriptor{};            ///< 仅索引诊断指定一次失败的本卡上下文序号，命中或卸载后清零。
     uint32_t failRestoreState{};          ///< 仅逐卡诊断，在指定前缀首次领取卷积历史后拒绝递归分配，回滚或卸载后清零。
     uint32_t expireClaim{};               ///< 仅索引诊断使用，首次选中该位置后模拟快照被淘汰，零表示禁用或已执行。
@@ -1310,6 +1311,10 @@ class DenseExecutor final : public IModelExecutor {
             })) {
             req.readOnly = req.pages.size();
             req.saved = true;
+            if (req.draft && !progressTraceDir.empty())
+                std::fprintf(stderr, "QWEN35_VERIFIED_PREFIX %llu %llu %u %zu\n",
+                             static_cast<unsigned long long>(req.handle),
+                             static_cast<unsigned long long>(req.params.key.generation), end, req.readOnly);
             if (host) BackupPrefix(req);
             if (evictSnapshot == end) {
                 if (!prefixes->EvictSnapshot(req.handle, end))
@@ -1570,6 +1575,12 @@ public:
                     throw std::invalid_argument("invalid Qwen3.5 TP graph diagnostic");
             }
             progressTraceDir = TraceDirectory("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR", p.parallel);
+            if (const auto *probe = std::getenv("WEAVEINFER_QWEN35_TEST_PARTIAL_ROLLBACK")) {
+                if (std::string_view(probe) != "1" || progressTraceDir.empty() || !p.options.prefixCache ||
+                    !p.options.mtp || p.parallel.world != 1 || p.options.graph)
+                    throw std::invalid_argument("partial rollback requires traced single-rank eager MTP with prefix");
+                interruptRollback = true;
+            }
             releaseTraceDir = TraceDirectory("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR", p.parallel);
             scoreTraceDir = TraceDirectory("WEAVEINFER_QWEN35_VERIFY_SCORES_DIR", p.parallel);
             kvTraceDir = TraceDirectory("WEAVEINFER_QWEN35_KV_TRACE_DIR", p.parallel);
@@ -2696,6 +2707,44 @@ private:
     }
 
     /**
+     * 仅在进度诊断下核对已同步的回退副本。直接比较设备源和目标的原始字节，
+     * 不对另一条前向路径应用逐位相同的要求。按层复用临时主机缓冲区，不导出第二份快照。
+     * @param req 尚未提交新进度的请求，其已确认位置是本次验证的起点。
+     * @param state 本轮验证持有的卷积窗口与递归矩阵快照。
+     * @param slot 恢复使用的快照序号，由验收端按实际保留的输入长度独立复核。
+     */
+    void TraceRollback(const Request &req, const Qwen3_5Model::ProcessVerification &state, uint32_t slot) const {
+        std::vector<uint8_t> expected, actual;
+        size_t checked = 0;
+        auto compare = [&](const Data &live, const Data &saved, size_t layer, const char *part) {
+            const size_t bytes = saved.GetBytes();
+            if (!bytes || bytes != live.GetBytes() || saved.cudaData == live.cudaData ||
+                saved.isLinearAttentionTransposed != live.isLinearAttentionTransposed)
+                throw std::runtime_error("invalid Qwen3.5 rollback layout at layer " + std::to_string(layer));
+            expected.resize(bytes);
+            actual.resize(bytes);
+            RequireWorkerCuda(cudaMemcpy(expected.data(), saved.cudaData, bytes, cudaMemcpyDeviceToHost),
+                              "read Qwen3.5 verification snapshot");
+            RequireWorkerCuda(cudaMemcpy(actual.data(), live.cudaData, bytes, cudaMemcpyDeviceToHost),
+                              "read Qwen3.5 restored state");
+            if (actual != expected)
+                throw std::runtime_error("Qwen3.5 rollback copy mismatch at layer " + std::to_string(layer) + " " + part);
+            ++checked;
+        };
+
+        for (size_t i = 0; i < plan.layerPlanId.size(); ++i) {
+            if (plan.layerPlanId[i] != 'L') continue;
+            const auto &live = req.cache->layers.at(i);
+            const auto &saved = state.states.at(i).at(slot);
+            compare(live.first, saved.first, i, "convolution");
+            compare(live.second, saved.second, i, "recurrent");
+        }
+        std::fprintf(stderr, "QWEN35_ROLLBACK_COPY %llu %llu %u %u %zu\n",
+                     static_cast<unsigned long long>(req.handle),
+                     static_cast<unsigned long long>(req.params.key.generation), req.position.Confirmed(), slot, checked);
+    }
+
+    /**
      * 仅在部分接受时恢复请求持有的三类缓存。先检查所有后缀页，再同步完成本卡两份状态的复制。
      * @param req 仍处于等待确认状态的请求。
      * @param state 已校验的独占快照，按本请求内有效前缀选择。
@@ -2732,9 +2781,18 @@ private:
             };
             const auto &snapshot = state.states.at(i).at(slot);
             restore(layers[i].first, snapshot.first);
+            if (interruptRollback) {
+                // 仅中断本次请求的拷贝，保留真实 CUDA 上下文及设备健康状态。
+                RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "confirm partial convolution restore");
+                std::fprintf(stderr, "QWEN35_PARTIAL_ROLLBACK %llu %llu %u %u %zu\n",
+                             static_cast<unsigned long long>(req.handle),
+                             static_cast<unsigned long long>(req.params.key.generation), req.position.Confirmed(), slot, i);
+                throw std::runtime_error("injected partial MTP rollback");
+            }
             restore(layers[i].second, snapshot.second);
         }
         RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "confirm Qwen3.5 verification rollback");
+        if (!progressTraceDir.empty()) TraceRollback(req, state, slot);
 
         for (auto *part : caches) {
             while (part->pageIndex.size() > keep) {
@@ -2801,6 +2859,15 @@ private:
         } catch (...) {
             isolated = true;
             cudaDeviceSynchronize();
+            if (interruptRollback && prefixes) {
+                const auto it = active.find(item.key.uuid);
+                if (it != active.end() && it->second && it->second->handle == item.context) {
+                    const auto &pos = it->second->position;
+                    std::fprintf(stderr, "QWEN35_ROLLBACK_STOP %u %u %u %u %zu\n", pos.Confirmed(),
+                                 unsigned(pos.UsableAt(item.start)), unsigned(pos.UsableAt(end)),
+                                 unsigned(isolated), prefixes->Entries().size());
+                }
+            }
             throw;
         }
     }
@@ -3874,6 +3941,7 @@ public:
         recurrentTraceDir.clear();
         clearHistoryHandle = 0;
         faultStart.reset();
+        interruptRollback = false;
         failDescriptor = 0;
         evictSnapshot = 0;
         expireClaim = 0;

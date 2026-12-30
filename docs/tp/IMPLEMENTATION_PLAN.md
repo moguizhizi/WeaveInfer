@@ -68,14 +68,14 @@ flowchart TD
 
 ### M1、M2 编码范围与 M3 验证顺序
 
-本轮按[当前阶段](QWEN35_PROCESS_MIGRATION.md#delivery-scope)交接。M1、M2 覆盖上表第 1～8 步及第 9 步的当前模型故障恢复。以[主表](../../project/TODO.md#tp-checklist)逐项区分代码接入、离线检查和设备验收。M3 需另获编译和实机操作授权。以下是依赖概览，执行时按[八阶段测试计划](M3_TEST_PLAN.md)推进，并持续更新[场景组进度](../../project/TODO.md#m3-progress)。
+本轮按[当前阶段](QWEN35_PROCESS_MIGRATION.md#delivery-scope)交接。M1、M2 覆盖上表第 1～8 步及第 9 步的当前模型故障恢复。以[主表](../../project/TODO.md#tp-checklist)逐项区分代码接入、离线检查和设备验收。本轮已在授权服务器完成[八阶段测试计划](M3_TEST_PLAN.md)规定的场景组。具体设备、模型和未覆盖的独立验收条件见[交付评审](../../project/TODO.md#m3-progress)。以下为复验时的依赖顺序。
 
 1. **构建与主机回归。** 分开核对[主机目标](../../project/TODO.md#tp-04a1)和 [CUDA 目标](../../project/TODO.md#tp-04a2)。从控制契约开始，验证命令与应答归属、超时、取消、跨代回执及资源回滚。用主机模拟回执验证[普通 TP 交错归还](#tp-resident-room)、[四卡缩短恢复](#tp-retry-batch)和[专家卡余量](#expert-prefix-room)，确认过期证据不能增加可用页。
 2. **单卡基线。** 从[首轮 Qwen3.5-4B](#first-round-tasks)的短、长、短三次生成开始。再用常驻入口检查并发混排、跨页续算、抢占恢复、前缀复用和回收。分别验证稠密及 MoE 的单卡路径。Qwen3 与 Qwen2 MoE 的旧入口和显式常驻组批分开回归。
-3. **多卡与高级功能。** 稠密 TP2、TP4 核对权重分片、逐卡缓存、集合通信和采样结果。按支持组合分别对照 Eager 与 Decode Graph、普通生成与贪心 MTP。[随机 MTP](#mtp-random-review)接入后单独验证目标分布、停止和回退。[MoE 专家组](#tp-moe-ep-generation)检查 TP=1 的 EP2、EP4，使用 Eager，关闭 Graph 与 MTP。先验[启动容量与失败重载](#ep-startup-gate)，再对照关闭前缀缓存和开启[归属卡前缀复用](#expert-prefix)的结果，最后分开验证[EP2 主机回载与 EP4 磁盘回载](#expert-prefix-tiers)。
+3. **多卡与高级功能。** 稠密 TP2、TP4 核对权重分片、逐卡缓存、集合通信和采样结果。按支持组合分别对照 Eager 与 Decode Graph、普通生成与贪心 MTP。[随机 MTP](#mtp-random-review)单独验证目标分布、停止和回退。[MoE 专家组](#tp-moe-ep-generation)检查 TP=1 的 EP2、EP4，使用 Eager，关闭 Graph 与 MTP。先验[启动容量与失败重载](#ep-startup-gate)，再对照关闭前缀缓存和开启[归属卡前缀复用](#expert-prefix)的结果，最后分开验证[EP2 主机回载与 EP4 磁盘回载](#expert-prefix-tiers)。
 4. **故障与性能。** 注入慢卡、断连和进程退出，分别复验 [Worker 组](../../project/TODO.md#tp-04ar1)与[协调进程](../../project/TODO.md#tp-04at3b)重建、请求终态和资源隔离。正确性通过后，采集[调度重叠时间线](#continuation-timeline)并执行[固定负载三路采样对照](#sampling-comparison)。[普通 TP](QWEN35_PROCESS_MIGRATION.md#tp-sampling)在一致性验证前保持 Rank 0 采样并广播。
 
-**保留的限制。** 当前常驻执行器采用 FP16，每页 128 个位置，按[加载时确定的上下文上限](QWEN35_PROCESS_MIGRATION.md#process-context-limit)规划容量。[非整数页映射与独立增长的异构页池](#kv-pool-geometry)、[同组在线扩缩容](../../project/TODO.md#tp-04l23e)没有对应的设备执行路径。[随机 MTP](../../project/TODO.md#tp-04an8)已接入 M2，待编译和设备分布验证。任何离线结果均不解除这些限制，也不触发默认入口切换。
+**保留的限制。** 当前常驻执行器采用 FP16，每页 128 个位置，按[加载时确定的上下文上限](QWEN35_PROCESS_MIGRATION.md#process-context-limit)规划容量。[非整数页映射与独立增长的异构页池](#kv-pool-geometry)、[同组在线扩缩容](../../project/TODO.md#tp-04l23e)没有对应的设备执行路径。[随机 MTP 条件分布试验](../../project/TODO.md#tp-04an8)限合成 MoE 的小词表第二步。4B 的[拒绝后续算](../../project/TODO.md#tp-04an8e)仅验证功能。以上结果不触发默认入口切换。
 
 <a id="first-round-tasks"></a>
 
@@ -1896,6 +1896,12 @@ Qwen3.5 稠密执行器在同一普通 TP 副本内处理相同顺序的计划�
 | [词表汇总](../../src/distributed/vocabulary_logits.h)、[采样](../../src/distributed/executor_sampling.cu)与[嵌入](../../src/distributed/qwen3_layer.cu)，C++、CUDA C++、NCCL | C++ 按实际分片组织 NCCL 汇总及结果广播。CUDA C++ 在 Rank 0 执行重复惩罚、贪心或随机采样。每卡回读单个 ID 供校验和历史登记，Eager 与 Graph 的下一次嵌入直接读取本卡 FP32 槽。此路径仍逐步同步确认，不含提前提交或多请求混排 |
 | [服务核对](../../tools/weaveinfer/qwen3_process_chat.py)与回归，Python | 模拟会话核对模型族、能力缺失及卸载快照。[Qwen3 常驻](../../test/distributed/run_qwen3_session.py)和 [Qwen2 MoE 候选版](../../test/distributed/run_qwen2_moe_compat.py)在支持范围内同时核对加载能力和每个成功请求的 `gpu_sampling_steps`。该值仅在收到并核验整组设备应答后增加，仍须验证实际输出和取消后的复用 |
 
+Qwen3 兼容入口的 C++ 协调器分别报告空输入、零生成长度和超出上下文。前两项拒绝时须无执行步、无活动缓存，原组仍可接单。[Python 常驻测试](../../test/distributed/run_qwen3_session.py)按各卡实际页长构造跨页请求，对照冷启动、命中后重算末位置和取消后流式复用。固定种子的生成序列与单卡强制回放的分数分开核对。[Decode 测试](../../test/distributed/run_qwen3_decode.py)使用固定输入步骤，单独记录有限值超差、形状异常和非有限值。分层回载取消使用[独立观测进程](../../test/distributed/run_hicache_cancel.py)，Python 从 Makefiles 或 Ninja 提取构建参数，仅替换观测进程的 C++ 分页对象。正式 Worker 及其依赖保留原样。
+
+**Qwen3 兼容入口的初始化与应答检查**。C++ [执行器](../../src/distributed/qwen3_executor.cpp)在恢复前检查请求容量、物理页和输入词表，避免把非法输入归为全组恢复失败。初始查询可以尚未建池，首次有效前向后逐卡确认页长和容量。请求级错误说明错误归属，旧协议仍按通信约定结束失败组。
+
+[Python 前缀回归](../../test/distributed/run_qwen3_prefix_cache.py)的 `--check-order` 仅在独立结果目录按原 Ninja 参数编译观测 Worker，正式二进制保持不变。它在首批前后走执行器原接口，验证非法指令不推进状态。[C++ 检查入口](../../tools/src/tp_decode_check.cpp)从活动组尝试生成并核对原请求，另起一组检查首个回调之后的过期应答。只修改测试进程的回复序号，设备计算、NCCL 和协调器沿用原路径。
+
 <a id="qwen3-resident-batch"></a>
 
 #### Qwen3 稠密常驻多请求
@@ -2142,6 +2148,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 [第 19.3 节](QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)的自动重启次数和间隔尚未指定项目默认值。[Python 入口](../../tools/weaveinfer/util.py)和[并行配置校验](../../tools/weaveinfer/parallel_config.py)要求成对显式设置，见[使用说明](../dp/README.md)。不影响首次启动失败的整体清理规则。
 
 - [单副本 HTTP](../../tools/weaveinfer/qwen3_process_server.py)与正式服务工厂在显式启用协调器重建时复用同一 Python 副本池，只有一个目标。独立入口按逻辑卡号规划，常规命令沿用 TP 卡数和列表语义。未配置时保留原始单会话路径。控制进程仍在时的 Worker 重建由 C++ 负责，两个层级的尝试次数独立。
+- [Python 进程组清理](../../tools/weaveinfer/tp_process_utils.py)在限时回收失败时保留原组长对象。副本监督任务先发布隔离和失败，再对本任务持有的原组在锁外最多补收 5 秒。仅等待退出，不重新发送信号或恢复接单资格。旧组迟到退出不能消除首次超时，补收仍失败时追加原因。关闭服务时等待已有监督任务退出。
 - [Python 副本池](../../tools/weaveinfer/process_dp.py)在独立任务中检查旧进程组和登记的 Worker 均已退出。等待间隔结束后，按首次启动时的逻辑卡号、UUID 与环境，并行调用[一次性设备检查](#idle-group-failure)。检查超时、失败或清理不明时保持隔离，停服可中断检查。全部通过才计入重启次数，复用原配置和每副本设备映射创建新的 [TP 适配器](../../tools/weaveinfer/process_tp.py)及会话。等待间隔、清理、加载与握手在调度锁外完成，其他副本可以继续服务。
 - [Python 会话](../../tools/weaveinfer/qwen3_process_session.py)复用正式 C++ 启动和就绪协议。握手后核对模型配置、设备、进程组、能力、缓存和负载，再原子更新路由与就绪记录。负载回调按会话实例核验。失败时先清理候选组，清理不明或次数耗尽则保持隔离。停服解除启动等待，禁止再发布新会话。
 - [HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)在全部副本重建时拒绝新请求，保留可确认未交付的原请求、UUID、时限和取消关系。已提交且结果未知的请求报告中断，已完成结果保持不变。
@@ -2256,6 +2263,8 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 3. [Python 会话读者](../../tools/weaveinfer/tp_session_io.py)只为隔离时已登记的请求接受恢复回执。[会话适配器](../../tools/weaveinfer/qwen3_process_session.py)核对新组身份、资源代次和交付进度，保存请求级故障记录。[HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)将生成中断映射为 503，不把部分输出当作成功。
 4. [C++ 调度检查](../../project/TODO.md#tp-04as1a)、[Python 模拟协调器](../../project/TODO.md#tp-04as3a)和真实设备分别验收。重建期间及时处理取消与到期、最终失败时逐请求反馈分别见 [TP-04AS6](../../project/TODO.md#tp-04as6) 和 [TP-04AS7](../../project/TODO.md#tp-04as7)。
 
+[C++ 调度器](../../src/distributed/generation_round.cpp)对在途和已抢占重排的请求复用同一重算判定。先核对结束原因、执行阶段、生成计数、本地输出、原始输入长度和资源代次，再按原提交号查询服务交付记录。仅在本地证据与服务的未交付确认均满足时保留重算资格。新组仍须重新准入。[主机对照](../../project/TODO.md#tp-04as2d)只改变保留输入长度或本地输出，另用 [Python 模拟协调器](../../test/distributed/qwen35_entry_fixture.py)核对同一 UUID 收到旧组终帧时的隔离行为。
+
 **生成中断与收尾的区别。** C++ 调度器在每个已接受的 Token 上裁决停止条件。若最后一步已命中 EOS、指定停止 ID 或生成长度上限，随后发生的组故障只能影响收尾，须保留原结束原因。仍能继续生成的请求才可能收到生成中断回执。取消和超时保持原有的同一步裁决优先级。
 
 [Python 会话适配器](../../tools/weaveinfer/qwen3_process_session.py)依据原始请求及逐步记录核对中断回执。流式与非流式都要核对最后一步。回执与已确定的结束条件冲突时，隔离会话，禁止用错误的中断结果继续服务。[在途恢复用例](../../test/distributed/run_inflight_recovery.py)覆盖三种停止条件的合法收尾、矛盾回执以及可继续生成的非流式对照，见 [TP-04AS3c](../../project/TODO.md#tp-04as3c)。
@@ -2288,8 +2297,10 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 [后台入口](../../test/distributed/launch_qwen35_process.sh)的 `--inflight-recovery-only` 专项分别在 Qwen3.5 稠密模型 TP1、TP2 下使用 Eager、关闭前缀缓存。只允许在专用测试会话中运行，禁止指向已有服务。
 
 - [Python 检查器](../../test/distributed/run_inflight_recovery.py)经正式入口生成无故障对照，在同一连接的下一次提交中注入一次故障。[注入器](../../test/distributed/run_worker_recovery.py)核对专用协调器和目标子进程身份后，使用 pidfd 定向终止该 Worker。重建后再次提交独立请求，核验 Worker 更换及关闭结果。
-- [C++ 调度器](../../src/distributed/generation_round.cpp)通过[进度记录](../../src/distributed/process_generation.cpp)提供原提交 UUID、资源代次、前向区间及采样事件。分块阶段须有部分完成证据，新代从零连续覆盖输入。解码阶段须明确中断，已发片段逐步核验，禁止把片段当作完整生成。注入过晚或证据缺失均判失败。
+- [C++ 调度器](../../src/distributed/generation_round.cpp)通过[进度记录](../../src/distributed/process_generation.cpp)提供原提交 UUID、资源代次、前向区间及采样事件。分块阶段须有部分完成证据，新代从零连续覆盖输入。[长输入用例](../../project/TODO.md#tp-04as2c)还须在首代已完成 4096 个输入位置、尚未采样时触发故障。解码阶段须明确中断，已发片段逐步核验，禁止把片段当作完整生成。注入过晚或证据缺失均判失败。
 - 完整生成逐请求按 exact、top5、top5_near_tie 顺序验收。附加 `--fixtures-only` 仅运行[模拟进程与合成轨迹](../../project/TODO.md#tp-04as2a)，不覆盖[分块重算](../../project/TODO.md#tp-04as2b)或[解码中断](../../project/TODO.md#tp-04as3b)设备验收。
+
+[Python 混合请求专项](../../test/distributed/run_mixed_recovery.py)使用同一后台入口的 `--mixed-recovery-only`，通过正式 HTTP 服务提交流式和非流式请求，启用前缀缓存和一次 Worker 组重建。按 UUID 关联 C++ 调度进度、两条原生中断回执与 HTTP 响应。流式请求仅交付已确认前缀和一次错误，非流式请求只返回错误。两个请求不得在新组重放。分别在故障前和重建后提交相同的独立对照，核对实际输出及 Worker 身份。见 [TP-04AS3d](../../project/TODO.md#tp-04as3d)。
 
 <a id="startup-weights"></a>
 
@@ -2327,7 +2338,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [CUDA C++ 通信模块](../../src/distributed/process_allreduce.cu)统一提交 FP16、FP32 原地 SUM。Qwen3 稠密层沿用 FP32，按已选配置和元素上限使用共享显存或 NCCL。[Qwen3.5 的 C++ 适配器](../../src/distributed/fp16_sum.h)在加载时校验本卡通信组，查表、注意力输出及 MLP 下投影沿用 FP16 和同流 NCCL。单卡查表只校验输入。模型执行器仍决定各次调用和结果消费顺序。
 - [C++ Worker](../../tools/src/tp_worker.cpp)只在显式设置 `WEAVEINFER_WORKER_SUM_TRACE_DIR` 时启用[短请求诊断](../../tools/src/tp_sum_trace.h)。仅支持多卡 Eager，按进程号和指令序号分别保存布局与原始向量，每卡复用 32 MiB 页锁定主机存储。CUDA Runtime 在计算流上依次复制本卡贡献和全组结果，每条诊断命令结束时等复制完成再落盘。禁止将这些数据发送给协调器，禁止截断超限记录。此模式用于功能验证，不能用于测速。
-- [Python 专项](../../test/distributed/run_worker_sum.py)通过[后台启动器](../../test/distributed/launch_qwen35_process.sh)的 `--worker-sum-only` 进入。[模拟模式](../../project/TODO.md#tp-04q16a)添加 `--fixtures-only`，设备模式指定已有构建目录、编译架构和模型目录，分别运行 [Qwen3](../../project/TODO.md#tp-04q16b) 和 [Qwen3.5](../../project/TODO.md#tp-04q16c) 稠密快照。对相同三个输入位置和三步生成，核对同一命令两卡贡献之和、各卡输出、精度、形状、实际后端和调用次数。张量非零误差记 WARNING，缺失或非法证据判失败。模型最终输出另与 TP1 逐请求分级比对。
+- [Python 专项](../../test/distributed/run_worker_sum.py)通过[后台启动器](../../test/distributed/launch_qwen35_process.sh)的 `--worker-sum-only` 进入。[模拟模式](../../project/TODO.md#tp-04q16a)添加 `--fixtures-only`，设备模式指定已有构建目录、编译架构和模型目录，分别运行 [Qwen3](../../project/TODO.md#tp-04q16b) 和 [Qwen3.5](../../project/TODO.md#tp-04q16c) 稠密快照。对相同三个输入位置和三步生成，核对同一命令各卡贡献之和、各卡输出、精度、形状、实际后端和调用次数。默认双卡按原精度相加。`--world 4` 用 FP64 累加后一次转换为输出精度，另行统计各卡输出与 Rank 0 的差异，区分归约顺序的影响和卡间结果不一致。张量非零误差记 WARNING，缺失或非法证据判失败。模型最终输出另与 TP1 逐请求分级比对。
 
 <a id="forward-plan"></a>
 
@@ -2409,6 +2420,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [C++ 协调器](../../src/distributed/process_group.cpp)将[卸载操作](../../src/distributed/executor_protocol.h)放在公共控制帧头，线上正文长度为零。加载回滚也走该帧。正常卸载前停止接单并完成请求收尾，卸载和关闭进程分两步执行。
 - [C++ Worker](../../tools/src/tp_worker.cpp)仅在本卡把卸载帧转换为执行器操作。[本卡执行器管理](../../src/distributed/executor_worker.cpp)在修改状态前拒绝重复加载及仍有活动请求的卸载。所有参与卡在原指令上[一致确认忙碌](../../src/distributed/executor_failure.h)后，保留原模型和请求。应答不齐、部分成功、卸载中途出错或回滚不确定均隔离，禁止自动重发。空闲卸载在本卡执行器和托管资源清理后确认，后续加载创建新实例。
+- [C++ 执行器](../../src/distributed/executor_worker.cpp)清理前明确报告未支持该操作时，由 [Worker](../../tools/src/tp_worker.cpp)返回操作拒绝帧。[进程组](../../src/distributed/process_group.cpp)按指令、会话和连接逐卡校验。仅全部为无请求、无资源变更信息的操作级不支持时，[生成控制](../../src/distributed/process_generation.cpp)保留原组并向调用方报告拒绝。应答混合、缺失或清理中途失败仍隔离。用 [Python 跨模型用例](../../test/distributed/run_model_contract.py)核对原请求后续生成和各卡实收的混排帧。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--model-lifetime-only`。追加 `--fixtures-only` 用 [Python](../../test/distributed/run_model_lifetime.py) 验证合成报文和重载记录。用 `--build` 指向已有产物运行 [C++ 主机检查](../../test/distributed/model_lifetime_check.cpp)。再提供 `--model` 与 `--architecture` 使用可见设备 0 和 1，分别在单卡和双卡执行[忙碌后续算](../../project/TODO.md#tp-04q3c)、[重载隔离](../../project/TODO.md#tp-04b5a)和卸载后心跳检查。C++ 以实际返回的各行分数复核贪心采样，Python 核对两轮进度记录、词表、逐卡 PID 和关闭结果。
 
 <a id="executor-pending"></a>

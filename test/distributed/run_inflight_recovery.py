@@ -15,6 +15,8 @@ from weaveinfer.qwen3_process_session import GenerationInterrupted
 from weaveinfer.util import make_normal_llm_model, make_normal_parser
 
 DEVICE = ("prefill_tp1", "prefill_tp2", "decode_tp1", "decode_tp2")
+LONG_PREFILL = ("prefill_4096_tp1", "prefill_4096_tp2")
+FAULT_POSITION = 4096
 TERMINAL = ("interrupt_silent", "interrupt_length", "interrupt_eos", "interrupt_stop",
             "cleanup_length", "cleanup_eos", "cleanup_stop")
 TRACE = ("restart", "interruption", "no_chunk", "late", "skip_begin", "wrong_generation", "replay")
@@ -59,7 +61,11 @@ def check_trace(events, decode, tokens, length):
 
 def exercise(config, tp, decode, row, fixture_root=None):
     """/** 在正式入口完成对照后，仅对本次专用协调器的直接子进程注入一次退出。 */"""
-    prompt = dict(token_ids=[1 + i % 12 for i in range(129 if decode else 1025)],
+    length = 129 if decode else 1025
+    if row["case"] in LONG_PREFILL:
+        # 留出第二块供在途注入。实际故障点由首代前向完成记录判定。
+        length = 2 * FAULT_POSITION
+    prompt = dict(token_ids=[1 + i % 12 for i in range(length)],
                   max_new_tokens=16 if decode else 4, seed=0, temperature=0, top_k=0, top_p=1,
                   eos_token_ids=[], trace_top5=True)
     with make_normal_llm_model(config) as model:
@@ -118,6 +124,10 @@ def exercise(config, tp, decode, row, fixture_root=None):
                 _, _, gen, event, phase, start, count, _, _, position, _, token = line.split()
                 progress.append((int(gen), event, phase, int(start), int(count), int(position), int(token)))
             check_trace(progress, decode, tokens, len(prompt["token_ids"]))
+            if row["case"] in LONG_PREFILL:
+                completed = [e[3:6] for e in progress if e[:3] == (1, "forward", "prefill")]
+                require(completed == [(0, FAULT_POSITION, FAULT_POSITION)],
+                        f"wrong confirmed Prefill range before failure: {completed}")
     row["forced_stops"] = verify_stops(session.output, before["workers"], row["victim"])
     row["shutdown"] = session.shutdown
     require(session.process_group_reaped and session.shutdown["shutdown_complete"] and
@@ -254,8 +264,36 @@ def terminal_handoff(directory, name, row):
         require(model.session.process_group_reaped, "worker group not reaped")
 
 
+def stale_prefill(directory, row):
+    """/** 同一次非流式提交跨组重算后，只改变结果中的 Worker 身份，旧组终帧不得交付。 */"""
+    root = directory / "resident_load_dp_wr_retry_stale"
+    root.mkdir()
+    (root / "trigger").touch()
+    (root / "resume").touch()
+    with environment():
+        config = factory(root, 2, "--worker-restart-limit", "1", "--worker-restart-interval-ms", "0")
+        with make_normal_llm_model(config) as model:
+            session = model.session
+            row["before"] = session.ready
+            row["loads"] = []
+            session.load_observer = row["loads"].append
+            try:
+                model.generate(request())
+            except RuntimeError as error:
+                row["after"] = session.ready
+                row["rejected"] = str(error)
+                require(session.ready["worker_epoch"] == 1 and row["before"]["workers"] != session.ready["workers"]
+                        and "wrong worker generation in response" in str(error) and model.state == "failed",
+                        f"unexpected recovery failure: {error}")
+            else:
+                raise AssertionError("delivered stale result for recomputed request")
+        require(session.process_group_reaped, "stale group not reaped")
+
+
 def fixture(directory, name, row):
     """/** 模拟服务路径使用独立的子进程和模型工厂，不加载模型或运行设备检查。 */"""
+    if name == "retry_stale":
+        return stale_prefill(directory, row)
     if name in TERMINAL:
         return terminal_handoff(directory, name, row)
     if name in STOPS:
@@ -275,11 +313,12 @@ def probe(args, directory, row, *, peer=False):
     """/** 显式设备模式使用已有构建产物。只启用进度诊断，不改变前向和恢复逻辑。 */"""
     tp = int(row["case"][-1])
     build = args.build.resolve()
+    budget, chunk = (FAULT_POSITION, FAULT_POSITION) if row["case"] in LONG_PREFILL else (128, 32)
     config = make_normal_parser("process").parse_args([
         str(args.model.resolve()), "--tp-backend", "process", "--tp", str(tp),
         "--tp-output", str(directory / "logs"), "--tp-binary", str(build / "weaveinfer_tp_generate"),
         "--tp-worker", str(build / "weaveinfer_tp_worker"), "--tp-timeout", "600",
-        "--max_batch", "2", "--max_batched_tokens", "128", "--chunked_prefill_size", "32",
+        "--max_batch", "2", "--max_batched_tokens", str(budget), "--chunked_prefill_size", str(chunk),
         "--prefix-cache", "false", "--worker-restart-limit", "1", "--worker-restart-interval-ms", "1000"])
     config.command = "serve"
     row["backend"] = f"process/TP{tp}/eager"
@@ -291,5 +330,6 @@ def probe(args, directory, row, *, peer=False):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("分块输入与解码中的工作组恢复", (*DEVICE, *TRACE, *STOPS, *TERMINAL), (), DEVICE, fixture, audit,
+    raise SystemExit(run_suite("分块输入与解码中的工作组恢复", (*DEVICE, *TRACE, *STOPS, *TERMINAL, "retry_stale"), (),
+                               (*DEVICE, *LONG_PREFILL), fixture, audit,
                                probe=probe, device_backend="process/TP1、TP2"))

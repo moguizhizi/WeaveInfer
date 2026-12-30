@@ -101,7 +101,8 @@ def main():
             if devices:
                 build = args.build.resolve()
                 command = [str(build / "weaveinfer_qwen35_group_check"), str(build / "weaveinfer_tp_worker"),
-                           str(args.model.resolve()), *map(str, selected)]
+                           str(args.model.resolve()), *map(str, selected), "--long-mixed"]
+                row["chunk_shape"] = [1, 512]
                 data = run_case(name, command, out, 600)
                 row["command"] = data["command"]
             else:
@@ -109,6 +110,12 @@ def main():
             row["evidence"] = data
             try:
                 verify(data, selected)
+                if devices:
+                    samples = data.get("chunk_samples")
+                    if (data.get("chunk_progress") != [[i, 3, 1, 512, 4] for i in range(world)]
+                            or data.get("cleared") is not True or not isinstance(samples, list) or len(samples) != 2
+                            or any(type(token) is not int or not 0 <= token < data["vocab"] for token in samples)):
+                        raise ValueError("wrong mixed progress, sampling or cache clear")
             except ValueError as error:
                 if not fault:
                     raise

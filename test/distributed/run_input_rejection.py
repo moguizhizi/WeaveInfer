@@ -3,7 +3,7 @@
 
 import struct
 
-from run_process_tp import run_case
+from run_process_tp import run_case, worker_result_lines
 from run_qwen35_batch import run_suite
 
 HOST = ("middle", "tail", "all", "unproven", "scope", "generation", "written", "native", "unknown",
@@ -85,7 +85,7 @@ def probe(args, directory, row, *, peer=False):
 
 def verify_device(directory, name, output, row):
     """/** 只接受未受影响的两个请求各一次续算。检查器已对照各自实际分数的贪心 ID。 */"""
-    lines = output.splitlines()
+    lines = worker_result_lines(output.splitlines())
     if len(lines) != 3 or lines[-1] != f"CHECKED {name}":
         raise ValueError("missing release or shutdown")
     results = {}

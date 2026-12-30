@@ -494,6 +494,11 @@ bool ProcessGeneration::Run(const ExecutorCommand &cmd, const GenerationInput &i
             if (result.size() != 1) throw std::runtime_error("missing single verification result");
             reply = std::move(result.front());
         } else reply = backend.submit(cmd, input);
+    } catch (const CacheClearRejected &error) {
+        if (cmd.op == ExecutorOp::ClearCache && error.origin && error.origin->op == cmd.op &&
+            error.confirmedRanks == participants)
+            uncertain = false;
+        throw;
     } catch (const ModelBusy &busy) {
         if (cmd.op == ExecutorOp::UnloadModel && busy.origin && busy.origin->op == cmd.op &&
             busy.confirmedRanks == participants)
@@ -742,7 +747,9 @@ RequestLifecycle ProcessGeneration::Prepare(const std::vector<uint32_t> &prompt,
     }
 
     // 上下文和生成长度是独立的执行能力约束，不影响输入本身的最低驻留量。
-    if (prompt.empty() || !options.maxNewTokens || prompt.size() + uint64_t(options.maxNewTokens) - 1 > contextLimit)
+    if (!options.maxNewTokens)
+        throw std::invalid_argument("invalid generation length: max_new_tokens must be positive");
+    if (prompt.size() + uint64_t(options.maxNewTokens) - 1 > contextLimit)
         throw std::invalid_argument("invalid generation length: prompt + max_new_tokens - 1 exceeds context_limit=" + std::to_string(contextLimit));
     if (prompt.size() > protocol::kMaxInlinePromptTokens)
         throw std::invalid_argument("prompt exceeds process message capacity");
@@ -783,6 +790,10 @@ uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
         throw;
     }
     lastOrder = order;
+    // 只在正式插入成功后记录。故障复测须区分已发送、已入队和尚未提交首批计算。
+    if (TraceGenerationProgress())
+        std::fprintf(stderr, "WEAVEINFER_GENERATION_QUEUED %s %u %llu\n", uuid.c_str(), sequence,
+                     static_cast<unsigned long long>(order));
     return order;
 }
 

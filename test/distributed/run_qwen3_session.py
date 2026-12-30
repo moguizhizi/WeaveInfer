@@ -12,6 +12,7 @@ import sys
 import threading
 import uuid
 
+from generation_alignment import compare_token_ids
 from run_process_tp import ROOT, capture, save_report
 from run_qwen3_prefill import compare_logits, make_model, require, report_error
 from run_qwen3_generation import candidates, replay_tasks
@@ -45,11 +46,16 @@ def main():
     parser.add_argument("--custom-allreduce", action="store_true")
     parser.add_argument("--prefix-cache", action="store_true")
     parser.add_argument("--devices", default="0,1")
+    parser.add_argument("--paged-sampling", action="store_true",
+                        help="实测一页加一个位置的固定种子采样、前缀复用、图回放取消和续算")
     parser.add_argument("--output", type=Path, default=ROOT / "test/distributed/results")
     args = parser.parse_args()
     devices = [int(value) for value in args.devices.split(",")]
-    if len(devices) != 2 or min(devices) < 0 or len(set(devices)) != 2:
-        parser.error("requires two distinct GPUs")
+    if args.paged_sampling and not (args.model and args.prefix_cache and args.cuda_graph):
+        parser.error("--paged-sampling requires --model, --prefix-cache and --cuda-graph")
+    counts = (1, 2) if args.paged_sampling and not args.custom_allreduce else (2,)
+    if len(devices) not in counts or min(devices) < 0 or len(set(devices)) != len(devices):
+        parser.error("requires two distinct GPUs or a single GPU for --paged-sampling")
     output = args.output.resolve() / (datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_session_" + uuid.uuid4().hex[:8])
     output.mkdir(parents=True)
     specs = [("real", {})] if args.model else [(dtype, dict(dtype=dtype)) for dtype in ("F16", "BF16", "F32")]
@@ -59,7 +65,7 @@ def main():
         git_status=capture(["git", "status", "--short"]), seed=123, warmup=0, iterations=1, repeats=1,
         gpu=capture(["nvidia-smi", "--query-gpu=name,driver_version", "--format=csv,noheader"]),
         cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES"), devices=devices,
-        expected_case_count=len(specs)*(16 if args.cuda_graph else 14),
+        expected_case_count=7 if args.paged_sampling else len(specs)*(16 if args.cuda_graph else 14),
         execution="decode_cuda_graph" if args.cuda_graph else "eager",
         custom_allreduce=args.custom_allreduce, graph_warmup_per_request=1 if args.cuda_graph else 0, prefix_cache=args.prefix_cache, kv_cache="FT FP16 paged KV + shared prefix pages",
         report_title="Qwen3 persistent session correctness",
@@ -85,12 +91,17 @@ def main():
                      ("stream_A", base), ("stream_seeded", dict(base, temperature=0.8, top_k=5, top_p=0.9))]
             if args.cuda_graph:
                 tasks += [("cancel_after_graph", dict(base, max_new_tokens=32)), ("A_after_graph_cancel", base)]
+            if args.paged_sampling:
+                # 首个请求提供实际页长。图回放取消后再流式重放同一跨页请求。
+                commands = dict(tasks)
+                tasks = [(key, commands[key]) for key in ("A", "seeded", "seeded_repeat", "cancel_after_graph",
+                                                         "A_after_graph_cancel", "stream_seeded")]
             previous = {}
             with Qwen3ProcessSession(args.generate, args.worker, model, args.devices, directory / "session", trace=True, cuda_graph=args.cuda_graph, custom_allreduce=args.custom_allreduce, prefix_cache=args.prefix_cache) as session:
                 for task_name, request in tasks:
                     path = directory / task_name
                     path.mkdir()
-                    metrics = dict(max=0.0, sum=0.0, count=0, failed=0)
+                    metrics = dict(max=0.0, sum=0.0, count=0, failed=0, numeric_warnings=[])
                     refs = []
                     row = dict(case=f"{name}/{task_name}", backend=BACKEND, status="FAIL", reason="",
                                dtype=spec.get("dtype", "model"), layers=config["num_hidden_layers"],
@@ -99,6 +110,11 @@ def main():
                         if task_name == "eos_first":
                             require("A" in previous, "first request failed; cannot determine EOS")
                             request = dict(base, eos_token_ids=[previous["A"]["token_ids"][0]])
+                        paged = args.paged_sampling and "seeded" in task_name
+                        if paged:
+                            page = previous["A"]["graph"][0]["prefix_cache"]["page_len"]
+                            require(page > 0, "missing actual KV page length")
+                            request = dict(request, token_ids=[4] * page + [7])
                         row.update(prompt_tokens=len(request["token_ids"]), max_new_tokens=request["max_new_tokens"])
                         if task_name == "cancel_after_graph":
                             event, received = threading.Event(), []
@@ -106,20 +122,23 @@ def main():
                                 received.append(token)
                                 if len(received) == 2:
                                     event.set()
-                            before = session._graph_state[0]['replays']
+                            before = [g["replays"] for g in session._graph_state]
                             try:
                                 session.generate(request, cancel_event=event, on_token=on_token)
                             except GenerationCancelled as error:
-                                require(len(received) >= 2 and error.report['graph'][0]['replays'] > before,
-                                        'cancellation did not exercise captured graph')
+                                after = [g["replays"] for g in error.report["graph"]]
+                                require(len(received) >= 2 and len(before) == len(after) == len(devices) and
+                                        all(b > a for a, b in zip(before, after)),
+                                        "cancellation did not exercise every captured graph")
                                 baseline = previous['A']
                                 checked = min(len(received), len(baseline['token_ids']))
                                 require(received[:checked] == baseline['token_ids'][:checked],
                                         'cancelled graph changed output prefix')
+                                row.update(atol=0.05 if args.prefix_cache else 0, rtol=0.01 if args.prefix_cache else 0)
                                 for index in range(checked):
                                     compare_logits(error.report['steps'][index]['logits'], baseline['steps'][index]['logits'],
                                                    metrics, f'cancel_after_graph/step-{index}',
-                                                   0.05 if args.prefix_cache else 0, 0.01 if args.prefix_cache else 0)
+                                                   row["atol"], row["rtol"])
                                 row.update(status="PASS", graph=error.report['graph'],
                                            reason="cancelled after graph replay; workspace/KV released")
                             else:
@@ -138,8 +157,15 @@ def main():
                             try:
                                 session.generate(request)
                             except GenerationRejected as error:
-                                require("generation length" in str(error), "wrong rejection: " + str(error))
-                                row.update(status="PASS", reason="invalid length rejected; session reusable")
+                                expected = ("invalid prompt length" if task_name == "reject_empty" else
+                                            "invalid generation length: max_new_tokens must be positive")
+                                require(str(error) == expected, "wrong rejection: " + str(error))
+                                cache = error.report.get("cache_after_error", [])
+                                require(error.report.get("reusable") is True and error.report.get("steps") == [] and
+                                        len(cache) == len(devices) and all(not state["active"] and
+                                        state["tokens"] == state["capacity"] == state["device_bytes"] == 0
+                                        for state in cache), "rejected request retained active KV or generated tokens")
+                                row.update(status="PASS", reason=expected, cache_after_error=cache)
                             else:
                                 raise AssertionError("invalid request accepted")
                         else:
@@ -152,6 +178,19 @@ def main():
                                         "missing confirmed GPU sampling steps")
                                 row["gpu_sampling_steps"] = report["gpu_sampling_steps"]
                             row.update(execution=report.get("execution"), graph=report.get("graph"))
+                            if paged:
+                                reused = 0 if task_name == "seeded" else page
+                                states = [g["prefix_cache"] for g in report["graph"]]
+                                require(len(states) == len(devices) and all(
+                                    state["page_len"] == page and state["last_reused_tokens"] == reused and
+                                    state["last_computed_tokens"] == page + 1 - reused and not state["active_pages"]
+                                    for state in states), "incorrect per-rank prefix progress or leaked pages")
+                                row.update(reused_tokens=reused, token_ids=report["token_ids"])
+                                if reused:
+                                    # 此处核对固定种子的复现，单卡强制回放的分数不作为自由生成序列。
+                                    row["generation"] = compare_token_ids(report["token_ids"],
+                                                                          previous["seeded"]["token_ids"],
+                                                                          request["max_new_tokens"])
                             if args.custom_allreduce:
                                 ar = report['graph'][0]['allreduce']
                                 row.update(backend='qwen3_process/custom-ipc-fp32-tp2+nccl-large',
@@ -181,6 +220,7 @@ def main():
                                 reference = prefill(config, tensors, prefix) if tensors is not None else replay["results"][index]["logits"]
                                 refs.append(dict(token_ids=prefix[:], logits=reference))
                                 atol, rtol = (0.008, 0.008) if tensors is not None else (0.05, 0.01)
+                                row.update(atol=atol, rtol=rtol)
                                 compare_logits(step["logits"], reference, metrics, f"{task_name}/step-{index}", atol, rtol)
                                 prefix.append(report["token_ids"][index])
                             row.update(status="PASS", generated_tokens=len(report["token_ids"]), finish_reason=report["finish_reason"])
@@ -191,7 +231,12 @@ def main():
                         if metrics["count"]:
                             row.update(max_abs_error=metrics["max"] if math.isfinite(metrics["max"]) else "inf",
                                 mean_abs_error=metrics["sum"]/metrics["count"] if math.isfinite(metrics["sum"]) else "inf",
-                                failed_elements=metrics["failed"])
+                                failed_elements=metrics["failed"], compared_elements=metrics["count"],
+                                numeric_status="FAIL" if not math.isfinite(metrics["max"]) else
+                                               "WARNING" if metrics["failed"] else "PASS")
+                        if metrics["numeric_warnings"]:
+                            row["numeric_warnings"] = metrics["numeric_warnings"]
+                            row["reason"] = (row["reason"] + " " + metrics["numeric_warnings"][0]).strip()
                         rows.append(row)
                         save_report(output, rows, metadata)
             closed = session.state == "closed" and session.shutdown is not None and session.shutdown.get("shutdown_complete") is True

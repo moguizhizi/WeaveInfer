@@ -1,4 +1,5 @@
 // 通过正式进程组检查同一卡上的请求交替、批次换序与旧代次重复收尾。
+#include "distributed/context_limit.h"
 #include "distributed/decode_graph_plan.h"
 #include "distributed/executor_batch.h"
 #include "distributed/executor_protocol.h"
@@ -521,7 +522,7 @@ void RejectedPlan(const std::string &name) {
     bool local = true;
     if (name == "zero") a.count = 0;
     else if (name == "overflow") a.count = UINT32_MAX;
-    else if (name == "limit") a.start = 2048;
+    else if (name == "limit") a.start = kMaxProcessPositions;
     else if (name == "phase") a.phase = static_cast<Phase>(2);
     else {
         local = false;
@@ -636,7 +637,11 @@ void PreemptProtocol(const std::string &name) {
         frame.at(frame.size() - 16) ^= 1;
         Reject([&] { protocol::DecodeCommand(frame); });
     } else if (name == "pause_limit") {
-        cmd.release->computed = 2049;
+        // 释放帧只检查协议上界。模型的实际上下文限制由请求准入时核对。
+        cmd.release->computed = kMaxProcessPositions;
+        const auto boundary = protocol::DecodeCommand(protocol::EncodeCommand(cmd));
+        Check(boundary.release && *boundary.release == *cmd.release, "lost maximum release progress");
+        ++cmd.release->computed;
         Reject([&] { protocol::EncodeCommand(cmd); });
     } else if (name == "pause_generation") {
         ++cmd.key.generation;

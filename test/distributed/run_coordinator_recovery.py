@@ -3,6 +3,9 @@
 
 import http.client
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from pathlib import Path
 import socket
 import threading
@@ -10,6 +13,7 @@ from unittest.mock import patch
 
 from run_expert_coordinator import stop_coordinator
 from run_http_admission import call, require
+from run_mixed_recovery import progress
 from run_qwen35_batch import run_suite
 from run_worker_recovery import wait
 from weaveinfer.qwen3_process_server import ChatHTTPServer, ChatService
@@ -63,6 +67,54 @@ def break_submission(server, session, payload, row):
     require(row.get("sent_bytes", 0) > 4 and status == 503 and "error" in result, "unknown outcome replayed")
 
 
+def queued(output):
+    """/** 返回本会话成功入队的 UUID 和顺序。在线读取时忽略写入中的最后一行。 */"""
+    with (output / "native.stderr.log").open(errors="replace") as log:
+        return [(parts[1], int(parts[2]), int(parts[3])) for line in log
+                if line.startswith("WEAVEINFER_GENERATION_QUEUED ") and line.endswith("\n")
+                for parts in [line.split()]]
+
+
+def interrupt_pending(server, session, payload, row):
+    """/**
+     * 单运行名额下，按 C++ 进度锁定一个尚未采样的长输入和一个排队请求。
+     * @param server 独占的回环 HTTP 服务。
+     * @param session 只允许终止本用例创建且核实过身份的协调进程。
+     * @param payload 固定的非流式请求，长输入由副本扩展。
+     * @param row 保存原生进度和两份独立的 HTTP 故障回执。
+     */"""
+    def partial():
+        traces = progress(session.output)
+        return len(traces) == 1 and any(e[1:3] == ("forward", "prefill") and 0 < e[5] < 1200
+                                       for e in next(iter(traces.values())))
+
+    long_input = dict(payload, messages=[dict(role="user", content=" alpha" * 1400)])
+    with ThreadPoolExecutor(max_workers=2) as clients:
+        first = clients.submit(call, server, "prefill", long_input)
+        wait(lambda: partial() or first.done(), "confirmed partial Prefill")
+        require(not first.done(), "first request already ended")
+        second = clients.submit(call, server, "queued", payload)
+        wait(lambda: len(queued(session.output)) >= 2 or second.done() or first.done(), "second native enqueue")
+        require(not first.done() and not second.done() and not session.worker_recovering
+                and not session.coordinator_fault(), "not two healthy pending requests")
+        stop_coordinator(session)
+        for name, future in (("prefill", first), ("queued", second)):
+            status, response = future.result()
+            row[name] = response
+            require(status == 503 and "error" in response and "choices" not in response,
+                    f"{name} missing unique interruption")
+
+    arrivals = row["arrivals"] = queued(session.output)
+    traces = row["progress"] = progress(session.output)
+    require(len(arrivals) == 2 and arrivals[0][1] != arrivals[1][1] and
+            [order for _, _, order in arrivals] == [1, 2] and set(traces) == {arrivals[0][0]},
+            "wrong queued identities or request already scheduled")
+    steps = traces[arrivals[0][0]]
+    require(any(e[1] == "forward" for e in steps) and
+            all(e[0] == 1 and e[1] in ("submit", "forward") and e[2] == "prefill" and e[6] == -1 for e in steps),
+            "Prefill did not stop before first sample")
+
+
 def exercise(server, pool, dp, row):
     """/** 首次中断后核对新组就绪，第二次发送中断耗尽限额。健康副本须能独立完成请求。 */"""
     payload = dict(model="qwen35", messages=[dict(role="user", content="Count from one to one hundred.")],
@@ -77,7 +129,10 @@ def exercise(server, pool, dp, row):
         require(status == 200 and answer["choices"][0]["message"]["content"] and
                 answer["usage"]["completion_tokens"] > 0, "no generated output")
 
-    interrupt_stream(server, old, payload, row)
+    if row["case"] == "pending_tp2":
+        interrupt_pending(server, old, payload, row)
+    else:
+        interrupt_stream(server, old, payload, row)
     if peer:
         generate("independent")
         require(pool.replicas[0].session is old, "missed isolation window")
@@ -106,18 +161,20 @@ def exercise(server, pool, dp, row):
 
 def probe(args, directory, row, *, peer=False):
     """/** 独占本轮生成的协调进程和 HTTP 端口，按正式服务参数启动真实分词器和模型。 */"""
-    tp = 4 if row["case"] == "tp4" else 1
-    dp = 1 if tp == 4 else int(row["case"][-1])
+    pending = row["case"] == "pending_tp2"
+    tp = 2 if pending else 4 if row["case"] == "tp4" else 1
+    dp = 1 if tp > 1 else int(row["case"][-1])
     build = args.build.resolve()
     options = row["options"] = [
         str(args.model.resolve()), "--tp-backend", "process", "--tp", str(tp), "--dp", str(dp),
         "--dp-routing", "round_robin", "--dp-restart-limit", "1", "--dp-restart-interval-ms", "0",
         "--tp-output", str(directory / "logs"), "--tp-binary", str(build / "weaveinfer_tp_generate"),
-        "--tp-worker", str(build / "weaveinfer_tp_worker"), "--tp-timeout", "180", "--max_batch", "2",
+        "--tp-worker", str(build / "weaveinfer_tp_worker"), "--tp-timeout", "180", "--max_batch", "1" if pending else "2",
         "--max_batched_tokens", "128", "--chunked_prefill_size", "64", "--prefix-cache", "false"]
     config = make_normal_parser("process").parse_args(options)
     config.command = "serve"
-    with make_normal_llm_model(config) as pool:
+    trace = patch.dict(os.environ, WEAVEINFER_GENERATION_PROGRESS_TRACE="1") if pending else nullcontext()
+    with trace, make_normal_llm_model(config) as pool:
         require(len(pool.replicas) == dp and all(r.ready["backend"] == f"qwen35_process_tp{tp}_eager" and
                 [w["device"] for w in r.ready["workers"]] == list(range(i * tp, (i + 1) * tp))
                 for i, r in enumerate(pool.replicas)),
@@ -145,6 +202,14 @@ def audit(directory, dp, output, row):
     dispatch = [json.loads(p.read_text()) for p in output.glob("dispatch-*.json")]
     row["dispatch"] = dispatch
     expected = dict(partial=0, resumed=0, broken=0)
+    if row["case"] == "pending_tp2":
+        expected = dict(prefill=0, queued=0, resumed=0, broken=0)
+        original = [key for key, _, _ in row["arrivals"]]
+        submitted = [key for log in output.rglob("native.stderr.log") for key, _, _ in queued(log.parent)]
+        require(len(submitted) == 3 and len(set(submitted)) == 3 and set(submitted) == {
+            e["uuid"] for e in http if e["id"] != "broken"}, "missing or replayed native enqueue")
+        require(original == [next(e["uuid"] for e in http if e["id"] == label) for label in ("prefill", "queued")],
+                "interrupted UUID mismatch")
     if dp == 2:
         expected.update(independent=1, peer=1, survived=1)
     indexed = {r["uuid"]: r for r in dispatch}
@@ -155,7 +220,7 @@ def audit(directory, dp, output, row):
     for event in http:
         label = event["id"]
         entry = indexed[event["uuid"]]
-        failure = label in ("partial", "broken")
+        failure = label in ("partial", "broken", "prefill", "queued")
         require(entry["dp_rank"] == expected[label] and entry["status"] == ("FAIL" if failure else "PASS") and
                 event["status"] == (503 if failure else 200), "wrong dispatch or terminal status")
         if label == "broken":
@@ -167,6 +232,6 @@ def audit(directory, dp, output, row):
 
 if __name__ == "__main__":
     # world 用于选择每个副本的 TP 宽度，DP2 另需第二张专用卡。
-    widths = {"dp1": 1, "dp2": 1, "tp4": 4}
+    widths = {"dp1": 1, "dp2": 1, "tp4": 4, "pending_tp2": 2}
     raise SystemExit(run_suite("真实 HTTP 协调进程故障与重建", (), (), tuple(widths), None, audit,
                                device_worlds=widths, device_backend="Qwen3.5 HTTP/Eager", probe=probe))

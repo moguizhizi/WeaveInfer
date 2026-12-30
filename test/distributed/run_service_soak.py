@@ -20,7 +20,7 @@ from weaveinfer.qwen3_process_session import Qwen3ProcessSession
 
 @contextmanager
 def endpoint(args, directory, world, row, *, request_log, snapshot_tokens=None, max_context_length=-1,
-             environment=None):
+             environment=None, worker_recovery=False):
     """/** 建立独占的正式常驻会话和本地 HTTP 端口，在模型卸载后逐卡检查退出情况。 */"""
     from transformers import AutoTokenizer
 
@@ -31,6 +31,8 @@ def endpoint(args, directory, world, row, *, request_log, snapshot_tokens=None, 
     options = row["options"] = dict(online=True, prefix_cache=True, max_batch=4, max_batched_tokens=512,
                                     chunked_prefill_size=256, request_log=request_log, timeout=180,
                                     snapshot_tokens=snapshot_tokens, max_context_length=max_context_length)
+    if worker_recovery:
+        options.update(worker_restart_limit=1, worker_restart_interval_ms=1000)
     with Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker",
                              model, devices, directory / "session", environment=environment, **options) as session:
         row["ready"] = session.ready

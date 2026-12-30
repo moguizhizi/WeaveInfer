@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""通过生产进程入口验证FT分页前缀、页面共享、淘汰及生命周期；仅使用已有产物。"""
+"""通过生产进程入口验证分页前缀及生命周期。仅显式请求执行顺序检查时构建独立测试 Worker。"""
 
 import argparse
 import copy
@@ -9,6 +9,7 @@ import math
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import uuid
 
@@ -256,6 +257,136 @@ def verify_tp_execution(report, tasks, config, world, graph, custom, page_size, 
     return ar
 
 
+def build_order_worker(build, directory):
+    """/**
+     * 在旧指令合并的初始化和首批计算之间插入拒绝检查，保留原始执行器和计算入口。
+     * @param build 服务器上已构建正式目标的 Ninja 目录。
+     * @param directory 本次独立运行目录，编译和链接只在其内生成新产物。
+     * @return 测试 Worker 路径。无法确认插入位置或链接对象时停止测试。
+     */"""
+    from run_hicache_cancel import ninja_probe_options
+    header = ROOT / 'src/distributed/qwen3_compat.h'
+    source = header.read_text()
+    call = '        auto scores = Submit(item, std::move(input), std::nullopt, device);'
+    require(source.count(call) == 1, 'cannot locate Qwen3 submit')
+    # 仅当前缀测试的有状态首次前向经过这里。两侧共用同一个执行器和请求上下文。
+    before = r"""
+        auto reject = [&](BatchItem row, ExecutorCode code, uint32_t expected) {
+            BatchInput plan{{row}};
+            if (row.phase == Phase::Decode)
+                plan.localTokens = std::make_shared<const std::vector<uint32_t>>(1, 1);
+            auto result = executor->ExecuteBatch(std::move(plan));
+            const auto *error = std::get_if<ExecutorError>(&result);
+            if (!error || error->code != code || error->scope != ErrorScope::Request ||
+                !error->key || !(*error->key == row.key))
+                throw std::runtime_error("Qwen3 invalid order escaped request-level rejection");
+            auto state = sync_worker::Require(executor->QueryState(
+                {QueryScope::Request, item.key.uuid, item.key.generation}));
+            if (!state.request || !(state.request->key == item.key) || state.request->tokens != expected)
+                throw std::runtime_error("Qwen3 rejected batch changed active progress");
+        };
+        if (phase == Phase::Prefill) {
+            auto early = item;
+            early.phase = Phase::Decode;
+            early.count = 1;
+            reject(early, ExecutorCode::INVALID_STATE, item.start);
+            auto stale = item;
+            ++stale.key.generation;
+            reject(stale, ExecutorCode::GENERATION_MISMATCH, item.start);
+        }
+"""
+    after = r"""
+        if (phase == Phase::Prefill) {
+            reject(item, ExecutorCode::INVALID_STATE, item.start + item.count);
+            std::fprintf(stderr, "QWEN3_ORDER_OK %d %u %u\n", int(::getpid()), item.start, item.count);
+        }
+"""
+    overlay = directory / 'distributed'
+    overlay.mkdir()
+    (overlay / header.name).write_text(source.replace(call, before + call + after))
+    options, link = ninja_probe_options(build, '/tools/src/tp_worker.cpp')
+    objects = [arg for arg in link if arg.endswith('/tools/src/tp_worker.cpp.o')]
+    require(len(objects) == 1 and link.count('-o') == 1, 'ambiguous Worker link command')
+    obj, worker = directory / 'order.o', directory / 'order-worker'
+    # 仅在隔离用例里改动已算完的第一条 Decode 回复序号。设备集合通信和正式 Worker 不变。
+    native = ROOT / 'tools/src/tp_worker.cpp'
+    send = '            Send(kWorkerFd, {response, session, sequence, std::move(payload)}, deadline);'
+    worker_source = native.read_text()
+    require(worker_source.count(send) == 1, 'cannot locate Worker response')
+    stale = r"""
+            if (rank == 1 && message.kind == Kind::DecodeQwen3 &&
+                std::getenv("WEAVEINFER_TEST_STALE_QWEN3")) {
+                std::fprintf(stderr, "QWEN3_STALE_REPLY %d %llu\n", int(::getpid()), (unsigned long long)sequence);
+                Send(kWorkerFd, {response, session, sequence - 1, std::move(payload)}, deadline);
+                continue;
+            }
+"""
+    probe = directory / native.name
+    probe.write_text(worker_source.replace(send, stale + send))
+    compile_args = [link[0], '-I' + str(directory), *options, '-I' + str(header.parent),
+                    '-iquote', str(native.parent), '-c', str(probe), '-o', str(obj)]
+    link[link.index(objects[0])] = str(obj)
+    link[link.index('-o') + 1] = str(worker)
+    (directory / 'order-build.txt').write_text(
+        'cd ' + shlex.quote(str(build)) + '\n' + shlex.join(compile_args) + '\n' + shlex.join(link) + '\n')
+    for command in (compile_args, link):
+        subprocess.run(command, cwd=build, check=True)
+    return worker
+
+
+def verify_order(directory, report):
+    """/**
+     * 逐进程核对每次真实首批的拒绝证据，检查冷启动和恢复后均覆盖。
+     * @param directory 具有独立测试 Worker 日志的运行目录。
+     * @param report 正式协调器返回的进程身份和各卡实际计算区间。
+     * @return 各卡校验次数。缺失、重复或区间不符均失败。
+     */"""
+    observed = {w['pid']: [] for w in report['workers']}
+    for line in (directory / 'prefix.stderr.log').read_text().splitlines():
+        if line.startswith('QWEN3_ORDER_OK '):
+            pid, start, count = map(int, line.split()[1:])
+            observed[pid].append((start, count))
+    for worker in report['workers']:
+        states = [result['graph'][worker['rank']]['prefix_cache']
+                  for result in report['results'] if result['op'] == 'begin']
+        expected = [(s['last_reused_tokens'], s['last_computed_tokens']) for s in states]
+        require(any(not start for start, _ in expected) and any(start for start, _ in expected)
+                and observed[worker['pid']] == expected, f"missing or wrong order checks on {worker}")
+    return [len(rows) for rows in observed.values()]
+
+
+def verify_stale_reply(args, worker, directory, model):
+    """/**
+     * 用独立 TP 组向正式协调器提交乱序应答，确保失效分片未交付且进程组已回收。
+     * @param args 已校验的检查程序与本机设备参数。
+     * @param worker 带有过期序号开关的独立测试进程，仅对当前子进程启用。
+     * @param directory 保存完整输入、命令、子进程输出与协议证据的目录。
+     * @param model 与正常用例相同的权重目录。
+     * @return 已确认的回调、拒绝原因及各卡标识。异常位置、首个 Token 或资源回收不符即失败。
+     */"""
+    from unittest.mock import patch
+    tasks = [dict(name='reference', op='prefill', token_ids=[1, 4, 7], position_begin=0),
+             dict(name='stale-decode', op='observe', token_ids=[1, 4, 7])]
+    (directory / 'tasks.json').write_text(json.dumps(tasks))
+    with patch.dict(os.environ, WEAVEINFER_TEST_STALE_QWEN3='1'):
+        code, report = invoke(args.check.resolve(), worker, model, directory, args.devices, 'stale')
+    verify_failure(code, report, dict(reason='process TP session/sequence mismatch', group_failed=True), tasks)
+
+    workers, results = report['workers'], report['results']
+    require([(w['rank'], w['device']) for w in workers] == list(enumerate(args.devices))
+            and len({w['pid'] for w in workers}) == len(args.devices), 'wrong stale-reply group')
+    evidence = [line.split() for line in (directory / 'stale.stderr.log').read_text().splitlines()
+                if line.startswith('QWEN3_STALE_REPLY ')]
+    require(len(evidence) == 1 and int(evidence[0][1]) == workers[1]['pid'] and int(evidence[0][2]) > 1,
+            'missing or unexpected stale reply')
+    require(len(results) == 1 and results[0]['task'] == 'reference', 'unexpected completion')
+    logits = results[0]['logits']
+    require(logits and all(math.isfinite(v) for v in logits)
+            and report['observed_tokens'] == [logits.index(max(logits))], 'lost or stale output')
+    return dict(workers=workers, rejection=report['error'], observed_tokens=report['observed_tokens'],
+                original_sequence=int(evidence[0][2]), workers_reaped=report['workers_reaped'])
+
+
 def parse_args(argv=None):
     """/**
      * 校验普通 TP 前缀测试的设备拓扑，拒绝四卡使用双卡专用通信。
@@ -266,12 +397,16 @@ def parse_args(argv=None):
     for name in ('check', 'worker', 'build-cache'):
         parser.add_argument('--'+name, type=Path, required=True)
     parser.add_argument('--model', type=Path)
+    parser.add_argument('--check-order', action='store_true', help='服务器上编译独立 Worker 并实测提前解码、代次不符、重复首批和失效应答')
     parser.add_argument('--long-context', action='store_true')
     parser.add_argument('--devices', default='0,1')
     parser.add_argument('--cuda-graph', action='store_true')
     parser.add_argument('--custom-allreduce', action='store_true')
     parser.add_argument('--output', type=Path, default=ROOT/'test/distributed/results')
     args = parser.parse_args(argv)
+    if args.check_order and (not args.model or
+            args.worker.resolve() != args.build_cache.resolve().parent / 'weaveinfer_tp_worker'):
+        parser.error('--check-order requires a real model and the Worker from the supplied build')
     if args.long_context and args.model:
         parser.error('--long-context uses generated models for independent CPU verification')
     try:
@@ -301,6 +436,8 @@ def main():
         ('bad_suffix', dict(kind='bad_suffix'))]
     if args.long_context:
         specs = [('long_prefix', dict(kind='long', layers=1, hidden=2 * world, head_dim=2, heads=world, kv=1))]
+    if args.check_order:
+        specs.append(('stale_reply', dict(kind='stale_reply')))
     metadata = dict(command=shlex.join([sys.executable, *sys.argv]), git=capture(['git', 'rev-parse', 'HEAD']),
         git_status=capture(['git', 'status', '--short']), seed=0, warmup=0, iterations=1, repeats=1,
         gpu=capture(['nvidia-smi', '--query-gpu=name,driver_version', '--format=csv,noheader']),
@@ -323,6 +460,10 @@ def main():
             metrics = dict(max=0.0, sum=0.0, count=0, failed=0, numeric_warnings=[])
             try:
                 model = args.model.resolve() if args.model else directory/'model'
+                if spec.get('kind') == 'stale_reply':
+                    row.update(verify_stale_reply(args, output / 'real/order-worker', directory, model))
+                    row['status'] = 'PASS'
+                    continue
                 config, tensors = (json.loads((model/'config.json').read_text()), None) if args.model else make_model(model, spec)
                 updated, reload_model = None, model
                 if tensors is not None and not spec.get('gpu_reference') and spec.get('kind', 'normal') == 'normal':
@@ -334,6 +475,8 @@ def main():
                     save_fixture(reload_model, config, updated)
                 page_size = spec.get('page_size', 128 if args.model or args.long_context else 4)
                 tasks = make_tasks(spec.get('kind', 'normal'), page_size)
+                if args.check_order:
+                    next(t for t in tasks if t['name'] == 'cold')['check_borrowed'] = True
                 (directory/'tasks.json').write_text(json.dumps(tasks))
                 row.update(dtype=spec.get('dtype', 'model'), task_count=len(tasks), hidden=config['hidden_size'],
                            layers=config['num_hidden_layers'], input_tasks='tasks.json')
@@ -342,9 +485,14 @@ def main():
                 pool_pages = spec.get('pool_pages', 300)
                 if spec.get('kind') != 'paged_boundaries':
                     flags += ['--page-size', str(page_size), '--tokens', str(page_size * pool_pages)]
-                code, tp = invoke(args.check.resolve(), args.worker.resolve(), model, directory, devices, 'prefix', reload_model=reload_model, extra_args=flags)
+                worker = args.worker.resolve()
+                if args.check_order:
+                    worker = build_order_worker(args.build_cache.resolve().parent, directory)
+                code, tp = invoke(args.check.resolve(), worker, model, directory, devices, 'prefix', reload_model=reload_model, extra_args=flags)
                 if spec.get('kind') in ('bad_suffix', 'pool_capacity'):
-                    reason = 'token ID outside vocabulary' if spec['kind'] == 'bad_suffix' else 'FT paged pool capacity'
+                    reason = ('executor error 0 scope=Request Qwen3 prefill token ID outside vocabulary'
+                              if spec['kind'] == 'bad_suffix' else
+                              'executor error 9 scope=Request Qwen3 request exceeds FT paged pool capacity')
                     verify_failure(code, tp, dict(reason=reason, group_failed=True), tasks)
                     completed = tp.get('results', [])
                     require(len(completed) == len(tasks)-1, 'failed before invalid suffix')
@@ -361,6 +509,12 @@ def main():
                 require(code == 0, report_error(tp))
                 row['workers'] = tp['workers']
                 verify(tp, devices, tasks, config)
+                if args.check_order:
+                    row['order_checks_per_rank'] = verify_order(directory, tp)
+                    cold = next(r for r in tp['results'] if r['task'] == 'cold')
+                    require(cold.get('borrow_rejection') == 'Qwen3 generation requires no active request',
+                            'borrowed group did not protect original request')
+                    row['borrow_rejection'] = cold['borrow_rejection']
                 verify_graph(tp, tasks, world, args.cuda_graph)
                 ar = verify_tp_execution(tp, tasks, config, world, args.cuda_graph, args.custom_allreduce,
                                          page_size, pool_pages)

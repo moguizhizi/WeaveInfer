@@ -3,7 +3,7 @@
 
 import struct
 
-from run_process_tp import run_case
+from run_process_tp import run_case, worker_result_lines
 from run_qwen35_batch import run_suite
 
 
@@ -21,7 +21,7 @@ HOST = {
     "busy_op": CONFLICT, "busy_scope": CONFLICT, "busy_code": CONFLICT,
 }
 DEVICE = {"reload_tp1": 1, "reload_tp2": 2}
-EVIDENCE = ("ok", "missing", "pid", "rank", "token", "vocab", "stop")
+EVIDENCE = ("ok", "missing", "pid", "rank", "token", "vocab", "stop", "interleaved")
 CASES = (*HOST, *(f"evidence_{key}" for key in EVIDENCE))
 
 
@@ -50,7 +50,7 @@ def inspect(op, world, replies):
 def verify_device(directory, name, output, row):
     """/** 逐轮检查原进程身份、词表、实际采样次序及独立关闭，缺失或多余行均失败。 */"""
     world = DEVICE[name]
-    lines = output.splitlines()
+    lines = worker_result_lines(output.splitlines())
     if len(lines) != 2 * (world + 2) + 1 or lines[-1] != "STOPPED":
         raise ValueError("incomplete shutdown evidence")
     vocab = None
@@ -90,6 +90,11 @@ def fixture(directory, name, row):
             lines[pos] = line
         elif kind in ("missing", "stop"):
             lines.pop(2 if kind == "missing" else -1)
+        elif kind == "ok":
+            lines[:0] = ["CPU Instruction Info: [AVX2: ON] [AMX: OFF] ", "Warmup...",
+                         "[Fastllm] Batch limit: 1.", "finish.", "Warmup..."]
+        elif kind == "interleaved":
+            lines.insert(1, "Warmup...")
         row["evidence"] = lines
         try:
             verify_device(directory, "reload_tp2", "\n".join(lines), row)

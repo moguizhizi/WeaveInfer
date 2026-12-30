@@ -5,6 +5,7 @@ import math
 import shlex
 import struct
 
+from run_process_tp import worker_result_lines
 from run_qwen35_batch import run_suite
 from run_qwen35_moe_shards import setup
 from tp_process_utils import isolated_process, wait_case
@@ -186,8 +187,9 @@ def probe(args, directory, row, *, peer=False, calculate=full, cases=SCHEDULES):
         with isolated_process(cmd, stdout=out, stderr=err, cwd=directory) as proc:
             row["pid"] = proc.pid
             row["exit"] = wait_case(proc, 120)
-    if row["exit"] or (directory / "stdout.log").read_text().strip() != f"attention rounds {len(cases[name])}":
-        raise ValueError("MoE attention worker failure")
+    lines = worker_result_lines((directory / "stdout.log").read_text().splitlines())
+    if row["exit"] or lines != [f"attention rounds {len(cases[name])}"]:
+        raise ValueError(f"MoE attention worker failure: exit={row['exit']}, replies={lines[:2]!r}")
     return (name,)
 
 

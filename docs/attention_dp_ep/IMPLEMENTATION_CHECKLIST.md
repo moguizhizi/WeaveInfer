@@ -44,7 +44,7 @@
 | [EP-11](#ep-11) | 新通信路径的 CUDA Graph | 接入现有捕获/回放，验证动态路由、固定缓冲、跨请求复用及释放。 |
 | [EP-12](#ep-12) | 新通信路径的模型生成 | 通过正式推理入口对照现有通信路径，覆盖 Eager/Graph、并发和准入顺序。 |
 | [EP-13](#ep-13) | 新通信路径的通信量与性能 | 分别测量有效载荷、控制通信、打包/回收开销和端到端收益；如实记录退化场景。 |
-| [EP-14](#ep-14) | Prompt 最多 2048 Token 的硬限制 | 记录当前 Attention DP/EP 路径的 Prompt、上下文与 KV 容量限制；修改方案、目标长度和验收范围待定。 |
+| [EP-14](#ep-14) | 进程上下文与长输入 | 对照普通 TP 与 Attention DP/EP，核对模型位置、部署上限、KV 容量和分块的独立边界。 |
 | [EP-15](#ep-15) | Prefill CUDA Graph 支持 | 为正式 Prefill 路径增加图捕获与回放；长度适配、捕获范围、回退策略及验收方案待定。 |
 | [EP-16](#ep-16) | 混合 Prefill/Decode 轮次的 Graph 协商 | 记录当前整组 Eager 与 vLLM / SGLang 的策略差异；讨论按整组能力选择 Graph 或回退，修改方案待定。 |
 
@@ -149,23 +149,17 @@ EP-02；候选级接受不证明 Token 完全相同，也不自动关闭这些�
 
 <a id="ep-14"></a>
 
-### EP-14｜Prompt 最多 2048 Token 的硬限制
+### EP-14｜进程上下文与长输入
 
-**记录日期：2026-11-29。修改方案待定。** 用户要求先记录当前硬限制，本次仅更新功能清单。
-汇总与当前状态见 [TODO](../../project/TODO.md#ep-14)。
+2026-11-29 记录的旧路径将 Prompt 与总上下文同时限制在 2048。现按
+[公共上下文规则](../tp/QWEN35_PROCESS_MIGRATION.md#process-context-limit)处理。
+C++ 协调器根据模型位置、部署配置和 KV 容量确定单请求上限，Worker 依据本卡实际容量校验。
+Python 入口传递配置并核对回执。旧版 Attention DP/EP 仍按完整输入初始化，各卡独立管理页池。
+统一批次执行器按实际分块推进，复用 CUDA C++ 算子。
 
-**现状与影响**：当前 Attention DP/EP 路径拒绝超过 2048 Token 的 Prompt，无法承接更长的
-Prompt；这是现有实现边界，不是 Attention DP/EP 的原理限制，也不能解释成已支持分块
-Prefill、只是每块最多 2048 Token。
-
-- C++ worker 解包时拒绝 `count > 2048`，见 [tp_worker.cpp:338](../../tools/src/tp_worker.cpp#L338)。
-- Prompt 与上下文上限使用同一个 2048 常量，见 [qwen3_limits.h:8](../../include/distributed/qwen3_limits.h#L8)；
-  请求准入同时检查 Prompt 长度与请求容量，见 [qwen3_layer.cu:1265](../../src/distributed/qwen3_layer.cu#L1265)。
-- C++ 按有效上下文上限或指定容量预留分页池。调大页池不能解除单请求上限，见
-  [qwen3_device_weights.cpp:68](../../src/distributed/qwen3_device_weights.cpp#L68)。
-
-**后续边界**：修改方案、目标上下文长度、具体改造范围与验收标准均待讨论确定；
-本次不选定实现方案、不修改运行时代码，不表示长 Prompt 支持已实现或通过验证。
+验收覆盖模型范围内长输入、显式限制冲突、尾页取整、超限拒绝与释放后重用。
+先按 [EP-14](../../project/TODO.md#ep-14) 验证各入口，再单独核对
+[KV-19G17](../../project/TODO.md#kv-19g17) 的 8192 Token 动态回载结果。
 
 <a id="ep-15"></a>
 
@@ -186,7 +180,7 @@ Prefill、只是每块最多 2048 Token。
 核心执行路径与资源管理优先采用 C++ / CUDA C++，Python 仅负责必要的配置、测试与报告。
 
 **范围关系**：[EP-11](#ep-11) 跟踪按需通信接入现有 Decode Graph 的兼容性；本项单独扩展
-Prefill Graph。Prompt 长度硬限制仍由 [EP-14](#ep-14) 跟踪，支持 Prefill Graph 不等于解除该限制。
+Prefill Graph。上下文与长输入单独按 [EP-14](#ep-14) 验证。
 本次仅记录需求，未修改推理实现或执行 GPU 验证。
 
 <a id="ep-16"></a>

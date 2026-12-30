@@ -2747,6 +2747,32 @@ flowchart TD
 
 沿用[图 50](#fig-kv-maximum-pages)中上限为 980 页的页池，假设其他条件满足。最低需求为 1200 页的新请求在入队前就被拒绝，无需等到队首。最低需求为 960 页的请求可以入队。若排队时仅空闲页数减少，仍按本轮预算调度。若该池上限缩小至 950 页，则复查确认超限，移出队列并收尾。
 
+<a id="process-context-limit"></a>
+
+**单请求上下文与分块的边界（EP-14）**
+
+普通 TP 与 Attention DP/EP 都按本次部署的有效上下文做请求检查。协调器读取文本配置的
+`max_position_embeddings`，混合模型优先读取 `text_config`。允许缺省该字段的旧模型沿用
+2048 个位置。模型自身必需的配置字段仍由加载器校验。启动时分别处理三种限制。
+
+| 限制 | 确定方式 | 影响范围 |
+| --- | --- | --- |
+| 单请求上下文 | `--max-context-length` 或 `--max_context_length` 可指定正整数。省略时从模型上限开始，受位置范围和显式 KV 容量约束 | 输入长度加最大输出长度减一，最后一个输出无需再送入模型 |
+| 每卡 KV 容量 | `--tokens` 以 Token 指定页池预算，物理容量按页向上取整。自动容量由启动预算与预热结果确定 | 每个必需池至少能容纳一条最长历史。共享池扩容不会提高单请求上限，尾页取整也不增加逻辑额度 |
+| 分块与每轮计算量 | 支持分块的执行器默认每块至多 2048 个 Token，继续受本轮剩余预算及模型分块条件约束 | 只限制本轮工作量。旧版融合 Prefill 入口仍一次处理整段输入 |
+
+统一执行器预热时显式上下文不可静默下调。自动配置遇到单请求历史容量不足时缩短上下文并重新加载。
+一般容量不足先调整允许自动选择的单轮预算与并发，耗尽候选后再尝试缩短自动上下文。
+每次缩短取原值的一半，最低重试到 128。仅请求槽不足不触发上下文缩短。显式值超出可用范围或缺少可信容量证据时启动失败。
+普通 TP 以加载确认的共同可用容量为准，Attention DP/EP 另按请求归属卡核算。重建副本沿用已确认的上下文。
+
+例如，输入 8192 个 Token，最多生成 2 个 Token，需支持 8193 个位置。每页 128 个位置时，
+输入至少常驻 64 页，后续 Decode 需要第 65 页。分块上限和每轮可用预算均为 2048 且无命中、无其他竞争时，
+Prefill 分四轮完成。调度器按实际进度逐轮申请页，保留[首次入队前的独立 KV 检查](#fig-kv-rejection-timing)。
+
+进程协议保留 2²⁰ 个位置的防御上界，当前单帧仍受 1 MiB 限制。携带 Token、采样参数或追踪数据时还需检查实际消息大小。
+部署上限不保证任意长度的输入都能通过单帧传送。实机长输入与回载验收见 [EP-14](../../project/TODO.md#ep-14)。
+
 <a id="kv-rejection-next"></a>
 
 #### 8.7.4 请求拒绝后的错误反馈
@@ -6279,7 +6305,7 @@ Python 服务只负责进程监督、路由和客户端响应，重建后的请�
 | 模型识别与嵌套文本配置 | [process_tp.py:217](../../tools/weaveinfer/process_tp.py#L217)、[qwen3_process_chat.py:44](../../tools/weaveinfer/qwen3_process_chat.py#L44)、[process_tp.py:226](../../tools/weaveinfer/process_tp.py#L226)、[qwen3_5.cpp:18543](../../src/models/qwen3_5.cpp#L18543) | 统一解析外层模型与内层文本配置，核对词表、EOS 和部分旋转位置编码。只改模型白名单会漏掉请求校验和本地权重规划 |
 | 权重与层布局 | [qwen3_shard_loader.cpp:196](../../src/distributed/qwen3_shard_loader.cpp#L196-L205)、[qwen3_5.cpp:9607](../../src/models/qwen3_5.cpp#L9607)、[qwen3_5.cpp:9678](../../src/models/qwen3_5.cpp#L9678) | 复用文件读取和校验，独立规划门控全注意力与线性注意力层。先核对合并投影顺序、归一化、卷积及递归权重的布局与精度 |
 | 显存预算 | [qwen3_device_weights.cpp:41](../../src/distributed/qwen3_device_weights.cpp#L41-L51)、[qwen3_5.cpp:7118](../../src/models/qwen3_5.cpp#L7118) | 全注意力按实际层数、分片头数和页容量计算显存。线性层按请求槽位、卷积历史与递归矩阵计算，单列工作区和后续快照预算 |
-| 请求范围和结果大小 | [qwen3_generation.cpp:23](../../src/distributed/qwen3_generation.cpp#L23)、[process_protocol.h:20](../../src/distributed/process_protocol.h#L20)、[process_group.cpp:826](../../src/distributed/process_group.cpp#L826) | 首轮沿用输入长度加最大输出长度减一不超过 2048 的限制。GPU 采样按实际返回字段核算消息大小。CPU 参考路径预检每卡词表分片的 24 字节头及 FP32 数据能否装入 1 MiB 消息。长上下文单列 [EP-14](../../project/TODO.md#ep-14) |
+| 请求范围和结果大小 | [qwen3_generation.cpp:23](../../src/distributed/qwen3_generation.cpp#L23)、[process_protocol.h:20](../../src/distributed/process_protocol.h#L20)、[process_group.cpp:826](../../src/distributed/process_group.cpp#L826) | 按[单请求有效上下文](#process-context-limit)核对输入和输出位置。GPU 采样按实际返回字段核算消息大小。CPU 参考路径预检每卡词表分片的 24 字节头及 FP32 数据能否装入 1 MiB 消息。长输入验收见 [EP-14](../../project/TODO.md#ep-14) |
 
 <a id="model-validation"></a>
 

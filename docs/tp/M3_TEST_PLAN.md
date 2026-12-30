@@ -146,6 +146,7 @@
 
 - C++ 主机控制路径用 `--build "$HOSTBUILD"`。按需选择 `--worker-io-only`、`--group-replies-only`、`--tp-window-only`、`--query-release-only`、`--release-progress-only`、`--control-retry-only`。核实半帧与跨轮倒序、已确认连接不重发、进行中与最终回执的区别，以及总时限从首次发送开始。另用 `--index-only` 和 `--peer-only` 检查抢占释放与批次位置边界。协议范围和实际服务容量分别校验。
 - 稠密 4B 使用第 04 组设备参数。单卡运行 `--input-rejection-only`、`--decode-rejection-only`、`--history-rejection-only`，核对被拒绝行与其他行的实际续算。两卡运行 `--begin-rejection-only`、`--model-lifetime-only`、`--forward-completion-only`、`--cache-release-only`。四卡运行 `--model-group-only --devices 0,1,2,3`、`--tp-window-only`、`--communicator-startup-only` 和 `--startup-weights-only`，检查从启动到逐卡释放的进程身份。MoE 单层全注意力与线性注意力分别用 `--qwen35-moe-attention-only` 和 `--qwen35-moe-linear-only`，不传模型路径。
+- `--model-group-only` 的设备检查在同一次加载中追加一步 Decode 与 512 个 Prefill 位置，逐卡查进度、执行剩余位置后清理和卸载。显存专项仍用原分块大小。真实终止错误用 `--executor-terminal-only` 追加设备参数及 `--world 1`、`--world 2` 分别执行。C++ 使用独立 GPU 组触发代次冲突，Python 从原始会话、指令号和逐卡回收证据核对错误归属。单独区分立即失败和返回进行中后的延迟失败。见 [TP-04B10a](../../project/TODO.md#tp-04b10a)。
 - Python 保留原始标准输出，逐行核对结构化结果前仅跳过开头已知的设备初始化提示。重复、缺行、夹杂输出或身份错误仍须失败。CUDA C++ 实测区分实际延迟完成、立即完成及失败，不能用合成帧替代。
 
 23 的 [launch_qwen2_moe_compat.sh:11](../../test/distributed/launch_qwen2_moe_compat.sh#L11) 另需基线与本轮两份已有 CUDA 产物，使用 `--baseline-build "$BASELINE_BUILD" --baseline-revision 246d9802 --build "$BUILD" --devices 0,1`。保留基线版本、相同输入和 [19 对结果，run_qwen2_moe_compat.py:237](../../test/distributed/run_qwen2_moe_compat.py#L237)。缺基线只阻塞这项对照，不改当前工作树。

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""复算稠密模型正式 TP2 路径的层内归约，分别保存张量和生成结论。"""
+"""复算稠密模型正式 TP2 / TP4 路径的层内归约，分别保存张量和生成结论。"""
 
 import json
 import os
@@ -21,8 +21,8 @@ LENGTHS = (3, 1, 1)
 
 def check_sums(root, workers, family, layers, hidden, lengths=LENGTHS):
     """/**
-     * 按相同控制指令序号和层内提交次序复算每个位置的两卡求和。
-     * @param root 由两卡本地记录的独立目录。
+     * 按相同控制指令序号和层内提交次序复算每个位置的所有参与卡求和。
+     * @param root 由各卡本地记录的独立目录。
      * @param workers 正式入口核对过的本组身份。
      * @param family 当前模型注册名。
      * @param layers 原始模型层数，每层两次稠密输出归约。
@@ -35,9 +35,10 @@ def check_sums(root, workers, family, layers, hidden, lengths=LENGTHS):
     width = 2 if first else 4
     calls = 2 * layers + int(first)
     dtype = np.dtype("<f" + str(width))
-    require(len(workers) == 2 and [w["rank"] for w in workers] == [0, 1], "invalid rank order")
+    world = len(workers)
+    require(world in (2, 4) and [w["rank"] for w in workers] == list(range(world)), "invalid rank order")
     names = [str(w["pid"]) for w in workers]
-    require(len(set(names)) == 2 and set(names) == {p.name for p in root.iterdir()}, "wrong member directory")
+    require(len(set(names)) == world and set(names) == {p.name for p in root.iterdir()}, "wrong member directory")
     dirs = [root / name for name in names]
     sequences = sorted(int(p.name) for p in dirs[0].iterdir())
     require(len(sequences) == len(lengths) and min(sequences) > 0 and
@@ -59,19 +60,26 @@ def check_sums(root, workers, family, layers, hidden, lengths=LENGTHS):
             require(np.isfinite(tensor).all(), "nonfinite SUM evidence")
             values.append(tensor)
 
-        # 两张卡的一次加法按输出精度舍入。各卡输出分别比较，保留各自的错误数。
-        ref = np.add(values[0][:, 0], values[1][:, 0], dtype=dtype)
+        # 双卡保留原加法。四卡按 Rank 顺序用 FP64 累加后一次舍入，另记各卡和首卡的实际输出差异。
+        if world == 2:
+            ref = np.add(values[0][:, 0], values[1][:, 0], dtype=dtype)
+        else:
+            ref = np.sum([t[:, 0] for t in values], axis=0, dtype=np.float64).astype(dtype)
         require(np.isfinite(ref).all(), "nonfinite reference")
         for rank, tensor in enumerate(values):
             difference = np.abs(tensor[:, 1].astype(np.float64) - ref)
             for slot, delta in enumerate(difference):
                 failed = int(np.count_nonzero(delta))
+                mismatches = np.count_nonzero(tensor[slot, 1] != values[0][slot, 1])
                 rows.append(dict(rank=rank, sequence=sequence, slot=slot, count=elements,
+                                 different_from_rank0=int(mismatches),
                                  max_abs_error=float(delta.max()), mean_abs_error=float(delta.mean()),
                                  failed_elements=failed, numeric_status="WARNING" if failed else "PASS"))
     failed = sum(x["failed_elements"] for x in rows)
     compared = sum(x["count"] for x in rows)
     return dict(tensors=rows, compared_elements=compared, failed_elements=failed,
+                reference_sum="pair" if world == 2 else "fp64_then_cast",
+                different_from_rank0=sum(x["different_from_rank0"] for x in rows),
                 max_abs_error=max(x["max_abs_error"] for x in rows),
                 mean_abs_error=sum(x["mean_abs_error"] * x["count"] for x in rows) / compared,
                 numeric_status="WARNING" if failed else "PASS", sequences=sequences)
@@ -136,7 +144,7 @@ def fixture(directory, name, row):
 
 
 def probe(args, directory, row, *, peer=False, prompt_size=3, trace_mlp=False, trace_norm=False, trace_heads=False):
-    """/** 同一模型、输入及采样设置分别执行 TP1 对照和 TP2 诊断。 */"""
+    """/** 同一模型、输入及采样设置分别执行 TP1 对照和 TP2 或 TP4 诊断。 */"""
     from transformers import AutoTokenizer
 
     model, build = args.model.resolve(), args.build.resolve()
@@ -152,7 +160,8 @@ def probe(args, directory, row, *, peer=False, prompt_size=3, trace_mlp=False, t
     tokenizer = AutoTokenizer.from_pretrained(str(model), trust_remote_code=False, local_files_only=True)
     root = directory / "sums"
     root.mkdir()
-    for key, devices in (("reference", "0"), ("result", "0,1")):
+    world = 4 if row["case"] == "tp4_eager" else 2
+    for key, devices in (("reference", "0"), ("result", ",".join(map(str, range(world))))):
         target = directory / key
         target.mkdir()
         trace = str(root) if key == "result" else ""
@@ -172,6 +181,7 @@ def probe(args, directory, row, *, peer=False, prompt_size=3, trace_mlp=False, t
 def audit(directory, row):
     """/** 先检查本卡张量和关闭凭据，再按正式生成三级规则检查请求。 */"""
     workers = row["result"]["workers"]
+    require(len(workers) == (4 if row["case"] == "tp4_eager" else 2), "unexpected TP group size")
     log = (directory / "result" / "native.stderr.log").read_text(errors="replace")
     row["close"] = verify_close(log, workers, False, check_sum=False)
     row.update(check_sums(directory / "sums", workers, row["family"], row["layers"], row["hidden"], row["lengths"]))
@@ -182,4 +192,6 @@ def audit(directory, row):
 
 
 if __name__ == "__main__":
-    raise SystemExit(run_suite("普通 TP 跨卡归约", FIXTURES, (), ("tp2_eager",), fixture, audit, probe=probe, world=2))
+    worlds = {"tp2_eager": 2, "tp4_eager": 4}
+    raise SystemExit(run_suite("普通 TP 跨卡归约", FIXTURES, (), tuple(worlds), fixture, audit, probe=probe,
+                               world=2, device_worlds=worlds))

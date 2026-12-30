@@ -104,7 +104,7 @@ def cases():
                ("reject_input", dict(bad_input=True, reason="outside finite FP16", group_failed=False)),
                ("reject_shape", dict(bad_shape=True, reason="input/protocol size", group_failed=False)),
                ("reject_stage", dict(bad_stage=True, reason="shape/stage/timeout", group_failed=False)),
-               ("reject_context", dict(over_context=True, reason="input/protocol size", group_failed=False)),
+               ("reject_protocol_size", dict(over_context=True, reason="input/protocol size", group_failed=False)),
                ("reject_layer", dict(bad_layer=True, reason="invalid/unsupported", group_failed=True))]
     return result
 
@@ -165,7 +165,7 @@ def make_case(directory, spec, world):
     if spec.get("bad_layer"):
         tasks[0]["layer"] = config["num_hidden_layers"]
     if spec.get("boundary") or spec.get("over_context"):
-        count = 2049 if spec.get("over_context") else 2048
+        count = 32768 if spec.get("over_context") else 2048  # 8 列 FP32 数据恰满 1 MiB，加头部超出帧上限。
         tasks = [dict(name="context_boundary", layer=0, hidden=8, stage=2,
                       inputs=[dict(position_begin=0, hidden=[0.25]* (count*8) if rank == 0 else []) for rank in range(world)])]
     save_fixture(directory / "model", config, tensors, spec.get("indexed", False))

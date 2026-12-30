@@ -40,7 +40,7 @@ REJECT = {
     "prefix_unaligned_tp2": (["--prefix-cache", "true", "--tp", "2",
                               "--prefix-cache-snapshot-interval-tokens", "127"], "invalid Qwen3.5 snapshot interval"),
     "page": (["--page_size", "16"], "requires FP16, page=128"),
-    "capacity": (["--tokens", "4096"], "requires FP16, page=128"),
+    "capacity": (["--tokens", "4096", "--max-context-length", "4097"], "insufficient KV capacity"),
     "moe": ([], "expected unquantized dense"),
     "quant": ([], "expected unquantized dense"),
 }

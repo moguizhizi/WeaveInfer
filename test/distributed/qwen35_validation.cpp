@@ -3,6 +3,7 @@
 #include "distributed/generation_budget.h"
 #include "distributed/process_group.h"
 #include "distributed/process_generation.h"
+#include "distributed/prefix_positions.h"
 #include "distributed/qwen35_checkpoint.h"
 #include "distributed/weight_validation.h"
 
@@ -25,6 +26,88 @@ void Rejected(const std::function<void()> &run, const std::vector<std::string> &
         return;
     }
     throw std::runtime_error("expected rejection");
+}
+
+/**
+ * 核对加载协议、上下文与分块的独立边界。仅使用正式主机协调器和编解码接口，不启动设备。
+ */
+void CheckProcessContext() {
+    if (ResolveContextLimit(32768, 0, 8193) != 8193 || ResolveContextLimit(32768, 8192, 0) != 8192 ||
+        ResolveContextLimit(1024, 0, 4096) != 1024 || ContextPages(8193) != 65 || ContextPages(8192) != 64)
+        throw std::runtime_error("incorrect model or cache capacity");
+    Rejected([] { ResolveContextLimit(8192, 8193, 0); }, {"max_context_length"});
+    Rejected([] { ResolveContextLimit(8192, 8192, 8191); }, {"max_context_length"});
+
+    PrefixPositions<uint32_t, 0> candidates(ContextPages(8193));
+    const uint32_t early = 2048, late = 8192;
+    candidates.Add(16, early);
+    candidates.Add(64, late);
+    if (candidates.Select([](auto &) {}) != &late ||
+        candidates.Select([](auto &flags) { flags.at(63) = 0; }) != &early)
+        throw std::runtime_error("incorrect common prefix beyond 16 pages");
+
+    GenerationBackend backend;
+    backend.ranks = 1;
+    backend.residentPageTokens = 128;
+    backend.validate = [](const auto &, const auto &, uint32_t) {};
+    std::vector<uint32_t> chunks;
+    uint32_t processed = 0;
+    backend.submit = [&](const ExecutorCommand &cmd, const GenerationInput &) {
+        ExecutorReply reply{13};
+        if (cmd.op == ExecutorOp::UnloadModel || cmd.op == ExecutorOp::EndRequest) return reply;
+        if (cmd.op == ExecutorOp::BeginRequest) {
+            const auto wire = protocol::DecodeCommand(protocol::EncodeCommand(cmd));
+            if (wire.prompt.size() != 8192 || wire.capacity != 8193)
+                throw std::runtime_error("long prompt truncated");
+            reply.usage.slots = 1;
+            return reply;
+        }
+        if (cmd.op == ExecutorOp::ExecuteBatch) {
+            if (cmd.start != processed || chunks.size() >= 5) throw std::runtime_error("incorrect chunk progress");
+            chunks.push_back(cmd.count);
+            processed += cmd.count;
+            reply.computed = processed;
+            reply.usage = {ContextPages(processed), 1, 0};
+            if (cmd.step) reply.token = 8 + cmd.step;
+            return reply;
+        }
+        if (cmd.op != ExecutorOp::LoadModel) throw std::runtime_error("unexpected worker operation");
+        const auto wire = protocol::DecodeCommand(protocol::EncodeCommand(cmd));
+        if (wire.contextLimit != 8193 || wire.cacheTokens != 16384 || wire.prefillLimit != 2048)
+            throw std::runtime_error("context and chunk limits were mixed");
+        for (const bool context : {false, true}) {
+            auto shortage = protocol::EncodeWarmupCapacity(wire, "KV capacity", false, context);
+            bool caught = false;
+            try {
+                protocol::CheckWarmupCapacity(wire, shortage);
+            } catch (const WarmupCapacityError &error) {
+                caught = error.contextOnly == context && !error.slotsOnly;
+            }
+            if (!caught) throw std::runtime_error("lost capacity report");
+            if (context) {
+                shortage[4] ^= 1;
+                Rejected([&] { protocol::CheckWarmupCapacity(wire, shortage); }, {"wrong warmup context"});
+            }
+        }
+        reply.kvPages = 128;
+        return reply;
+    };
+    ProcessGeneration session(std::move(backend), "host", "qwen3_5", 2048, 0.9, {1, 2048}, {}, {}, 0, 8193, 16384);
+    const std::vector<uint32_t> prompt(8192, 1);
+    auto enqueue = [&](uint32_t output) {
+        GenerationOptions options;
+        options.maxNewTokens = output;
+        return session.Enqueue(1, "10112233445546778899aabbccddeeff", prompt, options);
+    };
+    Rejected([&] { enqueue(3); }, {"context_limit=8193"});
+    if (enqueue(2) != 1 || !session.CancelWaiting(1)) throw std::runtime_error("long admission failed");
+    GenerationOptions options;
+    options.maxNewTokens = 2;
+    const auto result = session.Generate(prompt, options, "20112233445546778899aabbccddeeff", false, {}, {});
+    if (chunks != std::vector<uint32_t>{2048, 2048, 2048, 2048, 1} ||
+        result.tokenIds != std::vector<uint32_t>{9, 10} || result.finishReason != "length")
+        throw std::runtime_error("incorrect long Prefill or Decode");
+    session.Unload();
 }
 
 /** 由已构建的进程组执行文件拒绝用例，确认失败后不能继续提交、全部子进程均已回收。 */
@@ -547,6 +630,7 @@ void Reports(const ExecutorCommand &cmd, uint32_t world, const std::string &mode
 int main(int argc, char **argv) {
     try {
         if (argc != 4 && argc != 6) throw std::invalid_argument("expected directory world mode [worker device]");
+        CheckProcessContext();
         const auto world = uint32_t(std::stoul(argv[2]));
         if (world != 1 && world != 2 && world != 4) throw std::invalid_argument("invalid world");
         const std::string mode = argv[3];

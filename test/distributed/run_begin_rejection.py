@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """逐卡复核首次初始化拒绝，区分合成证据、正式主机调度和真实进程设备检查。"""
 
-from run_process_tp import run_case, worker_result_lines
+import sys
+
+from run_process_tp import run_case
 from run_qwen35_batch import run_suite
 
 
@@ -17,7 +19,6 @@ CASES = {
 }
 HOST = {**CASES, "defer": "DEFERRED 4", "defer_cancel": "DEFERRED 3", "defer_wait": "DEFERRED 3",
         "untracked": "UNKNOWN", **dict.fromkeys(("direct", "round", "async", "cancel", "tie"), "PRESERVED 1 3")}
-DEVICE = {"busy_tp1": 1, "busy_tp2": 2, "unregistered_tp1": 1, "duplicate_tp1": 1, "invalid_tp1": 1, "duplicate_tp2": 2, "invalid_tp2": 2}
 
 
 def inspect(request, ranks, replies):
@@ -73,45 +74,21 @@ def fixture(directory, name, row):
 
 
 def probe(args, directory, row, *, peer=False):
-    """/** 调用已有的 C++ 主机程序或真实 Worker，保留标准输出、命令和退出状态。 */"""
+    """/** 调用已有的 C++ 主机程序，保留标准输出、命令和退出状态。 */"""
     name = row["case"]
     build = args.build.resolve()
-    command = [str(build / "weaveinfer_begin_rejection_check"), name.split("_tp")[0]]
-    if name in DEVICE:
-        command += [str(build / "weaveinfer_tp_worker"), str(args.model.resolve()), str(DEVICE[name])]
-        row["world"] = DEVICE[name]
-        row["backend"] = f"process/TP{DEVICE[name]}"
-    native = row["native"] = run_case(name, command, directory, 600 if name in DEVICE else 30, parse_json=False)
+    command = [str(build / "weaveinfer_begin_rejection_check"), name]
+    native = row["native"] = run_case(name, command, directory, 30, parse_json=False)
     output = (directory / f"{name}.stdout.log").read_text()
     if native["status"] != "PASS":
         raise ValueError(f"{name} {row['backend']}: native check failed")
-    if name in DEVICE:
-        return name, "\n".join(worker_result_lines(output.splitlines()))
     if output != HOST[name] + "\n":
         raise ValueError(f"{name} host: {output!r} expected {HOST[name]!r}")
 
 
-def verify_device(directory, name, output, row):
-    """/** 退出码成功后还须明确核对失败组隔离，或确认既有请求保留及两个实际采样结果。 */"""
-    if name == "unregistered_tp1":
-        if output != "ISOLATED unregistered_qwen35_check":
-            raise ValueError(f"{name} missing model identity: {output!r}")
-        row["isolated"] = True
-        return
-    if name.startswith("busy_"):
-        retry, output = output.splitlines()
-        label, token = retry.split()
-        if label != "READMITTED":
-            raise ValueError(f"missing readmission: {retry}")
-        row["readmitted_token"] = int(token)
-    state, ranks, first, second, vocab = output.split()
-    row.update(tokens=[int(first), int(second)], vocab=int(vocab))
-    if "readmitted_token" in row and not 0 <= row["readmitted_token"] < int(vocab):
-        raise ValueError(f"{name} invalid sample after release")
-    if state != "RESUMED" or int(ranks) != DEVICE[name] or not all(0 <= t < int(vocab) for t in row["tokens"]):
-        raise ValueError(f"{name} invalid continuation: {output!r}")
-
-
 if __name__ == "__main__":
-    raise SystemExit(run_suite("首次初始化拒绝与原请求续算", CASES, tuple(HOST), tuple(DEVICE), fixture,
-                               verify_device, probe=probe, device_backend="process/TP1-TP2", device_warmup=0))
+    # 保留原启动入口。设备用例独立维护，主机及合成用例不依赖模型或设备运行环境。
+    if any(x == "--model" or x.startswith("--model=") for x in sys.argv[1:]):
+        from run_begin_device import main
+        raise SystemExit(main())
+    raise SystemExit(run_suite("首次初始化拒绝与原请求续算", CASES, tuple(HOST), (), fixture, None, probe=probe))

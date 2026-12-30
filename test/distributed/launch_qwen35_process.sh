@@ -862,6 +862,10 @@ elif [[ ${1:-} == --mtp-guard-only ]]; then
     shift
     name=mtp_guard
     runner=run_mtp_guard.py
+elif [[ ${1:-} == --rebuild-gate-only ]]; then
+    shift
+    name=rebuild_gate
+    runner=run_rebuild_gate.py
 fi
 dir="$PWD/test/distributed/results/$(date -u +%Y%m%dT%H%M%SZ)_${name}_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 mkdir -p "$(dirname "$dir")"

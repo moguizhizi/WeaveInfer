@@ -40,8 +40,10 @@ namespace {
 /**
  * 向协调器诊断日志输出故障会话每一张卡的终止证据。只在回收后读取，不向服务协议添加字段。
  * @param group 尚未再次启动的进程组，正常退出没有强制回收记录。
+ * @param reported 本进程上次逐卡输出的记录。重建探针失败后，最终收尾可能再次读到同一批退出记录。
+ *                 不重复输出完全相同的证据。不同会话或超时后补齐的退出状态仍须上报。
  */
-void ReportWorkerStops(const ProcessGroup &group) {
+void ReportWorkerStops(const ProcessGroup &group, std::map<int, std::string> &reported) {
     for (const auto &stop : group.ForcedStops()) {
         Json::object item{{"session", std::to_string(stop.session)}, {"rank", stop.rank},
                           {"device", stop.device}, {"pid", stop.pid}, {"reaped", stop.reaped},
@@ -57,7 +59,10 @@ void ReportWorkerStops(const ProcessGroup &group) {
         record.erase(std::remove_if(record.begin(), record.end(), [](char c) {
             return c == '\n' || c == '\r' || c == '\t';
         }), record.end());
+        auto &previous = reported[stop.rank];
+        if (previous == record) continue;
         std::cerr << ("WEAVEINFER_WORKER_STOP " + record + "\n");
+        previous = std::move(record);
     }
 }
 
@@ -718,6 +723,7 @@ void Serve(ProcessGroup &group, ProcessGeneration &executor, Qwen3GenerationAdap
  */
 int main(int argc, char **argv) {
     ProcessGroup group;
+    std::map<int, std::string> reportedStops;
     Json::object report{{"status", "FAIL"}, {"backend", "qwen3_process_generate_cublas_nccl"}};
     std::unique_ptr<Qwen3GenerationAdapter> compatibility;
     std::unique_ptr<ProcessGeneration> resident;
@@ -1052,7 +1058,7 @@ int main(int argc, char **argv) {
             };
             auto restart = [&] {
                 group.StopForRebuild();
-                ReportWorkerStops(group);
+                ReportWorkerStops(group, reportedStops);
                 group.Start(options);
                 hardware = describeWorkers();
                 for (size_t rank = 0; rank < original.size(); ++rank) {
@@ -1158,7 +1164,7 @@ int main(int argc, char **argv) {
                 };
                 const auto run = [&](auto start) {
                     // 记录旧会话，再允许启动线程覆盖逐卡快照。首次及后续失败尝试都经过此处。
-                    ReportWorkerStops(group);
+                    ReportWorkerStops(group, reportedStops);
                     if (resident->Interrupted() && !handoff.frames.empty())
                         socket.StartDuringRecovery(start, poll);
                     else start();
@@ -1223,7 +1229,7 @@ int main(int argc, char **argv) {
             report["cleanup_error"] = cleanup.what();
         }
     }
-    ReportWorkerStops(group);
+    ReportWorkerStops(group, reportedStops);
     if (!report.count("steps")) report["steps"] = Json::array{};
     std::string response;
     AppendSessionReport(Json(report), response);

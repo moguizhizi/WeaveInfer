@@ -628,6 +628,7 @@ class DenseExecutor final : public IModelExecutor {
     std::string recurrentTraceDir;        ///< 加载时读取，空目录表示不采集递归矩阵。
     uint32_t clearHistoryHandle{};       ///< 仅单卡索引验收时清除指定上下文的一层逻辑历史，命中或卸载后清零。
     std::optional<uint32_t> faultStart;   ///< 仅索引验收时指定故障段起点，默认关闭，卸载时清除。
+    bool interruptRollback{};            ///< 仅单卡进度验收中断首次实际回退，不改变候选或接受结果，卸载时清除。
     uint32_t failDescriptor{};            ///< 仅索引诊断指定一次失败的本卡上下文序号，命中或卸载后清零。
     uint32_t failRestoreState{};          ///< 仅逐卡诊断，在指定前缀首次领取卷积历史后拒绝递归分配，回滚或卸载后清零。
     uint32_t expireClaim{};               ///< 仅索引诊断使用，首次选中该位置后模拟快照被淘汰，零表示禁用或已执行。
@@ -1310,6 +1311,10 @@ class DenseExecutor final : public IModelExecutor {
             })) {
             req.readOnly = req.pages.size();
             req.saved = true;
+            if (req.draft && !progressTraceDir.empty())
+                std::fprintf(stderr, "QWEN35_VERIFIED_PREFIX %llu %llu %u %zu\n",
+                             static_cast<unsigned long long>(req.handle),
+                             static_cast<unsigned long long>(req.params.key.generation), end, req.readOnly);
             if (host) BackupPrefix(req);
             if (evictSnapshot == end) {
                 if (!prefixes->EvictSnapshot(req.handle, end))
@@ -1570,6 +1575,12 @@ public:
                     throw std::invalid_argument("invalid Qwen3.5 TP graph diagnostic");
             }
             progressTraceDir = TraceDirectory("WEAVEINFER_QWEN35_PROGRESS_TRACE_DIR", p.parallel);
+            if (const auto *probe = std::getenv("WEAVEINFER_QWEN35_TEST_PARTIAL_ROLLBACK")) {
+                if (std::string_view(probe) != "1" || progressTraceDir.empty() || !p.options.prefixCache ||
+                    !p.options.mtp || p.parallel.world != 1 || p.options.graph)
+                    throw std::invalid_argument("partial rollback requires traced single-rank eager MTP with prefix");
+                interruptRollback = true;
+            }
             releaseTraceDir = TraceDirectory("WEAVEINFER_QWEN35_RELEASE_TRACE_DIR", p.parallel);
             scoreTraceDir = TraceDirectory("WEAVEINFER_QWEN35_VERIFY_SCORES_DIR", p.parallel);
             kvTraceDir = TraceDirectory("WEAVEINFER_QWEN35_KV_TRACE_DIR", p.parallel);
@@ -2770,6 +2781,14 @@ private:
             };
             const auto &snapshot = state.states.at(i).at(slot);
             restore(layers[i].first, snapshot.first);
+            if (interruptRollback) {
+                // 仅中断本次请求的拷贝，保留真实 CUDA 上下文及设备健康状态。
+                RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "confirm partial convolution restore");
+                std::fprintf(stderr, "QWEN35_PARTIAL_ROLLBACK %llu %llu %u %u %zu\n",
+                             static_cast<unsigned long long>(req.handle),
+                             static_cast<unsigned long long>(req.params.key.generation), req.position.Confirmed(), slot, i);
+                throw std::runtime_error("injected partial MTP rollback");
+            }
             restore(layers[i].second, snapshot.second);
         }
         RequireWorkerCuda(cudaStreamSynchronize(cudaStreamPerThread), "confirm Qwen3.5 verification rollback");
@@ -2840,6 +2859,15 @@ private:
         } catch (...) {
             isolated = true;
             cudaDeviceSynchronize();
+            if (interruptRollback && prefixes) {
+                const auto it = active.find(item.key.uuid);
+                if (it != active.end() && it->second && it->second->handle == item.context) {
+                    const auto &pos = it->second->position;
+                    std::fprintf(stderr, "QWEN35_ROLLBACK_STOP %u %u %u %u %zu\n", pos.Confirmed(),
+                                 unsigned(pos.UsableAt(item.start)), unsigned(pos.UsableAt(end)),
+                                 unsigned(isolated), prefixes->Entries().size());
+                }
+            }
             throw;
         }
     }
@@ -3913,6 +3941,7 @@ public:
         recurrentTraceDir.clear();
         clearHistoryHandle = 0;
         faultStart.reset();
+        interruptRollback = false;
         failDescriptor = 0;
         evictSnapshot = 0;
         expireClaim = 0;

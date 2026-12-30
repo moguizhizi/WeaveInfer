@@ -858,6 +858,10 @@ elif [[ ${1:-} == --model-contract-only ]]; then
     shift
     name=model_contract
     runner=run_model_contract.py
+elif [[ ${1:-} == --mtp-guard-only ]]; then
+    shift
+    name=mtp_guard
+    runner=run_mtp_guard.py
 fi
 dir="$PWD/test/distributed/results/$(date -u +%Y%m%dT%H%M%SZ)_${name}_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 mkdir -p "$(dirname "$dir")"

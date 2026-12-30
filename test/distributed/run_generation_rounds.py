@@ -192,11 +192,17 @@ def collect_device(args, directory, row, *, sampling=None, world=1, stop_first=F
         row["injection"] = "WEAVEINFER_TEST_REPLY_PRESSURE=1"
     devices = list(range(world))
     concurrency = verification_batch or len(requests)
+    # 仅传递测试命令显式指定的容量。省略时保持正式入口的默认预留与自动协商。
+    capacity = {}
+    if getattr(args, "gpu_memory_utilization", None) is not None:
+        capacity["utilization"] = args.gpu_memory_utilization
+    if getattr(args, "max_context_length", None) is not None:
+        capacity["max_context_length"] = args.max_context_length
     session = Qwen3ProcessSession(build / "weaveinfer_tp_generate", build / "weaveinfer_tp_worker", model,
                                   ",".join(map(str, devices)), directory / "session", environment=env,
                                   online=True, max_batch=concurrency, cuda_graph=bool(verification_batch),
                                   max_batched_tokens=budget, chunked_prefill_size=16, mtp=mtp,
-                                  qwen3_batch=qwen3_batch, qwen2_moe_batch=qwen2_moe_batch)
+                                  qwen3_batch=qwen3_batch, qwen2_moe_batch=qwen2_moe_batch, **capacity)
     gate = Barrier(concurrency, timeout=15)
 
     def run(i, concurrent):

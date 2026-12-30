@@ -234,7 +234,7 @@ def native(args, directory, row, *, peer=False, shared=False):
 
 
 def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, peer=False, probe=native, world=1,
-              device_backend=None, model_free=False, device_warmup=1, device_worlds=None):
+              device_backend=None, model_free=False, device_warmup=1, device_worlds=None, capacity_options=False):
     """/**
      * 后台按指定组执行合成、主机或设备检查并增量保存报告。
      * @param title 验收范围名称。
@@ -250,6 +250,7 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
      * @param model_free 纯通信专项使用 --build 和 --architecture 选择设备，无需模型目录。
      * @param device_warmup 设备用例预热次数，加载阶段就应拒绝的测试填零。
      * @param device_worlds 可选的设备用例名到 TP 卡数的映射。省略时按原套件运行。
+     * @param capacity_options 仅对支持透传的设备套件开放显存比例和上下文配置。
      * @return 全部检查通过时返回零，否则返回非零。
      */"""
     parser = argparse.ArgumentParser(description=title)
@@ -261,7 +262,13 @@ def run_suite(title, fixtures, host, device, verify_fixture, verify_device, *, p
     parser.add_argument("--output", type=Path, required=True)
     if device_worlds is not None:
         parser.add_argument("--world", type=int, choices=sorted(set(device_worlds.values())))
+    if capacity_options:
+        parser.add_argument("--gpu-memory-utilization", type=float)
+        parser.add_argument("--max-context-length", type=int)
     args = parser.parse_args()
+    if capacity_options and (args.gpu_memory_utilization is not None or args.max_context_length is not None):
+        if not args.model or not args.build:
+            parser.error("容量配置仅用于真实模型设备检查")
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():
         parser.error("需要独立输出目录")

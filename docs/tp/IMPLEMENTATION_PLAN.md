@@ -2414,6 +2414,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 
 - [C++ 协调器](../../src/distributed/process_group.cpp)将[卸载操作](../../src/distributed/executor_protocol.h)放在公共控制帧头，线上正文长度为零。加载回滚也走该帧。正常卸载前停止接单并完成请求收尾，卸载和关闭进程分两步执行。
 - [C++ Worker](../../tools/src/tp_worker.cpp)仅在本卡把卸载帧转换为执行器操作。[本卡执行器管理](../../src/distributed/executor_worker.cpp)在修改状态前拒绝重复加载及仍有活动请求的卸载。所有参与卡在原指令上[一致确认忙碌](../../src/distributed/executor_failure.h)后，保留原模型和请求。应答不齐、部分成功、卸载中途出错或回滚不确定均隔离，禁止自动重发。空闲卸载在本卡执行器和托管资源清理后确认，后续加载创建新实例。
+- [C++ 执行器](../../src/distributed/executor_worker.cpp)清理前明确报告未支持该操作时，由 [Worker](../../tools/src/tp_worker.cpp)返回操作拒绝帧。[进程组](../../src/distributed/process_group.cpp)按指令、会话和连接逐卡校验。仅全部为无请求、无资源变更信息的操作级不支持时，[生成控制](../../src/distributed/process_generation.cpp)保留原组并向调用方报告拒绝。应答混合、缺失或清理中途失败仍隔离。用 [Python 跨模型用例](../../test/distributed/run_model_contract.py)核对原请求后续生成和各卡实收的混排帧。
 - [后台入口](../../test/distributed/launch_qwen35_process.sh)选择 `--model-lifetime-only`。追加 `--fixtures-only` 用 [Python](../../test/distributed/run_model_lifetime.py) 验证合成报文和重载记录。用 `--build` 指向已有产物运行 [C++ 主机检查](../../test/distributed/model_lifetime_check.cpp)。再提供 `--model` 与 `--architecture` 使用可见设备 0 和 1，分别在单卡和双卡执行[忙碌后续算](../../project/TODO.md#tp-04q3c)、[重载隔离](../../project/TODO.md#tp-04b5a)和卸载后心跳检查。C++ 以实际返回的各行分数复核贪心采样，Python 核对两轮进度记录、词表、逐卡 PID 和关闭结果。
 
 <a id="executor-pending"></a>

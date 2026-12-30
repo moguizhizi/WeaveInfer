@@ -219,7 +219,9 @@ class ChatService:
     """/** 按服务进程统计未结束请求。支持并发的会话直接转发，旧协议沿用有界队列。 */"""
 
     def __init__(self, session, tokenizer, model, model_name, output, *, queue_size=8, request_timeout=120,
-                 max_inflight_requests=None):
+                 max_inflight_requests=None, request_log=True):
+        if type(request_log) is not bool:
+            raise ValueError("request_log must be boolean")
         if max_inflight_requests is not None and (type(max_inflight_requests) is not int or max_inflight_requests < 1):
             raise ValueError("max_inflight_requests must be a positive integer")
         if (type(queue_size) is not int or queue_size < 1 or
@@ -237,6 +239,7 @@ class ChatService:
             raise ValueError("invalid priority service key")
         self._priority_auth = "Bearer " + key if key else None  # 只供入口授权检查，禁止写入请求和执行日志。
         self.model, self.model_name, self.output = Path(model), model_name, Path(output)
+        self._request_log = request_log  # 默认逐请求写入 HTTP 记录，关闭时仍维护取消历史和交付状态。
         self.queue_size, self.request_timeout = queue_size, request_timeout
         self._condition = threading.Condition()
         self.max_inflight_requests = max_inflight_requests  # 全部副本共用，None 时不限制未结束请求数。
@@ -374,16 +377,17 @@ class ChatService:
             if job.reservation is not None:
                 self.session._withdraw(job.reservation)
                 job.dp_rank = job.reservation['rank']  # 仍未发送时可能已交给其他健康副本。
-            finished = time.monotonic()
-            queue_end = finished if job.dequeued_at is None else job.dequeued_at
-            timing = dict(enqueued_at=job.enqueued_at, dequeued_at=job.dequeued_at, finished_at=finished,
-                          queue_ms=1000 * (queue_end - job.enqueued_at),
-                          service_ms=None if job.dequeued_at is None else 1000 * (finished - job.dequeued_at))
-            path = self.output / ("http-" + uuid.uuid4().hex + ".json")
-            path.write_text(json.dumps(dict(id=job.id, uuid=job.internal_uuid, native_id=job.native_id, dp_rank=job.dp_rank,
-                                           dp_request_id=job.dp_request_id, request=job.payload, status=status,
-                                           response=response, timing=timing),
-                                       ensure_ascii=False, allow_nan=False, indent=2))
+            if self._request_log:
+                finished = time.monotonic()
+                queue_end = finished if job.dequeued_at is None else job.dequeued_at
+                timing = dict(enqueued_at=job.enqueued_at, dequeued_at=job.dequeued_at, finished_at=finished,
+                              queue_ms=1000 * (queue_end - job.enqueued_at),
+                              service_ms=None if job.dequeued_at is None else 1000 * (finished - job.dequeued_at))
+                path = self.output / ("http-" + uuid.uuid4().hex + ".json")
+                path.write_text(json.dumps(dict(id=job.id, uuid=job.internal_uuid, native_id=job.native_id,
+                                                dp_rank=job.dp_rank, dp_request_id=job.dp_request_id,
+                                                request=job.payload, status=status, response=response, timing=timing),
+                                           ensure_ascii=False, allow_nan=False, indent=2))
         except Exception as error:
             self.failure = f"cannot persist HTTP result: {error}"
             status, response = 503, error_body("cannot persist request result")

@@ -114,6 +114,7 @@ TP 数超过 KV 头数时，多个 rank 可以共享同一个 KV 头的副本，
 ## 文件与维护
 
 全项目迁移顺序和首轮分工见[进程推理实施计划](IMPLEMENTATION_PLAN.md)。
+M1、M2 当前支持组合的编译与实机验证见 [M3 测试计划](M3_TEST_PLAN.md)和[本轮进度](../../project/TODO.md#m3-progress)。
 
 功能模块、待实现的 Embedding 词表分片及验收范围见
 [TP 功能实现清单](IMPLEMENTATION_CHECKLIST.md)；当前状态见
@@ -127,6 +128,7 @@ docs/tp/
 ├── README.md
 ├── IMPLEMENTATION_CHECKLIST.md
 ├── IMPLEMENTATION_PLAN.md
+├── M3_TEST_PLAN.md
 ├── QWEN35_PROCESS_MIGRATION.md
 └── images/
     └── tp_framework.svg

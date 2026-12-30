@@ -783,6 +783,10 @@ uint64_t ProcessGeneration::Enqueue(uint32_t sequence, const std::string &uuid,
         throw;
     }
     lastOrder = order;
+    // 只在正式插入成功后记录。故障复测须区分已发送、已入队和尚未提交首批计算。
+    if (TraceGenerationProgress())
+        std::fprintf(stderr, "WEAVEINFER_GENERATION_QUEUED %s %u %llu\n", uuid.c_str(), sequence,
+                     static_cast<unsigned long long>(order));
     return order;
 }
 

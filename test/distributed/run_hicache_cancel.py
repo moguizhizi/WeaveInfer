@@ -78,16 +78,39 @@ def probe_source(source):
             '#include <poll.h>\n#include <unistd.h>\n#include "distributed/process_protocol.h"\n' + source)
 
 
+def ninja_probe_options(build):
+    """/**
+     * 从 CMake 生成的 Ninja 记录取回原编译参数及 Worker 链接参数，不重建正式目标。
+     * @param build 本轮正式 Worker 的已完成构建目录。
+     * @return 分页对象的编译选项和 Worker 链接命令。无法唯一识别时停止，禁止写回原对象或依赖。
+     */"""
+    records = subprocess.check_output(["ninja", "-t", "commands", "weaveinfer_tp_worker"],
+                                      cwd=build, text=True).splitlines()
+    candidates = [shlex.split(line) for line in records if line.endswith("/src/hicache_paged.cpp")]
+    require(len(candidates) == 1 and candidates[0].count("-MD") == 1, "无法识别分页对象编译命令")
+    compile_args = candidates[0]
+    options = compile_args[1:compile_args.index("-MD")]
+    require(not set(options).intersection({"-MT", "-MF", "-o", "-c"}), "观测对象不得覆盖正式产物")
+    link = shlex.split(records[-1])
+    require(link[:2] == [":", "&&"] and link[-2:] == ["&&", ":"] and link[2] == compile_args[0]
+            and "&&" not in link[2:-2] and "-o" in link and link[link.index("-o") + 1] == "weaveinfer_tp_worker",
+            "无法识别 Ninja Worker 链接命令")
+    return options, link[2:-2]
+
+
 def build_probe(build, output):
-    """/** 复用当前 Makefiles 构建参数，仅替换分页回载对象，保留正式启动器和原 worker。 */"""
+    """/** 复用当前 Makefiles 或 Ninja 构建参数，仅替换分页回载对象，保留正式启动器和原 worker。 */"""
     src = output / "paged.cpp"
     src.write_text(probe_source(Path("src/hicache_paged.cpp").read_text()))
     base = build / "CMakeFiles"
-    flags = (base / "weaveinfer.dir/flags.make").read_text()
-    link = shlex.split((base / "weaveinfer_tp_worker.dir/link.txt").read_text())
-    options = []
-    for key in ("CXX_DEFINES", "CXX_INCLUDES", "CXX_FLAGS"):
-        options += shlex.split(re.search("^" + key + " = *(.*)$", flags, re.M)[1])
+    if (build / "build.ninja").is_file():
+        options, link = ninja_probe_options(build)
+    else:
+        flags = (base / "weaveinfer.dir/flags.make").read_text()
+        link = shlex.split((base / "weaveinfer_tp_worker.dir/link.txt").read_text())
+        options = []
+        for key in ("CXX_DEFINES", "CXX_INCLUDES", "CXX_FLAGS"):
+            options += shlex.split(re.search("^" + key + " = *(.*)$", flags, re.M)[1])
     obj = str(output / "paged.o")
     command = [link[0], *options, "-std=c++17", "-I" + str(Path("src").resolve()),
                "-I" + os.environ["CUDA_HOME"] + "/include", "-c", str(src), "-o", obj]

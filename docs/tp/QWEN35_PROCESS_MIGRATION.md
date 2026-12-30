@@ -5857,7 +5857,7 @@ flowchart TD
 3. **只接受连续前缀。** 贪心采样逐个比较候选与主模型选出的 Token，严格相同才接受。首个不匹配位置采用主模型的结果，丢弃其余候选及基于错误前缀的后续结果。全部匹配时追加最后一行选出的 Token。见 [qwen3_5.cpp:14913](../../src/models/qwen3_5.cpp#L14913-L14942) 和 [TP-04AN6](../../project/TODO.md#tp-04an6)。
 4. **逐个检查停止条件。** 按顺序处理每个待提交 Token，遇到 EOS、指定停止 Token、输出长度或上下文长度限制时，沿用普通生成的停止规则，不再提交后续 Token。`X` 已在上一轮输出，本轮不重复提交。见 [qwen3_5.cpp:19313](../../src/models/qwen3_5.cpp#L19313-L19354) 和 [TP-04AN7](../../project/TODO.md#tp-04an7)。
 
-**随机采样单独处理。** 候选接受规则与拒绝后的补采样算法须共同保证输出符合主模型在相同采样参数下的目标分布。现有线程后端对非贪心采样使用 Typical Acceptance，见 [qwen3_5.cpp:14915](../../src/models/qwen3_5.cpp#L14915-L14941) 和 [fastllm-cuda.cu:13858](../../src/devices/cuda/fastllm-cuda.cu#L13858-L13869)。进程后端的[候选方案与验证方法](IMPLEMENTATION_PLAN.md#mtp-random-review)待确认，见 [TP-04AN8](../../project/TODO.md#tp-04an8)。
+**随机采样与 MTP 独立配置。** 进程后端的公共采样模块保留请求的采样参数。贪心请求沿用严格匹配。随机请求按相同前缀下的主模型目标分布和实际候选分布做拒绝采样，首次拒绝时从两者差值的正部归一化后补采样，丢弃依赖该候选的后续结果。全部接受且未停止时，按主模型最后一行分布多采样一个 Token。执行条件不满足时，在开始预测前回退到原采样参数下的普通 Decode。见[接受与补采样算法](IMPLEMENTATION_PLAN.md#mtp-random-review)和 [TP-04AN8](../../project/TODO.md#tp-04an8)。
 
 <a id="fig-mtp-verification"></a>
 
@@ -6618,6 +6618,7 @@ flowchart TD
 | 2026-12-27 | 确认[等待保护](#request-starvation)的首版默认阈值为 5 秒，允许配置。达到阈值时获得保护候选资格 |
 | 2026-12-27 | 确认[请求调度器的五个模块](#scheduler-modules)。准入与组批[共用四类资源预算](#scheduler-shared-budget)，新请求首块只计一次 |
 | 2026-12-27 | 确认[公共缓存管理器的三类职责](#fig-cache-manager-functions)为 KV 页管理、前缀缓存管理和缓存淘汰管理。前缀索引登记与查询归入前缀缓存管理，保留现有代码结构和接口 |
+| 2026-12-30 | 确认[进程后端随机 MTP](#mtp-verification)采用概率比值拒绝采样和残差补采样，保持普通 Decode 的目标分布。贪心验证规则不变 |
 
 <details>
 <summary>按讨论日期定位正文中的设计决定与待办边界</summary>

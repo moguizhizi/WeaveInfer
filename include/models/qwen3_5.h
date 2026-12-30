@@ -146,10 +146,11 @@ namespace weaveinfer {
          * @param start 主模型已确认的输入长度。
          * @param token Worker 借用的本卡上次采样结果，FP32[1]。
          * @param count 候选数。零表示普通 Decode，仅更新预测 KV。
+         * @param select 本轮随机候选回调。省略时沿用本卡加载时绑定的贪心选择。
          * @return 按预测顺序排列的候选 ID。设备或进度异常时抛出，当前代次不得续用。
          */
         std::vector<uint32_t> PredictProcessTokens(ProcessDraft &draft, uint32_t start, const float *token,
-                                                   uint32_t count);
+                                                   uint32_t count, const ProcessDraftSelection &select = {});
 
         /**
          * 以主模型实际保留的隐状态和后继 ID 校准预测层，最后一个位置留到下次 Decode。
@@ -592,7 +593,8 @@ namespace weaveinfer {
                               const std::vector<int> &inputTokens,
                               const Data &positionIds, int sampleRow,
                               Data *sampledHiddenStates = nullptr,
-                              bool cacheOnly = false, const float *processToken = nullptr);
+                              bool cacheOnly = false, const float *processToken = nullptr,
+                              const ProcessDraftSelection &select = {});
         std::vector<int> RunMtpGreedyDraftBatch(
                               int device,
                               const std::vector<int> &devices,

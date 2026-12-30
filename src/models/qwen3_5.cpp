@@ -22018,7 +22018,8 @@ namespace weaveinfer {
     }
 
     std::vector<uint32_t> Qwen3_5Model::PredictProcessTokens(
-            ProcessDraft &draft, uint32_t start, const float *token, uint32_t count) {
+            ProcessDraft &draft, uint32_t start, const float *token, uint32_t count,
+            const ProcessDraftSelection &select) {
 #ifndef USE_CUDA
         throw std::logic_error("Qwen3.5 prediction requires CUDA");
 #else
@@ -22035,7 +22036,7 @@ namespace weaveinfer {
             Data positions(DataType::FLOAT32, {1, 1}, std::vector<float>{float(start - 1 + i)});
             const int id = RunMtpGreedyDraft(device, {device}, draft.kv, hidden,
                 {i ? int(ids.back()) : 0}, positions, 0, i + 1 < count ? &next[i % 2] : nullptr,
-                !count, i ? nullptr : token);
+                !count, i ? nullptr : token, select);
             if (count) {
                 // 候选属于完整词表，可能落在其他卡的输出分片。公共采样器已检查全局上界。
                 if (id < 0)
@@ -22098,7 +22099,8 @@ namespace weaveinfer {
                                         const std::vector<int> &inputTokens,
                                         const Data &positionIds, int sampleRow,
                                         Data *sampledHiddenStates,
-                                        bool cacheOnly, const float *processToken) {
+                                        bool cacheOnly, const float *processToken,
+                                        const ProcessDraftSelection &select) {
 #ifndef USE_CUDA
         (void)device;
         (void)devices;
@@ -22110,6 +22112,7 @@ namespace weaveinfer {
         (void)sampledHiddenStates;
         (void)cacheOnly;
         (void)processToken;
+        (void)select;
         return -1;
 #else
         std::vector<int> draftDevices = devices.empty() ? std::vector<int>{device} : devices;
@@ -22312,7 +22315,8 @@ namespace weaveinfer {
                     logits.dataType != DataType::FLOAT32 || logits.dims != std::vector<int>{1, 1, lmHead.dims.at(0)} ||
                     logits.strides.at(2) != 1 || logits.dims.back() <= 0)
                     throw std::runtime_error("invalid Qwen3.5 process draft scores");
-                return int(processSelectDraft(static_cast<const float *>(logits.cudaData), uint32_t(logits.dims.back())));
+                const auto &choose = select ? select : processSelectDraft;
+                return int(choose(static_cast<const float *>(logits.cudaData), uint32_t(logits.dims.back())));
             }
             return sampleGreedyFromCudaLogits(logits);
         }

@@ -459,8 +459,7 @@ std::vector<uint32_t> ProcessGeneration::GuardTokens(const GenerationOptions &op
  */
 void ProcessGeneration::CheckPrediction(const ExecutorCommand &cmd, const ExecutorReply &reply,
                                          const GenerationOptions &options) const {
-    if (!reply.ValidVerification(cmd) || cmd.draftCount > mtpLimit || reply.nextDraftLimit > mtpLimit ||
-        ((reply.verified || reply.nextDraftLimit) && options.temperature != 0))
+    if (!reply.ValidVerification(cmd) || cmd.draftCount > mtpLimit || reply.nextDraftLimit > mtpLimit)
         throw std::runtime_error("invalid prediction capability or result");
     if (!reply.verified) return;
     auto stop = [&](uint32_t token) { return TokenReason(options, token) != FinishReason::NONE; };

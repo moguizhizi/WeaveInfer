@@ -1545,7 +1545,7 @@ public:
                 try {
                     p.options.recordWarmup({measured.samples, measured.total, measured.minFree, info.weightBytes,
                                             minimum.totalBytes, info.convolution.perSlot + info.recurrent.perSlot + fixedStates,
-                                            stateBytes, scratch, info.vocabSize, info.residentScratch});
+                                            stateBytes, scratch, info.vocabSize, info.residentScratch, draftLimit});
                 } catch (const WarmupCapacityError &failure) {
                     capacityError = failure.what();
                 }
@@ -2747,7 +2747,7 @@ private:
     }
 
     /**
-     * 贪心验证完成后对齐预测层和主模型，最后才允许发布快照、推进采样步和报告页数。
+     * 候选验证完成后对齐预测层和主模型，最后才允许发布快照、推进采样步和报告页数。
      * @param item 仍持有原始代次和采样槽的验证计划副本。
      * @param before 进入验证前的页数。
      * @param state 已完成写入的临时快照。
@@ -2811,7 +2811,7 @@ private:
      * @return 按预测顺序排列的全局词表 ID。数量或范围不符时抛出异常，由调用方隔离。
      */
     std::vector<uint32_t> Predict(Request &req, const BatchItem &item) {
-        auto ids = model->PredictProcessTokens(*req.draft, item.start, item.decodeToken, item.draftCount);
+        auto ids = model->PredictProcessTokens(*req.draft, item.start, item.decodeToken, item.draftCount, item.sampleDraft);
         if (ids.size() != item.draftCount ||
             std::any_of(ids.begin(), ids.end(), [&](auto id) { return id >= plan.vocabSize; }))
             throw std::runtime_error("invalid Qwen3.5 process predictions");

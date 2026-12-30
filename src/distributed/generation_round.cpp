@@ -256,7 +256,7 @@ ProcessGeneration::PredictionCharges ProcessGeneration::ExpandPredictions(
     for (size_t i = 0; i < plans.size(); ++i) {
         auto &cmd = plans[i];
         const auto &item = running.at(orders.at(i));
-        if (cmd.phase != Phase::Decode || cmd.trace || !item.nextDraftLimit || item.options.temperature != 0)
+        if (cmd.phase != Phase::Decode || cmd.trace || !item.nextDraftLimit)
             continue;
         if (!cmd.step || cmd.count != 1 || cmd.draftCount)
             throw std::logic_error("invalid basic decode for mtp");

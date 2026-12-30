@@ -174,7 +174,8 @@ struct Runtime {
                          i + 1 < item.draftCount ? last : nullptr, Failure());
             if (!item.draftCount) return;
 
-            const auto id = selectDraft(Logits(), c.vocab);
+            const auto &choose = item.sampleDraft ? item.sampleDraft : selectDraft;
+            const auto id = choose(Logits(), c.vocab);
             if (id >= c.vocab) throw std::runtime_error("invalid MoE prediction token");
             tokens.at(item.offset + 1 + i) = id;
             token = {0, 0, id, UINT32_MAX, nullptr};
@@ -583,6 +584,7 @@ struct Runtime {
         sample.residentScratch = info.residentScratch;
         sample.kv = storage.kvPool;
         sample.vocab = c.vocab;
+        sample.draftLimit = c.draftLimit;
         auto observe = [&] {
             const auto d = driver.Info();
             sample.total = d.total;

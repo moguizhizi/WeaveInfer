@@ -12,6 +12,46 @@
 
 namespace weaveinfer::distributed::sync_worker {
 
+/**
+ * 采样卡按请求代次持有的两条预测随机流。只在首次随机验证时建立。
+ * 序号零留给真实输出，预测从副本预读，主序列按实际输出逐步推进。
+ */
+struct MtpStreams {
+    RequestSamplingStream proposal;   ///< 步内序号 1，生成临时预测。未验证的后缀不改变下一轮起点。
+    RequestSamplingStream acceptance; ///< 步内序号 2，接受抽样与候选、补采样相互独立。
+
+    /**
+     * 从本代已交付长度恢复，批次重排不会改变随机序列。
+     * @param seed 请求的原始种子。
+     * @param accepted 已提交的生成步数。
+     */
+    MtpStreams(uint32_t seed, uint32_t accepted)
+        : proposal(seed, accepted, 1), acceptance(seed, accepted, 2) {}
+
+    /**
+     * 仅预读本轮候选。即使全部被拒绝，也不需要回滚请求的随机流。
+     * @param first 第一个待验证的生成步，从 1 开始。
+     * @param count 本轮实际候选数。
+     * @return 按位置排序的候选随机数，起点不连续时抛出异常。
+     */
+    std::vector<double> Preview(uint64_t first, uint32_t count) const {
+        auto copy = proposal;
+        std::vector<double> values(count);
+        for (uint32_t i = 0; i < count; ++i) values[i] = copy.Draw(first + i);
+        return values;
+    }
+
+    /**
+     * 每个实际生成步调用一次，普通 Decode 与额外行同样对齐。
+     * @param step 当前生成步，从 1 开始。
+     * @return 本步接受随机数，未验证候选时丢弃。步号不连续时抛出异常。
+     */
+    double Advance(uint64_t step) {
+        proposal.Draw(step);
+        return acceptance.Draw(step);
+    }
+};
+
 /** 本卡按 UUID 持有的活动请求。仅 Worker 控制线程更新，原代次收尾后移除。 */
 struct ActiveRequest {
     BeginInfo begin;                ///< 本次分配的身份、上下文和已确认占用，不随批次换序移动。
@@ -27,6 +67,9 @@ struct ActiveRequest {
     uint32_t capacityTokens{}; ///< 初始化时确认的本代最大前向位置数。恢复前缀不重置，零表示缺少上限证据。
     RepeatHistory history{}; ///< 本代启用惩罚时独占，重入取已接受输出的末段，只在整批核对后追加。
     std::optional<uint32_t> restoredToken{}; ///< 完整恢复时借用的上一代末个已接受 ID，缩短前缀或完成首次前向后清除。
+
+    std::optional<MtpStreams> mtpStreams{}; ///< 仅执行随机预测的采样卡持有，抢占后从已交付长度重建。
+    std::vector<uint32_t> proposals{}; ///< 当前随机验证批次的全局候选 ID，与本槽的设备概率行逐一对应。
 
     /** 恢复输入只用于首次解码，不能当成本代新采样或阻止执行前重新协商。 */
     std::optional<uint32_t> DecodeInput() const { return sample ? sample : restoredToken; }
@@ -375,7 +418,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
                                    "invalid worker execution key or position", cmd.key});
 
         BatchItem item{cmd.key, req.begin.context, cmd.phase, offset, cmd.count, cmd.start, std::nullopt};
-        item.prepareDraft = mtpLimit && req.guard.has_value() && req.sampling.temperature == 0;
+        item.prepareDraft = mtpLimit && req.guard.has_value();
         if (cmd.step) {
             if (cmd.step - 1 != req.accepted)
                 throw ExecutorFailure({ExecutorCode::INVALID_STATE, ErrorScope::Request, "unexpected worker sample step", cmd.key});
@@ -383,7 +426,7 @@ inline BatchInput PrepareBatch(const std::vector<ExecutorCommand> &plans, const 
         }
         if (cmd.draftCount) {
             if (cmd.draftCount > mtpLimit || cmd.draftCount > req.nextDraftLimit || cmd.phase != Phase::Decode || cmd.trace || !req.guard ||
-                req.sampling.temperature != 0 || !cmd.start || uint64_t(cmd.start) + cmd.count > kMaxProcessPositions)
+                !cmd.start || uint64_t(cmd.start) + cmd.count > kMaxProcessPositions)
                 throw ExecutorFailure({ExecutorCode::UNSUPPORTED, ErrorScope::Request, "unsupported worker mtp plan", cmd.key});
             item.draftCount = cmd.draftCount;
         }
@@ -452,7 +495,7 @@ uint32_t AgreeContinuation(size_t count, uint32_t skipped, Intersect intersect) 
 }
 
 /**
- * 逐行应用主模型的贪心结果。首次不同即采用主模型输出，全部通过时再采样最后一行。
+ * 逐行提交验证结果。贪心直接匹配。随机拒绝时残差在候选处为零，补采样必然与候选不同。
  * @param verification 当前模型本卡持有的候选和提交回调。候选须已在参与卡间保持一致。
  * @param eos 该代请求的停止词，命中后不再改写设备结果槽。
  * @param first 本请求在主模型分数矩阵中的首行。
@@ -460,8 +503,8 @@ uint32_t AgreeContinuation(size_t count, uint32_t skipped, Intersect intersect) 
  * @param reply 暂存输出及保留位置。实际资源确认后才可交付。
  */
 template<class Draw>
-void AcceptGreedy(const MtpVerification &verification, const std::vector<uint32_t> &eos, size_t first,
-                  Draw sample, ExecutorReply &reply) {
+void AcceptVerifiedPrefix(const MtpVerification &verification, const std::vector<uint32_t> &eos, size_t first,
+                          Draw sample, ExecutorReply &reply) {
     const auto &drafts = verification.candidates;
     auto &output = reply.verified.emplace();
     output.prefix.reserve(drafts.size());
@@ -579,7 +622,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             progress.allocated.slots || progress.allocated.bytes || progress.released.pages ||
             progress.released.slots || progress.released.bytes)
             throw std::runtime_error(item.draftCount ? "invalid verification allocation" : "invalid batch KV allocation");
-        if (progress.nextDraftLimit && (!item.sampleStep || !req.guard || req.sampling.temperature != 0 ||
+        if (progress.nextDraftLimit && (!item.sampleStep || !req.guard ||
                                         progress.nextDraftLimit > mtpLimit))
             throw std::runtime_error("invalid next mtp limit");
         replies[i].nextDraftLimit = progress.nextDraftLimit;
@@ -587,7 +630,8 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             throw std::runtime_error("missing or unexpected verification");
         if (progress.verification) {
             const auto &verified = *progress.verification;
-            if (!req.guard || req.sampling.temperature != 0 || !verified.retain ||
+            if (!req.guard || !verified.retain ||
+                (req.sampling.temperature > 0 && req.proposals != verified.candidates) ||
                 verified.candidates.size() != item.draftCount ||
                 std::any_of(verified.candidates.begin(), verified.candidates.end(),
                             [&](auto id) { return id >= vocab.total; }))
@@ -618,7 +662,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
                 const auto &guard = resolve(items[i])->guard;
                 if (!guard) throw std::runtime_error("lost verification stop conditions");
                 const auto eos = guard->eos;
-                AcceptGreedy(verified, eos, row, [&](size_t source) { return sample(i, source, replies[i]); }, replies[i]);
+                AcceptVerifiedPrefix(verified, eos, row, [&](size_t source) { return sample(i, source, replies[i]); }, replies[i]);
                 row += items[i].count;
             } else {
                 replies[i].token = sample(i, row++, replies[i]);
@@ -688,6 +732,7 @@ std::vector<ExecutorReply> FinishBatch(ActiveRequests &active, const BatchInput 
             continue;
         }
         req.restoredToken.reset();
+        req.proposals.clear();
         req.nextDraftLimit = replies[i].nextDraftLimit;
         req.computed = replies[i].computed;
         req.begin.usage = replies[i].usage;

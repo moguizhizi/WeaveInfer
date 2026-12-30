@@ -250,6 +250,58 @@ static void TraceSamplingTraffic(ParallelConfig parallel, const SamplingGroup &g
 }
 
 /**
+ * 汇总临时候选的词表分片。贪心和随机选择均须先核对本卡真实宽度与广播职责。
+ * @param shard 执行器借出的连续设备 FP32 行。
+ * @param columns 本卡有效列数。
+ * @return 借用的完整分数，下一次汇总前必须消费完毕。
+ */
+const float *ExecutorWorker::DraftScores(const float *shard, uint32_t columns) {
+    if (!vocabulary || !output || !mtpLimit || model.vocabSize != vocabulary->Local().total ||
+        columns != vocabulary->Local().count || (parallel.world > 1 && !group.Broadcasts()))
+        throw std::logic_error("invalid prediction sampling workspace");
+    return vocabulary->Gather(shard, columns, gathered ? memory.Address(gathered) : nullptr, vocabulary->Bytes());
+}
+
+/**
+ * 按请求绑定本轮随机预测入口。执行器可复制输入，所有副本按同一活动记录推进候选次序。
+ * @param item 已通过本卡身份、容量和步号检查的验证行，贪心请求沿用加载回调。
+ */
+void ExecutorWorker::BindRandomDraft(BatchItem &item) {
+    auto &request = active.at(item.key.uuid);
+    if (!request.sampling.temperature) return;
+    if (!item.sampleStep || !request.proposals.empty() || group.NeedsDraw(request.sampling) != request.random.has_value())
+        throw std::logic_error("invalid random prediction binding");
+
+    std::vector<double> draws;
+    if (group.Samples()) {
+        if (!sampling.draftRows || !scratch || request.accepted > UINT32_MAX)
+            throw std::logic_error("missing random prediction workspace");
+        if (!request.mtpStreams) request.mtpStreams.emplace(request.sampling.seed, uint32_t(request.accepted));
+        draws = request.mtpStreams->Preview(*item.sampleStep, item.draftCount);
+    }
+    request.proposals.reserve(item.draftCount);
+    item.sampleDraft = [this, key = item.key, step = *item.sampleStep, slot = request.resultSlot,
+                        count = item.draftCount, draws = std::move(draws)](const float *shard, uint32_t columns) {
+        auto &req = active.at(key.uuid);
+        const auto offset = req.proposals.size();
+        if (!(req.begin.key == key) || req.resultSlot != slot || step != req.accepted + 1 || offset >= count)
+            throw std::logic_error("stale random prediction");
+        auto history = req.history;
+        if (req.sampling.Penalizes())
+            for (auto id : req.proposals) history.Push(id);
+
+        const auto *scores = DraftScores(shard, columns);
+        auto *temporary = static_cast<float *>(memory.Address(output)) + model.capacity.slots;
+        const auto id = SampleDraftToken(group, scores, temporary, req.sampling,
+                                         group.Samples() ? draws.at(offset) : 0.0, sampling,
+                                         scratch ? memory.Address(scratch) : nullptr, history,
+                                         size_t(slot) * mtpLimit + offset);
+        req.proposals.push_back(id);
+        return id;
+    };
+}
+
+/**
  * 保存解码后的请求顺序及本卡提交映射，异步完成时禁止借用下一轮批次位置。
  * @param plans 实际执行的有序请求，普通批次保留原顺序，提前批次已移除执行前失效项。
  * @param prefetch 仅普通批次有资格接收一个后继计划，不执行后继计算。
@@ -272,6 +324,9 @@ std::vector<uint8_t> ExecutorWorker::Execute(std::vector<ExecutorCommand> plans,
     auto *results = static_cast<float *>(memory.Address(output));
     sync_worker::SampleBindings bindings;
     auto submitted = sync_worker::PrepareBatch(plans, active, results, model.capacity.slots, mtpLimit, &bindings);
+    if (verify)
+        for (auto &item : submitted.items)
+            if (item.draftCount) BindRandomDraft(item);
     const bool eligible = !mtpLimit && !verify && prefetch && std::all_of(plans.begin(), plans.end(), [&](const auto &cmd) {
         return cmd.step && !cmd.trace && active.at(cmd.key.uuid).guard.has_value();
     });
@@ -326,7 +381,7 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
     // 共享前缀可能已经发布，提前计划也可能已引用设备槽。两种情况均不能单独隔离当前批次。
     const bool isolateSampling = plans.size() > 1 && !releasing && (parallel.world == 1 || group.Broadcasts()) &&
         std::find(model.enabled.begin(), model.enabled.end(), "prefix_cache") == model.enabled.end();
-    return sync_worker::FinishBatch(active, submitted, std::move(report), logits, vocabulary->Local(),
+    auto replies = sync_worker::FinishBatch(active, submitted, std::move(report), logits, vocabulary->Local(),
         [&](size_t index, size_t row, ExecutorReply &reply) {
             // 整批前向已完成，所有旧 ID 均已读完。未参批请求的结果槽保持不变。
             const auto &item = submitted.items[index];
@@ -349,24 +404,34 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
             std::vector<float> local;
             auto *trace = !vocabularyGroup.rank && plans[index].trace ? &reply.logits :
                           (sampleTraceDir.empty() ? nullptr : &local);
-            const double uniform = request.random ? request.random->Draw(*item.sampleStep) : 0.0;
+            const auto step = view.rows[row].step;
+            const double uniform = request.random ? request.random->Draw(step) : 0.0;
+            const double acceptance = request.mtpStreams ? request.mtpStreams->Advance(step) : 0.0;
             // 验证行只借用本轮已匹配的前缀。任何一行失败都不能将暂存的历史写回其他请求。
             auto history = request.history;
             if (request.sampling.Penalizes() && reply.verified)
                 for (auto accepted : reply.verified->prefix) history.Push(accepted);
             const bool needsScratch = group.Samples() && (request.random || history.count);
+            auto *workspace = needsScratch ? memory.Address(scratch) : nullptr;
+            MtpSamplingRow verification{};
+            if (request.random && item.draftCount && step - *item.sampleStep < item.draftCount) {
+                const size_t offset = step - *item.sampleStep;
+                if (!request.mtpStreams) throw std::logic_error("missing acceptance random stream");
+                verification = {sampling.Draft(workspace, size_t(slot) * mtpLimit + offset),
+                                request.proposals.at(offset), acceptance};
+            }
             const auto token = SampleDeviceRow(group, single, results + slot, request.sampling, uniform,
-                                               sampling, needsScratch ? memory.Address(scratch) : nullptr, trace, history);
+                                               sampling, workspace, trace, history, verification);
 
             auto verifyRow = [&] {
                 // 采样已同步读取本行所有分数。仅诊断组可在下一行汇总前短时复用该工作区。
                 const uint64_t draw = request.random ? uint64_t(uniform * 9007199254740992.0) : UINT64_MAX;
                 CheckSamplingAgreement(comm, parallel, memory.Address(gathered), vocabulary->Bytes(),
-                                       item.key, *item.sampleStep, draw, token);
+                                       item.key, step, draw, token);
             };
             if (auditSampling) verifyRow();
             if (benchmark == SamplingBenchmark::Independent &&
-                !warmup.Check(item.key, *item.sampleStep, token, verifyRow))
+                !warmup.Check(item.key, step, token, verifyRow))
                 throw ExecutorFailure({ExecutorCode::RESOURCE_UNKNOWN, ErrorScope::Group,
                                        "sampling comparison differs from verified warmup", item.key});
 
@@ -396,6 +461,15 @@ std::vector<ExecutorReply> ExecutorWorker::Finish(const std::vector<ExecutorComm
         }, isolateSampling, [this] {
             if (parallel.world > 1) ConfirmWorkerCollective(comm);
         }, mtpLimit);
+
+    // 采样卡无法保留分布或运行普通 CPU 对照时，借用现有的逐请求最小额度让全组回退。
+    if (mtpLimit && group.Samples() && !sampling.draftRows) {
+        for (size_t i = 0; i < replies.size(); ++i) {
+            auto &req = active.at(plans[i].key.uuid);
+            if (req.random) replies[i].nextDraftLimit = req.nextDraftLimit = 0;
+        }
+    }
+    return replies;
 }
 
 /**
@@ -635,14 +709,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
             if (cmd.mtp) {
                 params.required.push_back("mtp");
                 params.options.selectDraft = [this, slot = cmd.requestSlots](const float *shard, uint32_t columns) {
-                    if (!vocabulary || !output || !mtpLimit || model.capacity.slots != slot ||
-                        model.vocabSize != vocabulary->Local().total ||
-                        columns != vocabulary->Local().count || (parallel.world > 1 && !group.Broadcasts()))
-                        throw std::logic_error("invalid prediction sampling workspace");
-
-                    // 与最终采样共用逐行词表汇总区。调用返回前确认候选，后续预测才可复用该区。
-                    const auto *scores = vocabulary->Gather(shard, columns, gathered ? memory.Address(gathered) : nullptr,
-                                                            vocabulary->Bytes());
+                    if (model.capacity.slots != slot) throw std::logic_error("changed prediction slot count");
+                    const auto *scores = DraftScores(shard, columns);
                     auto *temporary = static_cast<float *>(memory.Address(output)) + slot;
                     return SelectDraftToken(group, scores, model.vocabSize, temporary);
                 };
@@ -664,12 +732,20 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                 }
             }
             params.options.recordWarmup = [&](const WarmupMemory &sample) {
-                sampling = group.Samples() ? PlanSampling(sample.vocab) : SamplingWorkspace{sample.vocab};
+                const auto rows = sampleTraceDir.empty() ? size_t(cmd.requestSlots) * sample.draftLimit : 0;
+                sampling = group.Samples() ? PlanSampling(sample.vocab, rows) : SamplingWorkspace{sample.vocab};
                 vocabulary.emplace(sample.vocab, device, vocabularyGroup.rank, vocabularyGroup.world,
                                    expertParallel ? nullptr : comm);
                 if (sampling.Bytes() > SIZE_MAX - vocabulary->Bytes())
                     throw std::overflow_error("sampling and vocabulary workspace overflow");
-                startup.RecordWarmup(sample, sampling.Bytes() + vocabulary->Bytes());
+                try {
+                    startup.RecordWarmup(sample, sampling.Bytes() + vocabulary->Bytes());
+                } catch (const WarmupCapacityError &) {
+                    // RecordWarmup 在所有容量检查通过后才记账。可选分布行不足时保留基础解码能力。
+                    if (!sampling.draftRows) throw;
+                    sampling.draftRows = 0;
+                    startup.RecordWarmup(sample, sampling.Bytes() + vocabulary->Bytes());
+                }
                 std::fprintf(stderr, "WORKER_SAMPLING_MEMORY vocab=%u stride=%zu temporary=%zu bytes=%zu\n",
                              sampling.vocab, sampling.stride, sampling.temporary, sampling.Bytes());
                 if (vocabulary->Bytes())
@@ -702,6 +778,8 @@ std::vector<uint8_t> ExecutorWorker::Dispatch(
                     throw std::runtime_error("inconsistent worker model plan");
 
                 mtpLimit = std::min(cmd.mtp, LocalMtpLimit(next.enabled, cmd.mtp));
+                if (sampling.draftRows && sampling.draftRows != size_t(cmd.requestSlots) * mtpLimit)
+                    throw std::runtime_error("inconsistent prediction sampling capacity");
                 graphs = DecodeGraphs::Read(next.enabled, cmd.requestSlots, graphPadding, mtpLimit);
                 if (graphRequested == graphs.Empty()) throw std::runtime_error("unexpected model graph capabilities");
                 StateQuery query{QueryScope::Resources};

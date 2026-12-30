@@ -173,7 +173,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--architecture", required=True)
-    parser.add_argument("--world", type=int, required=True, choices=(1, 2))
+    parser.add_argument("--world", type=int, required=True, choices=(1, 2, 4))
     args = parser.parse_args()
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():

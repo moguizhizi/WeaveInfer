@@ -854,6 +854,10 @@ elif [[ ${1:-} == --executor-terminal-only ]]; then
     shift
     name=executor_terminal
     runner=run_executor_terminal.py
+elif [[ ${1:-} == --model-contract-only ]]; then
+    shift
+    name=model_contract
+    runner=run_model_contract.py
 fi
 dir="$PWD/test/distributed/results/$(date -u +%Y%m%dT%H%M%SZ)_${name}_$(python3 -c 'import secrets; print(secrets.token_hex(4))')"
 mkdir -p "$(dirname "$dir")"

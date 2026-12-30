@@ -44,22 +44,29 @@ void Miss(ProcessGroup &group, size_t rank, RequestKey key, ExecutorCode code) {
 /**
  * 通过正式进程组加载并交错执行两个请求。A 先完成首块，B 加入混合批次后单独续算。
  * @param group 当前已启动的独立副本。
- * @param model 本地 Qwen3.5 稠密权重目录。
+ * @param model 本地权重目录。
  * @param world 参与该副本的卡数，按 Worker 启动顺序检查。
  * @param report 保存真实词表、逐卡查询、采样及资源归还证据。
  * @param extended 启用七指令同组检查。原显存预算对照保留小分块的工作区配置。
+ * @param type 从本地模型配置读取的普通 TP 执行器注册键。
  */
-void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json::object &report, bool extended) {
+void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json::object &report, bool extended,
+              const std::string &type) {
+    const bool moe = type == "qwen3_5_moe";
     ExecutorCommand load{ExecutorOp::LoadModel};
-    load.modelType = "qwen3_5";
+    load.modelType = type;
+    if (moe) load.prefix = PrefixOptions{128, 0};
     load.modelDir = model;
     load.requestSlots = 2;
     load.prefillLimit = extended ? 512 : 8;
     const auto loaded = group.ExecuteModel(load);
-    Check(loaded.rankKVPages.size() == world && loaded.vocab > 1003 && loaded.kvPages >= 16,
+    Check(loaded.rankKVPages.size() == (world > 1 ? world : 0) && loaded.vocab > (moe ? 6u : 1003u) && loaded.kvPages >= 16,
           "missing TP model or capacity");
-    const std::set<std::string> required{"text", "greedy", "chunked_prefill", "preempt_release",
-                                         "gpu_sampling", "random_sampling"};
+    std::set<std::string> required{"text", "greedy", "chunked_prefill", "preempt_release",
+                                   "gpu_sampling", "random_sampling"};
+    if (type == "qwen2_moe") required.insert("moe");
+    if (moe) required.insert("prefix_cache");
+    report["model_type"] = type;
     Check(loaded.rankFeatures.size() == world &&
           std::set<std::string>(loaded.enabled.begin(), loaded.enabled.end()) == required,
           "unexpected TP features");
@@ -71,6 +78,7 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
     report["rank_features"] = std::move(ranks);
     report["vocab"] = int(loaded.vocab);
     Json::array capacity;
+    if (world == 1) capacity.push_back(int(loaded.kvPages));
     for (auto pages : loaded.rankKVPages) capacity.push_back(int(pages));
     report["capacity"] = capacity;
 
@@ -108,11 +116,12 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
 
     Invalid([&] { group.QueryWorker(world, {ExecutorOp::QueryState}); });
     Invalid([&] { group.QueryWorker(0, {ExecutorOp::ClearCache}); });
-    Invalid([&] { group.ExecuteModel({ExecutorOp::QueryState}); });
-    begin(a, {1000, 1001});
+    if (world > 1) Invalid([&] { group.ExecuteModel({ExecutorOp::QueryState}); });
+    const uint32_t token = moe ? 3 : 1000;
+    begin(a, {token, token + 1});
     const int a1 = sample(group.ExecuteModel(plan(a, 0, 2, true)), 2, true);
     Miss(group, world - 1, {a.uuid, 2}, ExecutorCode::GENERATION_MISMATCH);
-    begin(b, {1001, 1002, 1003});
+    begin(b, {token + 1, token + 2, token + 3});
     const auto mixed = group.ExecuteModelBatch({plan(a, 2, 1, false), plan(b, 0, 3, false)});
     Check(mixed.size() == 2, "invalid mixed batch");
     const int a2 = sample(mixed[0], 3, false), b1 = sample(mixed[1], 3, false);
@@ -173,10 +182,13 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
               last.logits.size() == loaded.vocab && last.token == SampleCpuRow(last.logits, SamplingParameters{}, 0.0),
               "bad suffix after mixed chunk");
         end(d);
-        const auto cleared = group.ExecuteModel({ExecutorOp::ClearCache});
-        Check(cleared.HasUsageFrom(world) && !cleared.usage.pages && !cleared.usage.slots, "incomplete clear");
         report["chunk_progress"] = std::move(progress);
         report["chunk_samples"] = Json::array{decoded, int(last.token)};
+    }
+    // 兼容组批执行器禁用前缀缓存，不能把未发送的清理记为成功。
+    if (extended || moe) {
+        const auto cleared = group.ExecuteModel({ExecutorOp::ClearCache});
+        Check(cleared.HasUsageFrom(world) && !cleared.usage.pages && !cleared.usage.slots, "incomplete clear");
         report["cleared"] = true;
     }
     for (size_t rank = 0; rank < world; ++rank) {
@@ -191,13 +203,24 @@ void Exercise(ProcessGroup &group, const std::string &model, size_t world, Json:
 int main(int argc, char **argv) {
     Json::object report{{"status", "FAIL"}, {"backend", "process/qwen35-group"}};
     try {
-        const bool extended = argc > 1 && std::string(argv[argc - 1]) == "--long-mixed";
-        const int end = argc - int(extended);
-        Check(end == 5 || end == 7, "expected worker model and 2 or 4 GPUs");
+        const std::string last = argv[argc - 1];
+        const bool contract = last.rfind("--contract=", 0) == 0;
+        const auto type = contract ? last.substr(11) : "qwen3_5";
+        Check(type == "qwen3_5" || type == "qwen3_5_moe" || type == "qwen3" || type == "qwen2_moe",
+              "unsupported contract model");
+        const bool extended = last == "--long-mixed" || (contract && type == "qwen3_5");
+        const int end = argc - int(extended || contract);
+        Check((contract && end == 4) || end == 5 || end == 7, "expected worker model and TP devices");
+        if (contract) report["backend"] = "process/model-contract";
         ProcessGroupOptions options;
         options.workerPath = argv[1];
+        if (contract) {
+            options.startupModelType = type;
+            options.startupModelDir = argv[2];
+        }
         for (int i = 3; i < end; ++i) options.devices.push_back(std::stoi(argv[i]));
-        options.operationTimeoutMs = options.shutdownTimeoutMs = 30000;
+        options.operationTimeoutMs = 30000;
+        options.shutdownTimeoutMs = 30000;
         // 仅本项设备验证启用设计中的评估参数，检查正常执行、未命中和收尾均可使用同一协议。
         options.releaseRetry = {10000, 2};
         options.queryRetry = {10000, 2};
@@ -210,7 +233,7 @@ int main(int argc, char **argv) {
         Json::array devices;
         for (const auto &worker : workers) devices.push_back(worker.device);
         report["devices"] = devices;
-        Exercise(group, argv[2], workers.size(), report, extended);
+        Exercise(group, argv[2], workers.size(), report, extended, type);
         group.Stop();
         Check(group.Workers().empty() && group.State() == ProcessGroupState::Stopped && group.LastError().empty(),
               "group shutdown failed");

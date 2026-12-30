@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""限定范围的进程后端 FCFS 准入微基准。模拟只判读证据，不输出任何实测指标。"""
+"""进程后端 FCFS 搜索上限。区分模拟、主机微基准和单卡常驻会话实测。"""
 import argparse
 import json
 import math
@@ -12,6 +12,7 @@ import sys
 from run_process_tp import capture, run_case, save_report
 
 BACKEND = "C++/AdmissionQueue+GenerationBudget"
+DEVICE = "ProcessGeneration/Qwen3.5/TP1/Eager"
 LIMITS = (0, 8, 16, 32)
 WORKLOADS = ("ready", "blocked")
 LONG = {1, 2, 3, 4, 5, 6, 10, 11, 12, 13, 14, 15}
@@ -147,6 +148,77 @@ def fixture(row, scenario, limit, fault):
         raise AssertionError("incorrect metric or scanning boundary")
 
 
+def device_metrics(result, scenario, limit, baseline, row):
+    """/**
+     * 先逐轮核对正式组批的检查范围、实际准入和输出，再汇总五次独立样本。
+     * @param result 正式进程组返回的完整记录，含每次的 Token 和原始时间。
+     * @param scenario 空闲或两页同时占满的负载。后者不等于可越过长请求。
+     * @param limit 首个受阻位置之后允许搜索的数量。
+     * @param baseline 同一场景通过核对的零搜索数据，零档使用自身。
+     * @param row 接收逐请求输出验证及统计结果，失败时仍保留原始记录。
+     */"""
+    if (result["backend"] != DEVICE or result["scenario"] != scenario or result["lookahead"] != limit
+            or result["warmup"] != 1 or result["iterations"] != 1 or len(result["samples"]) != 5):
+        raise ValueError("wrong device benchmark configuration")
+    if not baseline or baseline["scenario"] != scenario or baseline["lookahead"] != 0:
+        raise ValueError("missing device baseline")
+    reference = baseline["samples"][0]["outputs"]
+    pressure = scenario == "blocked"
+    times, plans, heads, waits, counts = [], [], [], [], []
+    row["alignment"] = []
+    for sample in result["samples"]:
+        queue = sample["queue_ns"]
+        outputs = sample["outputs"]
+        elapsed = sample["elapsed_ns"]
+        if (type(elapsed) is not int or elapsed <= 0 or len(queue) != 18 or
+                any(type(ns) is not int or ns < 0 or ns > elapsed for ns in queue) or
+                len(outputs) != 19 or [len(ids) for ids in outputs] != [2] * 18 + [4 if pressure else 0] or
+                any(type(token) is not int or token < 0 for ids in outputs for token in ids)):
+            raise ValueError("incomplete timings or output")
+        # 计时不打开 logits 跟踪，出现差异必须停止对比，另做非计时复核。
+        aligned = []
+        row["alignment"].append(aligned)
+        for index, ids in enumerate(outputs, 1):
+            if not ids:
+                continue
+            first = next((i for i, token in enumerate(ids, 1) if token != reference[index - 1][i - 1]), None)
+            aligned.append(dict(sequence=index, exact="WARNING" if first else "PASS", top5="SKIP",
+                                top5_near_tie="SKIP", first_divergence=first))
+            if first:
+                raise ValueError(f"sequence {index} differs at token {first}, no timed candidate evidence")
+
+        pending = list(range(1, 19))
+        rounds = sample["rounds"]
+        if (not rounds or rounds[0]["pages"] != (0 if pressure else 2) or
+                (pressure and rounds[0]["admitted"]) or (not pressure and rounds[0]["admitted"][:1] != [1])):
+            raise ValueError("initial resource condition not observed")
+        for trial in rounds:
+            checked, admitted = trial["checked"], trial["admitted"]
+            if (type(trial["plan_ns"]) is not int or not 0 < trial["plan_ns"] <= elapsed or
+                    checked != pending[:len(checked)] or admitted != checked[:len(admitted)]):
+                raise ValueError("unexpected FCFS scan or submission time")
+            if checked and not trial["pages"] and (admitted or len(checked) != min(len(pending), limit + 1)):
+                raise ValueError("wrong search window when KV exhausted")
+            del pending[:len(admitted)]
+            plans.append(trial["plan_ns"] / 1000)
+        if pending or not rounds[0]["checked"] or sum(t["plan_ns"] for t in rounds) > elapsed:
+            raise ValueError("incomplete FCFS evidence")
+        counts.append([len(t["checked"]) for t in rounds])
+        times.append(elapsed / 1e6)
+        heads.append(queue[0] / 1e6)
+        waits.extend(ns / 1e6 for ns in queue)
+
+    median = statistics.median
+    p95 = lambda values: sorted(values)[math.ceil(.95 * len(values)) - 1]
+    base = median(s["elapsed_ns"] for s in baseline["samples"]) / 1e6
+    row.update(median_ms=median(times), p95_ms=p95(times), cv=statistics.pstdev(times) / statistics.mean(times),
+               samples_ms=times, repeats=len(times), output_tokens=36, tokens_per_second=36000 / median(times),
+               baseline_median_ms=base, speedup=base / median(times), plan_median_us=median(plans),
+               plan_p95_us=p95(plans), head_median_ms=median(heads), head_p95_ms=p95(heads),
+               queue_median_ms=median(waits), queue_p95_ms=p95(waits), checked_per_round=counts,
+               bypass_observed=False)
+
+
 def main():
     """/**
      * 路径互斥，主机模式只运行已有二进制，逐项保存原始数据和四种汇总。
@@ -156,8 +228,12 @@ def main():
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--fixtures-only", action="store_true")
     mode.add_argument("--build", type=Path)
+    parser.add_argument("--model", type=Path)
+    parser.add_argument("--architecture")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args()
+    if bool(args.model) != bool(args.architecture) or (args.model and not args.build):
+        parser.error("设备模式须同时指定构建目录、模型和编译架构")
     out = args.output.resolve()
     if not out.is_dir() or (out / "summary.json").exists():
         parser.error("需要独立输出目录")
@@ -174,23 +250,42 @@ def main():
                 repeats=1 if args.fixtures_only else SAMPLES, seed=0, policy="fcfs", protection_ms=5000,
                 page_tokens=128, kv_pages=[8, 80], constrained_rounds=4, available_slots=8, token_budget=8200,
                 prompt_lengths=[1025 if i in LONG else 4 for i in range(1, REQUESTS + 1)])
+    if args.model:
+        meta = dict(report_title="FCFS 搜索上限单卡实测", expected_case_count=len(cases), git=meta["git"],
+                    command=meta["command"], model=str(args.model.resolve()), architecture=args.architecture,
+                    cpu=meta["cpu"], cuda=capture(["nvcc", "--version"]),
+                    gpu=capture(["nvidia-smi", "--query-gpu=name,uuid,driver_version", "--format=csv,noheader"]),
+                    warmup=1, iterations=1, repeats=5, seed=0, policy="fcfs", protection_ms=5000,
+                    prefix_cache=False, cuda_graph=False, temperature=0, eos=[], available_slots=2,
+                    page_tokens=128, kv_pages=2, token_budget=256, chunk_size=128,
+                    prompt_lengths=[129] + [4] * 17, prompt_token="100 + sequence (1..18)", output_per_request=2,
+                    background="blocked: 129 x 119, first of four outputs delivered before foreground arrives",
+                    report_description="每批前台 18 请求，统计提交入队至回收的 36 个前台输出。同负载与零搜索比较。"
+                    "逐轮计划耗时含请求初始化。blocked 为两页均占满，不验证短请求越过长请求。")
     rows, baselines = [], {}
     for scenario, limit, fault in cases:
         name = "fault_" + fault if fault else f"{scenario}_lookahead{limit}"
-        row = dict(case=name, backend="python/fixture" if args.fixtures_only else BACKEND,
+        if args.model:
+            name = "device_" + name
+        row = dict(case=name, backend="python/fixture" if args.fixtures_only else DEVICE if args.model else BACKEND,
                    status="FAIL", search_limit=limit)
         try:
             if args.fixtures_only:
                 fixture(row, scenario, limit, fault)
             else:
                 cmd = [str(args.build.resolve() / "weaveinfer_admission_lookahead_bench"), scenario, str(limit)]
-                result = row["native"] = run_case(name, cmd, out, 60)
+                if args.model:
+                    cmd.extend([str(args.build.resolve() / "weaveinfer_tp_worker"), str(args.model.resolve())])
+                result = row["native"] = run_case(name, cmd, out, 300 if args.model else 60)
                 if result["status"] != "PASS":
                     raise RuntimeError(result.get("reason") or "benchmark failed")
-                inspect(result, scenario, limit)
+                if args.model:
+                    device_metrics(result, scenario, limit, baselines.get(scenario) if limit else result, row)
+                else:
+                    inspect(result, scenario, limit)
+                    row.update(metrics(result, baselines.get(scenario) if limit else result))
                 if limit == 0:
                     baselines[scenario] = result
-                row.update(metrics(result, baselines.get(scenario)))
             row["status"] = "PASS"
         except Exception as error:
             row["reason"] = str(error)

@@ -115,6 +115,7 @@ def save_report(output, rows, metadata):
                 'offload_bytes', 'reload_bytes', 'gpu_evictions', 'peak_used_bytes', 'd2h_gb_s', 'h2d_gb_s',
                 'search_limit', 'scan_rounds', 'checked_per_round', 'head_wait_rounds', 'queue_median_rounds',
                 'queue_p95_rounds', 'admissions_per_s', 'scan_median_us',
+                'plan_median_us', 'plan_p95_us', 'head_median_ms', 'head_p95_ms', 'bypass_observed',
                 'batches', 'cpu_prepare_ns', 'kernel_ns', 'kernel_overlap_ns', 'gpu_gap_ns', 'overlapping_batches',
                 'sampling_mode', 'cpu_score_read_bytes', 'cpu_id_write_bytes', 'warmup_verification_bytes',
                 'sampling_calls', 'token_bytes', 'score_bytes', 'control_bytes', 'reply_bytes',

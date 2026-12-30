@@ -1,4 +1,5 @@
 #include "distributed/process_group.h"
+#include "distributed/qwen3_generation.h"
 #include "json11.hpp"
 #include "tp_graph_report.h"
 
@@ -36,6 +37,31 @@ Json::array CacheState(ProcessGroup &group) {
             {"device_bytes", double(info.deviceBytes)}});
     }
     return states;
+}
+
+/**
+ * 在真实请求仍占用组时尝试借用，检查被拒绝的生成没有向观察者输出或回收原请求。
+ * @param group 刚完成有状态 Prefill 的进程组，返回后仍由原调用方执行后续解码。
+ * @return 拒绝原因。错误分类不符或任一卡状态改变均使本次检查失败。
+ */
+std::string CheckBorrowedGroup(ProcessGroup &group) {
+    const auto before = CacheState(group);
+    if (before.empty() || std::any_of(before.begin(), before.end(),
+                                      [](const Json &state) { return !state["active"].bool_value(); }))
+        throw std::runtime_error("missing active request before borrowing");
+
+    Qwen3GenerationOptions options;
+    options.maxNewTokens = 1;
+    bool emitted = false;
+    try {
+        GenerateQwen3(group, {1}, options, [&](uint32_t, const std::vector<float> &) { emitted = true; });
+    } catch (const std::runtime_error &error) {
+        if (std::string(error.what()) != "Qwen3 generation requires no active request" || emitted ||
+            group.State() != ProcessGroupState::Ready || before != CacheState(group))
+            throw;
+        return error.what();
+    }
+    throw std::runtime_error("borrowed active Qwen3 group");
 }
 }
 
@@ -134,6 +160,18 @@ int main(int argc, char **argv) {
                 auto position = Integer(task["position_begin"], "position_begin");
                 logits = op == "begin" ? group.BeginQwen3Request(ids, Integer(task["capacity"], "capacity"), position) :
                                         group.PrefillQwen3(ids, position);
+            } else if (op == "observe") {
+                // 使用借用组的公开生成入口。逐步保存已交付的 Token，即使下一步应答失效也可核对回调边界。
+                std::vector<uint32_t> prompt;
+                for (const auto &value : task["token_ids"].array_items())
+                    prompt.push_back(Integer(value, "token ID"));
+                Qwen3GenerationOptions generation;
+                generation.maxNewTokens = 3;
+                Json::array observed;
+                GenerateQwen3(group, prompt, generation, [&](uint32_t token, const std::vector<float> &) {
+                    observed.emplace_back(int(token));
+                    report["observed_tokens"] = observed;
+                });
             } else if (op == "decode") {
                 logits = group.DecodeQwen3(Integer(task["token_id"], "token ID"));
             } else if (op == "end") {
@@ -154,6 +192,8 @@ int main(int argc, char **argv) {
                 throw std::runtime_error("unknown decode task operation");
             }
             Json::object result{{"task", task["name"]}, {"op", op}, {"cache", CacheState(group)}, {"graph", GraphState(group)}};
+            if (op == "begin" && task["check_borrowed"].bool_value())
+                result["borrow_rejection"] = CheckBorrowedGroup(group);
             if (!logits.empty()) {
                 // Json 的每个数字都有对象开销；仅限制任务数不足以约束长序列报告的内存。
                 if (logits.size() > logitLimit - recordedLogits) {

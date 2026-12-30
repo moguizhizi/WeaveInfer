@@ -78,16 +78,17 @@ def probe_source(source):
             '#include <poll.h>\n#include <unistd.h>\n#include "distributed/process_protocol.h"\n' + source)
 
 
-def ninja_probe_options(build):
+def ninja_probe_options(build, source="/src/hicache_paged.cpp"):
     """/**
      * 从 CMake 生成的 Ninja 记录取回原编译参数及 Worker 链接参数，不重建正式目标。
      * @param build 本轮正式 Worker 的已完成构建目录。
-     * @return 分页对象的编译选项和 Worker 链接命令。无法唯一识别时停止，禁止写回原对象或依赖。
+     * @param source 要单独编译的源文件路径后缀，默认取分页对象。
+     * @return 对象的编译选项和 Worker 链接命令。无法唯一识别时停止，禁止写回原对象或依赖。
      */"""
     records = subprocess.check_output(["ninja", "-t", "commands", "weaveinfer_tp_worker"],
                                       cwd=build, text=True).splitlines()
-    candidates = [shlex.split(line) for line in records if line.endswith("/src/hicache_paged.cpp")]
-    require(len(candidates) == 1 and candidates[0].count("-MD") == 1, "无法识别分页对象编译命令")
+    candidates = [shlex.split(line) for line in records if line.endswith(source)]
+    require(len(candidates) == 1 and candidates[0].count("-MD") == 1, "无法识别编译命令 " + source)
     compile_args = candidates[0]
     options = compile_args[1:compile_args.index("-MD")]
     require(not set(options).intersection({"-MT", "-MF", "-o", "-c"}), "观测对象不得覆盖正式产物")

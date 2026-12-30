@@ -2142,6 +2142,7 @@ Worker 进度检查允许处理其他活动请求的普通计算、只读查询�
 [第 19.3 节](QWEN35_PROCESS_MIGRATION.md#coordinator-recovery)的自动重启次数和间隔尚未指定项目默认值。[Python 入口](../../tools/weaveinfer/util.py)和[并行配置校验](../../tools/weaveinfer/parallel_config.py)要求成对显式设置，见[使用说明](../dp/README.md)。不影响首次启动失败的整体清理规则。
 
 - [单副本 HTTP](../../tools/weaveinfer/qwen3_process_server.py)与正式服务工厂在显式启用协调器重建时复用同一 Python 副本池，只有一个目标。独立入口按逻辑卡号规划，常规命令沿用 TP 卡数和列表语义。未配置时保留原始单会话路径。控制进程仍在时的 Worker 重建由 C++ 负责，两个层级的尝试次数独立。
+- [Python 进程组清理](../../tools/weaveinfer/tp_process_utils.py)在限时回收失败时保留原组长对象。副本监督任务先发布隔离和失败，再对本任务持有的原组在锁外最多补收 5 秒。仅等待退出，不重新发送信号或恢复接单资格。旧组迟到退出不能消除首次超时，补收仍失败时追加原因。关闭服务时等待已有监督任务退出。
 - [Python 副本池](../../tools/weaveinfer/process_dp.py)在独立任务中检查旧进程组和登记的 Worker 均已退出。等待间隔结束后，按首次启动时的逻辑卡号、UUID 与环境，并行调用[一次性设备检查](#idle-group-failure)。检查超时、失败或清理不明时保持隔离，停服可中断检查。全部通过才计入重启次数，复用原配置和每副本设备映射创建新的 [TP 适配器](../../tools/weaveinfer/process_tp.py)及会话。等待间隔、清理、加载与握手在调度锁外完成，其他副本可以继续服务。
 - [Python 会话](../../tools/weaveinfer/qwen3_process_session.py)复用正式 C++ 启动和就绪协议。握手后核对模型配置、设备、进程组、能力、缓存和负载，再原子更新路由与就绪记录。负载回调按会话实例核验。失败时先清理候选组，清理不明或次数耗尽则保持隔离。停服解除启动等待，禁止再发布新会话。
 - [HTTP 服务](../../tools/weaveinfer/qwen3_process_server.py)在全部副本重建时拒绝新请求，保留可确认未交付的原请求、UUID、时限和取消关系。已提交且结果未知的请求报告中断，已完成结果保持不变。

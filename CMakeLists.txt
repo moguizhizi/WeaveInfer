@@ -264,7 +264,8 @@ if (USE_CUDA)
     if (NOT USE_ROCM)
         add_compile_definitions(WEAVEINFER_CUDA_WEIGHT_OFFLOAD)
         list(APPEND WEAVEINFER_CXX_SOURCES src/thread_weight_offload.cpp)
-        set_property(SOURCE src/thread_weight_offload.cpp APPEND PROPERTY
+        # Qwen3.5 的 C++ 翻译单元经 worker_cuda_graph.h 引用 CUDA Runtime。
+        set_property(SOURCE src/thread_weight_offload.cpp src/models/qwen3_5.cpp APPEND PROPERTY
             INCLUDE_DIRECTORIES "${CMAKE_CUDA_TOOLKIT_INCLUDE_DIRECTORIES}")
         list(APPEND WEAVEINFER_LINKED_LIBS weaveinfer_weight_offload)
     endif()
